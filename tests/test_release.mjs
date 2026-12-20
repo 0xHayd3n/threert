@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
-import * as T from 'threert';
+import * as T from 'three-rattle';
 
 const declarations = await readFile(new URL('../types/index.d.ts', import.meta.url), 'utf8');
 const modules = {
@@ -13,7 +13,7 @@ const modules = {
 
 test('seven modular entry points expose the original implementations', async () => {
   for (const [path, [name, count]] of Object.entries(modules)) {
-    const api = await import(`threert/${path}`);
+    const api = await import(`three-rattle/${path}`);
     assert.equal(Object.keys(api).length, count, path);
     for (const [key, value] of Object.entries(api)) assert.equal(value, T[key], `${path}.${key}`);
     const example = new api[name]();
@@ -59,7 +59,7 @@ test('TypeScript value exports match all four ES module entry points in both dir
     mergeGeometries mergeUniforms mergeVertices releaseSharedResources simple toCreasedNormals toTrianglesDrawMode`.split(/\s+/));
   const jsm = await import('../src/three_jsm_extras.mjs');
   assert.equal(Object.keys(jsm).length, 11);
-  for (const source of [jsm, ...await Promise.all(Object.keys(modules).map(path => import(`threert/${path}`)))]) {
+  for (const source of [jsm, ...await Promise.all(Object.keys(modules).map(path => import(`three-rattle/${path}`)))]) {
     for (const name of Object.keys(source)) additions.add(name);
   }
   const core = expected.filter(name => !additions.has(name));
@@ -67,7 +67,7 @@ test('TypeScript value exports match all four ES module entry points in both dir
   assert.equal(core.length, 419);
   assert.equal(createHash('sha256').update(core.join('\n')).digest('hex'),
     '399cf26fe375d5a0c95c88e8752fe7bedd02513fa6e52e6ed8c18f637c88b1a1');
-  for (const path of ['threert', 'threert/webgpu', 'threert/webgl2', 'threert/scene']) {
+  for (const path of ['three-rattle', 'three-rattle/webgpu', 'three-rattle/webgl2', 'three-rattle/scene']) {
     const api = await import(path);
     assert.deepEqual(Object.keys(api).sort(), expected, `${path}: declaration mismatch`);
     for (const name of expected) assert.equal(api[name], T[name], `${path}: ${name}`);
@@ -90,7 +90,7 @@ test('TypeScript value exports match all four ES module entry points in both dir
 });
 
 test('default module-relative WASM, exact ABI and real geometry / OBJ / PNG operations', async t => {
-  const url = new URL(import.meta.resolve('threert/wasm'));
+  const url = new URL(import.meta.resolve('three-rattle/wasm'));
   const bytes = await readFile(url);
   const module = await WebAssembly.compile(bytes);
   assert.deepEqual(WebAssembly.Module.imports(module), []);
@@ -134,7 +134,7 @@ test('default module-relative WASM, exact ABI and real geometry / OBJ / PNG oper
 });
 
 test('Section 13: Rattle crate self-tests and clipped, stable splat sorting', async () => {
-  const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('threert/wasm'))));
+  const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('three-rattle/wasm'))));
   const w = instance.exports;
   assert.equal(w.test_crates_a(), 1);
   assert.equal(w.test_crates_b(), 1);
@@ -155,7 +155,7 @@ test('Section 13: Rattle crate self-tests and clipped, stable splat sorting', as
 });
 
 test('Section 12: real RGBE decode, failure preserves the slot and owned output survives clear', async t => {
-  const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('threert/wasm'))));
+  const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('three-rattle/wasm'))));
   const w = await T.initRattleEngine(instance.exports, { required: true });
   t.after(() => T.initRattleEngine(null));
   assert.equal(w.test_v04_parity(), 1);
@@ -225,7 +225,7 @@ test('release files including binary contain no local path markers', async () =>
 });
 
 test('Section 11 package helpers use the same engine, own their results and release all slots', async t => {
-  const bytes = await readFile(new URL(import.meta.resolve('threert/wasm')));
+  const bytes = await readFile(new URL(import.meta.resolve('three-rattle/wasm')));
   const { instance } = await WebAssembly.instantiate(bytes);
   const w = await T.initRattleEngine(instance.exports, { required: true });
   t.after(() => T.initRattleEngine(null));
@@ -270,7 +270,7 @@ function triangleALO() {
 }
 
 test('Section 10: real ALO views, zero-submesh success and owned BC/RGTC pixels', async t => {
-  const bytes = await readFile(new URL(import.meta.resolve('threert/wasm')));
+  const bytes = await readFile(new URL(import.meta.resolve('three-rattle/wasm')));
   const { instance } = await WebAssembly.instantiate(bytes);
   const w = await T.initRattleEngine(instance.exports, { required: true });
   t.after(() => T.initRattleEngine(null));
@@ -375,7 +375,7 @@ test('packaged demo serves only its example, runtime and import-free WASM', { sk
   assert.ok(page.ok);
   const html = await page.text();
   assert.match(html, /standalone_demo\.mjs/);
-  const manifest = JSON.parse(await readFile(new URL(import.meta.resolve('threert/package.json')), 'utf8'));
+  const manifest = JSON.parse(await readFile(new URL(import.meta.resolve('three-rattle/package.json')), 'utf8'));
   assert.ok(html.includes(`v${manifest.version}`));
   const script = await fetch(new URL('standalone_demo.mjs', url));
   assert.match(await script.text(), /\.\.\/\.\.\/src\/threejs_shim\.mjs/);

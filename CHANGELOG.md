@@ -7,7 +7,7 @@ All notable changes to three.rt are documented here, following [Keep a Changelog
 ### Added
 
 - 616/616 runtime values with strict TypeScript declarations on each of four main entries: 419/419 Three.js r169 core names, 73 loader, control, utility and WebGPU/Rattle/orbital additions, 11 JSM extras, 84 TSL shader exports and 29 exports from six portable 3D engine crates. Name coverage does not imply behavioral or pixel parity.
-- Modular `threert/tsl`, `threert/splats`, `threert/meshlet`, `threert/nav`, `threert/animgraph`, `threert/vfx` and `threert/softbody` imports. New extras cover font and text geometry, SVG, FBX, glTF export and CSS2D/3D objects and renderers.
+- Modular `three-rattle/tsl`, `three-rattle/splats`, `three-rattle/meshlet`, `three-rattle/nav`, `three-rattle/animgraph`, `three-rattle/vfx` and `three-rattle/softbody` imports. New extras cover font and text geometry, SVG, FBX, glTF export and CSS2D/3D objects and renderers.
 - Expanded math and scene APIs, six Euler orders, geometry segment and angular ranges, attribute and instance transforms, resource events, material cloning and PMREM scene and panorama inputs.
 - Curves and shapes, typed attributes, polyhedra, helper objects, additional material families, batched meshes, cube/array/3D/multiple targets, reflector and geometry utilities.
 - Keyframe tracks, interpolants, property bindings, weighted mixer actions, loaders for textures, materials, objects, animation, HDR/EXR and glTF, Web Audio, additional controls and WebXR session management.

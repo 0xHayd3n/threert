@@ -1,5 +1,5 @@
 {
-  "name": "threert",
+  "name": "three-rattle",
   "version": "1.0.0",
   "description": "three.rt — Three.js-style 3D engine with a Rattle core, import-free WASM SIMD128, WebGPU and WebGL2 renderers, and TypeScript declarations",
   "engines": { "node": ">=22" },
@@ -40,7 +40,7 @@
     "typecheck": "tsc -p types/tsconfig.json --noEmit"
   },
   "keywords": [
-    "three", "three.js", "threert", "rattle", "webgpu", "webgl2", "webassembly", "wasm", "simd128",
+    "three", "three.js", "three-rattle", "threert", "rattle", "webgpu", "webgl2", "webassembly", "wasm", "simd128",
     "typescript", "3d", "renderer", "pbr", "gltf", "glb", "hdr", "animation", "webxr", "web-audio",
     "atmosphere", "clouds", "terrain", "shaders", "wgsl", "glsl"
   ]

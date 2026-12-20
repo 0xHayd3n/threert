@@ -1,6 +1,6 @@
 # three.rt
 
-**`threert` · 1.0.0 · MIT · Node.js 22+ for tools and demo**
+**`three-rattle` · 1.0.0 · MIT · Node.js 22+ for tools and demo**
 
 A standalone 3D engine with a Three.js-style API. Rattle (`.rt`) handles geometry, asset parsing, math and scene processing. Browser ES modules connect an import-free WASM SIMD128 build to WebGPU or WebGL2. The same source also builds a native x86-64 Linux verification runner and software renderer.
 
@@ -9,13 +9,13 @@ No Three.js dependency. The root, `webgpu`, `webgl2` and `scene` entries share *
 ## Quickstart
 
 ```sh
-npm install threert
+npm install three-rattle
 ```
 
 To try the included **Relay 07** scene without building anything, use Node.js 22 or newer:
 
 ```sh
-npm --prefix node_modules/threert run demo
+npm --prefix node_modules/three-rattle run demo
 # Or, from the root of the source release:
 npm run demo
 ```
@@ -30,7 +30,7 @@ Use a bundler that resolves npm imports and `new URL(..., import.meta.url)` asse
 import {
   Scene, PerspectiveCamera, HemisphereLight, GLTFLoader, PMREMGenerator,
   AgXToneMapping, EffectComposer, createAutoRenderer, initRattleEngine,
-} from 'threert';
+} from 'three-rattle';
 
 export async function show(canvas: HTMLCanvasElement, model: URL) {
   await initRattleEngine(undefined, { required: true });
@@ -61,28 +61,28 @@ export async function show(canvas: HTMLCanvasElement, model: URL) {
 }
 ```
 
-`initRattleEngine()` resolves `../wasm/threert_engine.wasm` relative to the engine module. To host it elsewhere, pass an explicit URL as the first argument. The npm asset export is `threert/wasm`; serve it as `application/wasm`. Use `{ required: true }` to fail immediately instead of falling back to the smaller JavaScript feature set. Initialize before loading OBJ/GLB/ALO files, using the BC fallback decoders or taking borrowed WASM views.
+`initRattleEngine()` resolves `../wasm/threert_engine.wasm` relative to the engine module. To host it elsewhere, pass an explicit URL as the first argument. The npm asset export is `three-rattle/wasm`; serve it as `application/wasm`. Use `{ required: true }` to fail immediately instead of falling back to the smaller JavaScript feature set. Initialize before loading OBJ/GLB/ALO files, using the BC fallback decoders or taking borrowed WASM views.
 
-See [the typed consumer](types/typecheck_consumer.ts), [declarations](types/index.d.ts) and [memory and loader ABI](src/ENGINE_WASM_ABI.md). The `threert/scene`, `threert/webgpu` and `threert/webgl2` entries share the same class identities. `WebGLRenderer` aliases `WebGL2Renderer`. Use `await createAutoRenderer({ canvas })` or `await new WebGPURenderer({ canvas }).init()`; check `renderer.backend` before using WebGPU-only features. The old package-only `createWebGPU` export is no longer public.
+See [the typed consumer](types/typecheck_consumer.ts), [declarations](types/index.d.ts) and [memory and loader ABI](src/ENGINE_WASM_ABI.md). The `three-rattle/scene`, `three-rattle/webgpu` and `three-rattle/webgl2` entries share the same class identities. `WebGLRenderer` aliases `WebGL2Renderer`. Use `await createAutoRenderer({ canvas })` or `await new WebGPURenderer({ canvas }).init()`; check `renderer.backend` before using WebGPU-only features. The old package-only `createWebGPU` export is no longer public.
 
 ### Modular imports
 
-The seven focused entries expose subsets of the root module, not separate copies of its classes. They share `types/index.d.ts`, so editor suggestions may include root-only names. Import unrelated values from `threert`.
+The seven focused entries expose subsets of the root module, not separate copies of its classes. They share `types/index.d.ts`, so editor suggestions may include root-only names. Import unrelated values from `three-rattle`.
 
 | Import | Runtime exports | Purpose |
 | --- | ---: | --- |
-| `threert/tsl` | 84 | Shader graphs, operators, inputs and node materials for GLSL and WGSL |
-| `threert/splats` | 3 | Binary Gaussian PLY, depth sorting and instanced splat clouds |
-| `threert/meshlet` | 3 | Meshlet construction, culling and screen-space LOD |
-| `threert/nav` | 3 | Navigation meshes, pathfinding and crowd steering |
-| `threert/animgraph` | 9 | State transitions, blend spaces, tweens, springs, camera rigs and IK |
-| `threert/vfx` | 9 | Particle graphs, emitters and CPU or WebGPU compute simulation |
-| `threert/softbody` | 2 | XPBD solver and tetrahedral lattices |
+| `three-rattle/tsl` | 84 | Shader graphs, operators, inputs and node materials for GLSL and WGSL |
+| `three-rattle/splats` | 3 | Binary Gaussian PLY, depth sorting and instanced splat clouds |
+| `three-rattle/meshlet` | 3 | Meshlet construction, culling and screen-space LOD |
+| `three-rattle/nav` | 3 | Navigation meshes, pathfinding and crowd steering |
+| `three-rattle/animgraph` | 9 | State transitions, blend spaces, tweens, springs, camera rigs and IK |
+| `three-rattle/vfx` | 9 | Particle graphs, emitters and CPU or WebGPU compute simulation |
+| `three-rattle/softbody` | 2 | XPBD solver and tetrahedral lattices |
 
 ```ts
-import { MeshBasicNodeMaterial, compileNodeMaterial, normalLocal } from 'threert/tsl';
-import { SoftBodyLattice } from 'threert/softbody';
-import { Mesh } from 'threert';
+import { MeshBasicNodeMaterial, compileNodeMaterial, normalLocal } from 'three-rattle/tsl';
+import { SoftBodyLattice } from 'three-rattle/softbody';
+import { Mesh } from 'three-rattle';
 
 const material = compileNodeMaterial(new MeshBasicNodeMaterial({ colorNode: normalLocal.abs() }));
 const body = SoftBodyLattice.buildTetBox(2, 2, 2, .25);
@@ -98,7 +98,7 @@ For `GaussianSplatCloud`, call `cloud.sort(camera)` before each draw. `SplatSort
 A `NumberKeyframeTrack` names the property it drives. Here the leading dot binds to the mixer's root, and `[y]` selects just one component of its position. Pass elapsed **seconds**, not a frame timestamp, to `update`.
 
 ```ts
-import { AnimationClip, AnimationMixer, Group, LoopPingPong, NumberKeyframeTrack } from 'threert';
+import { AnimationClip, AnimationMixer, Group, LoopPingPong, NumberKeyframeTrack } from 'three-rattle';
 
 const model = new Group();
 const track = new NumberKeyframeTrack('.position[y]', [0, 1], [0, 2]);
@@ -121,7 +121,7 @@ These synchronous generators prepare data for your own shaders. They don't add a
 import {
   initRattleEngine, generateAtmosphereLuts, generateCloudVolumes,
   generateStarCatalog, buildCurvedTerrainGrid,
-} from 'threert';
+} from 'three-rattle';
 
 await initRattleEngine(undefined, { required: true });
 const sky = generateAtmosphereLuts({ planetId: 2 });
@@ -145,7 +145,7 @@ Each helper returns owned JavaScript data and clears its WASM scratch group. Dis
 Use an explicit `RenderTarget` (`WebGLRenderTarget` is an alias) for an offscreen pass, `DepthTexture` for sampled depth, and `PingPongTarget` to alternate history buffers. `FrameGraph` runs passes synchronously in order, with per-attachment clears. It restores the previous target and `autoClear` after `run()`. End the frame before awaiting WebGPU readback:
 
 ```ts
-import { FrameGraph, RenderTarget, type Camera, type Renderer, type Scene } from 'threert';
+import { FrameGraph, RenderTarget, type Camera, type Renderer, type Scene } from 'three-rattle';
 
 export async function sample(renderer: Renderer, scene: Scene, camera: Camera) {
   const target = new RenderTarget(64, 64, { samples: 4 });

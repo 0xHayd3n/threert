@@ -13,31 +13,31 @@ import {
   hullTextures, initRattleEngine, type ComposerOptions, type GLTF, type RendererOptions,
   generateAtmosphereLuts, generateCloudVolumes, generateStarCatalog, buildCurvedTerrainGrid,
   Data3DTexture, FloatType, HalfFloatType, UnsignedByteType, RGBA32FFormat, R16FFormat, float32ToFloat16Array,
-} from 'threert';
+} from 'three-rattle';
 import {
   ALOLoader, BC1Format, BC5Format, Box3, CanvasTexture, CompactSkinPalette, CompressedArrayTexture,
   CompressedTexture, DataArrayTexture, DepthTexture, FrameGraph, Frustum, InstancedBufferAttribute,
   InstancedBufferGeometry, InstancedSkinAtlas, Line, LineBasicMaterial, LineSegments, Matrix3,
   PingPongTarget, Points, PointsMaterial, RawShaderMaterial, Raycaster, RenderTarget, Scene,
   ShaderFamilyRegistry, ShaderMaterial, Sprite, SpriteMaterial, Vector4, simple, type ALOModel,
-} from 'threert/scene';
-import { decodeCompressedBlock, type ComputePass } from 'threert/webgpu';
-import * as T from 'threert';
-import * as GPU from 'threert/webgpu';
-import * as GL from 'threert/webgl2';
-import * as Graph from 'threert/scene';
-import { Fn, If, TSL, ShaderNode, MeshPhysicalNodeMaterial, compileNodeMaterial, uniform, uv, vec3 } from 'threert/tsl';
-import { GaussianSplatCloud, SplatSorter, parseSplatPLY } from 'threert/splats';
-import { MeshletBuilder, MeshletMesh } from 'threert/meshlet';
-import { NavMeshBuilder, NavCrowd } from 'threert/nav';
-import { AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK } from 'threert/animgraph';
-import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'threert/vfx';
-import { SoftBodyLattice, XpbdSolver } from 'threert/softbody';
+} from 'three-rattle/scene';
+import { decodeCompressedBlock, type ComputePass } from 'three-rattle/webgpu';
+import * as T from 'three-rattle';
+import * as GPU from 'three-rattle/webgpu';
+import * as GL from 'three-rattle/webgl2';
+import * as Graph from 'three-rattle/scene';
+import { Fn, If, TSL, ShaderNode, MeshPhysicalNodeMaterial, compileNodeMaterial, uniform, uv, vec3 } from 'three-rattle/tsl';
+import { GaussianSplatCloud, SplatSorter, parseSplatPLY } from 'three-rattle/splats';
+import { MeshletBuilder, MeshletMesh } from 'three-rattle/meshlet';
+import { NavMeshBuilder, NavCrowd } from 'three-rattle/nav';
+import { AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK } from 'three-rattle/animgraph';
+import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'three-rattle/vfx';
+import { SoftBodyLattice, XpbdSolver } from 'three-rattle/softbody';
 
 // Value-level equivalence in both directions, independent of erased interfaces.
 const entries: [typeof T, typeof GPU, typeof GL, typeof Graph] = [GPU, GL, Graph, T];
 const revision: '169' = entries[0].REVISION;
-import { WebGL2Renderer, WebGLRenderTarget, releaseSharedResources } from 'threert/webgl2';
+import { WebGL2Renderer, WebGLRenderTarget, releaseSharedResources } from 'three-rattle/webgl2';
 
 export async function orbitalExample(params?: Float32Array) {
   const engine = await initRattleEngine(undefined, { required: true });

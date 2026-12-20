@@ -2614,7 +2614,7 @@ export class SpriteNodeMaterial extends NodeMaterial {
   readonly isSpriteNodeMaterial: true; readonly isSpriteMaterial: true; rotation: number; sizeAttenuation: boolean;
 }
 export function compileNodeMaterial<T extends NodeMaterial>(material: T): T;
-export const TSL: Readonly<Pick<typeof import('threert'),
+export const TSL: Readonly<Pick<typeof import('three-rattle'),
   'Node' | 'ShaderNode' | 'float' | 'int' | 'uint' | 'bool' | 'vec2' | 'vec3' | 'vec4' | 'color' | 'uniform' | 'attribute' | 'varying'
   | 'texture' | 'Fn' | 'If' | 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'negate' | 'abs' | 'sign' | 'floor' | 'ceil' | 'round' | 'fract'
   | 'sqrt' | 'pow' | 'exp' | 'log' | 'sin' | 'cos' | 'tan' | 'asin' | 'acos' | 'atan' | 'min' | 'max' | 'clamp' | 'saturate' | 'mix'
@@ -2624,7 +2624,7 @@ export const TSL: Readonly<Pick<typeof import('threert'),
   | 'modelWorldMatrix' | 'modelViewProjection' | 'frontFacing' | 'screenUV' | 'compileNodeMaterial' | 'NodeMaterial'
   | 'MeshBasicNodeMaterial' | 'MeshStandardNodeMaterial' | 'MeshPhysicalNodeMaterial' | 'PointsNodeMaterial' | 'SpriteNodeMaterial'>>;
 
-// Gaussian splats (threert/splats).
+// Gaussian splats (three-rattle/splats).
 export interface SplatData {
   centers: Float32Array; colors: Float32Array; scales: Float32Array; rotations: Float32Array;
 }
@@ -2643,7 +2643,7 @@ export class GaussianSplatCloud extends Mesh<InstancedBufferGeometry, ShaderMate
   sort(camera: Camera): this; dispose(): void;
 }
 
-// Meshlet clustering and view-dependent LOD (threert/meshlet).
+// Meshlet clustering and view-dependent LOD (three-rattle/meshlet).
 export interface Meshlet {
   vertexOffset: number; vertexCount: number; triangleOffset: number; triangleCount: number;
   boundCenter: Vector3; boundRadius: number; coneAxis: Vector3; coneCutoff: number;
@@ -2667,7 +2667,7 @@ export class MeshletMesh extends Group {
   update(camera: Camera, screenHeight?: number, errorThresholdPx?: number): this; dispose(): void;
 }
 
-// Navigation and crowd steering (threert/nav).
+// Navigation and crowd steering (three-rattle/nav).
 type NavPoint = Vector3Like | ArrayLike<number>;
 export interface NavPolygon { vertices: number[]; neighbors: number[]; center: Vector3; area: number; normal: Vector3 }
 export class NavMeshBuilder {
@@ -2689,7 +2689,7 @@ export class NavCrowd {
   removeAgent(id: number): boolean; update(dt: number): this;
 }
 
-// Animation, camera motion and world-space IK (threert/animgraph). Times are seconds.
+// Animation, camera motion and world-space IK (three-rattle/animgraph). Times are seconds.
 type TweenValues<T> = { [K in keyof T as T[K] extends number ? K : never]?: number };
 export class Tween<T extends object = Record<string, number>> {
   constructor(object: T); object: T; duration: number; wait: number; elapsed?: number; playing: boolean;
@@ -2753,7 +2753,7 @@ export class FabrikIK {
   solve(target: Vector3, iterations?: number, tolerance?: number): boolean;
 }
 
-// CPU and WebGPU particles (threert/vfx).
+// CPU and WebGPU particles (three-rattle/vfx).
 type ParticleRange = number | readonly [number, number];
 type ParticleColor = ColorRepresentation | readonly number[] | NumericArray;
 export interface Particle { position: Vector3; velocity: Vector3; age: number; lifetime: number; size: number; color: Float32Array }
@@ -2800,7 +2800,7 @@ export class ParticleSystem extends Mesh<InstancedBufferGeometry, ShaderMaterial
   update(dt: number, renderer?: Renderer | null): this; dispose(): void;
 }
 
-// XPBD tetrahedral soft bodies (threert/softbody).
+// XPBD tetrahedral soft bodies (three-rattle/softbody).
 export interface XpbdOptions {
   gravity?: Vector3; floorY?: number; restitution?: number; damping?: number; substeps?: number; iterations?: number;
   spheres?: { center: Vector3; radius: number }[];

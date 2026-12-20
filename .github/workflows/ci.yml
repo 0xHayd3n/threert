@@ -39,24 +39,24 @@ jobs:
         run: |
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
           cd "$RUNNER_TEMP"
-          mkdir -p consumer/node_modules/threert
-          tar -xzf threert-1.0.0.tgz --strip-components=1 -C consumer/node_modules/threert
+          mkdir -p consumer/node_modules/three-rattle
+          tar -xzf three-rattle-1.0.0.tgz --strip-components=1 -C consumer/node_modules/three-rattle
           cd consumer
           node --input-type=module <<'JS'
-          import * as THREE from 'threert';
+          import * as THREE from 'three-rattle';
           import assert from 'node:assert/strict';
           import { readFile } from 'node:fs/promises';
           assert.equal(Object.keys(THREE).length, 616);
           for (const sub of ['tsl','splats','meshlet','nav','animgraph','vfx','softbody']) {
-            const api = await import(`threert/${sub}`);
+            const api = await import(`three-rattle/${sub}`);
             assert.ok(Object.keys(api).length);
             for (const [name, value] of Object.entries(api)) assert.equal(THREE[name], value);
           }
-          const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('threert/wasm'))));
+          const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('three-rattle/wasm'))));
           const engine = await THREE.initRattleEngine(instance.exports, { required: true });
           for (const test of ['test_v04_parity','test_crates_a','test_crates_b']) assert.equal(engine[test](), 1);
           JS
-          cp node_modules/threert/types/typecheck_consumer.ts consumer.mts
+          cp node_modules/three-rattle/types/typecheck_consumer.ts consumer.mts
           npm exec --yes --package=typescript@5.9.3 -- tsc --module NodeNext --target ES2022 --noEmit --strict consumer.mts
 
   native:
