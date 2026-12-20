@@ -1,0 +1,40 @@
+-- Multi-render-target layout, parameterized by a positive MAX_MRT.
+-- Slots start at the API's COLOR_ATTACHMENT0. Each plane is row-major.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from threers_specs.DrawRange use min_nat, max_nat
+from threers_specs.DrawSort use custom_row_in_bounds
+from threers_specs.AtmosphereLut use lut_index_in_bounds
+
+abbrev pub attachment_count : ℕ → ℕ → ℕ
+attachment_count requested limit = min_nat (max_nat 1 requested) limit
+
+pub count_clamped :
+    (requested limit : ℕ) → 0 < limit
+  → (1 ≤ attachment_count requested limit) × (attachment_count requested limit ≤ limit)
+count_clamped requested limit h = (grind h, grind h)
+
+abbrev pub slot : ℕ → ℕ → ℕ
+slot base i = base + i
+
+-- Strict order implies distinct slot numbers, both in the allocated range.
+pub slots_distinct :
+    (base count i j : ℕ) → i < j → j < count
+  → (slot base i < slot base j) × (slot base j < slot base count)
+slots_distinct base count i j h b = (omega h, omega b)
+
+abbrev pub pixel_index : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+pixel_index w h i x y = i * (w * h) + y * w + x
+
+pub pixel_in_bounds :
+    (w h count i x y : ℕ) → i < count → x < w → y < h
+  → pixel_index w h i x y < count * (w * h)
+pixel_in_bounds w h count i x y hi hx hy =
+  omega (custom_row_in_bounds count i (w * h) hi, lut_index_in_bounds w h x y hx hy)
+
+-- Exclusive upper bound includes the last component of the last pixel.
+pub pixel_bytes_in_bounds :
+    (w h count i x y bytes : ℕ) → i < count → x < w → y < h
+  → pixel_index w h i x y * bytes + bytes ≤ count * (w * h) * bytes
+pixel_bytes_in_bounds w h count i x y bytes hi hx hy =
+  custom_row_in_bounds (count * (w * h)) (pixel_index w h i x y) bytes
+    (pixel_in_bounds w h count i x y hi hx hy)

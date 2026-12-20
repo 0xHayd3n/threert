@@ -1,0 +1,132 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use core::ops::{Add, Mul, Neg, Sub};
+use crate::scalar::{atan2_f32, clamp_f32, cos_f32, max_f32, min_f32, sin_f32, sqrt_f32};
+
+#[derive(Clone, Copy)]
+pub struct Vector2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for Vector2 {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl Vector2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    pub const ONE: Self = Self { x: 1.0, y: 1.0 };
+
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn set(&mut self, x: f32, y: f32) -> &mut Self {
+        self.x = x;
+        self.y = y;
+        self
+    }
+
+    pub fn length(&self) -> f32 {
+        sqrt_f32(self.length_sq())
+    }
+
+    pub fn length_sq(&self) -> f32 {
+        self.x * self.x + self.y * self.y
+    }
+
+    pub fn normalize(&self) -> Self {
+        let len = self.length();
+        if len == 0.0 {
+            Self::ZERO
+        } else {
+            *self * (1.0 / len)
+        }
+    }
+
+    pub fn dot(&self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+
+    /// 2D "cross" — returns the scalar z-component of the 3D cross product.
+    pub fn cross(&self, other: Self) -> f32 {
+        self.x * other.y - self.y * other.x
+    }
+
+    pub fn distance_to(&self, other: Self) -> f32 {
+        (*self - other).length()
+    }
+
+    pub fn distance_to_sq(&self, other: Self) -> f32 {
+        (*self - other).length_sq()
+    }
+
+    pub fn lerp(&self, other: Self, t: f32) -> Self {
+        *self + (other - *self) * t
+    }
+
+    pub fn angle(&self) -> f32 {
+        atan2_f32(self.y, self.x)
+    }
+
+    pub fn rotate_around(&self, center: Self, angle: f32) -> Self {
+        let c = cos_f32(angle);
+        let s = sin_f32(angle);
+        let x = self.x - center.x;
+        let y = self.y - center.y;
+        Self::new(x * c - y * s + center.x, x * s + y * c + center.y)
+    }
+
+    pub fn min(&self, other: Self) -> Self {
+        Self::new(min_f32(self.x, other.x), min_f32(self.y, other.y))
+    }
+
+    pub fn max(&self, other: Self) -> Self {
+        Self::new(max_f32(self.x, other.x), max_f32(self.y, other.y))
+    }
+
+    pub fn clamp(&self, min: Self, max: Self) -> Self {
+        Self::new(
+            clamp_f32(self.x, min.x, max.x),
+            clamp_f32(self.y, min.y, max.y),
+        )
+    }
+
+    pub fn to_array(&self) -> [f32; 2] {
+        [self.x, self.y]
+    }
+}
+
+impl Add for Vector2 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
+impl Sub for Vector2 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y)
+    }
+}
+
+impl Mul<f32> for Vector2 {
+    type Output = Self;
+    fn mul(self, rhs: f32) -> Self {
+        Self::new(self.x * rhs, self.y * rhs)
+    }
+}
+
+impl Neg for Vector2 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y)
+    }
+}

@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+//! Planar geometry with bounded scratch space. Output indices always refer to
+//! the input slice. An unsupported input size or short output buffer returns 0.
+
+use crate::vector2::Vector2;
+
+// Widen before subtraction, not just accumulation: thin triangles can be far
+// from the origin. A positive value means c lies to the left of a -> b.
+fn orient(a: Vector2, b: Vector2, c: Vector2) -> f64 {
+    let x = a.x as f64;
+    let y = a.y as f64;
+    (b.x as f64 - x) * (c.y as f64 - y) - (b.y as f64 - y) * (c.x as f64 - x)
+}
+
+fn twice_area(pts: &[Vector2]) -> f64 {
+    let mut area = 0.0;
+    let mut i = 2;
+    while i < pts.len() {
+        area += orient(pts[0], pts[i - 1], pts[i]);
+        i += 1;
+    }
+    area
+}
+
+/// Positive for counterclockwise winding.
+pub fn signed_area_2d(pts: &[Vector2]) -> f32 { (0.5 * twice_area(pts)) as f32 }
+
+fn between(a: Vector2, b: Vector2, p: Vector2) -> bool {
+    ((a.x <= p.x && p.x <= b.x) || (b.x <= p.x && p.x <= a.x))
+        && ((a.y <= p.y && p.y <= b.y) || (b.y <= p.y && p.y <= a.y))
+}
+
+/// Even-odd fill, including points on an edge or vertex.
+pub fn point_in_polygon_2d(p: Vector2, pts: &[Vector2]) -> bool {
+    if pts.len() < 3 { return false; }
+    let mut inside = false;
+    let mut a = pts[pts.len() - 1];
+    let mut i = 0;
+    while i < pts.len() {
+        let b = pts[i];
+        let side = orient(a, b, p);
+        if side == 0.0 && between(a, b, p) { return true; }
+        if (a.y > p.y) != (b.y > p.y) && (side > 0.0) == (b.y > a.y) {
+            inside = !inside;
+        }
+        a = b;
+        i += 1;
+    }
+    inside
+}
+
+// Stable insertion sort for short inputs; keep just the first index at each point.
+fn sorted_unique(pts: &[Vector2], order: &mut [usize]) -> usize {
+    let mut i = 0;
+    while i < pts.len() {
+        let p = pts[i];
+        let mut j = i;
+        while j > 0 {
+            let q = pts[order[j - 1]];
+            if q.x < p.x || (q.x == p.x && q.y <= p.y) { break; }
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = i;
+        i += 1;
+    }
+    let mut n = 0;
+    i = 0;
+    while i < pts.len() {
+        let p = pts[order[i]];
+        if n == 0 || p.x != pts[order[n - 1]].x || p.y != pts[order[n - 1]].y {
+            order[n] = order[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Andrew's monotone chain, up to 256 points. No repeated closing vertex;
+/// only the two extremes are retained for a collinear set.
+pub fn convex_hull_2d(pts: &[Vector2], out_indices: &mut [usize]) -> usize {
+    if pts.len() == 0 || pts.len() > 256 || out_indices.len() == 0 { return 0; }
+    let mut order = [0usize; 256];
+    let n = sorted_unique(pts, &mut order);
+    if n == 1 {
+        out_indices[0] = order[0];
+        return 1;
+    }
+    let mut hull = [0usize; 512];
+    let mut len = 0;
+    let mut start = 0;
+    let mut pass = 0;
+    while pass < 2 {
+        let mut i = 0;
+        while i < n {
+            let k = if pass == 0 { order[i] } else { order[n - 1 - i] };
+            while len >= start + 2 && orient(pts[hull[len - 2]], pts[hull[len - 1]], pts[k]) <= 0.0 {
+                len -= 1;
+            }
+            hull[len] = k;
+            len += 1;
+            i += 1;
+        }
+        // The opposite chain already includes the last endpoint.
+        len -= 1;
+        start = len;
+        pass += 1;
+    }
+    if len > out_indices.len() { return 0; }
+    let mut i = 0;
+    while i < len {
+        out_indices[i] = hull[i];
+        i += 1;
+    }
+    len
+}
+
+/// Clip a simple polygon of 3..=256 vertices (either winding, no repeated
+/// closing point). Writes CCW triples; returns the number of indices, not faces.
+pub fn earcut_2d(pts: &[Vector2], out_tri_indices: &mut [u32]) -> usize {
+    let mut n = pts.len();
+    if n < 3 || n > 256 || out_tri_indices.len() < 3 * (n - 2) { return 0; }
+    let area = twice_area(pts);
+    if area == 0.0 { return 0; }
+    let mut ring = [0usize; 256];
+    let mut i = 0;
+    while i < n {
+        ring[i] = if area > 0.0 { i } else { n - 1 - i };
+        i += 1;
+    }
+    let mut count = 0;
+    while n >= 3 {
+        i = 0;
+        while i < n {
+            let a = ring[if i == 0 { n - 1 } else { i - 1 }];
+            let b = ring[i];
+            let c = ring[if i + 1 == n { 0 } else { i + 1 }];
+            if orient(pts[a], pts[b], pts[c]) > 0.0 {
+                // A vertex on the diagonal blocks this ear too.
+                let mut j = 0;
+                while j < n {
+                    let k = ring[j];
+                    if k != a && k != b && k != c
+                        && orient(pts[a], pts[b], pts[k]) >= 0.0
+                        && orient(pts[b], pts[c], pts[k]) >= 0.0
+                        && orient(pts[c], pts[a], pts[k]) >= 0.0 { break; }
+                    j += 1;
+                }
+                if j == n {
+                    out_tri_indices[count] = a as u32;
+                    out_tri_indices[count + 1] = b as u32;
+                    out_tri_indices[count + 2] = c as u32;
+                    count += 3;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if i == n { return 0; }
+        n -= 1;
+        while i < n {
+            ring[i] = ring[i + 1];
+            i += 1;
+        }
+    }
+    count
+}
+
+// In-circle determinant for a CCW triangle, translated by p. Keep the current
+// diagonal at exact ties (in particular, adjacent squares of a regular grid).
+fn in_circle(a: Vector2, b: Vector2, c: Vector2, p: Vector2) -> bool {
+    let ax = a.x as f64 - p.x as f64;
+    let ay = a.y as f64 - p.y as f64;
+    let bx = b.x as f64 - p.x as f64;
+    let by = b.y as f64 - p.y as f64;
+    let cx = c.x as f64 - p.x as f64;
+    let cy = c.y as f64 - p.y as f64;
+    let det = (ax * ax + ay * ay) * (bx * cy - by * cx)
+        + (bx * bx + by * by) * (cx * ay - cy * ax)
+        + (cx * cx + cy * cy) * (ax * by - ay * bx);
+    det > 0.0
+}
+
+// Cavity faces share edges in opposite directions. Cancel each pair so only
+// the boundary, directed with the cavity to its left, survives.
+fn add_edge(edges: &mut [[usize; 2]], len: &mut usize, a: usize, b: usize) {
+    let mut i = 0;
+    while i < *len {
+        if edges[i][0] == b && edges[i][1] == a {
+            *len -= 1;
+            edges[i] = edges[*len];
+            return;
+        }
+        i += 1;
+    }
+    edges[*len] = [a, b];
+    *len += 1;
+}
+
+/// Bowyer-Watson triangulation of up to 64 points, returning a count of CCW
+/// indices. Duplicate points use their first input index. The exterior is a
+/// fan to a symbolic point at infinity, avoiding a finite supertriangle that
+/// could cut off valid triangles with very large circumradii.
+pub fn delaunay_2d(pts: &[Vector2], out_tri_indices: &mut [u32]) -> usize {
+    if pts.len() < 3 || pts.len() > 64 { return 0; }
+    let mut order = [0usize; 64];
+    let n = sorted_unique(pts, &mut order);
+    if n < 3 { return 0; }
+    let mut a = order[0];
+    let mut b = order[1];
+    let mut third = 2;
+    while third < n && orient(pts[a], pts[b], pts[order[third]]) == 0.0 { third += 1; }
+    if third == n { return 0; }
+    let c = order[third];
+    if orient(pts[a], pts[b], pts[c]) < 0.0 {
+        a = order[1];
+        b = order[0];
+    }
+    order[third] = order[2];
+    // With infinity included, Euler gives 2*n - 2 faces. At most three
+    // directed edges per face can be pending during cavity extraction.
+    let inf = 64usize;
+    let mut faces = [[0usize; 3]; 126];
+    let mut edges = [[0usize; 2]; 378];
+    faces[0] = [a, b, c];
+    faces[1] = [b, a, inf];
+    faces[2] = [c, b, inf];
+    faces[3] = [a, c, inf];
+    let mut len = 4;
+    let mut i = 3;
+    while i < n {
+        let k = order[i];
+        let p = pts[k];
+        let mut boundary = 0;
+        let mut j = 0;
+        while j < len {
+            let f = faces[j];
+            let u = pts[f[0]];
+            let v = pts[f[1]];
+            let bad = if f[2] == inf {
+                // An exterior circumdisk is a half-plane. Split the infinite
+                // face too if p falls exactly on this hull segment.
+                let side = orient(u, v, p);
+                side > 0.0 || (side == 0.0 && between(u, v, p))
+            } else {
+                in_circle(u, v, pts[f[2]], p)
+            };
+            if bad {
+                add_edge(&mut edges, &mut boundary, f[0], f[1]);
+                add_edge(&mut edges, &mut boundary, f[1], f[2]);
+                add_edge(&mut edges, &mut boundary, f[2], f[0]);
+                len -= 1;
+                faces[j] = faces[len];
+            } else {
+                j += 1;
+            }
+        }
+        if len + boundary > faces.len() { return 0; }
+        j = 0;
+        while j < boundary {
+            let u = edges[j][0];
+            let v = edges[j][1];
+            // Rotate each exterior triple so infinity is always last.
+            faces[len] = if u == inf { [v, k, inf] }
+                else if v == inf { [k, u, inf] } else { [u, v, k] };
+            len += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut count = 0;
+    i = 0;
+    while i < len {
+        if faces[i][2] != inf {
+            faces[count] = faces[i];
+            count += 1;
+        }
+        i += 1;
+    }
+    if out_tri_indices.len() < count * 3 { return 0; }
+    i = 0;
+    while i < count {
+        out_tri_indices[3 * i] = faces[i][0] as u32;
+        out_tri_indices[3 * i + 1] = faces[i][1] as u32;
+        out_tri_indices[3 * i + 2] = faces[i][2] as u32;
+        i += 1;
+    }
+    count * 3
+}

@@ -1,0 +1,25 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Standalone AnTT formal specification & proof suite for the Rattle port experiment.
+
+pub mod Animation
+pub mod DrawRange
+pub mod DrawSort
+pub mod DepthFunc
+pub mod GeometryBounds
+pub mod Arena
+pub mod Layers
+pub mod IndirectBatch
+pub mod Skinning
+pub mod CompactPalette
+pub mod TextureMip
+pub mod PmremMip
+pub mod Triangulate
+pub mod PngFormat
+pub mod AtmosphereLut
+pub mod CloudVolume
+pub mod CurveArcLen
+pub mod MorphBlend
+pub mod MrtAttachments
+pub mod MeshletCut
+pub mod XpbdLattice

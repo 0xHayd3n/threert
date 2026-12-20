@@ -1,0 +1,296 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use core::ops::Mul;
+use crate::euler::{Euler, EulerOrder};
+use crate::matrix4::Matrix4;
+use crate::scalar::{abs_f32, atan2_f32, cos_f32, inv_sqrt_f32, sin_f32, sqrt_f32};
+use crate::vector3::Vector3;
+
+#[derive(Clone, Copy)]
+pub struct Quaternion {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl Default for Quaternion {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Quaternion {
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
+    pub const fn identity() -> Self {
+        Self::IDENTITY
+    }
+
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { x, y, z, w }
+    }
+
+    pub fn from_axis_angle(axis: Vector3, angle: f32) -> Self {
+        let half = angle * 0.5;
+        let s = sin_f32(half);
+        Self {
+            x: axis.x * s,
+            y: axis.y * s,
+            z: axis.z * s,
+            w: cos_f32(half),
+        }
+    }
+
+    pub fn from_unit_vectors(from: Vector3, to: Vector3) -> Self {
+        let mut r = from.dot(to) + 1.0;
+        let (x, y, z) = if r < 1e-8 {
+            r = 0.0;
+            if abs_f32(from.x) > abs_f32(from.z) {
+                (-from.y, from.x, 0.0)
+            } else {
+                (0.0, -from.z, from.y)
+            }
+        } else {
+            let c = from.cross(to);
+            (c.x, c.y, c.z)
+        };
+        Self { x, y, z, w: r }.normalize()
+    }
+
+    pub fn from_euler_xyz(x: f32, y: f32, z: f32) -> Self {
+        let hx = x * 0.5;
+        let hy = y * 0.5;
+        let hz = z * 0.5;
+        let c1 = cos_f32(hx);
+        let s1 = sin_f32(hx);
+        let c2 = cos_f32(hy);
+        let s2 = sin_f32(hy);
+        let c3 = cos_f32(hz);
+        let s3 = sin_f32(hz);
+        Self {
+            x: s1 * c2 * c3 + c1 * s2 * s3,
+            y: c1 * s2 * c3 - s1 * c2 * s3,
+            z: c1 * c2 * s3 + s1 * s2 * c3,
+            w: c1 * c2 * c3 - s1 * s2 * s3,
+        }
+    }
+
+    pub fn from_euler(e: Euler) -> Self {
+        let hx = e.x * 0.5;
+        let hy = e.y * 0.5;
+        let hz = e.z * 0.5;
+        let c1 = cos_f32(hx);
+        let s1 = sin_f32(hx);
+        let c2 = cos_f32(hy);
+        let s2 = sin_f32(hy);
+        let c3 = cos_f32(hz);
+        let s3 = sin_f32(hz);
+        let (x, y, z, w) = match e.order {
+            EulerOrder::XYZ => (
+                s1 * c2 * c3 + c1 * s2 * s3,
+                c1 * s2 * c3 - s1 * c2 * s3,
+                c1 * c2 * s3 + s1 * s2 * c3,
+                c1 * c2 * c3 - s1 * s2 * s3,
+            ),
+            EulerOrder::YXZ => (
+                s1 * c2 * c3 + c1 * s2 * s3,
+                c1 * s2 * c3 - s1 * c2 * s3,
+                c1 * c2 * s3 - s1 * s2 * c3,
+                c1 * c2 * c3 + s1 * s2 * s3,
+            ),
+            EulerOrder::ZXY => (
+                s1 * c2 * c3 - c1 * s2 * s3,
+                c1 * s2 * c3 + s1 * c2 * s3,
+                c1 * c2 * s3 + s1 * s2 * c3,
+                c1 * c2 * c3 - s1 * s2 * s3,
+            ),
+            EulerOrder::ZYX => (
+                s1 * c2 * c3 - c1 * s2 * s3,
+                c1 * s2 * c3 + s1 * c2 * s3,
+                c1 * c2 * s3 - s1 * s2 * c3,
+                c1 * c2 * c3 + s1 * s2 * s3,
+            ),
+            EulerOrder::YZX => (
+                s1 * c2 * c3 + c1 * s2 * s3,
+                c1 * s2 * c3 + s1 * c2 * s3,
+                c1 * c2 * s3 - s1 * s2 * c3,
+                c1 * c2 * c3 - s1 * s2 * s3,
+            ),
+            EulerOrder::XZY => (
+                s1 * c2 * c3 - c1 * s2 * s3,
+                c1 * s2 * c3 - s1 * c2 * s3,
+                c1 * c2 * s3 + s1 * s2 * c3,
+                c1 * c2 * c3 + s1 * s2 * s3,
+            ),
+        };
+        Self { x, y, z, w }
+    }
+
+    pub fn multiply(&self, other: Self) -> Self {
+        Self {
+            x: self.w * other.x + self.x * other.w + self.y * other.z - self.z * other.y,
+            y: self.w * other.y - self.x * other.z + self.y * other.w + self.z * other.x,
+            z: self.w * other.z + self.x * other.y - self.y * other.x + self.z * other.w,
+            w: self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z,
+        }
+    }
+
+    pub fn normalize(&self) -> Self {
+        let len_sq = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        if len_sq == 0.0 {
+            Self::IDENTITY
+        } else {
+            let inv = inv_sqrt_f32(len_sq);
+            Self {
+                x: self.x * inv,
+                y: self.y * inv,
+                z: self.z * inv,
+                w: self.w * inv,
+            }
+        }
+    }
+
+    pub fn conjugate(&self) -> Self {
+        Self {
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+            w: self.w,
+        }
+    }
+
+    pub fn invert(&self) -> Self {
+        self.conjugate()
+    }
+
+    pub fn premultiply(&self, other: Self) -> Self {
+        other.multiply(*self)
+    }
+
+    pub fn dot(&self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w
+    }
+
+    pub fn slerp(&self, other: Self, t: f32) -> Self {
+        if t == 0.0 {
+            return *self;
+        }
+        if t == 1.0 {
+            return other;
+        }
+        let mut cos_half = self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w;
+        let mut qx = other.x;
+        let mut qy = other.y;
+        let mut qz = other.z;
+        let mut qw = other.w;
+        if cos_half < 0.0 {
+            qx = -qx; qy = -qy; qz = -qz; qw = -qw;
+            cos_half = -cos_half;
+        }
+        if cos_half >= 1.0 - 1e-6 {
+            let rx = self.x + (qx - self.x) * t;
+            let ry = self.y + (qy - self.y) * t;
+            let rz = self.z + (qz - self.z) * t;
+            let rw = self.w + (qw - self.w) * t;
+            let l2 = rx * rx + ry * ry + rz * rz + rw * rw;
+            if l2 == 0.0 {
+                return Self::IDENTITY;
+            }
+            let inv = inv_sqrt_f32(l2);
+            return Self { x: rx * inv, y: ry * inv, z: rz * inv, w: rw * inv };
+        }
+        let sin_half_sq = 1.0 - cos_half * cos_half;
+        let inv_sin = inv_sqrt_f32(sin_half_sq);
+        let sin_half = sin_half_sq * inv_sin;
+        let half = atan2_f32(sin_half, cos_half);
+        let ratio_a = sin_f32((1.0 - t) * half) * inv_sin;
+        let ratio_b = sin_f32(t * half) * inv_sin;
+        Self {
+            x: self.x * ratio_a + qx * ratio_b,
+            y: self.y * ratio_a + qy * ratio_b,
+            z: self.z * ratio_a + qz * ratio_b,
+            w: self.w * ratio_a + qw * ratio_b,
+        }
+    }
+
+    pub fn from_rotation_3x3(
+        m11: f32, m12: f32, m13: f32,
+        m21: f32, m22: f32, m23: f32,
+        m31: f32, m32: f32, m33: f32,
+    ) -> Self {
+        let trace = m11 + m22 + m33;
+        if trace > 0.0 {
+            let inv_s = inv_sqrt_f32(trace + 1.0);
+            let s = 0.5 * inv_s;
+            Self {
+                x: (m32 - m23) * s,
+                y: (m13 - m31) * s,
+                z: (m21 - m12) * s,
+                w: 0.5 * (trace + 1.0) * inv_s,
+            }
+        } else if m11 > m22 && m11 > m33 {
+            let d = 1.0 + m11 - m22 - m33;
+            let inv_d = inv_sqrt_f32(d);
+            let inv_s = 0.5 * inv_d;
+            Self {
+                x: 0.5 * d * inv_d,
+                y: (m12 + m21) * inv_s,
+                z: (m13 + m31) * inv_s,
+                w: (m32 - m23) * inv_s,
+            }
+        } else if m22 > m33 {
+            let d = 1.0 + m22 - m11 - m33;
+            let inv_d = inv_sqrt_f32(d);
+            let inv_s = 0.5 * inv_d;
+            Self {
+                x: (m12 + m21) * inv_s,
+                y: 0.5 * d * inv_d,
+                z: (m23 + m32) * inv_s,
+                w: (m13 - m31) * inv_s,
+            }
+        } else {
+            let d = 1.0 + m33 - m11 - m22;
+            let inv_d = inv_sqrt_f32(d);
+            let inv_s = 0.5 * inv_d;
+            Self {
+                x: (m13 + m31) * inv_s,
+                y: (m23 + m32) * inv_s,
+                z: 0.5 * d * inv_d,
+                w: (m21 - m12) * inv_s,
+            }
+        }
+    }
+
+    pub fn from_rotation_matrix(m: &Matrix4) -> Self {
+        let te = &m.elements;
+        Self::from_rotation_3x3(
+            te[0], te[4], te[8],
+            te[1], te[5], te[9],
+            te[2], te[6], te[10],
+        )
+    }
+}
+
+impl Mul for Quaternion {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        self.multiply(rhs)
+    }
+}
+
+impl Mul<Vector3> for Quaternion {
+    type Output = Vector3;
+    fn mul(self, rhs: Vector3) -> Vector3 {
+        rhs.apply_quaternion(self)
+    }
+}

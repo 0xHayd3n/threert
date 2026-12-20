@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to three.rt are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [1.0.0] - 2026-12-21
+
+### Added
+
+- 616/616 runtime values with strict TypeScript declarations on each of four main entries: 419/419 Three.js r169 core names, 73 loader, control, utility and WebGPU/Rattle/orbital additions, 11 JSM extras, 84 TSL shader exports and 29 exports from six portable 3D engine crates. Name coverage does not imply behavioral or pixel parity.
+- Modular `threert/tsl`, `threert/splats`, `threert/meshlet`, `threert/nav`, `threert/animgraph`, `threert/vfx` and `threert/softbody` imports. New extras cover font and text geometry, SVG, FBX, glTF export and CSS2D/3D objects and renderers.
+- Expanded math and scene APIs, six Euler orders, geometry segment and angular ranges, attribute and instance transforms, resource events, material cloning and PMREM scene and panorama inputs.
+- Curves and shapes, typed attributes, polyhedra, helper objects, additional material families, batched meshes, cube/array/3D/multiple targets, reflector and geometry utilities.
+- Keyframe tracks, interpolants, property bindings, weighted mixer actions, loaders for textures, materials, objects, animation, HDR/EXR and glTF, Web Audio, additional controls and WebXR session management.
+- ABI Section 12: six Radiance RGBE functions and `test_v04_parity`. Section 13: `rattle_sort_splats`, `test_crates_a` and `test_crates_b`. The development `rattle_engine.wasm` ships as `wasm/threert_engine.wasm` with 131 function exports, 0 imports and one exported memory.
+
+### Changed
+
+- Node.js 22+ for tooling. The public entries now share the shim's geometry and animation classes instead of release-only adapters. Replace `createWebGPU` with `createAutoRenderer` and check the selected backend. Use named tracks for mixer playback.
+- Draco and KTX2 use external decoder hooks (`setDRACOLoader`, `setKTX2Loader`). The native desktop `wgpu` host is not included in this browser/WASM package.
+
+### Verification and limits
+
+- 76 pure-Rattle `.rt` files (27 math, 45 core, 4 binaries). Native Linux `rt2rs`: 24/24 groups in each of `exact-soft-math` and `hw-math`. `rt2rs` lowers Rattle to Rust; `stage0 --unproved` was last checked on 20 groups in 0.2.0.
+- 22 AnTT modules (21 proof modules + `Lib.antt`), 168 declarations admitted, 5,845 items checked by the proved kernel including dependencies, 98/98 theorem reports with `axioms: none`. Abstract `Nat` models only, not compiled `.rt` MIR, WASM or GPU shaders. The native `nat` extension is enabled.
+- Live Windows 11 / GeForce RTX 3070 matrix: Brave 159, Chrome 159, Edge 159 and Firefox 162, each on WebGPU and WebGL2. All eight combinations passed 544/544 pixel assertions in total, with 0 errors and 0 resource leaks. Safari, macOS/Metal, Linux browsers, mobile and AMD/Intel GPUs remain untested.
+- Separate GPU checks: 29/29 byte-identical TSL pixel pairs, Gaussian splats, meshlets, WebGPU compute VFX, XPBD soft bodies and the v0.4 (178/178) and v0.5 (228/228) suites.
+- Ten staged Node files (234/234 tests), strict consumer type checks, package export parity and isolated tarball verification.
+
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- Pure-Rattle atmosphere LUTs (six presets or a packed custom model), tileable cloud volumes and weather maps, synthetic star catalogs and indexed spherical terrain grids.
+- Section 11: 28 additional import-free WASM exports. The four synchronous JS helpers copy results into owned arrays and release the borrowed buffers.
+- `Data3DTexture`, byte/half/float types, `R16FFormat`, `RGBA32FFormat`, `float32ToFloat16Array` and strict TypeScript declarations across the four public entries.
+- Native verification group 21 and standalone, asset-free Node tests for WASM generation, ownership, failure paths and export parity.
+
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- Programmable WebGPU and WebGL2 pipelines: `ShaderMaterial`, `RawShaderMaterial`, `ShaderFamilyRegistry`, instanced attributes, material groups, draw hooks and extra passes.
+- Explicit `RenderTarget` and `DepthTexture` attachments, `PingPongTarget`, ordered `FrameGraph` passes and pixel readback. WebGPU adds storage buffers and `dispatchCompute`.
+- BC1–BC7 family support varies by device: native BC1/3/4/5/7 uploads, BC2 constant only, no BC6. Added compressed and data array textures, canvas textures and pure-Rattle BC1/3 and RGTC (BC4/5) decoders.
+- Pure-Rattle ALO parsing with `ALOLoader`, owned submesh results and Section 10 of the WASM ABI. `CompactSkinPalette` and `InstancedSkinAtlas` pack 24 bones per instance and track dirty rows.
+- Points, lines, sprites, layers, bounds, frusta, ray picking, camera view offsets, `OffscreenCanvas`, alpha output, renderer capabilities and `info.render` counters.
+- Shared-resource release per renderer and opt-out scene disposal. No-argument `scene.dispose()` retains recursive ownership.
+
+### Verification
+
+- Strict TypeScript declarations and consumer checks for all four public entries; Node release, ABI and Phase 1–2 core tests.
+- 63 `.rt` files; recorded `stage0` and native `rt2rs` results: 20/20 groups. Separate abstract AnTT checks: 14 proof modules, 122 declarations, 5,741 slow-kernel items, `axioms: none`.
+
+## [0.1.0] - 2026-12-20
+
+### Added
+
+- First standalone `threert` release: browser ES modules, strict TypeScript declarations, an import-free WASM SIMD128 engine and a local demo.
+- Scene graph, cameras, controls, instancing, geometry generators, skinned animation, materials, lights and asset loaders.
+- WebGPU renderer with PMREM lighting, PCF shadows, depth-based SSAO, HDR bloom, FXAA and selectable tone mapping; WebGL2 fallback with a smaller effects pipeline.
+- Renderer resize, context-loss and restoration hooks, plus explicit resource disposal.
+- Rattle source, native Linux verification harness, `rt2rs` build tools, ABI tests and separate abstract AnTT proof models.

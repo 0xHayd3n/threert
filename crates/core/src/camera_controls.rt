@@ -1,0 +1,659 @@
+#![dialect(Rust)]
+
+//! Free-flight and virtual trackball controls, plus CPU split-sum GGX lighting.
+
+use alloc::vec::Vec;
+use crate::cameras::PerspectiveCamera;
+use crate::texture::{CubeTexture, DataTexture, PixelFormat};
+use threers_math::{Color, Matrix4, Quaternion, Vector2, Vector3};
+use threers_math::color_extra::{
+    ColorRamp, cbrt_f32, oklab_to_oklch, oklab_to_rgb, oklch_to_oklab, parse_hex_color,
+    rgb_to_oklab,
+};
+use threers_math::easing::{Easing, damp, eval_easing, smootherstep, smoothstep};
+use threers_math::scalar::{
+    FRAC_PI_2, TAU, abs_f32, clamp_f32, cos_f32, f32_to_u8_clamped, max_f32, sin_f32,
+    soft_exp_f64, sqrt_f32, u8_to_f32, u32_to_f32, usize_to_f32,
+};
+use threers_math::triangulate::{
+    convex_hull_2d, delaunay_2d, earcut_2d, point_in_polygon_2d, signed_area_2d,
+};
+
+/// Local movement inputs are continuous axes. A unit input moves move_speed
+/// world units or turns roll_speed radians per second; camera forward is -Z.
+#[derive(Clone, Copy)]
+pub struct FlyControls {
+    pub position: Vector3,
+    pub quaternion: Quaternion,
+    pub move_speed: f32,
+    pub roll_speed: f32,
+    pub forward: f32,
+    pub back: f32,
+    pub left: f32,
+    pub right: f32,
+    pub up: f32,
+    pub down: f32,
+    pub pitch: f32,
+    pub yaw: f32,
+    pub roll: f32,
+}
+
+impl FlyControls {
+    pub fn new() -> Self {
+        Self {
+            position: Vector3::ZERO, quaternion: Quaternion::IDENTITY,
+            move_speed: 1.0, roll_speed: 1.0,
+            forward: 0.0, back: 0.0, left: 0.0, right: 0.0, up: 0.0, down: 0.0,
+            pitch: 0.0, yaw: 0.0, roll: 0.0,
+        }
+    }
+
+    pub fn from_camera(camera: &PerspectiveCamera) -> Self {
+        let mut fly = Self::new();
+        fly.position = camera.position;
+        let basis = Matrix4::target_look_at(camera.position, camera.target, camera.up);
+        fly.quaternion = Quaternion::from_rotation_matrix(&basis).normalize();
+        fly
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        if dt <= 0.0 { return; }
+        let turn = Vector3::new(self.pitch, self.yaw, self.roll);
+        let rate = turn.length();
+        if rate > 0.0 {
+            let delta = Quaternion::from_axis_angle(turn * (1.0 / rate), rate * self.roll_speed * dt);
+            self.quaternion = self.quaternion.multiply(delta);
+        }
+        self.quaternion = self.quaternion.normalize();
+        let local = Vector3::new(self.right - self.left, self.up - self.down, self.back - self.forward);
+        self.position = self.position + local.apply_quaternion(self.quaternion) * (self.move_speed * dt);
+    }
+
+    /// Change only the pose, preserving the camera's projection and layers.
+    pub fn write_to_camera(&self, camera: &mut PerspectiveCamera) {
+        camera.position = self.position;
+        camera.target = self.position - Vector3::FORWARD.apply_quaternion(self.quaternion);
+        camera.up = Vector3::UP.apply_quaternion(self.quaternion);
+    }
+
+    /// Build a camera with a default 60 degree, square-aspect projection.
+    pub fn apply_to_camera(&self) -> PerspectiveCamera {
+        let mut camera = PerspectiveCamera::new(60.0, 1.0, 0.1, 1000.0);
+        self.write_to_camera(&mut camera);
+        camera
+    }
+
+    pub fn view_matrix(&self) -> Matrix4 {
+        let target = self.position - Vector3::FORWARD.apply_quaternion(self.quaternion);
+        Matrix4::look_at(self.position, target, Vector3::UP.apply_quaternion(self.quaternion))
+    }
+}
+
+/// Drag displacements are in screen-relative units, not velocities. Rotating
+/// both the eye and up vector permits unconstrained orbit through either pole.
+#[derive(Clone, Copy)]
+pub struct TrackballControls {
+    pub position: Vector3,
+    pub target: Vector3,
+    pub up: Vector3,
+    pub rotate_speed: f32,
+    pub zoom_speed: f32,
+    pub pan_speed: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+}
+
+impl TrackballControls {
+    pub fn new(camera: &PerspectiveCamera) -> Self {
+        let mut ball = Self {
+            position: camera.position, target: camera.target, up: camera.up,
+            rotate_speed: 1.0, zoom_speed: 1.0, pan_speed: 1.0,
+            min_distance: 0.01, max_distance: 1000.0,
+        };
+        ball.update(0.0);
+        ball
+    }
+
+    pub fn rotate(&mut self, dx: f32, dy: f32) {
+        let angle = sqrt_f32(dx * dx + dy * dy) * self.rotate_speed;
+        if angle == 0.0 { return; }
+        let eye = self.position - self.target;
+        let right = self.up.cross(eye).normalize();
+        let axis = (right * dy - self.up * dx).normalize();
+        let q = Quaternion::from_axis_angle(axis, angle).normalize();
+        self.position = self.target + eye.apply_quaternion(q);
+        self.up = self.up.apply_quaternion(q);
+    }
+
+    /// Positive delta dollies toward the target. Opposing deltas cancel unless
+    /// the camera reaches a distance limit.
+    pub fn zoom(&mut self, delta: f32) {
+        let exponent = clamp_f32(-delta * self.zoom_speed, -80.0, 80.0);
+        self.set_distance(self.position.distance_to(self.target) * soft_exp_f64(exponent as f64) as f32);
+    }
+
+    fn set_distance(&mut self, distance: f32) {
+        let mut back = (self.position - self.target).normalize();
+        if back.length_sq() == 0.0 { back = Vector3::FORWARD; }
+        let lo = max_f32(0.00001, self.min_distance);
+        let radius = clamp_f32(distance, lo, max_f32(lo, self.max_distance));
+        self.position = self.target + back * radius;
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let eye = self.position - self.target;
+        let right = self.up.cross(eye).normalize();
+        let shift = (self.up * dy - right * dx) * (self.pan_speed * eye.length());
+        self.position = self.position + shift;
+        self.target = self.target + shift;
+    }
+
+    /// Re-establish the distance bounds and orthonormal frame after edits.
+    /// Events already carry displacements, so no extra dt factor is applied.
+    pub fn update(&mut self, _dt: f32) {
+        self.set_distance(self.position.distance_to(self.target));
+        let back = (self.position - self.target).normalize();
+        let mut right = self.up.cross(back);
+        if right.length_sq() < 1e-12 {
+            right = if abs_f32(back.y) < 0.9 { Vector3::UP.cross(back) }
+                else { Vector3::RIGHT.cross(back) };
+        }
+        self.up = back.cross(right).normalize();
+    }
+
+    pub fn view_matrix(&self) -> Matrix4 {
+        Matrix4::look_at(self.position, self.target, self.up)
+    }
+}
+
+/// Linear RGBA8 in CubeTexture face order. Roughness runs linearly from zero
+/// at level zero to one at the last level of a multi-level map.
+pub struct PmremEnvMap {
+    pub base_size: u32,
+    pub mip_sizes: Vec<u32>,
+    pub mip_faces: Vec<[Vec<u8>; 6]>,
+}
+
+pub struct PMREMGenerator;
+
+// A centered Hammersley point mapped through the GGX inverse CDF. Computing
+// sin and cos separately from the common denominator preserves narrow lobes.
+fn ggx_half(i: usize, count: usize, alpha: f32) -> Vector3 {
+    let mut bits = i;
+    let mut v = 0.5 / usize_to_f32(count);
+    let mut place = 0.5;
+    while bits != 0 {
+        if bits & 1 != 0 { v += place; }
+        place *= 0.5;
+        bits >>= 1;
+    }
+    let phi = TAU * (usize_to_f32(i) + 0.5) / usize_to_f32(count);
+    let a2v = alpha * alpha * v;
+    let denom = 1.0 / (1.0 - v + a2v);
+    let radial = sqrt_f32(a2v * denom);
+    Vector3::new(radial * cos_f32(phi), radial * sin_f32(phi), sqrt_f32((1.0 - v) * denom))
+}
+
+// For V = N the local reflected directions and their N.L weights are the
+// same at every texel. Generate the kernel just once per level.
+fn ggx_kernel(roughness: f32, samples: &mut [Vector3]) -> (usize, f32) {
+    let count = if roughness < 0.5 { 32 } else if roughness < 0.9 { 64 } else { 128 };
+    let mut len = 0;
+    let mut weight = 0.0;
+    let mut i = 0;
+    while i < count {
+        let h = ggx_half(i, count, roughness * roughness);
+        let l = h * (2.0 * h.z) - Vector3::FORWARD;
+        if l.z > 0.0 {
+            samples[len] = l;
+            weight += l.z;
+            len += 1;
+        }
+        i += 1;
+    }
+    (len, 1.0 / weight)
+}
+
+// Inverse of CubeTexture::sample_direction, including the vertical face flips.
+fn cube_normal(face: usize, s: f32, t: f32) -> Vector3 {
+    let dir = match face {
+        0 => Vector3::new(1.0, -t, -s),
+        1 => Vector3::new(-1.0, -t, s),
+        2 => Vector3::new(s, 1.0, t),
+        3 => Vector3::new(s, -1.0, -t),
+        4 => Vector3::new(s, -t, 1.0),
+        _ => Vector3::new(-s, -t, -1.0),
+    };
+    dir.normalize()
+}
+
+fn unorm(x: f32) -> u8 { f32_to_u8_clamped(x * 255.0 + 0.5) }
+
+fn filter_face(src: &CubeTexture, face: usize, size: u32, kernel: &[Vector3], norm: f32) -> Vec<u8> {
+    let step = 2.0 / u32_to_f32(size);
+    let mut data = Vec::with_capacity(size as usize * size as usize * 4);
+    let axis = if face == 2 || face == 3 { Vector3::FORWARD } else { Vector3::UP };
+    let mut y = 0;
+    while y < size {
+        let t = (u32_to_f32(y) + 0.5) * step - 1.0;
+        let mut x = 0;
+        while x < size {
+            let s = (u32_to_f32(x) + 0.5) * step - 1.0;
+            let n = cube_normal(face, s, t);
+            let tangent = axis.cross(n).normalize();
+            let bitangent = n.cross(tangent);
+            let mut sum = Color::BLACK;
+            let mut i = 0;
+            while i < kernel.len() {
+                let l = kernel[i];
+                let direction = tangent * l.x + bitangent * l.y + n * l.z;
+                sum = sum.add(src.sample_direction(direction).scaled(l.z));
+                i += 1;
+            }
+            data.push(unorm(sum.r * norm));
+            data.push(unorm(sum.g * norm));
+            data.push(unorm(sum.b * norm));
+            data.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    data
+}
+
+// Schlick-GGX visibility for IBL (k = alpha / 2). The V.N in G1(V)
+// cancels the corresponding denominator in G * V.H / (N.H * N.V).
+fn integrate_brdf(nv: f32, k: f32, halves: &[Vector3]) -> (f32, f32) {
+    let vx = sqrt_f32(1.0 - nv * nv);
+    let visibility_v = 1.0 / (nv * (1.0 - k) + k);
+    let mut scale = 0.0;
+    let mut bias = 0.0;
+    let mut i = 0;
+    while i < halves.len() {
+        let h = halves[i];
+        let vh = clamp_f32(vx * h.x + nv * h.z, 0.0, 1.0);
+        let nl = 2.0 * vh * h.z - nv;
+        if nl > 0.0 {
+            let g_l = nl / (nl * (1.0 - k) + k);
+            let visibility = g_l * visibility_v * vh / h.z;
+            let f = 1.0 - vh;
+            let fresnel = f * f * f * f * f;
+            scale += (1.0 - fresnel) * visibility;
+            bias += fresnel * visibility;
+        }
+        i += 1;
+    }
+    let inv = 1.0 / usize_to_f32(halves.len());
+    (scale * inv, bias * inv)
+}
+
+impl PMREMGenerator {
+    /// Sample the original cube at each roughness, rather than accumulating
+    /// blur by filtering previous levels. Stop at the first 4px level.
+    pub fn from_cubemap(src: &CubeTexture, max_mips: usize) -> PmremEnvMap {
+        let mut map = PmremEnvMap {
+            base_size: src.size, mip_sizes: Vec::new(), mip_faces: Vec::new(),
+        };
+        if src.size == 0 || max_mips == 0 { return map; }
+        let n = src.size as usize;
+        let mut f = 0;
+        while f < 6 {
+            if n > src.faces[f].len() / 4 / n { return map; }
+            f += 1;
+        }
+        if map.base_size < 4 { map.base_size = 4; }
+        let mut size = map.base_size;
+        while map.mip_sizes.len() < max_mips {
+            map.mip_sizes.push(size);
+            if size == 4 { break; }
+            size /= 2;
+            if size < 4 { size = 4; }
+        }
+        let mut kernel = [Vector3::ZERO; 128];
+        kernel[0] = Vector3::FORWARD;
+        let mut mip = 0;
+        while mip < map.mip_sizes.len() {
+            let side = map.mip_sizes[mip];
+            let (len, norm) = if mip == 0 { (1, 1.0) } else {
+                let roughness = usize_to_f32(mip) / usize_to_f32(map.mip_sizes.len() - 1);
+                ggx_kernel(roughness, &mut kernel)
+            };
+            let mut faces = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            f = 0;
+            while f < 6 {
+                if mip == 0 && side == src.size {
+                    faces[f].extend_from_slice(&src.faces[f][..n * n * 4]);
+                } else {
+                    faces[f] = filter_face(src, f, side, &kernel[..len], norm);
+                }
+                f += 1;
+            }
+            map.mip_faces.push(faces);
+            mip += 1;
+        }
+        map
+    }
+
+    /// Texel centers are (N.V, roughness). RG stores the coefficients for
+    /// prefiltered_radiance * (F0 * scale + bias), in linear UNORM.
+    pub fn generate_brdf_lut(size: u32) -> DataTexture {
+        let mut data = Vec::new();
+        let mut halves = [Vector3::ZERO; 128];
+        let mut y = 0;
+        while y < size {
+            let roughness = (u32_to_f32(y) + 0.5) / u32_to_f32(size);
+            let alpha = roughness * roughness;
+            let mut i = 0;
+            while i < halves.len() {
+                halves[i] = ggx_half(i, halves.len(), alpha);
+                i += 1;
+            }
+            let mut x = 0;
+            while x < size {
+                let nv = (u32_to_f32(x) + 0.5) / u32_to_f32(size);
+                let (scale, bias) = integrate_brdf(nv, 0.5 * alpha, &halves);
+                data.push(unorm(scale));
+                data.push(unorm(bias));
+                data.push(0);
+                data.push(255);
+                x += 1;
+            }
+            y += 1;
+        }
+        DataTexture { width: size, height: size, format: PixelFormat::Rgba8Unorm, data }
+    }
+}
+
+// Self-checks for the headless verifier. Keep the geometry predicates below
+// independent of the production Delaunay in-circle determinant.
+fn near(a: f32, b: f32) -> bool { abs_f32(a - b) < 1e-4 }
+
+fn check_colors() -> bool {
+    if cbrt_f32(0.0) != 0.0 || cbrt_f32(-27.0) != -3.0 || !(cbrt_f32(f32::from_bits(1)) > 0.0) {
+        return false;
+    }
+    let red = rgb_to_oklab(Color::RED);
+    if !near(red.l, 0.6279554) || !near(red.a, 0.2248631) || !near(red.b, 0.1258463) { return false; }
+    let colors = [Color::BLACK, Color::WHITE, Color::RED, Color::GREEN, Color::BLUE,
+        Color::from_hex(0x56ab34), Color::new(-0.25, 0.08, 1.4)];
+    let mut i = 0;
+    while i < colors.len() {
+        let c = colors[i];
+        let lab = rgb_to_oklab(c);
+        let polar = oklch_to_oklab(oklab_to_oklch(lab));
+        if !near(polar.l, lab.l) || !near(polar.a, lab.a) || !near(polar.b, lab.b) { return false; }
+        let rgb = oklab_to_rgb(polar);
+        if !near(c.r, rgb.r) || !near(c.g, rgb.g) || !near(c.b, rgb.b) { return false; }
+        i += 1;
+    }
+    let forms = [parse_hex_color(b"#aB8"), parse_hex_color(b"#ab80"),
+        parse_hex_color(b"#aAbB88"), parse_hex_color(b"#Aabb88F0")];
+    i = 0;
+    while i < forms.len() {
+        match forms[i] {
+            Some(c) => if c.to_hex() != 0xaabb88 || !near(c.b, 0.2462013) { return false; },
+            None => return false,
+        }
+        i += 1;
+    }
+    if parse_hex_color(b"#abcg").is_some() || parse_hex_color(b"#ff0100F!").is_some()
+        || parse_hex_color(b"123456").is_some() || parse_hex_color(b"#12345").is_some() { return false; }
+    let mut ramp = ColorRamp::new();
+    if ramp.sample(0.0).r != 0.0 || !ramp.add_stop(1.0, Color::RED)
+        || !ramp.add_stop(0.0, Color::BLACK) || !ramp.add_stop(1.0, Color::WHITE) { return false; }
+    let mid = ramp.sample(0.5);
+    if !near(mid.r, 0.125) || !near(mid.g, 0.125) || !near(mid.b, 0.125)
+        || !near(ramp.sample_linear(0.5).r, 0.5) || ramp.sample(-1.0).r != 0.0
+        || ramp.sample(2.0).r != 1.0 { return false; }
+    i = 2;
+    while i < 16 {
+        if !ramp.add_stop(usize_to_f32(i), Color::BLUE) { return false; }
+        i += 1;
+    }
+    !ramp.add_stop(16.0, Color::RED) && ramp.sample(16.0).b == 1.0
+}
+
+fn check_easing() -> bool {
+    let curves = [
+        Easing::Linear, Easing::QuadIn, Easing::QuadOut, Easing::QuadInOut,
+        Easing::CubicIn, Easing::CubicOut, Easing::CubicInOut,
+        Easing::QuartIn, Easing::QuartOut, Easing::QuartInOut,
+        Easing::QuintIn, Easing::QuintOut, Easing::QuintInOut,
+        Easing::SineIn, Easing::SineOut, Easing::SineInOut,
+        Easing::ExpoIn, Easing::ExpoOut, Easing::ExpoInOut,
+        Easing::CircIn, Easing::CircOut, Easing::CircInOut,
+        Easing::BackIn, Easing::BackOut, Easing::BackInOut, Easing::ElasticOut, Easing::BounceOut,
+    ];
+    let mut i = 0;
+    while i < curves.len() {
+        let k = curves[i];
+        if eval_easing(k, -1.0) != 0.0 || eval_easing(k, 0.0) != 0.0
+            || eval_easing(k, 1.0) != 1.0 || eval_easing(k, 2.0) != 1.0 { return false; }
+        let reverses = k == Easing::BackIn || k == Easing::BackOut || k == Easing::BackInOut
+            || k == Easing::ElasticOut || k == Easing::BounceOut;
+        let mut decreased = false;
+        let mut prev = 0.0;
+        let mut j = 1;
+        while j <= 128 {
+            let value = eval_easing(k, usize_to_f32(j) / 128.0);
+            if !(value >= -0.5 && value <= 1.5) { return false; }
+            if value < prev { decreased = true; }
+            prev = value;
+            j += 1;
+        }
+        if decreased != reverses { return false; }
+        i += 1;
+    }
+    let half = damp(0.0, 1.0, 2.0, 0.25);
+    near(smoothstep(0.0, 2.0, 0.5), 0.15625) && near(smootherstep(0.0, 2.0, 0.5), 0.103515625)
+        && smoothstep(0.0, 1.0, -0.2) == 0.0 && smootherstep(0.0, 1.0, 2.0) == 1.0
+        && damp(0.25, 1.0, 2.0, 0.0) == 0.25 && near(half, 0.39346934)
+        && near(damp(half, 1.0, 2.0, 0.25), damp(0.0, 1.0, 2.0, 0.5))
+}
+
+fn check_ears(pts: &[Vector2], area: f32) -> bool {
+    let mut tris = [0u32; 12];
+    let count = earcut_2d(pts, &mut tris);
+    if count != (pts.len() - 2) * 3 { return false; }
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < count {
+        let a = pts[tris[i] as usize];
+        let b = pts[tris[i + 1] as usize];
+        let c = pts[tris[i + 2] as usize];
+        let twice = (b - a).cross(c - a);
+        if !(twice > 0.0) || !point_in_polygon_2d((a + b + c) * (1.0 / 3.0), pts) { return false; }
+        total += 0.5 * twice;
+        i += 3;
+    }
+    near(total, area)
+}
+
+fn check_polygons() -> bool {
+    let square = [Vector2::ZERO, Vector2::new(0.0, 2.0), Vector2::new(2.0, 2.0), Vector2::new(2.0, 0.0)];
+    let elbow = [Vector2::ZERO, Vector2::new(3.0, 0.0), Vector2::new(3.0, 1.0),
+        Vector2::ONE, Vector2::new(1.0, 3.0), Vector2::new(0.0, 3.0)];
+    if signed_area_2d(&square) != -4.0 || signed_area_2d(&elbow) != 5.0
+        || !point_in_polygon_2d(Vector2::new(0.5, 2.0), &elbow)
+        || point_in_polygon_2d(Vector2::new(2.0, 2.0), &elbow)
+        || !point_in_polygon_2d(Vector2::ONE, &elbow)
+        || !check_ears(&square, 4.0) || !check_ears(&elbow, 5.0) { return false; }
+    let cloud = [square[2], Vector2::ONE, square[0], square[3], square[1], square[0], Vector2::new(0.0, 1.0)];
+    let mut hull = [0usize; 4];
+    convex_hull_2d(&cloud, &mut hull) == 4 && hull[0] == 2 && hull[1] == 3 && hull[2] == 0 && hull[3] == 4
+        && convex_hull_2d(&cloud, &mut hull[..3]) == 0 && earcut_2d(&elbow, &mut [0u32; 11]) == 0
+}
+
+fn empty_circle(a: Vector2, b: Vector2, c: Vector2, pts: &[Vector2]) -> bool {
+    let bx = b.x as f64 - a.x as f64;
+    let by = b.y as f64 - a.y as f64;
+    let cx = c.x as f64 - a.x as f64;
+    let cy = c.y as f64 - a.y as f64;
+    let d = 2.0 * (bx * cy - by * cx);
+    if !(d > 0.0) { return false; }
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let x = (cy * b2 - by * c2) / d;
+    let y = (bx * c2 - cx * b2) / d;
+    let r2 = x * x + y * y;
+    let mut i = 0;
+    while i < pts.len() {
+        let dx = pts[i].x as f64 - a.x as f64 - x;
+        let dy = pts[i].y as f64 - a.y as f64 - y;
+        if dx * dx + dy * dy < r2 - 1e-9 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn check_delaunay() -> bool {
+    let mut pts = [Vector2::ZERO; 64];
+    let mut tris = [0u32; 384];
+    let mut pass = 0;
+    while pass < 2 {
+        let mut i = 0;
+        while i < 64 {
+            let x = i % 8;
+            let y = i / 8;
+            let mut p = Vector2::new(usize_to_f32(x), usize_to_f32(y));
+            if pass == 1 && x > 0 && x < 7 && y > 0 && y < 7 {
+                p.x += 0.35 * sin_f32(usize_to_f32(i) * 0.7);
+                p.y += 0.35 * cos_f32(usize_to_f32(i) * 2.1);
+            }
+            pts[i] = p;
+            i += 1;
+        }
+        // 28 boundary vertices in both cases: 2*64 - 2 - 28 = 98 faces.
+        let count = delaunay_2d(&pts, &mut tris);
+        if count != 294 { return false; }
+        let mut area = 0.0;
+        i = 0;
+        while i < count {
+            let a = pts[tris[i] as usize];
+            let b = pts[tris[i + 1] as usize];
+            let c = pts[tris[i + 2] as usize];
+            if !empty_circle(a, b, c, &pts) { return false; }
+            area += 0.5 * (b - a).cross(c - a);
+            i += 3;
+        }
+        if !near(area, 49.0) { return false; }
+        pass += 1;
+    }
+    delaunay_2d(&pts[..8], &mut tris) == 0 && delaunay_2d(&pts, &mut tris[..293]) == 0
+}
+
+fn check_flight() -> bool {
+    let mut fly = FlyControls::new();
+    fly.forward = 1.0;
+    fly.move_speed = 4.0;
+    fly.update(0.5);
+    if !near(fly.position.z, -2.0) { return false; }
+    fly.yaw = FRAC_PI_2;
+    fly.update(1.0);
+    if !near(fly.position.x, -4.0) || !near(fly.position.z, -2.0) { return false; }
+    fly.forward = 0.0;
+    fly.roll = 0.6;
+    fly.pitch = -0.8;
+    let mut i = 0;
+    while i < 120 {
+        fly.update(1.0 / 60.0);
+        i += 1;
+    }
+    let camera = fly.apply_to_camera();
+    let dir = camera.target - camera.position;
+    let view = fly.view_matrix();
+    let restored = FlyControls::from_camera(&camera);
+    near(fly.quaternion.dot(fly.quaternion), 1.0) && near(dir.length(), 1.0)
+        && near(camera.up.length(), 1.0) && near(camera.up.dot(dir), 0.0)
+        && near(camera.position.apply_matrix4(&view).length(), 0.0)
+        && near(camera.target.apply_matrix4(&view).z, -1.0)
+        && near(abs_f32(restored.quaternion.dot(fly.quaternion)), 1.0)
+}
+
+fn check_trackball() -> bool {
+    let camera = PerspectiveCamera::new(60.0, 1.5, 0.1, 100.0);
+    let mut ball = TrackballControls::new(&camera);
+    ball.rotate(0.3, 1.8);
+    if !near(ball.position.length(), 5.0) || !near(ball.up.dot(ball.position), 0.0)
+        || ball.position.distance_to(camera.position) < 1.0 { return false; }
+    let eye = ball.position - ball.target;
+    ball.pan(0.25, -0.1);
+    if ball.target.length() < 1.0 || !near((ball.position - ball.target).distance_to(eye), 0.0) { return false; }
+    ball.min_distance = 1.0;
+    ball.max_distance = 10.0;
+    ball.zoom(8.0);
+    if !near(ball.position.distance_to(ball.target), 1.0) { return false; }
+    ball.zoom(-8.0);
+    ball.update(1.0 / 60.0);
+    let view = ball.view_matrix();
+    near(ball.position.distance_to(ball.target), 10.0) && near(ball.up.length(), 1.0)
+        && near(ball.position.apply_matrix4(&view).length(), 0.0)
+        && near(ball.target.apply_matrix4(&view).z, -10.0)
+}
+
+fn check_pmrem() -> bool {
+    let cube = CubeTexture::procedural_space_ibl(32);
+    let map = PMREMGenerator::from_cubemap(&cube, 4);
+    if map.base_size != 32 || map.mip_sizes.len() != 4 || map.mip_faces.len() != 4 { return false; }
+    let mut prev = f64::INFINITY;
+    let mut mip = 0;
+    while mip < 4 {
+        let size = 32usize >> mip;
+        if map.mip_sizes[mip] as usize != size { return false; }
+        let mut sum = 0.0;
+        let mut square_sum = 0.0;
+        let mut face = 0;
+        while face < 6 {
+            let data = &map.mip_faces[mip][face];
+            if data.len() != size * size * 4 { return false; }
+            let mut i = 0;
+            let mut lit = false;
+            while i < data.len() {
+                if data[i + 3] != 255 { return false; }
+                if mip == 0 && (data[i] != cube.faces[face][i] || data[i + 1] != cube.faces[face][i + 1]
+                    || data[i + 2] != cube.faces[face][i + 2]) { return false; }
+                let value = (u8_to_f32(data[i]) + u8_to_f32(data[i + 1]) + u8_to_f32(data[i + 2])) as f64;
+                if value > 0.0 { lit = true; }
+                sum += value;
+                square_sum += value * value;
+                i += 4;
+            }
+            if !lit { return false; }
+            face += 1;
+        }
+        let count = usize_to_f32(size * size * 6) as f64;
+        let variance = (square_sum - sum * sum / count) / count;
+        if !(variance > 0.0 && variance < prev) { return false; }
+        prev = variance;
+        mip += 1;
+    }
+    true
+}
+
+fn check_brdf() -> bool {
+    let lut = PMREMGenerator::generate_brdf_lut(32);
+    if lut.width != 32 || lut.height != 32 || lut.format != PixelFormat::Rgba8Unorm
+        || lut.data.len() != 4096 { return false; }
+    let data = &lut.data;
+    let mut i = 0;
+    while i < data.len() {
+        if data[i + 2] != 0 || data[i + 3] != 255 || data[i] == 0 { return false; }
+        i += 4;
+    }
+    // The nearly smooth row approaches Schlick Fresnel. Along the normal,
+    // specular scale decreases as roughness increases (allow 1 LSB sampling noise).
+    i = 1;
+    while i < 32 {
+        let x = i * 4;
+        let y = (i * 32 + 31) * 4;
+        if data[x] < data[x - 4] || data[x + 1] > data[x - 3]
+            || data[y] as u32 > data[y - 128] as u32 + 1 { return false; }
+        i += 1;
+    }
+    data[1] > 220 && data[124] > 250 && data[125] == 0 && data[4092] > 65 && data[4092] < 100
+}
+
+pub fn run_math_controls_pmrem_tests() -> bool {
+    check_colors() && check_easing() && check_polygons() && check_delaunay()
+        && check_flight() && check_trackball() && check_pmrem() && check_brdf()
+}

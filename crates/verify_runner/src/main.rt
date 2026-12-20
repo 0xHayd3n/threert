@@ -1,0 +1,1417 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! End-to-end verification binary for `threers_math` + `threers_core`:
+//! Layers, DrawRange, generational ObjectArena, Scene hierarchy, Plane/Box/Sphere
+//! geometry parity, Raycaster, GPU FramePacket culling, and headless CPU
+//! SoftwareRenderer. Returns exit code `0` on full pass, or `1..=N` on failure.
+
+#![dialect(Rust)]
+
+static HEAP: heap::Heap = heap::Heap;
+
+alloc::global_allocator! {
+    static HEAP: heap::Heap = heap::Heap;
+}
+
+use alloc::vec::Vec;
+use threers_core::{
+    AmbientLight, AnimationAction, AnimationClip, AnimationMixer, BasicMaterial, BlendMode,
+    BoxGeometry, BufferAttribute, BufferGeometry, Camera, Clock, ConeGeometry, CylinderGeometry,
+    DirectionalLight, DrawRange, FramePacketBuilder, GeometryGroup, InstancedMesh, Interpolation,
+    KeyframeTrack, LambertMaterial, Layers, Light, LineSegments, Lod, LoopMode, Material, Mesh,
+    Object3D, ObjectArena, OrbitControls, OrthographicCamera, PerspectiveCamera, PlaneGeometry,
+    PointerEvent, Points, RaycastCamera, Raycaster, Scene, Side, SoftwareRenderer, SphereGeometry,
+    SpotLight, Sprite, SpriteMaterial, StandardMaterial, TorusGeometry, TrackTarget,
+    build_frame_packet, encode_ppm_rgb, find_segment,
+};
+use threers_math::color::{linear_to_srgb_u8, srgb_to_linear_u8};
+use threers_math::scalar::{FRAC_PI_2, abs_f32, inv_sqrt_f32, sqrt_f32, usize_to_f32};
+use threers_math::{Color, Matrix4, Quaternion, Ray, Vector2, Vector3};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    abs_f32(a - b) < eps
+}
+
+fn test_layers_and_draw_range() -> bool {
+    let mut a = Layers::new();
+    let mut b = Layers::with_mask(0);
+    if !a.is_enabled(0) || a.is_enabled(1) {
+        return false;
+    }
+    b.enable(0);
+    if !a.test(&b) {
+        return false;
+    }
+    a.set(2);
+    if a.test(&b) {
+        return false;
+    }
+    b.enable(2);
+    if !a.test(&b) {
+        return false;
+    }
+    let dr = DrawRange::ALL;
+    let (s, e) = dr.clamp_to_total(36);
+    if s != 0 || e != 36 {
+        return false;
+    }
+    let grp = GeometryGroup {
+        start: 12,
+        count: 6,
+        material_index: 2,
+    };
+    let sub = DrawRange { start: 10, count: 5 };
+    let (is, ie) = sub.intersect_group(grp, 36);
+    is == 12 && ie == 15
+}
+
+fn test_arena_and_hierarchy() -> bool {
+    let mut arena = ObjectArena::new();
+    let a = arena.insert(Object3D::group());
+    let b = arena.insert(Object3D::group());
+    let c = arena.insert(Object3D::group());
+    if !arena.add_child(a, b) || !arena.add_child(b, c) {
+        return false;
+    }
+    // Cycle prevention: ancestor `a` cannot be parented under descendant `c`.
+    if arena.add_child(c, a) {
+        return false;
+    }
+    if let Some(na) = arena.get_mut(a) {
+        na.position = Vector3::new(10.0, 0.0, 0.0);
+    }
+    if let Some(nb) = arena.get_mut(b) {
+        nb.position = Vector3::new(0.0, 5.0, 0.0);
+    }
+    if let Some(nc) = arena.get_mut(c) {
+        nc.position = Vector3::new(0.0, 0.0, -2.0);
+    }
+    arena.update_world_matrices(a, threers_math::Matrix4::identity());
+    let ok_world = match arena.get(c) {
+        Some(nc) => {
+            near(nc.matrix_world.elements[12], 10.0, 1e-5)
+                && near(nc.matrix_world.elements[13], 5.0, 1e-5)
+                && near(nc.matrix_world.elements[14], -2.0, 1e-5)
+        }
+        None => false,
+    };
+    // Generational stale-handle rejection after delete + slot reuse.
+    arena.delete(b);
+    let d = arena.insert(Object3D::group());
+    ok_world && arena.get(b).is_none() && arena.get(d).is_some()
+}
+
+fn test_geometries_threejs_parity() -> bool {
+    // PlaneGeometry(3.0, 2.2) parity test from threers.
+    let plane = PlaneGeometry::new(3.0, 2.2);
+    let p_ok = match &plane.position {
+        Some(pos) => {
+            pos.count() == 4
+                && near(pos.array[0], -1.5, 1e-3)
+                && near(pos.array[1], 1.1, 1e-3)
+                && near(pos.array[9], 1.5, 1e-3)
+                && near(pos.array[10], -1.1, 1e-3)
+        }
+        None => false,
+    };
+    let pi_ok = match &plane.index {
+        Some(idx) => {
+            idx.len() == 6
+                && idx[0] == 0
+                && idx[1] == 2
+                && idx[2] == 1
+                && idx[3] == 2
+                && idx[4] == 3
+                && idx[5] == 1
+        }
+        None => false,
+    };
+
+    // BoxGeometry(1, 1, 1): 24 vertices, 36 indices, 6 material groups.
+    let mut bx = BoxGeometry::new(1.0, 1.0, 1.0);
+    let bb = bx.compute_bounding_box();
+    let b_ok = bx.vertex_count() == 24
+        && bx.triangle_count() == 12
+        && bx.groups.len() == 6
+        && near(bb.min.x, -0.5, 1e-5)
+        && near(bb.max.z, 0.5, 1e-5);
+
+    // SphereGeometry(1.0, 32, 16) parity test from threers: 561 verts, 2880 indices.
+    let sph = SphereGeometry::new(1.0, 32, 16);
+    let s_ok = sph.vertex_count() == 561
+        && sph.index_or_vertex_count() == 2880
+        && match &sph.index {
+            Some(idx) => {
+                idx[0] == 0
+                    && idx[1] == 33
+                    && idx[2] == 34
+                    && idx[3] == 1
+                    && idx[4] == 34
+                    && idx[5] == 35
+            }
+            None => false,
+        };
+
+    // Closed cylinder (rs=8, hs=1): torso 2*9=18 + 2 caps (8+9=17 each) = 52 verts,
+    // indices = 6*8 + 3*8 + 3*8 = 96, 3 groups (side, top, bottom).
+    let cyl = CylinderGeometry::new(1.0, 1.0, 2.0, 8, 1, false, 0.0, threers_math::scalar::TAU);
+    let c_ok = cyl.vertex_count() == 52
+        && cyl.index_or_vertex_count() == 96
+        && cyl.groups.len() == 3;
+
+    // Closed cone (rs=8, hs=1): radius_top=0 skips top cap -> 18 + 17 = 35 verts, 72 indices, 2 groups.
+    let cone = ConeGeometry::new(1.0, 2.0, 8, 1, false, 0.0, threers_math::scalar::TAU);
+    let cone_ok = cone.vertex_count() == 35
+        && cone.index_or_vertex_count() == 72
+        && cone.groups.len() == 2;
+
+    // TorusGeometry(1.0, 0.3, 6, 8, TAU): (6+1)*(8+1) = 63 verts, 6*8*6 = 288 indices.
+    let torus = TorusGeometry::new(1.0, 0.3, 6, 8, threers_math::scalar::TAU);
+    let t_ok = torus.vertex_count() == 63 && torus.index_or_vertex_count() == 288;
+
+    p_ok && pi_ok && b_ok && s_ok && c_ok && cone_ok && t_ok
+}
+
+fn test_scene_raycaster_packet_and_render() -> bool {
+    let mut scene = Scene::new();
+    scene.background = Color::from_hex(0x102030);
+
+    let mut geom = BoxGeometry::new(1.0, 1.0, 1.0);
+    geom.compute_bounding_box();
+    geom.compute_bounding_sphere();
+    let mat = Material::Standard(StandardMaterial::new(Color::from_hex(0xff8844)));
+    let cube_id = scene.add_mesh(geom, mat);
+
+    let sun = DirectionalLight::new(Color::WHITE, 3.0).with_direction(Vector3::new(-1.0, -2.0, -1.5));
+    scene.add_light(Light::Directional(sun));
+    scene.add_light(Light::Ambient(AmbientLight::new(Color::WHITE, 0.4)));
+    scene.update_world();
+
+    let mut camera = PerspectiveCamera::new(50.0, 1.0, 0.1, 100.0);
+    camera.position = Vector3::new(0.0, 0.0, 4.0);
+    camera.look_at(Vector3::ZERO);
+
+    // Center ray must hit the front face of the unit cube at z = +0.5 (distance = 3.5).
+    let mut rc = Raycaster::new(Vector3::ZERO, Vector3::new(0.0, 0.0, -1.0));
+    rc.set_from_camera(0.0, 0.0, &camera);
+    let hits = rc.intersect_scene(&scene);
+    if hits.len() == 0 {
+        return false;
+    }
+    if hits[0].object != cube_id || !near(hits[0].distance, 3.5, 1e-3) {
+        return false;
+    }
+
+    // FramePacket extraction must include the visible cube.
+    let packet = build_frame_packet(&scene, &camera);
+    if packet.draws.len() != 1 || packet.draws[0].vertices.len() != 24 || packet.draws[0].indices.len() != 36 {
+        return false;
+    }
+
+    // Headless software render of a small 16x16 frame: center pixel must differ from corner background.
+    let renderer = SoftwareRenderer::new(16, 16);
+    let rgba = renderer.render_to_rgba(&mut scene, &camera);
+    if rgba.len() != 16 * 16 * 4 {
+        return false;
+    }
+    let corner_r = rgba[0];
+    let center_off = (8 * 16 + 8) * 4;
+    let center_r = rgba[center_off];
+    let center_a = rgba[center_off + 3];
+    let ppm = encode_ppm_rgb(16, 16, &rgba);
+    let ppm_ok = ppm.len() == 13 + 16 * 16 * 3 && ppm[0] == b'P' && ppm[1] == b'6';
+    center_r > corner_r && center_a == 255 && ppm_ok
+}
+
+fn test_clock_lod_and_orbit() -> bool {
+    let mut clock = Clock::new(true);
+    let d1 = clock.tick(0.016);
+    let d2 = clock.tick(-5.0);
+    if !near(d1 as f32, 0.016, 1e-6) || !near(d2 as f32, 0.0, 1e-6) || !near(clock.elapsed_f32(), 0.016, 1e-6) {
+        return false;
+    }
+
+    let mut arena = ObjectArena::new();
+    let hi = arena.insert(Object3D::group());
+    let lo = arena.insert(Object3D::group());
+    let mut lod = Lod::new();
+    lod.insert_level(lo, 10.0, 0.1);
+    lod.insert_level(hi, 0.0, 0.0);
+    // Switching out at distance 11 selects `lo`; coming back to 9.5 stays on `lo` (hysteresis 10 -> 9); at 8.5 returns to `hi`.
+    let p1 = lod.object_for_distance(11.0);
+    let p2 = lod.object_for_distance(9.5);
+    let p3 = lod.object_for_distance(8.5);
+    let lod_ok = p1 == Some(lo) && p2 == Some(lo) && p3 == Some(hi);
+
+    let mut cam = PerspectiveCamera::new(50.0, 1.0, 0.1, 100.0);
+    cam.position = Vector3::new(0.0, 0.0, 5.0);
+    cam.look_at(Vector3::ZERO);
+    let mut orbit = OrbitControls::new(&cam);
+    let mut ev = PointerEvent::default();
+    ev.rotating = true;
+    ev.dx = 100.0;
+    orbit.update(ev, &mut cam, (800.0, 600.0));
+    let orbit_ok = near(cam.position.length(), 5.0, 1e-3) && abs_f32(cam.position.x) > 0.1;
+
+    lod_ok && orbit_ok
+}
+
+fn test_raycaster_sided_groups_and_ortho() -> bool {
+    // 1. Side::Front / Back / Double culling parity against upstream threers/three.js.
+    let mut s_front = Scene::new();
+    let mut mf = BasicMaterial::new(Color::WHITE);
+    mf.side = Side::Front;
+    s_front.add_mesh(PlaneGeometry::new(2.0, 2.0), Material::Basic(mf));
+    s_front.update_world();
+
+    let mut s_back = Scene::new();
+    let mut mb = BasicMaterial::new(Color::WHITE);
+    mb.side = Side::Back;
+    s_back.add_mesh(PlaneGeometry::new(2.0, 2.0), Material::Basic(mb));
+    s_back.update_world();
+
+    let mut s_double = Scene::new();
+    let mut md = BasicMaterial::new(Color::WHITE);
+    md.side = Side::Double;
+    s_double.add_mesh(PlaneGeometry::new(2.0, 2.0), Material::Basic(md));
+    s_double.update_world();
+
+    // Shoot slightly off-diagonal `(0.25, 0.1)` so the ray hits one face triangle cleanly
+    // instead of grazing the shared diagonal seam through `(0, 0)` on both Plane and Box.
+    let ray_from_front = Raycaster::new(Vector3::new(0.25, 0.1, 3.0), Vector3::new(0.0, 0.0, -1.0));
+    let ray_from_back = Raycaster::new(Vector3::new(0.25, 0.1, -3.0), Vector3::new(0.0, 0.0, 1.0));
+
+    let f_front = ray_from_front.intersect_scene(&s_front);
+    let f_back = ray_from_back.intersect_scene(&s_front);
+    let b_front = ray_from_front.intersect_scene(&s_back);
+    let b_back = ray_from_back.intersect_scene(&s_back);
+    let d_front = ray_from_front.intersect_scene(&s_double);
+    let d_back = ray_from_back.intersect_scene(&s_double);
+
+    if f_front.len() != 1 || f_back.len() != 0 {
+        return false;
+    }
+    if b_front.len() != 0 || b_back.len() != 1 {
+        return false;
+    }
+    // Upstream parity: face.normal stays the unflipped geometric normal (+Z) even on BackSide.
+    let back_face_ok = match b_back[0].face {
+        Some(f) => near(f.normal.z, 1.0, 1e-4),
+        None => false,
+    };
+    if !back_face_ok {
+        return false;
+    }
+    if d_front.len() != 1 || d_back.len() != 1 {
+        return false;
+    }
+
+    // 2. Upstream mesh_draws parity:
+    //    (a) Single-material BoxGeometry ignores geometry.groups -> material_index == 0.
+    let mut s_box_single = Scene::new();
+    let mut bm = BasicMaterial::new(Color::WHITE);
+    bm.side = Side::Double;
+    s_box_single.add_mesh(BoxGeometry::new(1.0, 1.0, 1.0), Material::Basic(bm));
+    s_box_single.update_world();
+    let hits_single = ray_from_front.intersect_scene(&s_box_single);
+    let single_ok = hits_single.len() == 2
+        && match (hits_single[0].face, hits_single[1].face) {
+            (Some(f0), Some(f1)) => f0.material_index == 0 && f1.material_index == 0,
+            _ => false,
+        };
+    if !single_ok {
+        return false;
+    }
+
+    //    (b) Multi-material BoxGeometry (6 materials) -> +Z = group 4, -Z = group 5.
+    let mut s_box_multi = Scene::new();
+    let mut mats6 = Vec::new();
+    let mut mi: usize = 0;
+    while mi < 6 {
+        let mut m = BasicMaterial::new(Color::WHITE);
+        m.side = Side::Double;
+        mats6.push(Material::Basic(m));
+        mi += 1;
+    }
+    s_box_multi.add(Object3D::mesh(Mesh::with_materials(
+        BoxGeometry::new(1.0, 1.0, 1.0),
+        mats6,
+    )));
+    s_box_multi.update_world();
+    let hits_multi = ray_from_front.intersect_scene(&s_box_multi);
+    let multi_ok = hits_multi.len() == 2
+        && match (hits_multi[0].face, hits_multi[1].face) {
+            (Some(f0), Some(f1)) => f0.material_index == 4 && f1.material_index == 5,
+            _ => false,
+        };
+    if !multi_ok {
+        return false;
+    }
+
+    //    (c) Multi-material with only 5 entries skips group 5 (-Z); multi-material
+    //        over a geometry with no groups draws/hits nothing.
+    let mut s_box_short = Scene::new();
+    let mut mats5 = Vec::new();
+    let mut mi2: usize = 0;
+    while mi2 < 5 {
+        let mut m = BasicMaterial::new(Color::WHITE);
+        m.side = Side::Double;
+        mats5.push(Material::Basic(m));
+        mi2 += 1;
+    }
+    s_box_short.add(Object3D::mesh(Mesh::with_materials(
+        BoxGeometry::new(1.0, 1.0, 1.0),
+        mats5,
+    )));
+    s_box_short.update_world();
+    let hits_short = ray_from_front.intersect_scene(&s_box_short);
+    if hits_short.len() != 1 {
+        return false;
+    }
+    let short_idx_ok = match hits_short[0].face {
+        Some(f) => f.material_index == 4,
+        None => false,
+    };
+    if !short_idx_ok {
+        return false;
+    }
+
+    let mut s_empty_groups = Scene::new();
+    let mut mats1 = Vec::new();
+    mats1.push(Material::Basic(bm));
+    s_empty_groups.add(Object3D::mesh(Mesh::with_materials(
+        PlaneGeometry::new(2.0, 2.0),
+        mats1,
+    )));
+    s_empty_groups.update_world();
+    if ray_from_front.intersect_scene(&s_empty_groups).len() != 0 {
+        return false;
+    }
+
+    // 3. OrthographicCamera parallel rays.
+    let mut ortho = OrthographicCamera::new(-4.0, 4.0, 2.0, -2.0, 0.1, 50.0);
+    ortho.position = Vector3::new(0.0, 0.0, 10.0);
+    ortho.look_at(Vector3::ZERO);
+    let r_left = ortho.ray_from_ndc(-0.5, 0.0);
+    let r_right = ortho.ray_from_ndc(0.5, 0.0);
+    near(r_left.origin.x, -2.0, 1e-3)
+        && near(r_right.origin.x, 2.0, 1e-3)
+        && near(r_left.direction.z, -1.0, 1e-4)
+        && near(r_right.direction.z, -1.0, 1e-4)
+}
+
+fn test_spotlight_and_draw_sorting() -> bool {
+    // 1. SpotLight cone shading in SoftwareRenderer (aimed at mesh vs aimed away).
+    let mut cam = PerspectiveCamera::new(50.0, 1.0, 0.1, 100.0);
+    cam.position = Vector3::new(0.0, 0.0, 4.0);
+    cam.look_at(Vector3::ZERO);
+    let renderer = SoftwareRenderer::new(8, 8);
+
+    let mut s_lit = Scene::new();
+    s_lit.background = Color::BLACK;
+    s_lit.add_mesh(
+        PlaneGeometry::new(2.0, 2.0),
+        Material::Lambert(LambertMaterial::new(Color::WHITE)),
+    );
+    let spot_aimed = SpotLight::new(Color::WHITE, 4.0)
+        .with_direction(Vector3::new(0.0, 0.0, -1.0))
+        .with_angle(0.4)
+        .with_penumbra(0.2);
+    let spot_id = s_lit.add_light(Light::Spot(spot_aimed));
+    if let Some(o) = s_lit.get_mut(spot_id) {
+        o.position = Vector3::new(0.0, 0.0, 2.0);
+    }
+    let img_lit = renderer.render_to_rgba(&mut s_lit, &cam);
+
+    let mut s_miss = Scene::new();
+    s_miss.background = Color::BLACK;
+    s_miss.add_mesh(
+        PlaneGeometry::new(2.0, 2.0),
+        Material::Lambert(LambertMaterial::new(Color::WHITE)),
+    );
+    let spot_away = SpotLight::new(Color::WHITE, 4.0)
+        .with_direction(Vector3::new(1.0, 0.0, 0.0))
+        .with_angle(0.4)
+        .with_penumbra(0.2);
+    let miss_id = s_miss.add_light(Light::Spot(spot_away));
+    if let Some(o) = s_miss.get_mut(miss_id) {
+        o.position = Vector3::new(0.0, 0.0, 2.0);
+    }
+    let img_miss = renderer.render_to_rgba(&mut s_miss, &cam);
+
+    let c_off = (4 * 8 + 4) * 4;
+    if img_lit.len() != 8 * 8 * 4 || img_miss.len() != 8 * 8 * 4 {
+        return false;
+    }
+    if img_lit[c_off] <= 50 || img_miss[c_off] != 0 {
+        return false;
+    }
+
+    // 2. FramePacket draw sorting: opaque (render_order asc, front-to-back),
+    //    then transparent (render_order asc, back-to-front).
+    let mut s_sort = Scene::new();
+    let mut m_t_near = BasicMaterial::new(Color::new(1.0, 0.0, 0.0));
+    m_t_near.transparent = true;
+    m_t_near.opacity = 0.5;
+    let id_t_near = s_sort.add_mesh(PlaneGeometry::new(1.0, 1.0), Material::Basic(m_t_near));
+    if let Some(o) = s_sort.get_mut(id_t_near) {
+        o.position = Vector3::new(0.0, 0.0, 1.0); // dist = 3
+    }
+
+    let mut m_t_far = BasicMaterial::new(Color::new(0.0, 1.0, 0.0));
+    m_t_far.transparent = true;
+    m_t_far.opacity = 0.5;
+    let id_t_far = s_sort.add_mesh(PlaneGeometry::new(1.0, 1.0), Material::Basic(m_t_far));
+    if let Some(o) = s_sort.get_mut(id_t_far) {
+        o.position = Vector3::new(0.0, 0.0, -2.0); // dist = 6
+    }
+
+    let id_o_far = s_sort.add_mesh(
+        PlaneGeometry::new(1.0, 1.0),
+        Material::Basic(BasicMaterial::new(Color::new(0.0, 0.0, 1.0))),
+    );
+    if let Some(o) = s_sort.get_mut(id_o_far) {
+        o.position = Vector3::new(0.0, 0.0, -1.0); // dist = 5
+    }
+
+    let id_o_near = s_sort.add_mesh(
+        PlaneGeometry::new(1.0, 1.0),
+        Material::Basic(BasicMaterial::new(Color::new(1.0, 1.0, 0.0))),
+    );
+    if let Some(o) = s_sort.get_mut(id_o_near) {
+        o.position = Vector3::new(0.0, 0.0, 2.0); // dist = 2
+    }
+
+    let id_o_priority = s_sort.add_mesh(
+        PlaneGeometry::new(1.0, 1.0),
+        Material::Basic(BasicMaterial::new(Color::new(0.5, 0.5, 0.5))),
+    );
+    if let Some(o) = s_sort.get_mut(id_o_priority) {
+        o.position = Vector3::new(0.0, 0.0, -3.0); // dist = 7, but render_order = -1
+        o.render_order = -1;
+    }
+
+    s_sort.update_world();
+    let pkt = build_frame_packet(&s_sort, &cam);
+    if pkt.draws.len() != 5 {
+        return false;
+    }
+    // Expected order:
+    // 0: id_o_priority (opaque, order -1, dist_sq 49)
+    // 1: id_o_near     (opaque, order 0,  dist_sq 4)
+    // 2: id_o_far      (opaque, order 0,  dist_sq 25)
+    // 3: id_t_far      (transparent, order 0, dist_sq 36)
+    // 4: id_t_near     (transparent, order 0, dist_sq 9)
+    pkt.draws[0].render_order == -1
+        && !pkt.draws[0].transparent
+        && !pkt.draws[1].transparent
+        && pkt.draws[1].distance_sq < pkt.draws[2].distance_sq
+        && !pkt.draws[2].transparent
+        && pkt.draws[3].transparent
+        && pkt.draws[4].transparent
+        && pkt.draws[3].distance_sq > pkt.draws[4].distance_sq
+}
+
+fn test_instanced_mesh_parity() -> bool {
+    // 1. Upstream `instanced_hits_report_their_instance` parity.
+    let mut im = InstancedMesh::new(
+        BoxGeometry::new(1.0, 1.0, 1.0),
+        Material::Basic(BasicMaterial::new(Color::WHITE)),
+        3,
+    );
+    let xs = [-3.0f32, 0.0f32, 3.0f32];
+    let mut i: usize = 0;
+    while i < 3 {
+        im.set_matrix_at(
+            i,
+            Matrix4::translation(Vector3::new(xs[i], 0.0, -usize_to_f32(i))),
+        );
+        i += 1;
+    }
+    // OOB set_matrix_at must be a silent no-op.
+    im.set_matrix_at(99, Matrix4::translation(Vector3::new(100.0, 0.0, 0.0)));
+    // Colors shorter than transforms: instance 0 red, instances 1..2 default to white.
+    im.set_color_at(0, Color::new(1.0, 0.0, 0.0));
+    // Custom column doc-test parity from upstream `instanced_mesh.rs`.
+    if !im.set_custom(0, 1, &[1.0, 2.5, 4.0]) || im.set_custom(0, 5, &[1.0]) {
+        return false;
+    }
+    let crow = im.custom_row(0, 1);
+    let oob_row = im.custom_row(0, 99);
+    if !near(crow[0], 2.5, 1e-6)
+        || !near(crow[1], 0.0, 1e-6)
+        || !near(oob_row[0], 0.0, 1e-6)
+        || !im.has_custom()
+    {
+        return false;
+    }
+    let ibb = im.compute_bounding_box();
+    if !near(ibb.min.x, -3.5, 1e-4) || !near(ibb.max.x, 3.5, 1e-4) || !near(ibb.min.z, -2.5, 1e-4) {
+        return false;
+    }
+
+    let mut scene = Scene::new();
+    scene.background = Color::BLACK;
+    let im_id = scene.add_instanced_mesh(im);
+    scene.update_world();
+
+    let mut k: usize = 0;
+    while k < 3 {
+        let rc = Raycaster::new(
+            Vector3::new(xs[k] + 0.1, 0.2, 10.0),
+            Vector3::new(0.0, 0.0, -1.0),
+        );
+        let hits = rc.intersect_scene(&scene);
+        if hits.len() != 1
+            || hits[0].object != im_id
+            || hits[0].instance_id != Some(k)
+            || !near(hits[0].distance, 9.5 + usize_to_f32(k), 1e-4)
+        {
+            return false;
+        }
+        k += 1;
+    }
+    // Gap between instances misses.
+    let gap_rc = Raycaster::new(Vector3::new(1.5, 0.0, 10.0), Vector3::new(0.0, 0.0, -1.0));
+    if gap_rc.intersect_scene(&scene).len() != 0 {
+        return false;
+    }
+
+    // 2. FramePacket instanced expansion, per-instance colour tint, and frustum culling.
+    let mut scene_pkt = Scene::new();
+    scene_pkt.background = Color::BLACK;
+    let mut im2 = InstancedMesh::new(
+        BoxGeometry::new(1.0, 1.0, 1.0),
+        Material::Basic(BasicMaterial::new(Color::WHITE)),
+        3,
+    );
+    im2.set_matrix_at(0, Matrix4::translation(Vector3::new(0.0, 0.0, 0.0)));   // in front, red
+    im2.set_matrix_at(1, Matrix4::translation(Vector3::new(0.0, 0.0, -3.0)));  // behind 0, white
+    im2.set_matrix_at(2, Matrix4::translation(Vector3::new(0.0, 0.0, 20.0)));  // behind camera -> culled
+    im2.set_color_at(0, Color::new(1.0, 0.0, 0.0));
+    scene_pkt.add_instanced_mesh(im2);
+    scene_pkt.update_world();
+
+    let mut cam = PerspectiveCamera::new(50.0, 1.0, 0.1, 100.0);
+    cam.position = Vector3::new(0.0, 0.0, 4.0);
+    cam.look_at(Vector3::ZERO);
+
+    let pkt = build_frame_packet(&scene_pkt, &cam);
+    // Instance 2 is behind camera and culled; opaque front-to-back puts instance 0 before instance 1.
+    if pkt.draws.len() != 2
+        || pkt.draws[0].instance_id != Some(0)
+        || pkt.draws[1].instance_id != Some(1)
+        || !near(pkt.draws[0].uniforms.base_color[0], 1.0, 1e-5)
+        || !near(pkt.draws[0].uniforms.base_color[1], 0.0, 1e-5)
+        || !near(pkt.draws[1].uniforms.base_color[0], 1.0, 1e-5)
+        || !near(pkt.draws[1].uniforms.base_color[1], 1.0, 1e-5)
+    {
+        return false;
+    }
+
+    // 3. `first_hit_only` on overlapping instances matches full sorted `[0]`.
+    let mut rc_all = Raycaster::new(Vector3::new(0.0, 0.0, 4.0), Vector3::new(0.0, 0.0, -1.0));
+    let all_hits = rc_all.intersect_scene(&scene_pkt);
+    rc_all.first_hit_only = true;
+    let first_hits = rc_all.intersect_scene(&scene_pkt);
+    if all_hits.len() < 2
+        || first_hits.len() != 1
+        || first_hits[0].instance_id != all_hits[0].instance_id
+        || !near(first_hits[0].distance, all_hits[0].distance, 1e-5)
+    {
+        return false;
+    }
+
+    // 4. SoftwareRenderer shades instanced hit with instance 0's red tint.
+    let renderer = SoftwareRenderer::new(8, 8);
+    let rgba = renderer.render_to_rgba(&mut scene_pkt, &cam);
+    if rgba.len() != 8 * 8 * 4 {
+        return false;
+    }
+    let c_off = (4 * 8 + 4) * 4;
+    rgba[c_off] > 100 && rgba[c_off + 1] == 0 && rgba[c_off + 2] == 0
+}
+
+fn make_strip_geom(n: usize) -> BufferGeometry {
+    let mut pos = Vec::with_capacity(n * 3);
+    let mut i: usize = 0;
+    while i < n {
+        pos.push(usize_to_f32(i));
+        pos.push(0.0);
+        pos.push(0.0);
+        i += 1;
+    }
+    let mut g = BufferGeometry::new();
+    g.set_attribute("position", BufferAttribute::new(pos, 3));
+    g
+}
+
+fn line_xs(ls: &LineSegments) -> Vec<f32> {
+    let mut out = Vec::new();
+    if let Some(a) = &ls.geometry.position {
+        let mut i: usize = 0;
+        while i < a.count() {
+            if let Some(v) = a.get_vec3(i) {
+                out.push(v.x);
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn test_ray_segment_regions() -> bool {
+    let v0 = Vector3::new(-1.0, 0.0, 0.0);
+    let v1 = Vector3::new(1.0, 0.0, 0.0);
+    // Region 0 (interior): skew ray at z=2, y=1 looking down -Z hits segment at (0.25, 0, 0), d^2 = 1.
+    let r0 = Ray::new(Vector3::new(0.25, 1.0, 2.0), Vector3::new(0.0, 0.0, -1.0));
+    let (d0, on_r0, on_s0) = r0.distance_sq_to_segment(v0, v1);
+    if !near(d0, 1.0, 1e-4) || !near(on_r0.z, 0.0, 1e-4) || !near(on_s0.x, 0.25, 1e-4) {
+        return false;
+    }
+    // Region 1 (past +v1): ray at x=3, y=0, z=2 down -Z -> closest on segment is v1=(1,0,0), d^2 = 4.
+    let r1 = Ray::new(Vector3::new(3.0, 0.0, 2.0), Vector3::new(0.0, 0.0, -1.0));
+    let (d1, _on_r1, on_s1) = r1.distance_sq_to_segment(v0, v1);
+    if !near(d1, 4.0, 1e-4) || !near(on_s1.x, 1.0, 1e-4) {
+        return false;
+    }
+    // Behind-origin (Region 3): ray starts at z=2 looking +Z away from segment -> closest on ray is origin, d^2 = 4.
+    let r3 = Ray::new(Vector3::new(0.0, 0.0, 2.0), Vector3::new(0.0, 0.0, 1.0));
+    let (d3, on_r3, on_s3) = r3.distance_sq_to_segment(v0, v1);
+    if !near(d3, 4.0, 1e-4) || !near(on_r3.z, 2.0, 1e-4) || !near(on_s3.x, 0.0, 1e-4) {
+        return false;
+    }
+    // Parallel ray along +X at y=2: closest distance squared is 4.
+    let rp = Ray::new(Vector3::new(-3.0, 2.0, 0.0), Vector3::new(1.0, 0.0, 0.0));
+    let (dp, _on_rp, _on_sp) = rp.distance_sq_to_segment(v0, v1);
+    near(dp, 4.0, 1e-4)
+}
+
+fn test_lines_points_and_ray_segment_parity() -> bool {
+    if !test_ray_segment_regions() {
+        return false;
+    }
+    let white = Material::Basic(BasicMaterial::new(Color::WHITE));
+
+    // 1. Upstream `line_segments.rs` strip-to-list parity.
+    let open = LineSegments::strip(make_strip_geom(4), white, false);
+    let ox = line_xs(&open);
+    if ox.len() != 6
+        || !near(ox[0], 0.0, 1e-6)
+        || !near(ox[1], 1.0, 1e-6)
+        || !near(ox[2], 1.0, 1e-6)
+        || !near(ox[3], 2.0, 1e-6)
+        || !near(ox[4], 2.0, 1e-6)
+        || !near(ox[5], 3.0, 1e-6)
+    {
+        return false;
+    }
+    let closed = LineSegments::strip(make_strip_geom(3), white, true);
+    let cx = line_xs(&closed);
+    if cx.len() != 6 || !near(cx[4], 2.0, 1e-6) || !near(cx[5], 0.0, 1e-6) {
+        return false;
+    }
+    let mut g_idx = make_strip_geom(5);
+    let mut idx_v = Vec::new();
+    idx_v.push(4u32);
+    idx_v.push(2u32);
+    idx_v.push(0u32);
+    idx_v.push(1u32);
+    g_idx.set_index(idx_v);
+    g_idx.set_draw_range(1, 3);
+    let idx_loop = LineSegments::strip(g_idx, white, true);
+    let ix = line_xs(&idx_loop);
+    if ix.len() != 6
+        || !near(ix[0], 2.0, 1e-6)
+        || !near(ix[1], 0.0, 1e-6)
+        || !near(ix[2], 0.0, 1e-6)
+        || !near(ix[3], 1.0, 1e-6)
+        || !near(ix[4], 1.0, 1e-6)
+        || !near(ix[5], 2.0, 1e-6)
+    {
+        return false;
+    }
+
+    // 2. Upstream `line_threshold_is_world_space_by_the_objects_own_scale`.
+    let mut lg = BufferGeometry::new();
+    let mut lp = Vec::new();
+    let lcoords = [
+        -1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 5.0, 5.0, 0.0, 6.0, 5.0, 0.0,
+    ];
+    let mut li: usize = 0;
+    while li < lcoords.len() {
+        lp.push(lcoords[li]);
+        li += 1;
+    }
+    lg.set_attribute("position", BufferAttribute::new(lp, 3));
+    let mut s_line = Scene::new();
+    let lid = s_line.add_line_segments(LineSegments::new(lg, white));
+    s_line.update_world();
+
+    let mut rc_l = Raycaster::new(Vector3::new(0.2, 0.3, 4.0), Vector3::new(0.0, 0.0, -1.0));
+    rc_l.params.line.threshold = 0.31;
+    let lh1 = rc_l.intersect_scene(&s_line);
+    if lh1.len() != 1
+        || lh1[0].object != lid
+        || lh1[0].index != Some(0)
+        || lh1[0].face_index != 0
+        || lh1[0].face.is_some()
+        || !near(lh1[0].point.x, 0.2, 1e-4)
+        || !near(lh1[0].point.y, 0.0, 1e-4)
+        || !near(lh1[0].distance, 4.0, 1e-4)
+    {
+        return false;
+    }
+    rc_l.params.line.threshold = 0.29;
+    if rc_l.intersect_scene(&s_line).len() != 0 {
+        return false;
+    }
+    // Second segment: index = Some(2), face_index = 1.
+    let mut rc_l2 = Raycaster::new(Vector3::new(5.5, 5.1, 4.0), Vector3::new(0.0, 0.0, -1.0));
+    rc_l2.params.line.threshold = 0.2;
+    let lh2 = rc_l2.intersect_scene(&s_line);
+    if lh2.len() != 1 || lh2[0].index != Some(2) || lh2[0].face_index != 1 {
+        return false;
+    }
+    // Scaled by 2.0: world offset 0.6 hits at threshold 0.61 and misses at 0.59.
+    if let Some(o) = s_line.get_mut(lid) {
+        o.scale = Vector3::new(2.0, 2.0, 2.0);
+    }
+    s_line.update_world();
+    let mut rc_ls = Raycaster::new(Vector3::new(0.4, 0.6, 4.0), Vector3::new(0.0, 0.0, -1.0));
+    rc_ls.params.line.threshold = 0.61;
+    if rc_ls.intersect_scene(&s_line).len() != 1 {
+        return false;
+    }
+    rc_ls.params.line.threshold = 0.59;
+    rc_ls.intersect_scene(&s_line).len() == 0
+}
+
+fn test_points_scale_and_visibility_parity() -> bool {
+    let white = Material::Basic(BasicMaterial::new(Color::WHITE));
+
+    // 1. Upstream `points_threshold_and_index` (strict `<` threshold parity).
+    let mut pg = BufferGeometry::new();
+    let mut pp = Vec::new();
+    let pcoords = [0.0f32, 0.0, 0.0, 1.0, 0.0, -2.0, 3.0, 3.0, 0.0];
+    let mut pi: usize = 0;
+    while pi < pcoords.len() {
+        pp.push(pcoords[pi]);
+        pi += 1;
+    }
+    pg.set_attribute("position", BufferAttribute::new(pp, 3));
+    let mut s_pts = Scene::new();
+    let pid = s_pts.add_points(Points::new(pg, white));
+    s_pts.update_world();
+
+    let mut rc_p = Raycaster::new(Vector3::new(0.5, 0.1, 5.0), Vector3::new(0.0, 0.0, -1.0));
+    rc_p.params.points.threshold = 0.6;
+    let ph = rc_p.intersect_scene(&s_pts);
+    if ph.len() != 2 {
+        return false;
+    }
+    let expected_d = sqrt_f32(0.5 * 0.5 + 0.1 * 0.1);
+    let d_ray_ok = match ph[0].distance_to_ray {
+        Some(dr) => near(dr, expected_d, 1e-4),
+        None => false,
+    };
+    if ph[0].object != pid
+        || ph[0].index != Some(0)
+        || ph[1].index != Some(1)
+        || !d_ray_ok
+        || !near(ph[0].distance, 5.0, 1e-4)
+        || !near(ph[1].distance, 7.0, 1e-4)
+        || !near(ph[1].point.x, 0.5, 1e-4)
+        || !near(ph[1].point.z, -2.0, 1e-4)
+    {
+        return false;
+    }
+    rc_p.params.points.threshold = 0.5;
+    if rc_p.intersect_scene(&s_pts).len() != 0 {
+        return false;
+    }
+
+    // 2. Upstream `far_is_exact_under_non_uniform_scale` + `include_invisible`.
+    let mut tg = BufferGeometry::new();
+    let mut tp = Vec::new();
+    let tcoords = [50.0f32, -1.0, -1.0, 50.0, 1.0, -1.0, 50.0, 0.0, 1.0];
+    let mut ti: usize = 0;
+    while ti < tcoords.len() {
+        tp.push(tcoords[ti]);
+        ti += 1;
+    }
+    tg.set_attribute("position", BufferAttribute::new(tp, 3));
+    let mut bm2 = BasicMaterial::new(Color::WHITE);
+    bm2.side = Side::Double;
+    let mut s_scale = Scene::new();
+    let tid = s_scale.add_mesh(tg, Material::Basic(bm2));
+    if let Some(o) = s_scale.get_mut(tid) {
+        o.scale = Vector3::new(0.1, 1.0, 1.0);
+    }
+    s_scale.update_world();
+
+    let mut rc_far = Raycaster::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+    rc_far.far = 5.001;
+    let h_far_hit = rc_far.intersect_scene(&s_scale);
+    if h_far_hit.len() != 1 || !near(h_far_hit[0].distance, 5.0, 1e-4) {
+        return false;
+    }
+    rc_far.far = 4.999;
+    if rc_far.intersect_scene(&s_scale).len() != 0 {
+        return false;
+    }
+    rc_far.far = f32::INFINITY;
+    rc_far.near = 4.999;
+    if rc_far.intersect_scene(&s_scale).len() != 1 {
+        return false;
+    }
+    rc_far.near = 5.001;
+    if rc_far.intersect_scene(&s_scale).len() != 0 {
+        return false;
+    }
+
+    // `include_invisible` parity.
+    if let Some(o) = s_scale.get_mut(tid) {
+        o.visible = false;
+    }
+    rc_far.near = 0.0;
+    rc_far.include_invisible = false;
+    if rc_far.intersect_scene(&s_scale).len() != 0 {
+        return false;
+    }
+    rc_far.include_invisible = true;
+    rc_far.intersect_scene(&s_scale).len() == 1
+}
+
+fn test_instanced_bounds_and_hit_len_regressions() -> bool {
+    let white = Material::Basic(BasicMaterial::new(Color::WHITE));
+
+    // (1) InstancedMesh bounding-box union accumulation across widely separated
+    //     non-uniformly scaled instances, plus bounding sphere & empty/0-count cases.
+    let mut im_sep = InstancedMesh::new(BoxGeometry::new(1.0, 1.0, 1.0), white, 2);
+    im_sep.set_matrix_at(
+        0,
+        Matrix4::compose(
+            Vector3::new(-10.0, 4.0, 6.0),
+            Quaternion::IDENTITY,
+            Vector3::new(2.0, 1.0, 1.0),
+        ),
+    );
+    im_sep.set_matrix_at(
+        1,
+        Matrix4::compose(
+            Vector3::new(8.0, -7.0, -5.0),
+            Quaternion::IDENTITY,
+            Vector3::new(1.0, 3.0, 2.0),
+        ),
+    );
+    let sep_bb = im_sep.compute_bounding_box();
+    if sep_bb.is_empty()
+        || !near(sep_bb.min.x, -11.0, 1e-4)
+        || !near(sep_bb.min.y, -8.5, 1e-4)
+        || !near(sep_bb.min.z, -6.0, 1e-4)
+        || !near(sep_bb.max.x, 8.5, 1e-4)
+        || !near(sep_bb.max.y, 4.5, 1e-4)
+        || !near(sep_bb.max.z, 6.5, 1e-4)
+    {
+        return false;
+    }
+    let sep_bs = im_sep.compute_bounding_sphere();
+    if sep_bs.is_empty()
+        || !near(sep_bs.center.x, -1.25, 1e-4)
+        || !near(sep_bs.center.y, -2.0, 1e-4)
+        || !near(sep_bs.center.z, 0.25, 1e-4)
+        || !sep_bs.contains_point(Vector3::new(-11.0, 4.5, 6.5))
+        || !sep_bs.contains_point(Vector3::new(8.5, -8.5, -6.0))
+    {
+        return false;
+    }
+
+    let im_zero = InstancedMesh::new(BoxGeometry::new(1.0, 1.0, 1.0), white, 0);
+    if !im_zero.compute_bounding_box().is_empty() || !im_zero.compute_bounding_sphere().is_empty() {
+        return false;
+    }
+    let im_empty_g = InstancedMesh::new(BufferGeometry::new(), white, 2);
+    if !im_empty_g.compute_bounding_box().is_empty()
+        || !im_empty_g.compute_bounding_sphere().is_empty()
+    {
+        return false;
+    }
+
+    // (2) Ray-intersection collection length validation (empty, mismatched, OOB, malformed indices).
+    //     Shoot slightly off-diagonal `(0.25, 0.1)` to avoid grazing the `(0, 0)` diagonal seam.
+    let ray_z = Raycaster::new(Vector3::new(0.25, 0.1, 5.0), Vector3::new(0.0, 0.0, -1.0));
+    let mut empty_scene = Scene::new();
+    empty_scene.update_world();
+    let h0 = ray_z.intersect_scene(&empty_scene);
+    if !Raycaster::expect_hits_len(&h0, 0)
+        || Raycaster::expect_hits_len(&h0, 1)
+        || Raycaster::hit_at(&h0, 0).is_some()
+    {
+        return false;
+    }
+
+    let mut one_scene = Scene::new();
+    one_scene.add_mesh(PlaneGeometry::new(2.0, 2.0), white);
+    one_scene.update_world();
+    let h1 = ray_z.intersect_scene(&one_scene);
+    if Raycaster::expect_hits_len(&h1, 0)
+        || !Raycaster::expect_hits_len(&h1, 1)
+        || Raycaster::expect_hits_len(&h1, 2)
+        || Raycaster::hit_at(&h1, 0).is_none()
+        || Raycaster::hit_at(&h1, 1).is_some()
+    {
+        return false;
+    }
+
+    let mut two_scene = Scene::new();
+    let mut bm_dbl = BasicMaterial::new(Color::WHITE);
+    bm_dbl.side = Side::Double;
+    two_scene.add_mesh(BoxGeometry::new(1.0, 1.0, 1.0), Material::Basic(bm_dbl));
+    two_scene.update_world();
+    let h2 = ray_z.intersect_scene(&two_scene);
+    if Raycaster::expect_hits_len(&h2, 1)
+        || !Raycaster::expect_hits_len(&h2, 2)
+        || Raycaster::hit_at(&h2, 1).is_none()
+        || Raycaster::hit_at(&h2, 2).is_some()
+    {
+        return false;
+    }
+
+    // Empty geometry, empty index buffer, and out-of-range indices must yield 0 hits safely.
+    let mut malformed = Scene::new();
+    malformed.add_mesh(BufferGeometry::new(), white);
+    malformed.add_instanced_mesh(InstancedMesh::new(BufferGeometry::new(), white, 2));
+    malformed.add_line_segments(LineSegments::new(BufferGeometry::new(), white));
+    malformed.add_points(Points::new(BufferGeometry::new(), white));
+
+    let mut g_empty_idx = PlaneGeometry::new(2.0, 2.0);
+    g_empty_idx.set_index(Vec::new());
+    malformed.add_mesh(g_empty_idx, white);
+
+    let mut g_oob_idx = PlaneGeometry::new(2.0, 2.0);
+    let mut oob = Vec::new();
+    oob.push(99u32);
+    oob.push(100u32);
+    oob.push(101u32);
+    g_oob_idx.set_index(oob);
+    malformed.add_mesh(g_oob_idx, white);
+    malformed.update_world();
+    if !Raycaster::expect_hits_len(&ray_z.intersect_scene(&malformed), 0) {
+        return false;
+    }
+
+    // Non-multiple-of-3 draw_range offset (`start = 1, count = 3` over `[99, 0, 1, 2]`).
+    let mut g_off = BufferGeometry::new();
+    let mut pos_off = Vec::new();
+    let pts_off = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+    let mut k: usize = 0;
+    while k < pts_off.len() {
+        pos_off.push(pts_off[k]);
+        k += 1;
+    }
+    g_off.set_attribute("position", BufferAttribute::new(pos_off, 3));
+    let mut idx_off = Vec::new();
+    idx_off.push(99u32);
+    idx_off.push(0u32);
+    idx_off.push(1u32);
+    idx_off.push(2u32);
+    g_off.set_index(idx_off);
+    g_off.set_draw_range(1, 3);
+    let mut s_off = Scene::new();
+    s_off.add_mesh(g_off, white);
+    s_off.update_world();
+    let h_off = ray_z.intersect_scene(&s_off);
+    Raycaster::expect_hits_len(&h_off, 1)
+}
+
+fn make_sprite_scene(center: Vector2, rotation: f32, size_attenuation: bool) -> (Scene, threers_core::ObjectId) {
+    let mut sm = SpriteMaterial::new(Color::WHITE);
+    sm.rotation = rotation;
+    sm.size_attenuation = size_attenuation;
+    let sp = Sprite::new(Material::Sprite(sm)).with_center(center);
+    let mut scene = Scene::new();
+    let id = scene.add_sprite(sp);
+    if let Some(o) = scene.get_mut(id) {
+        o.scale = Vector3::new(2.0, 1.0, 1.0);
+    }
+    scene.update_world();
+    (scene, id)
+}
+
+fn test_sprite_raycast_parity() -> bool {
+    let cam = PerspectiveCamera::new(50.0, 1.0, 0.1, 100.0); // at z = 5
+    let rcam = RaycastCamera::from_camera(&cam);
+
+    // 1. Centered sprite (0.5, 0.5), scale (2, 1): x in [-1, 1], y in [-0.5, 0.5].
+    let (s_ctr, id_ctr) = make_sprite_scene(Vector2::new(0.5, 0.5), 0.0, true);
+    let mut rc = Raycaster::new(Vector3::new(0.5, 0.25, 5.0), Vector3::new(0.0, 0.0, -1.0));
+    // Without camera, sprite yields 0 hits (upstream parity).
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_ctr), 0) {
+        return false;
+    }
+    rc.camera = Some(rcam);
+    let h = rc.intersect_scene(&s_ctr);
+    if !Raycaster::expect_hits_len(&h, 1) {
+        return false;
+    }
+    let uv_ok = match h[0].uv {
+        Some(uv) => near(uv.x, 0.75, 1e-4) && near(uv.y, 0.75, 1e-4),
+        None => false,
+    };
+    if h[0].object != id_ctr || !near(h[0].distance, 5.0, 1e-4) || !uv_ok {
+        return false;
+    }
+    rc.ray.origin = Vector3::new(0.9, 0.0, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_ctr), 1) {
+        return false;
+    }
+    rc.ray.origin = Vector3::new(1.1, 0.0, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_ctr), 0) {
+        return false;
+    }
+    rc.ray.origin = Vector3::new(0.0, 0.6, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_ctr), 0) {
+        return false;
+    }
+
+    // 2. Bottom-left anchor (0, 0): x in [0, 2], y in [0, 1].
+    let (s_bl, _) = make_sprite_scene(Vector2::new(0.0, 0.0), 0.0, true);
+    rc.ray.origin = Vector3::new(1.9, 0.9, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_bl), 1) {
+        return false;
+    }
+    rc.ray.origin = Vector3::new(-0.1, 0.5, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_bl), 0) {
+        return false;
+    }
+
+    // 3. Quarter turn FRAC_PI_2: spans y in [-1, 1], x in [-0.5, 0.5].
+    let (s_rot, _) = make_sprite_scene(Vector2::new(0.5, 0.5), FRAC_PI_2, true);
+    rc.ray.origin = Vector3::new(0.0, 0.9, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_rot), 1) {
+        return false;
+    }
+    rc.ray.origin = Vector3::new(0.9, 0.0, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_rot), 0) {
+        return false;
+    }
+    rc.ray.origin = Vector3::new(0.4, 0.0, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_rot), 1) {
+        return false;
+    }
+
+    // 4. `size_attenuation = false`: scaled by depth (5x) under perspective, unaffected under ortho.
+    let (s_no_atten, _) = make_sprite_scene(Vector2::new(0.5, 0.5), 0.0, false);
+    rc.camera = Some(rcam);
+    rc.ray.origin = Vector3::new(4.0, 0.0, 5.0);
+    if !Raycaster::expect_hits_len(&rc.intersect_scene(&s_no_atten), 1) {
+        return false;
+    }
+    let ortho = OrthographicCamera::new(-10.0, 10.0, 10.0, -10.0, 0.1, 50.0);
+    rc.camera = Some(RaycastCamera::from_camera(&ortho));
+    Raycaster::expect_hits_len(&rc.intersect_scene(&s_no_atten), 0)
+}
+
+fn vec_f32_2(a: f32, b: f32) -> Vec<f32> {
+    let mut v = Vec::new();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+fn test_animation_mixer_parity() -> bool {
+    // 0. `find_segment` edge cases: empty, before start, after end, interior.
+    let empty_t: Vec<f32> = Vec::new();
+    let (si0, sa0) = find_segment(&empty_t, 0.5);
+    let ts = [0.0f32, 1.0, 3.0];
+    let (si1, sa1) = find_segment(&ts, -1.0);
+    let (si2, sa2) = find_segment(&ts, 2.0);
+    let (si3, sa3) = find_segment(&ts, 5.0);
+    if si0 != 0 || sa0 != 0.0 || si1 != 0 || sa1 != 0.0 || si2 != 1 || !near(sa2, 0.5, 1e-6) || si3 != 2 || sa3 != 0.0 {
+        return false;
+    }
+
+    // 1. Upstream `fade_out_reaches_zero_weight`.
+    let mut act = AnimationAction::new(AnimationClip::new("t", 1.0, Vec::new()));
+    act.fade_out(0.5);
+    act.tick_fade(0.25);
+    if !near(act.effective_weight(), 0.5, 1e-4) {
+        return false;
+    }
+    act.tick_fade(0.25);
+    if act.effective_weight() > 1e-5 || act.enabled {
+        return false;
+    }
+
+    // 2. Upstream `weighted_position_blends_toward_the_original`.
+    let mut s_w = Scene::new();
+    let id_w = s_w.add(Object3D::group());
+    let mut vals_w = Vec::new();
+    vals_w.push(Vector3::ZERO);
+    vals_w.push(Vector3::new(2.0, 0.0, 0.0));
+    let mut tracks_w = Vec::new();
+    tracks_w.push(KeyframeTrack::vector(id_w, TrackTarget::Position, vec_f32_2(0.0, 1.0), vals_w));
+    let mut mixer_w = AnimationMixer::new();
+    let aw = mixer_w.clip_action(AnimationClip::new("move", 1.0, tracks_w));
+    mixer_w.actions[aw].loop_mode = LoopMode::Once;
+    mixer_w.actions[aw].set_effective_weight(0.5);
+    mixer_w.update(&mut s_w, 1.0);
+    let pw_ok = match s_w.get(id_w) {
+        Some(o) => near(o.position.x, 1.0, 1e-4),
+        None => false,
+    };
+    if !pw_ok {
+        return false;
+    }
+
+    // 3. Upstream `once_holds_the_last_frame_and_repeat_wraps`.
+    let mut s_once = Scene::new();
+    let id_once = s_once.add(Object3D::group());
+    let mut v_once = Vec::new();
+    v_once.push(Vector3::ZERO);
+    v_once.push(Vector3::new(4.0, 0.0, 0.0));
+    let mut tr_once = Vec::new();
+    tr_once.push(KeyframeTrack::vector(id_once, TrackTarget::Position, vec_f32_2(0.0, 1.0), v_once));
+    let mut m_once = AnimationMixer::new();
+    let ao = m_once.clip_action(AnimationClip::new("once", 1.0, tr_once));
+    m_once.actions[ao].loop_mode = LoopMode::Once;
+    let mut step_i: usize = 0;
+    while step_i < 30 {
+        m_once.update(&mut s_once, 0.1);
+        step_i += 1;
+    }
+    let once_ok = match s_once.get(id_once) {
+        Some(o) => near(o.position.x, 4.0, 1e-4) && !m_once.actions[ao].enabled,
+        None => false,
+    };
+    if !once_ok {
+        return false;
+    }
+
+    let mut s_rep = Scene::new();
+    let id_rep = s_rep.add(Object3D::group());
+    let mut v_rep = Vec::new();
+    v_rep.push(Vector3::ZERO);
+    v_rep.push(Vector3::new(4.0, 0.0, 0.0));
+    let mut tr_rep = Vec::new();
+    tr_rep.push(KeyframeTrack::vector(id_rep, TrackTarget::Position, vec_f32_2(0.0, 1.0), v_rep));
+    let mut m_rep = AnimationMixer::new();
+    m_rep.clip_action(AnimationClip::new("loop", 1.0, tr_rep));
+    let mut step_r: usize = 0;
+    while step_r < 5 {
+        m_rep.update(&mut s_rep, 0.25); // 1.25 -> 0.25
+        step_r += 1;
+    }
+    let rep_ok = match s_rep.get(id_rep) {
+        Some(o) => near(o.position.x, 1.0, 1e-4),
+        None => false,
+    };
+    if !rep_ok {
+        return false;
+    }
+
+    // 4. PingPong, Step, Additive, Intensity/Visibility, and empty-values safety.
+    let mut s_extra = Scene::new();
+    let lid = s_extra.add_light(Light::Ambient(AmbientLight::new(Color::WHITE, 0.0)));
+    let mut tr_pp = Vec::new();
+    tr_pp.push(KeyframeTrack::scalar(lid, TrackTarget::Intensity, vec_f32_2(0.0, 1.0), vec_f32_2(0.0, 4.0)));
+    tr_pp.push(
+        KeyframeTrack::scalar(lid, TrackTarget::Visibility, vec_f32_2(0.0, 1.0), vec_f32_2(0.0, 1.0))
+            .with_interpolation(Interpolation::Step),
+    );
+    // Empty values track must safely return None without panicking.
+    let empty_tr = KeyframeTrack::vector(lid, TrackTarget::Position, vec_f32_2(0.0, 1.0), Vec::new());
+    if empty_tr.sample_vector(0.5).is_some() {
+        return false;
+    }
+    tr_pp.push(empty_tr);
+
+    let mut m_ex = AnimationMixer::new();
+    let a_pp = m_ex.clip_action(AnimationClip::new("pp", 1.0, tr_pp));
+    m_ex.actions[a_pp].loop_mode = LoopMode::PingPong;
+    // Additive +1.0 intensity layer.
+    let mut tr_add = Vec::new();
+    tr_add.push(KeyframeTrack::scalar(lid, TrackTarget::Intensity, vec_f32_2(0.0, 1.0), vec_f32_2(1.0, 1.0)));
+    let a_add = m_ex.clip_action(AnimationClip::new("add", 1.0, tr_add));
+    m_ex.actions[a_add].blend_mode = BlendMode::Additive;
+
+    m_ex.update(&mut s_extra, 1.25); // PingPong bounces 1.25 -> 0.75: intensity = 3.0 + 1.0 = 4.0, Step vis(0.75) = 0.0 -> false.
+    match s_extra.get(lid) {
+        Some(o) => {
+            let inten_ok = match &o.kind {
+                threers_core::ObjectKind::Light(l) => near(l.intensity(), 4.0, 1e-4),
+                _ => false,
+            };
+            inten_ok && !o.visible
+        }
+        None => false,
+    }
+}
+
+fn test_bvh_dirty_transforms_and_srgb_lut_parity() -> bool {
+    // 1. Exact sRGB LUT roundtrip across all 256 bytes + landmarks + NaN/clamp.
+    let mut b: usize = 0;
+    while b < 256 {
+        let byte = b as u8;
+        if linear_to_srgb_u8(srgb_to_linear_u8(byte)) != byte {
+            return false;
+        }
+        b += 1;
+    }
+    if linear_to_srgb_u8(0.5) != 188
+        || linear_to_srgb_u8(-1.0) != 0
+        || linear_to_srgb_u8(2.0) != 255
+        || linear_to_srgb_u8(0.0 / 0.0) != 0
+    {
+        return false;
+    }
+
+    // 2. Fast sqrt & inv_sqrt accuracy check.
+    if !near(sqrt_f32(2.0), 1.41421356, 1e-5)
+        || !near(inv_sqrt_f32(4.0), 0.5, 1e-5)
+        || !near(sqrt_f32(1.0e-12), 1.0e-6, 1e-10)
+    {
+        return false;
+    }
+
+    // 3. MeshBvh raycast parity vs brute-force on Sphere + Torus.
+    let mut s_plain = Scene::new();
+    let mut sph1 = SphereGeometry::new(0.8, 12, 8);
+    sph1.compute_bounding_box();
+    sph1.compute_bounding_sphere();
+    s_plain.add_mesh(sph1, Material::Basic(BasicMaterial::new(Color::WHITE)));
+    let mut tor1 = TorusGeometry::new(1.3, 0.2, 8, 16, 6.2831853);
+    tor1.compute_bounding_box();
+    tor1.compute_bounding_sphere();
+    let t1_id = s_plain.add_mesh(tor1, Material::Basic(BasicMaterial::new(Color::WHITE)));
+    if let Some(o) = s_plain.get_mut(t1_id) {
+        o.position = Vector3::new(0.2, 0.0, -0.3);
+    }
+    s_plain.update_world();
+
+    let mut s_bvh = Scene::new();
+    let mut sph2 = SphereGeometry::new(0.8, 12, 8);
+    sph2.compute_bounding_box();
+    sph2.compute_bounding_sphere();
+    sph2.compute_bvh();
+    if sph2.bvh.is_none() {
+        return false;
+    }
+    s_bvh.add_mesh(sph2, Material::Basic(BasicMaterial::new(Color::WHITE)));
+    let mut tor2 = TorusGeometry::new(1.3, 0.2, 8, 16, 6.2831853);
+    tor2.compute_bounding_box();
+    tor2.compute_bounding_sphere();
+    tor2.compute_bvh();
+    let t2_id = s_bvh.add_mesh(tor2, Material::Basic(BasicMaterial::new(Color::WHITE)));
+    if let Some(o) = s_bvh.get_mut(t2_id) {
+        o.position = Vector3::new(0.2, 0.0, -0.3);
+    }
+    s_bvh.update_world();
+
+    let mut cam = PerspectiveCamera::new(45.0, 1.0, 0.1, 100.0);
+    cam.position = Vector3::new(0.5, 0.4, 4.5);
+    cam.look_at(Vector3::ZERO);
+
+    let mut py: usize = 0;
+    while py < 5 {
+        let ndc_y = 1.0 - 2.0 * ((usize_to_f32(py) + 0.5) / 5.0);
+        let mut px: usize = 0;
+        while px < 5 {
+            let ndc_x = 2.0 * ((usize_to_f32(px) + 0.5) / 5.0) - 1.0;
+            let mut rc = Raycaster::new(Vector3::ZERO, Vector3::new(0.0, 0.0, -1.0));
+            rc.first_hit_only = true;
+            rc.set_from_camera(ndc_x, ndc_y, &cam);
+            let h1 = rc.intersect_scene(&s_plain);
+            let h2 = rc.intersect_scene(&s_bvh);
+            if h1.len() != h2.len() {
+                return false;
+            }
+            if h1.len() > 0 && (!near(h1[0].distance, h2[0].distance, 1e-4) || h1[0].face_index != h2[0].face_index) {
+                return false;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+
+    // 4. Dirty-flag transform caching updates properly on parent/child mutations.
+    let mut s_tr = Scene::new();
+    let p_id = s_tr.add(Object3D::group());
+    let c_id = s_tr.add_to(p_id, Object3D::group());
+    if let Some(p) = s_tr.get_mut(p_id) {
+        p.position = Vector3::new(1.0, 0.0, 0.0);
+    }
+    if let Some(c) = s_tr.get_mut(c_id) {
+        c.position = Vector3::new(0.0, 2.0, 0.0);
+    }
+    s_tr.update_world();
+    s_tr.update_world();
+    if let Some(c) = s_tr.get(c_id) {
+        if !near(c.matrix_world.elements[12], 1.0, 1e-5) || !near(c.matrix_world.elements[13], 2.0, 1e-5) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if let Some(p) = s_tr.get_mut(p_id) {
+        p.position = Vector3::new(5.0, 0.0, 0.0);
+    }
+    s_tr.update_world();
+    if let Some(c) = s_tr.get(c_id) {
+        if !near(c.matrix_world.elements[12], 5.0, 1e-5) || !near(c.matrix_world.elements[13], 2.0, 1e-5) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 5. FramePacketBuilder matches build_frame_packet draw count & index counts.
+    let pkt = build_frame_packet(&s_bvh, &cam);
+    let mut builder = FramePacketBuilder::new();
+    builder.build_commands(&s_bvh, &cam);
+    if pkt.draws.len() != builder.commands.len() || pkt.draws.len() != 2 {
+        return false;
+    }
+    pkt.draws[0].indices.len() == (builder.commands[0].index_count as usize)
+        && pkt.draws[1].indices.len() == (builder.commands[1].index_count as usize)
+}
+
+fn main() -> u8 {
+    let checks = [
+        test_layers_and_draw_range(),
+        test_arena_and_hierarchy(),
+        test_geometries_threejs_parity(),
+        test_scene_raycaster_packet_and_render(),
+        test_clock_lod_and_orbit(),
+        test_raycaster_sided_groups_and_ortho(),
+        test_spotlight_and_draw_sorting(),
+        test_instanced_mesh_parity(),
+        test_lines_points_and_ray_segment_parity(),
+        test_points_scale_and_visibility_parity(),
+        test_instanced_bounds_and_hit_len_regressions(),
+        test_sprite_raycast_parity(),
+        test_animation_mixer_parity(),
+        test_bvh_dirty_transforms_and_srgb_lut_parity(),
+        threers_core::run_rts_unit_tests(),
+        threers_core::run_texture_material_loader_tests(),
+        threers_core::run_skinning_and_extra_geometry_tests(),
+        threers_core::run_math_controls_pmrem_tests(),
+        threers_core::run_mesh_formats_and_gltf_full_tests(),
+        threers_core::run_eaw_phase12_core_tests(),
+        threers_core::run_atmosphere_clouds_sky_tests(),
+        threers_core::run_v04_parity_tests(),
+        threers_core::run_crates_a_tests(),
+        threers_core::run_crates_b_tests(),
+    ];
+    let mut i: usize = 0;
+    while i < checks.len() {
+        if !checks[i] {
+            return (i as u8) + 1;
+        }
+        i += 1;
+    }
+    0
+}

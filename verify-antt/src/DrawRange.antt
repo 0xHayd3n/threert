@@ -1,0 +1,46 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Formal specification and proofs for `DrawRange` span clamping.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use cond
+
+abbrev pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = cond (leb a b) a b
+
+abbrev pub max_nat : ℕ → ℕ → ℕ
+max_nat a b = cond (leb a b) b a
+
+abbrev pub clamp_start : ℕ → ℕ → ℕ
+clamp_start start total = min_nat start total
+
+abbrev pub clamp_end : ℕ → ℕ → ℕ → ℕ
+clamp_end start count total =
+  let s = clamp_start start total in
+  s + min_nat count (total - s)
+
+pub clamp_ordered : (start count total : ℕ) → clamp_start start total ≤ clamp_end start count total
+clamp_ordered start count total = grind
+
+pub clamp_bounded : (start count total : ℕ) → clamp_end start count total ≤ total
+clamp_bounded start count total = grind
+
+abbrev pub intersect_start : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+intersect_start ds _ gs _ total = max_nat (clamp_start ds total) (clamp_start gs total)
+
+abbrev pub intersect_end : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+intersect_end ds dc gs gc total =
+  let s = intersect_start ds dc gs gc total in
+  let raw_e = min_nat (clamp_end ds dc total) (clamp_end gs gc total) in
+  max_nat s raw_e
+
+pub intersect_ordered :
+    (ds dc gs gc total : ℕ)
+  → intersect_start ds dc gs gc total ≤ intersect_end ds dc gs gc total
+intersect_ordered ds dc gs gc total = grind
+
+pub intersect_bounded :
+    (ds dc gs gc total : ℕ)
+  → intersect_end ds dc gs gc total ≤ total
+intersect_bounded ds dc gs gc total = grind

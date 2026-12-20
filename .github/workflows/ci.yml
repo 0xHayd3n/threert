@@ -1,0 +1,112 @@
+name: three.rt
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rattle:
+        description: Run stage0 and AnTT on the dedicated Linux runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  browser-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the browser engine from source
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rm -f wasm/threert_engine.wasm
+          npm run build:wasm
+          test -s wasm/threert_engine.wasm
+      - name: Check the real binary, public exports and ABI fixtures
+        run: npm test
+      - name: Type-check the package and consumer
+        run: npm exec --yes --package=typescript@5.9.3 -- tsc -p types/tsconfig.json --noEmit --strict
+      - name: Pack and import outside the checkout
+        run: |
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          mkdir -p consumer/node_modules/threert
+          tar -xzf threert-1.0.0.tgz --strip-components=1 -C consumer/node_modules/threert
+          cd consumer
+          node --input-type=module <<'JS'
+          import * as THREE from 'threert';
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          assert.equal(Object.keys(THREE).length, 616);
+          for (const sub of ['tsl','splats','meshlet','nav','animgraph','vfx','softbody']) {
+            const api = await import(`threert/${sub}`);
+            assert.ok(Object.keys(api).length);
+            for (const [name, value] of Object.entries(api)) assert.equal(THREE[name], value);
+          }
+          const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('threert/wasm'))));
+          const engine = await THREE.initRattleEngine(instance.exports, { required: true });
+          for (const test of ['test_v04_parity','test_crates_a','test_crates_b']) assert.equal(engine[test](), 1);
+          JS
+          cp node_modules/threert/types/typecheck_consumer.ts consumer.mts
+          npm exec --yes --package=typescript@5.9.3 -- tsc --module NodeNext --target ES2022 --noEmit --strict consumer.mts
+
+  native:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: exact-soft-math
+            suffix: soft
+          - mode: hw-math
+            suffix: hw
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run all 24 groups (nonzero exit identifies the failing group)
+        run: |
+          python3 -B tools/rt2rs/rt2rs.py --out-dir "$RUNNER_TEMP/build" --math-mode '${{ matrix.mode }}'
+          "$RUNNER_TEMP/build/verify_runner_rt2rs_${{ matrix.suffix }}"
+
+  # Manual only. Provision an isolated runner with the reviewed Rattle checkout
+  # (RATTLE_ROOT), antt and antt-core on PATH. Never run untrusted PRs here.
+  rattle:
+    if: github.event_name == 'workflow_dispatch' && inputs.rattle && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run stage0 (contracts are NOT discharged)
+        shell: bash
+        run: |
+          test -x "${RATTLE_ROOT:?Set RATTLE_ROOT}/rattle/reference/stage0/stage0.sh"
+          export ANTT WORK ANTT_CACHE_DIR
+          ANTT=$(command -v antt)
+          WORK=$(mktemp -d "$RUNNER_TEMP/stage0.XXXXXX")
+          ANTT_CACHE_DIR=$(mktemp -d "$RUNNER_TEMP/antt.XXXXXX")
+          ln -s "$RATTLE_ROOT" rattle
+          "$RATTLE_ROOT/rattle/reference/stage0/stage0.sh" --unproved stage0-core.crates "$WORK/verify_runner"
+          test -f "$WORK/stubs"
+          test ! -s "$WORK/stubs"
+          test -f "$WORK/uncompiled"
+          test ! -s "$WORK/uncompiled"
+          for report in "$WORK/skipped" "$WORK/skipped.paths"; do
+            if test -f "$report" && grep -E 'threers_(math|core)|verify_runner' "$report"; then exit 1; fi
+          done
+          "$WORK/verify_runner"
+      - name: Check abstract models and recheck artifacts with the proved kernel
+        working-directory: verify-antt
+        shell: bash
+        run: |
+          export ANTT_CACHE_DIR
+          ANTT_CACHE_DIR=$(mktemp -d "$RUNNER_TEMP/proofs.XXXXXX")
+          antt check src
+          antt-core --allow-native-ext nat --kernel proved "$ANTT_CACHE_DIR"

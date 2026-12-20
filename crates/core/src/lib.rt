@@ -1,0 +1,162 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Core scene graph, geometry, cameras, lights, materials, raycaster,
+//! GPU-bridge packet builder, and headless CPU software renderer in Rattle.
+//!
+//! Depends only on `threers_math`, `core`, and `alloc` (zero `std`, zero `wgpu`,
+//! zero third-party crates).
+
+#![targets("x86_64-linux")]
+
+pub mod alo_rig;
+pub mod animation;
+pub mod animgraph;
+pub mod arena;
+pub mod atmosphere;
+pub mod buffer_attribute;
+pub mod buffer_geometry;
+pub mod camera_controls;
+pub mod cameras;
+pub mod clock;
+pub mod controls;
+pub mod draw_range;
+pub mod exporters;
+pub mod extra_geometries;
+pub mod geometries;
+pub mod gltf_full;
+pub mod gpu_abi;
+pub mod indirect_gpu;
+pub mod instanced_mesh;
+pub mod layers;
+pub mod lights;
+pub mod loaders;
+pub mod lod;
+pub mod materials;
+pub mod mesh_formats;
+pub mod meshlet;
+pub mod navmesh;
+pub mod object3d;
+pub mod orbital_sky;
+pub mod parity_geometries;
+pub mod physical_material;
+pub mod primitives;
+pub mod qbvh;
+pub mod raycaster;
+pub mod rts_bench;
+pub mod scene;
+pub mod skinning;
+pub mod soa_scene;
+pub mod softbody;
+pub mod software_renderer;
+pub mod splat_sort;
+pub mod texture;
+pub mod vfx;
+pub mod volumetric_clouds;
+
+pub use alo_rig::{
+    AloMesh, AloModel, AloProxy, AloSubmesh, CompactSkinPalette, HierarchyBone, HierarchyRig,
+    InstancedSkinAtlas, MAX_SUBMESH_PALETTE_BONES, SKIN_ATLAS_ROW_TEXELS, decode_bc4_r8,
+    decode_bc5_rg8, parse_alo, run_eaw_phase12_core_tests,
+};
+pub use animation::{
+    AnimationAction, AnimationClip, AnimationMixer, BlendMode, Interpolation, KeyframeTrack,
+    LoopMode, TrackTarget, TrackValues, find_segment,
+};
+pub use animgraph::{
+    AnimCondition, AnimEvent, AnimParam, AnimStateMachine, AnimTransition, BlendSpace1D,
+    BlendSpace2D, CameraShake, Spring1D, Spring3D, Tween, TwoBoneSolution, solve_fabrik_ik,
+    solve_two_bone_ik,
+};
+pub use arena::{ObjectId, SlotArena};
+pub use atmosphere::{
+    AtmosphereParams, compute_irradiance_lut_f16, compute_scattering_lut_f16,
+    compute_transmittance_lut_f16, distance_to_top_atmosphere_boundary, eval_cornette_shanks,
+    eval_rayleigh_phase, f16_bits_to_f32, f32_to_f16_bits, transmittance_r_mu_from_uv,
+    transmittance_uv_from_r_mu,
+};
+pub use buffer_attribute::BufferAttribute;
+pub use buffer_geometry::{BufferGeometry, BvhNode, MeshBvh};
+pub use camera_controls::{
+    FlyControls, PMREMGenerator, PmremEnvMap, TrackballControls, run_math_controls_pmrem_tests,
+};
+pub use cameras::{Camera, OrthographicCamera, PerspectiveCamera, ViewOffset};
+pub use clock::Clock;
+pub use controls::{OrbitControls, PointerEvent};
+pub use draw_range::{DrawRange, GeometryGroup};
+pub use exporters::encode_ppm_rgb;
+pub use extra_geometries::{
+    CapsuleGeometry, CircleGeometry, EdgesGeometry, ExtrudeGeometry, IcosahedronGeometry,
+    LatheGeometry, OctahedronGeometry, RingGeometry, TetrahedronGeometry, TorusKnotGeometry,
+    TubeGeometry, run_skinning_and_extra_geometry_tests,
+};
+pub use geometries::{
+    BoxGeometry, ConeGeometry, CylinderGeometry, PlaneGeometry, SphereGeometry, TorusGeometry,
+};
+pub use gltf_full::{
+    GltfFullAsset, GltfFullPrimitive, parse_glb_full, run_mesh_formats_and_gltf_full_tests,
+};
+pub use gpu_abi::{
+    DrawCommand, DrawPacket, FramePacket, FramePacketBuilder, GpuCameraUniforms, GpuDrawUniforms,
+    GpuVertex, build_frame_packet,
+};
+pub use indirect_gpu::{
+    DrawIndexedIndirectCmd, GpuInstanceTransform, IndirectFrameBuilder, MeshArchetype,
+};
+pub use instanced_mesh::{InstancedMesh, MeshDraw, mesh_draws};
+pub use layers::Layers;
+pub use lights::{AmbientLight, DirectionalLight, HemisphereLight, Light, PointLight, SpotLight};
+pub use loaders::{
+    DdsSurface, GltfAsset, GltfPrimitive, parse_dds, parse_glb, parse_obj, parse_ppm,
+    run_texture_material_loader_tests,
+};
+pub use lod::{Lod, LodLevel};
+pub use materials::{
+    BasicMaterial, Blending, DepthFunc, LambertMaterial, Material, PolygonOffset, RenderState,
+    Side, SpriteMaterial, StandardMaterial,
+};
+pub use mesh_formats::{
+    DecodedPng, decode_bc1_rgba, decode_bc3_rgba, encode_png_rgba, parse_ply, parse_png_rgba,
+    parse_stl,
+};
+pub use meshlet::{Meshlet, MeshletHierarchy, build_meshlets, select_meshlet_cut};
+pub use navmesh::{
+    CrowdAgent, NavMesh, NavPoly, build_navmesh_from_triangles, find_nav_path, find_nearest_poly,
+    run_crates_a_tests, step_crowd_agents,
+};
+pub use object3d::{Mesh, Object3D, ObjectArena, ObjectKind};
+pub use orbital_sky::{
+    build_curved_terrain_grid_f32, build_grid_indices_u32, generate_star_catalog_f32,
+    run_atmosphere_clouds_sky_tests,
+};
+pub use parity_geometries::{
+    DodecahedronGeometry, ExtrudeGeometryFull, PolyhedronGeometry, RgbeImage, ShapeGeometry,
+    WireframeGeometry, parse_rgbe_hdr, run_v04_parity_tests,
+};
+pub use physical_material::{
+    PhysicalMaterial, RectAreaLight, ToneMapping, apply_tone_mapping_rgb,
+};
+pub use primitives::{LineSegments, LineStrip, Points, Sprite};
+pub use qbvh::{Qbvh4, Qbvh4Node};
+pub use raycaster::{
+    Face, Intersection, RaycastCamera, Raycaster, RaycasterParams, ThresholdParams,
+};
+pub use rts_bench::{RtsBenchState, run_rts_unit_tests};
+pub use scene::{FogParams, Scene, WorldLight};
+pub use skinning::{Bone, MorphTarget, Skeleton, SkinnedMesh};
+pub use soa_scene::{ReactiveUnitDelta, SOA_NO_PARENT, SoaHandle, SoaScene};
+pub use softbody::{
+    EdgeConstraint, SoftBodySim, TetConstraint, build_tet_box, run_crates_b_tests,
+    signed_tet_volume,
+};
+pub use software_renderer::SoftwareRenderer;
+pub use splat_sort::{SplatSortResult, f32_to_sortable_desc_u32, sort_splats_back_to_front};
+pub use texture::{
+    CubeTexture, DataTexture, FilterMode, MipLevel, PixelFormat, SamplerDesc, Texture2D, WrapMode,
+};
+pub use vfx::{Particle, ParticleSystemSim, VfxEmitterConfig};
+pub use volumetric_clouds::{
+    eval_cloud_multi_scatter, generate_cloud_curl_2d_rgba8, generate_cloud_detail_3d_rgba8,
+    generate_cloud_shape_3d_rgba8, generate_local_weather_2d_rgba8, worley_3d_tileable,
+};

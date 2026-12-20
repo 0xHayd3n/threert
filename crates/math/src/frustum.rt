@@ -1,0 +1,114 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::box3::Box3;
+use crate::matrix4::Matrix4;
+use crate::plane::Plane;
+use crate::scalar::inv_sqrt_f32;
+use crate::sphere::Sphere;
+use crate::vector3::Vector3;
+
+/// View frustum as six planes (right, left, bottom, top, far, near).
+/// Extracted for WebGPU clip space (`z` in `0..1`), matching `threers::math::Frustum`.
+#[derive(Clone, Copy)]
+pub struct Frustum {
+    pub planes: [Plane; 6],
+}
+
+impl Default for Frustum {
+    fn default() -> Self {
+        Self {
+            planes: [Plane::default(); 6],
+        }
+    }
+}
+
+#[inline]
+fn normalized_plane(nx: f32, ny: f32, nz: f32, c: f32) -> Plane {
+    let l2 = nx * nx + ny * ny + nz * nz;
+    if l2 == 0.0 {
+        Plane {
+            normal: Vector3 { x: nx, y: ny, z: nz },
+            constant: c,
+        }
+    } else {
+        let inv = inv_sqrt_f32(l2);
+        Plane {
+            normal: Vector3 {
+                x: nx * inv,
+                y: ny * inv,
+                z: nz * inv,
+            },
+            constant: c * inv,
+        }
+    }
+}
+
+impl Frustum {
+    pub const fn new(planes: [Plane; 6]) -> Self {
+        Self { planes }
+    }
+
+    /// Extract frustum planes from a combined `projection * view` matrix
+    /// in WebGPU clip space (`x, y` in `-1..1`, `z` in `0..1`, near = `row2`).
+    pub fn from_projection_matrix(m: &Matrix4) -> Self {
+        let me = &m.elements;
+        let m0 = me[0]; let m1 = me[1]; let m2 = me[2]; let m3 = me[3];
+        let m4 = me[4]; let m5 = me[5]; let m6 = me[6]; let m7 = me[7];
+        let m8 = me[8]; let m9 = me[9]; let m10 = me[10]; let m11 = me[11];
+        let m12 = me[12]; let m13 = me[13]; let m14 = me[14]; let m15 = me[15];
+        Self {
+            planes: [
+                normalized_plane(m3 - m0, m7 - m4, m11 - m8, m15 - m12),
+                normalized_plane(m3 + m0, m7 + m4, m11 + m8, m15 + m12),
+                normalized_plane(m3 + m1, m7 + m5, m11 + m9, m15 + m13),
+                normalized_plane(m3 - m1, m7 - m5, m11 - m9, m15 - m13),
+                normalized_plane(m3 - m2, m7 - m6, m11 - m10, m15 - m14),
+                normalized_plane(m2, m6, m10, m14),
+            ],
+        }
+    }
+
+    pub fn contains_point(&self, p: Vector3) -> bool {
+        let px = p.x; let py = p.y; let pz = p.z;
+        let pl = &self.planes;
+        if pl[0].normal.x * px + pl[0].normal.y * py + pl[0].normal.z * pz + pl[0].constant < 0.0 { return false; }
+        if pl[1].normal.x * px + pl[1].normal.y * py + pl[1].normal.z * pz + pl[1].constant < 0.0 { return false; }
+        if pl[2].normal.x * px + pl[2].normal.y * py + pl[2].normal.z * pz + pl[2].constant < 0.0 { return false; }
+        if pl[3].normal.x * px + pl[3].normal.y * py + pl[3].normal.z * pz + pl[3].constant < 0.0 { return false; }
+        if pl[4].normal.x * px + pl[4].normal.y * py + pl[4].normal.z * pz + pl[4].constant < 0.0 { return false; }
+        if pl[5].normal.x * px + pl[5].normal.y * py + pl[5].normal.z * pz + pl[5].constant < 0.0 { return false; }
+        true
+    }
+
+    pub fn intersects_sphere(&self, s: &Sphere) -> bool {
+        let neg_r = -s.radius;
+        let cx = s.center.x; let cy = s.center.y; let cz = s.center.z;
+        let pl = &self.planes;
+        if pl[0].normal.x * cx + pl[0].normal.y * cy + pl[0].normal.z * cz + pl[0].constant < neg_r { return false; }
+        if pl[1].normal.x * cx + pl[1].normal.y * cy + pl[1].normal.z * cz + pl[1].constant < neg_r { return false; }
+        if pl[2].normal.x * cx + pl[2].normal.y * cy + pl[2].normal.z * cz + pl[2].constant < neg_r { return false; }
+        if pl[3].normal.x * cx + pl[3].normal.y * cy + pl[3].normal.z * cz + pl[3].constant < neg_r { return false; }
+        if pl[4].normal.x * cx + pl[4].normal.y * cy + pl[4].normal.z * cz + pl[4].constant < neg_r { return false; }
+        if pl[5].normal.x * cx + pl[5].normal.y * cy + pl[5].normal.z * cz + pl[5].constant < neg_r { return false; }
+        true
+    }
+
+    pub fn intersects_box(&self, b: &Box3) -> bool {
+        let mut i: usize = 0;
+        while i < 6 {
+            let plane = self.planes[i];
+            let px = if plane.normal.x > 0.0 { b.max.x } else { b.min.x };
+            let py = if plane.normal.y > 0.0 { b.max.y } else { b.min.y };
+            let pz = if plane.normal.z > 0.0 { b.max.z } else { b.min.z };
+            if plane.normal.x * px + plane.normal.y * py + plane.normal.z * pz + plane.constant < 0.0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}

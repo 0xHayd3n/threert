@@ -1,0 +1,309 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Core material definitions and fixed-function render state mirroring
+//! `threers::materials`.
+
+#![dialect(Rust)]
+
+use threers_math::Color;
+
+/// Face culling mode (three.js `FrontSide` = 0, `BackSide` = 1, `DoubleSide` = 2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Front,
+    Back,
+    Double,
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self::Front
+    }
+}
+
+impl Side {
+    pub const fn to_three(self) -> u32 {
+        match self {
+            Self::Front => 0,
+            Self::Back => 1,
+            Self::Double => 2,
+        }
+    }
+}
+
+/// Depth comparison function mirroring `threers::materials::DepthFunc`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DepthFunc {
+    Never,
+    Always,
+    Less,
+    LessEqual,
+    Equal,
+    GreaterEqual,
+    Greater,
+    NotEqual,
+}
+
+impl Default for DepthFunc {
+    fn default() -> Self {
+        Self::LessEqual
+    }
+}
+
+impl DepthFunc {
+    pub const fn from_three(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Never),
+            1 => Some(Self::Always),
+            2 => Some(Self::Less),
+            3 => Some(Self::LessEqual),
+            4 => Some(Self::Equal),
+            5 => Some(Self::GreaterEqual),
+            6 => Some(Self::Greater),
+            7 => Some(Self::NotEqual),
+            _ => None,
+        }
+    }
+
+    pub const fn reversed(self) -> Self {
+        match self {
+            Self::Less => Self::Greater,
+            Self::LessEqual => Self::GreaterEqual,
+            Self::Greater => Self::Less,
+            Self::GreaterEqual => Self::LessEqual,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Blending {
+    Normal,
+    Additive,
+}
+
+impl Default for Blending {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PolygonOffset {
+    pub factor: f32,
+    pub units: f32,
+}
+
+impl PolygonOffset {
+    pub const fn new(factor: f32, units: f32) -> Self {
+        Self { factor, units }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RenderState {
+    pub depth_test: bool,
+    pub depth_write: Option<bool>,
+    pub depth_func: DepthFunc,
+    pub color_write: bool,
+    pub blending: Blending,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl RenderState {
+    pub const DEFAULT: Self = Self {
+        depth_test: true,
+        depth_write: None,
+        depth_func: DepthFunc::LessEqual,
+        color_write: true,
+        blending: Blending::Normal,
+    };
+}
+
+/// Unlit flat color material (`THREE.MeshBasicMaterial`).
+#[derive(Clone, Copy)]
+pub struct BasicMaterial {
+    pub color: Color,
+    pub opacity: f32,
+    pub transparent: bool,
+    pub side: Side,
+    pub render_state: RenderState,
+}
+
+impl BasicMaterial {
+    pub const fn new(color: Color) -> Self {
+        Self {
+            color,
+            opacity: 1.0,
+            transparent: false,
+            side: Side::Front,
+            render_state: RenderState::DEFAULT,
+        }
+    }
+}
+
+impl Default for BasicMaterial {
+    fn default() -> Self {
+        Self::new(Color::WHITE)
+    }
+}
+
+/// Diffuse Lambertian material (`THREE.MeshLambertMaterial`).
+#[derive(Clone, Copy)]
+pub struct LambertMaterial {
+    pub color: Color,
+    pub emissive: Color,
+    pub emissive_intensity: f32,
+    pub opacity: f32,
+    pub transparent: bool,
+    pub side: Side,
+    pub render_state: RenderState,
+}
+
+impl LambertMaterial {
+    pub const fn new(color: Color) -> Self {
+        Self {
+            color,
+            emissive: Color::BLACK,
+            emissive_intensity: 1.0,
+            opacity: 1.0,
+            transparent: false,
+            side: Side::Front,
+            render_state: RenderState::DEFAULT,
+        }
+    }
+}
+
+/// PBR metallic-roughness material (`THREE.MeshStandardMaterial`).
+#[derive(Clone, Copy)]
+pub struct StandardMaterial {
+    pub color: Color,
+    pub emissive: Color,
+    pub emissive_intensity: f32,
+    pub roughness: f32,
+    pub metalness: f32,
+    pub opacity: f32,
+    pub transparent: bool,
+    pub side: Side,
+    pub polygon_offset: Option<PolygonOffset>,
+    pub tone_mapped: bool,
+    pub render_state: RenderState,
+}
+
+impl StandardMaterial {
+    pub const fn new(color: Color) -> Self {
+        Self {
+            color,
+            emissive: Color::BLACK,
+            emissive_intensity: 1.0,
+            roughness: 0.5,
+            metalness: 0.0,
+            opacity: 1.0,
+            transparent: false,
+            side: Side::Front,
+            polygon_offset: None,
+            tone_mapped: true,
+            render_state: RenderState::DEFAULT,
+        }
+    }
+}
+
+impl Default for StandardMaterial {
+    fn default() -> Self {
+        Self::new(Color::WHITE)
+    }
+}
+
+/// Camera-facing billboard material (`THREE.SpriteMaterial`), mirroring
+/// `threers::materials::SpriteMaterial`.
+#[derive(Clone, Copy)]
+pub struct SpriteMaterial {
+    pub color: Color,
+    pub opacity: f32,
+    pub alpha_test: f32,
+    /// `Some(flag)` forces the flag; `None` (default) blends when `opacity < 1.0`.
+    pub transparent: Option<bool>,
+    /// Counter-clockwise view-plane rotation in radians.
+    pub rotation: f32,
+    /// `true` (default): world-sized; `false`: perspective screen-constant size.
+    pub size_attenuation: bool,
+    pub tone_mapped: bool,
+    pub render_state: RenderState,
+}
+
+impl SpriteMaterial {
+    pub const fn new(color: Color) -> Self {
+        Self {
+            color,
+            opacity: 1.0,
+            alpha_test: 0.0,
+            transparent: None,
+            rotation: 0.0,
+            size_attenuation: true,
+            tone_mapped: true,
+            render_state: RenderState::DEFAULT,
+        }
+    }
+}
+
+impl Default for SpriteMaterial {
+    fn default() -> Self {
+        Self::new(Color::WHITE)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Material {
+    Basic(BasicMaterial),
+    Lambert(LambertMaterial),
+    Standard(StandardMaterial),
+    Sprite(SpriteMaterial),
+}
+
+impl Material {
+    pub fn color(&self) -> Color {
+        match self {
+            Self::Basic(m) => m.color,
+            Self::Lambert(m) => m.color,
+            Self::Standard(m) => m.color,
+            Self::Sprite(m) => m.color,
+        }
+    }
+
+    pub fn set_color(&mut self, color: Color) {
+        match self {
+            Self::Basic(m) => m.color = color,
+            Self::Lambert(m) => m.color = color,
+            Self::Standard(m) => m.color = color,
+            Self::Sprite(m) => m.color = color,
+        }
+    }
+
+    pub fn side(&self) -> Side {
+        match self {
+            Self::Basic(m) => m.side,
+            Self::Lambert(m) => m.side,
+            Self::Standard(m) => m.side,
+            Self::Sprite(_) => Side::Double,
+        }
+    }
+
+    pub fn is_transparent(&self) -> bool {
+        match self {
+            Self::Basic(m) => m.transparent || m.opacity < 1.0,
+            Self::Lambert(m) => m.transparent || m.opacity < 1.0,
+            Self::Standard(m) => m.transparent || m.opacity < 1.0,
+            Self::Sprite(m) => match m.transparent {
+                Some(flag) => flag,
+                None => m.opacity < 1.0,
+            },
+        }
+    }
+}

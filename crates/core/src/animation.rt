@@ -1,0 +1,761 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Pure-Rattle keyframe animation subsystem (`core + alloc`, zero `std`),
+//! mirroring `threers::animation` (`Interpolation`, `find_segment`, `KeyframeTrack`,
+//! `AnimationClip`, `AnimationAction`, `LoopMode`, `BlendMode`, `AnimationMixer`).
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::ObjectId;
+use crate::object3d::ObjectKind;
+use crate::scene::Scene;
+use threers_math::scalar::{clamp_f32, max_f32};
+use threers_math::{Color, Quaternion, Vector3};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {
+    Step,
+    Linear,
+    Cubic,
+}
+
+/// Find `(lower_index, alpha)` for `t` in sorted `times`.
+/// Returns `(0, 0.0)` when `times` is empty or `t <= times[0]`, and
+/// `(times.len() - 1, 0.0)` when `t >= times[times.len() - 1]`.
+pub fn find_segment(times: &[f32], t: f32) -> (usize, f32) {
+    let len = times.len();
+    if len == 0 {
+        return (0, 0.0);
+    }
+    if t <= times[0] {
+        return (0, 0.0);
+    }
+    if t >= times[len - 1] {
+        return (len - 1, 0.0);
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = len - 1;
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if times[mid] <= t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t0 = times[lo];
+    let t1 = times[hi];
+    let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+    (lo, alpha)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrackTarget {
+    Position,
+    Quaternion,
+    Scale,
+    Color,
+    Intensity,
+    Visibility,
+    Scalar,
+}
+
+pub enum TrackValues {
+    Vector(Vec<Vector3>),
+    Quaternion(Vec<Quaternion>),
+    Color(Vec<Color>),
+    Scalar(Vec<f32>),
+}
+
+pub struct KeyframeTrack {
+    pub object: ObjectId,
+    pub target: TrackTarget,
+    pub times: Vec<f32>,
+    pub values: TrackValues,
+    pub interpolation: Interpolation,
+}
+
+fn clamp_index(i: usize, len: usize) -> usize {
+    if i >= len {
+        len - 1
+    } else {
+        i
+    }
+}
+
+impl KeyframeTrack {
+    pub fn vector(
+        object: ObjectId,
+        target: TrackTarget,
+        times: Vec<f32>,
+        values: Vec<Vector3>,
+    ) -> Self {
+        Self {
+            object,
+            target,
+            times,
+            values: TrackValues::Vector(values),
+            interpolation: Interpolation::Linear,
+        }
+    }
+
+    pub fn quaternion(
+        object: ObjectId,
+        target: TrackTarget,
+        times: Vec<f32>,
+        values: Vec<Quaternion>,
+    ) -> Self {
+        Self {
+            object,
+            target,
+            times,
+            values: TrackValues::Quaternion(values),
+            interpolation: Interpolation::Linear,
+        }
+    }
+
+    pub fn color(
+        object: ObjectId,
+        target: TrackTarget,
+        times: Vec<f32>,
+        values: Vec<Color>,
+    ) -> Self {
+        Self {
+            object,
+            target,
+            times,
+            values: TrackValues::Color(values),
+            interpolation: Interpolation::Linear,
+        }
+    }
+
+    pub fn scalar(
+        object: ObjectId,
+        target: TrackTarget,
+        times: Vec<f32>,
+        values: Vec<f32>,
+    ) -> Self {
+        Self {
+            object,
+            target,
+            times,
+            values: TrackValues::Scalar(values),
+            interpolation: Interpolation::Linear,
+        }
+    }
+
+    pub fn with_interpolation(mut self, interpolation: Interpolation) -> Self {
+        self.interpolation = interpolation;
+        self
+    }
+
+    pub fn sample_vector(&self, t: f32) -> Option<Vector3> {
+        let vals = match &self.values {
+            TrackValues::Vector(v) => v,
+            _ => return None,
+        };
+        if vals.len() == 0 {
+            return None;
+        }
+        let (i, a) = find_segment(&self.times, t);
+        let i0 = clamp_index(i, vals.len());
+        if a == 0.0 || self.interpolation == Interpolation::Step {
+            return Some(vals[i0]);
+        }
+        let i1 = clamp_index(i + 1, vals.len());
+        Some(vals[i0].lerp(vals[i1], a))
+    }
+
+    pub fn sample_quaternion(&self, t: f32) -> Option<Quaternion> {
+        let vals = match &self.values {
+            TrackValues::Quaternion(v) => v,
+            _ => return None,
+        };
+        if vals.len() == 0 {
+            return None;
+        }
+        let (i, a) = find_segment(&self.times, t);
+        let i0 = clamp_index(i, vals.len());
+        if a == 0.0 || self.interpolation == Interpolation::Step {
+            return Some(vals[i0]);
+        }
+        let i1 = clamp_index(i + 1, vals.len());
+        Some(vals[i0].slerp(vals[i1], a))
+    }
+
+    pub fn sample_color(&self, t: f32) -> Option<Color> {
+        let vals = match &self.values {
+            TrackValues::Color(v) => v,
+            _ => return None,
+        };
+        if vals.len() == 0 {
+            return None;
+        }
+        let (i, a) = find_segment(&self.times, t);
+        let i0 = clamp_index(i, vals.len());
+        if a == 0.0 || self.interpolation == Interpolation::Step {
+            return Some(vals[i0]);
+        }
+        let i1 = clamp_index(i + 1, vals.len());
+        Some(vals[i0].lerp(vals[i1], a))
+    }
+
+    pub fn sample_scalar(&self, t: f32) -> Option<f32> {
+        let vals = match &self.values {
+            TrackValues::Scalar(v) => v,
+            _ => return None,
+        };
+        if vals.len() == 0 {
+            return None;
+        }
+        let (i, a) = find_segment(&self.times, t);
+        let i0 = clamp_index(i, vals.len());
+        if a == 0.0 || self.interpolation == Interpolation::Step {
+            return Some(vals[i0]);
+        }
+        let i1 = clamp_index(i + 1, vals.len());
+        Some(vals[i0] + (vals[i1] - vals[i0]) * a)
+    }
+}
+
+fn str_to_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+pub struct AnimationClip {
+    pub name: Vec<u8>,
+    pub duration: f32,
+    pub tracks: Vec<KeyframeTrack>,
+}
+
+impl AnimationClip {
+    pub fn new(name: &str, duration: f32, tracks: Vec<KeyframeTrack>) -> Self {
+        Self {
+            name: str_to_bytes(name),
+            duration,
+            tracks,
+        }
+    }
+
+    pub fn empty(name: &str) -> Self {
+        Self {
+            name: str_to_bytes(name),
+            duration: 0.0,
+            tracks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoopMode {
+    Once,
+    Repeat,
+    PingPong,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    Normal,
+    Additive,
+}
+
+#[derive(Clone, Copy)]
+struct Fade {
+    from: f32,
+    to: f32,
+    duration: f32,
+    elapsed: f32,
+    stop_when_done: bool,
+}
+
+pub struct AnimationAction {
+    pub clip: AnimationClip,
+    pub enabled: bool,
+    pub weight: f32,
+    pub time_scale: f32,
+    pub loop_mode: LoopMode,
+    pub blend_mode: BlendMode,
+    time: f32,
+    direction: f32,
+    effective_weight: f32,
+    fade: Option<Fade>,
+    clamped_finished: bool,
+}
+
+impl AnimationAction {
+    pub fn new(clip: AnimationClip) -> Self {
+        Self {
+            clip,
+            enabled: true,
+            weight: 1.0,
+            time_scale: 1.0,
+            loop_mode: LoopMode::Repeat,
+            blend_mode: BlendMode::Normal,
+            time: 0.0,
+            direction: 1.0,
+            effective_weight: 1.0,
+            fade: None,
+            clamped_finished: false,
+        }
+    }
+
+    pub fn play(&mut self) {
+        self.enabled = true;
+        self.clamped_finished = false;
+    }
+
+    pub fn stop(&mut self) {
+        self.enabled = false;
+        self.time = 0.0;
+        self.direction = 1.0;
+        self.fade = None;
+        self.effective_weight = 0.0;
+        self.clamped_finished = false;
+    }
+
+    pub fn pause(&mut self) {
+        self.enabled = false;
+    }
+
+    pub fn current_time(&self) -> f32 {
+        self.time
+    }
+
+    pub fn effective_weight(&self) -> f32 {
+        self.effective_weight
+    }
+
+    pub fn set_effective_weight(&mut self, w: f32) {
+        self.weight = w;
+        self.effective_weight = w;
+        self.fade = None;
+    }
+
+    pub fn fade_in(&mut self, duration: f32) {
+        self.fade = Some(Fade {
+            from: 0.0,
+            to: self.weight,
+            duration: max_f32(duration, 0.0),
+            elapsed: 0.0,
+            stop_when_done: false,
+        });
+        self.effective_weight = 0.0;
+        self.enabled = true;
+        self.clamped_finished = false;
+    }
+
+    pub fn fade_out(&mut self, duration: f32) {
+        self.fade = Some(Fade {
+            from: self.effective_weight,
+            to: 0.0,
+            duration: max_f32(duration, 0.0),
+            elapsed: 0.0,
+            stop_when_done: true,
+        });
+    }
+
+    pub fn tick_fade(&mut self, dt: f32) {
+        let mut fade = match self.fade {
+            Some(f) => f,
+            None => return,
+        };
+        fade.elapsed += max_f32(dt, 0.0);
+        let u = if fade.duration <= 0.0 {
+            1.0
+        } else {
+            clamp_f32(fade.elapsed / fade.duration, 0.0, 1.0)
+        };
+        self.effective_weight = fade.from + (fade.to - fade.from) * u;
+        if u >= 1.0 {
+            let stop = fade.stop_when_done;
+            self.fade = None;
+            if stop {
+                self.enabled = false;
+                self.time = 0.0;
+                self.clamped_finished = false;
+            }
+        } else {
+            self.fade = Some(fade);
+        }
+    }
+
+    pub fn advance(&mut self, delta: f32) {
+        if self.clip.duration <= 0.0 || delta != delta {
+            return;
+        }
+        let scaled = delta * self.time_scale * self.direction;
+        self.time += scaled;
+        match self.loop_mode {
+            LoopMode::Once => {
+                if self.time >= self.clip.duration {
+                    self.time = self.clip.duration;
+                    self.enabled = false;
+                    self.clamped_finished = true;
+                } else if self.time < 0.0 {
+                    self.time = 0.0;
+                    self.enabled = false;
+                    self.clamped_finished = true;
+                }
+            }
+            LoopMode::Repeat => {
+                let mut guard: usize = 0;
+                while self.time > self.clip.duration && guard < 1024 {
+                    self.time -= self.clip.duration;
+                    guard += 1;
+                }
+                while self.time < 0.0 && guard < 1024 {
+                    self.time += self.clip.duration;
+                    guard += 1;
+                }
+            }
+            LoopMode::PingPong => {
+                if self.time > self.clip.duration {
+                    self.time = self.clip.duration - (self.time - self.clip.duration);
+                    self.direction = -1.0;
+                }
+                if self.time < 0.0 {
+                    self.time = -self.time;
+                    self.direction = 1.0;
+                }
+                self.time = clamp_f32(self.time, 0.0, self.clip.duration);
+            }
+        }
+    }
+
+    fn is_contributing(&self) -> bool {
+        self.effective_weight > 0.0 && (self.enabled || self.clamped_finished)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BaselineValue {
+    Vector(Vector3),
+    Quaternion(Quaternion),
+    Color(Color),
+    Scalar(f32),
+}
+
+#[derive(Clone, Copy)]
+struct BaselineEntry {
+    object: ObjectId,
+    target: TrackTarget,
+    value: BaselineValue,
+}
+
+#[derive(Clone, Copy)]
+struct BlendAccum {
+    object: ObjectId,
+    target: TrackTarget,
+    vec_norm: Vector3,
+    vec_add: Vector3,
+    quat_norm: Quaternion,
+    quat_add: Quaternion,
+    col_norm: Color,
+    scalar_norm: f32,
+    scalar_add: f32,
+    w_norm: f32,
+    has_add: bool,
+}
+
+impl BlendAccum {
+    fn new(object: ObjectId, target: TrackTarget) -> Self {
+        Self {
+            object,
+            target,
+            vec_norm: Vector3::ZERO,
+            vec_add: Vector3::ZERO,
+            quat_norm: Quaternion::IDENTITY,
+            quat_add: Quaternion::IDENTITY,
+            col_norm: Color::BLACK,
+            scalar_norm: 0.0,
+            scalar_add: 0.0,
+            w_norm: 0.0,
+            has_add: false,
+        }
+    }
+}
+
+pub struct AnimationMixer {
+    pub actions: Vec<AnimationAction>,
+    pub time: f32,
+    baselines: Vec<BaselineEntry>,
+}
+
+impl AnimationMixer {
+    pub fn new() -> Self {
+        Self {
+            actions: Vec::new(),
+            time: 0.0,
+            baselines: Vec::new(),
+        }
+    }
+
+    pub fn clip_action(&mut self, clip: AnimationClip) -> usize {
+        let idx = self.actions.len();
+        self.actions.push(AnimationAction::new(clip));
+        idx
+    }
+
+    pub fn cross_fade(&mut self, from: usize, to: usize, duration: f32) {
+        if from < self.actions.len() {
+            self.actions[from].fade_out(duration);
+        }
+        if to < self.actions.len() {
+            self.actions[to].fade_in(duration);
+            self.actions[to].play();
+        }
+    }
+
+    fn get_or_capture_baseline(
+        &mut self,
+        scene: &Scene,
+        object: ObjectId,
+        target: TrackTarget,
+    ) -> Option<BaselineValue> {
+        let mut i: usize = 0;
+        while i < self.baselines.len() {
+            if self.baselines[i].object == object && self.baselines[i].target == target {
+                return Some(self.baselines[i].value);
+            }
+            i += 1;
+        }
+        let obj = match scene.arena.get(object) {
+            Some(o) => o,
+            None => return None,
+        };
+        let val = match target {
+            TrackTarget::Position => BaselineValue::Vector(obj.position),
+            TrackTarget::Quaternion => BaselineValue::Quaternion(obj.quaternion),
+            TrackTarget::Scale => BaselineValue::Vector(obj.scale),
+            TrackTarget::Color => match &obj.kind {
+                ObjectKind::Mesh(m) => BaselineValue::Color(m.material.color()),
+                ObjectKind::InstancedMesh(im) => BaselineValue::Color(im.material.color()),
+                ObjectKind::Sprite(sp) => BaselineValue::Color(sp.material.color()),
+                _ => return None,
+            },
+            TrackTarget::Intensity => match &obj.kind {
+                ObjectKind::Light(l) => BaselineValue::Scalar(l.intensity()),
+                _ => return None,
+            },
+            TrackTarget::Visibility => BaselineValue::Scalar(if obj.visible { 1.0 } else { 0.0 }),
+            TrackTarget::Scalar => return None,
+        };
+        self.baselines.push(BaselineEntry {
+            object,
+            target,
+            value: val,
+        });
+        Some(val)
+    }
+
+    fn find_or_insert_accum(
+        accums: &mut Vec<BlendAccum>,
+        object: ObjectId,
+        target: TrackTarget,
+    ) -> usize {
+        let mut i: usize = 0;
+        while i < accums.len() {
+            if accums[i].object == object && accums[i].target == target {
+                return i;
+            }
+            i += 1;
+        }
+        let idx = accums.len();
+        accums.push(BlendAccum::new(object, target));
+        idx
+    }
+
+    /// Advance all active actions and apply blended tracks to `scene`.
+    pub fn update(&mut self, scene: &mut Scene, delta: f32) {
+        self.time += delta;
+        let mut ai: usize = 0;
+        while ai < self.actions.len() {
+            self.actions[ai].tick_fade(delta);
+            if self.actions[ai].enabled {
+                self.actions[ai].advance(delta);
+            }
+            ai += 1;
+        }
+
+        let mut accums: Vec<BlendAccum> = Vec::new();
+        let mut aj: usize = 0;
+        while aj < self.actions.len() {
+            if self.actions[aj].is_contributing() {
+                let w = self.actions[aj].effective_weight;
+                let t = self.actions[aj].time;
+                let mode = self.actions[aj].blend_mode;
+                let mut ti: usize = 0;
+                while ti < self.actions[aj].clip.tracks.len() {
+                    let tr = &self.actions[aj].clip.tracks[ti];
+                    let obj_id = tr.object;
+                    let target = tr.target;
+                    match target {
+                        TrackTarget::Position | TrackTarget::Scale => {
+                            if let Some(v) = tr.sample_vector(t) {
+                                let idx = Self::find_or_insert_accum(&mut accums, obj_id, target);
+                                if mode == BlendMode::Additive {
+                                    accums[idx].vec_add = accums[idx].vec_add + v * w;
+                                    accums[idx].has_add = true;
+                                } else {
+                                    accums[idx].vec_norm = accums[idx].vec_norm + v * w;
+                                    accums[idx].w_norm += w;
+                                }
+                            }
+                        }
+                        TrackTarget::Quaternion => {
+                            if let Some(q) = tr.sample_quaternion(t) {
+                                let idx = Self::find_or_insert_accum(&mut accums, obj_id, target);
+                                if mode == BlendMode::Additive {
+                                    let dq = Quaternion::IDENTITY.slerp(q, clamp_f32(w, 0.0, 1.0));
+                                    accums[idx].quat_add = accums[idx].quat_add.multiply(dq).normalize();
+                                    accums[idx].has_add = true;
+                                } else {
+                                    let prev_w = accums[idx].w_norm;
+                                    let new_w = prev_w + w;
+                                    if prev_w == 0.0 {
+                                        accums[idx].quat_norm = q;
+                                    } else {
+                                        accums[idx].quat_norm = accums[idx].quat_norm.slerp(q, w / new_w);
+                                    }
+                                    accums[idx].w_norm = new_w;
+                                }
+                            }
+                        }
+                        TrackTarget::Color => {
+                            if let Some(c) = tr.sample_color(t) {
+                                let idx = Self::find_or_insert_accum(&mut accums, obj_id, target);
+                                if mode == BlendMode::Normal {
+                                    accums[idx].col_norm = accums[idx].col_norm.add(c.scaled(w));
+                                    accums[idx].w_norm += w;
+                                }
+                            }
+                        }
+                        TrackTarget::Intensity | TrackTarget::Visibility => {
+                            if let Some(s) = tr.sample_scalar(t) {
+                                let idx = Self::find_or_insert_accum(&mut accums, obj_id, target);
+                                if mode == BlendMode::Additive {
+                                    accums[idx].scalar_add += s * w;
+                                    accums[idx].has_add = true;
+                                } else {
+                                    accums[idx].scalar_norm += s * w;
+                                    accums[idx].w_norm += w;
+                                }
+                            }
+                        }
+                        TrackTarget::Scalar => {}
+                    }
+                    ti += 1;
+                }
+            }
+            aj += 1;
+        }
+
+        let mut bi: usize = 0;
+        while bi < accums.len() {
+            let acc = accums[bi];
+            if let Some(base) = self.get_or_capture_baseline(scene, acc.object, acc.target) {
+                apply_accum(scene, acc, base);
+            }
+            bi += 1;
+        }
+    }
+}
+
+fn apply_accum(scene: &mut Scene, acc: BlendAccum, base: BaselineValue) {
+    let obj = match scene.arena.get_mut(acc.object) {
+        Some(o) => o,
+        None => return,
+    };
+    match (acc.target, base) {
+        (TrackTarget::Position, BaselineValue::Vector(b)) => {
+            let mut v = if acc.w_norm >= 1.0 {
+                acc.vec_norm * (1.0 / acc.w_norm)
+            } else if acc.w_norm > 0.0 {
+                b * (1.0 - acc.w_norm) + acc.vec_norm
+            } else {
+                b
+            };
+            if acc.has_add {
+                v = v + acc.vec_add;
+            }
+            obj.position = v;
+        }
+        (TrackTarget::Scale, BaselineValue::Vector(b)) => {
+            let mut v = if acc.w_norm >= 1.0 {
+                acc.vec_norm * (1.0 / acc.w_norm)
+            } else if acc.w_norm > 0.0 {
+                b * (1.0 - acc.w_norm) + acc.vec_norm
+            } else {
+                b
+            };
+            if acc.has_add {
+                v = v + acc.vec_add;
+            }
+            obj.scale = v;
+        }
+        (TrackTarget::Quaternion, BaselineValue::Quaternion(b)) => {
+            let mut q = if acc.w_norm >= 1.0 {
+                acc.quat_norm
+            } else if acc.w_norm > 0.0 {
+                b.slerp(acc.quat_norm, acc.w_norm)
+            } else {
+                b
+            };
+            if acc.has_add {
+                q = q.multiply(acc.quat_add).normalize();
+            }
+            obj.quaternion = q;
+        }
+        (TrackTarget::Color, BaselineValue::Color(b)) => {
+            let c = if acc.w_norm >= 1.0 {
+                acc.col_norm.scaled(1.0 / acc.w_norm)
+            } else if acc.w_norm > 0.0 {
+                b.scaled(1.0 - acc.w_norm).add(acc.col_norm)
+            } else {
+                b
+            };
+            match &mut obj.kind {
+                ObjectKind::Mesh(m) => m.material.set_color(c),
+                ObjectKind::InstancedMesh(im) => im.material.set_color(c),
+                ObjectKind::Sprite(sp) => sp.material.set_color(c),
+                _ => {}
+            }
+        }
+        (TrackTarget::Intensity, BaselineValue::Scalar(b)) => {
+            let mut val = if acc.w_norm >= 1.0 {
+                acc.scalar_norm / acc.w_norm
+            } else if acc.w_norm > 0.0 {
+                b * (1.0 - acc.w_norm) + acc.scalar_norm
+            } else {
+                b
+            };
+            if acc.has_add {
+                val += acc.scalar_add;
+            }
+            if let ObjectKind::Light(l) = &mut obj.kind {
+                l.set_intensity(val);
+            }
+        }
+        (TrackTarget::Visibility, BaselineValue::Scalar(b)) => {
+            let val = if acc.w_norm >= 1.0 {
+                acc.scalar_norm / acc.w_norm
+            } else if acc.w_norm > 0.0 {
+                b * (1.0 - acc.w_norm) + acc.scalar_norm
+            } else {
+                b
+            };
+            obj.visible = val > 0.0;
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+//! Deterministic compact particle pool. The live prefix is the entire Vec;
+//! its backing allocation never grows during emission or simulation.
+use alloc::vec::Vec;
+use threers_math::Vector3;
+use threers_math::scalar::{TAU, PI, clamp_f32, cos_f32, f32_to_usize_clamped, lerp_f32,
+    max_f32, powf_f32, sin_f32, sqrt_f32, u24_to_f32, usize_to_f32};
+
+#[derive(Clone, Copy)]
+pub struct Particle {
+    pub position: Vector3, pub velocity: Vector3, pub age: f32, pub lifetime: f32,
+    pub size: f32, pub color: [f32; 4], pub alive: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct VfxEmitterConfig {
+    pub origin: Vector3, pub emission_rate: f32, pub burst_count: usize,
+    /// Half angle in radians about +Y. A positive sphere radius selects
+    /// isotropic radial emission throughout a ball instead of the cone.
+    pub cone_angle: f32, pub sphere_radius: f32,
+    pub speed_min: f32, pub speed_max: f32, pub lifetime_min: f32, pub lifetime_max: f32,
+    pub gravity: Vector3, pub drag: f32, pub turbulence_strength: f32,
+    pub start_color: [f32;4], pub end_color: [f32;4], pub start_size: f32, pub end_size: f32,
+}
+
+impl VfxEmitterConfig {
+    pub fn new() -> Self {
+        Self { origin: Vector3::ZERO, emission_rate: 10.0, burst_count: 0,
+            cone_angle: 0.25, sphere_radius: 0.0, speed_min: 1.0, speed_max: 2.0,
+            lifetime_min: 1.0, lifetime_max: 2.0, gravity: Vector3::new(0.0,-9.81,0.0),
+            drag: 0.0, turbulence_strength: 0.0, start_color: [1.0;4], end_color: [1.0,1.0,1.0,0.0],
+            start_size: 0.1, end_size: 0.0 }
+    }
+}
+
+pub struct ParticleSystemSim {
+    pub config: VfxEmitterConfig, pub particles: Vec<Particle>, pub time: f32,
+    capacity: usize, rng: u32, carry: f32, initial_burst: bool,
+}
+
+impl ParticleSystemSim {
+    pub fn new(capacity: usize, config: VfxEmitterConfig, seed: u32) -> Self {
+        Self { config, particles: Vec::with_capacity(capacity), capacity, time: 0.0,
+            rng: seed, carry: 0.0, initial_burst: true }
+    }
+    fn random(&mut self) -> f32 {
+        self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        u24_to_f32(self.rng >> 8) * (1.0 / 16777216.0)
+    }
+    pub fn spawn(&mut self, count: usize) -> usize {
+        let cfg = self.config;
+        let mut spawned = 0;
+        while spawned < count && self.particles.len() < self.capacity {
+            let phi = self.random() * TAU;
+            let cap = if cfg.sphere_radius > 0.0 { -1.0 } else { cos_f32(clamp_f32(cfg.cone_angle, 0.0, PI)) };
+            let y = lerp_f32(1.0, cap, self.random());
+            let r = sqrt_f32(max_f32(0.0, 1.0 - y*y));
+            let dir = Vector3::new(cos_f32(phi)*r, y, sin_f32(phi)*r);
+            let radius = if cfg.sphere_radius > 0.0 { cfg.sphere_radius * powf_f32(self.random(), 1.0/3.0) } else { 0.0 };
+            let speed = lerp_f32(cfg.speed_min, cfg.speed_max, self.random());
+            let lifetime = lerp_f32(cfg.lifetime_min, cfg.lifetime_max, self.random());
+            self.particles.push(Particle { position: cfg.origin + dir*radius, velocity: dir*speed,
+                age: 0.0, lifetime, size: cfg.start_size, color: cfg.start_color, alive: true });
+            spawned += 1;
+        }
+        spawned
+    }
+    pub fn step(&mut self, dt: f32) {
+        if dt <= 0.0 { return; }
+        let c = self.config;
+        if self.initial_burst { self.spawn(c.burst_count); self.initial_burst = false; }
+        self.carry += dt * max_f32(0.0, c.emission_rate);
+        // Above 2^23 no fractional carry is representable in a single.
+        if self.carry >= 8388608.0 {
+            self.spawn(self.capacity);
+            self.carry = 0.0;
+        } else {
+            let due = f32_to_usize_clamped(self.carry, 8388607);
+            self.carry -= usize_to_f32(due);
+            self.spawn(due);
+        }
+        self.time += dt;
+        let drag = 1.0 / (1.0 + max_f32(0.0, c.drag)*dt);
+        let mut i = 0;
+        while i < self.particles.len() {
+            let p = &mut self.particles[i];
+            p.age += dt;
+            if !p.alive || p.age >= p.lifetime {
+                let tail = self.particles.len()-1;
+                if i != tail { self.particles[i] = self.particles[tail]; }
+                self.particles.pop();
+                continue;
+            }
+            let mut acceleration = c.gravity;
+            if c.turbulence_strength != 0.0 {
+                // Curl of (cos(z+t), cos(x+t), cos(y+t)), hence divergence free.
+                let q = p.position;
+                let t = self.time;
+                acceleration = acceleration - Vector3::new(sin_f32(q.y+t), sin_f32(q.z+t), sin_f32(q.x+t)) * c.turbulence_strength;
+            }
+            p.velocity = (p.velocity + acceleration*dt) * drag;
+            p.position = p.position + p.velocity*dt;
+            let u = p.age / p.lifetime;
+            p.size = lerp_f32(c.start_size, c.end_size, u);
+            let mut j = 0;
+            while j < 4 { p.color[j] = lerp_f32(c.start_color[j], c.end_color[j], u); j += 1; }
+            i += 1;
+        }
+    }
+}

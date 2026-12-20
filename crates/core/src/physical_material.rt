@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+
+//! Metallic/roughness material state, linear-light tone curves and a one-sided area light.
+//! AgX follows the threers-math CPU transform (Eugene Hauptmann, MIT; see ../../LICENSE).
+
+use crate::materials::Side;
+use threers_math::{Color, Vector3};
+use threers_math::scalar::{
+    abs_f32, atan2_f32, clamp_f32, max_f32, min_f32, powf_f32, soft_ln_f64, sqrt_f32, TAU,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToneMapping { None, Linear, Reinhard, Cineon, AcesFilmic, AgX }
+
+fn saturate(x: f32) -> f32 { min_f32(max_f32(x, 0.0), 1.0) }
+
+fn channel(x: f32, mode: ToneMapping) -> f32 {
+    match mode {
+        ToneMapping::Reinhard => x / (1.0 + x),
+        ToneMapping::Cineon => {
+            let v = max_f32(0.0, x - 0.004);
+            let film = (v * (6.2 * v + 0.5)) / (v * (6.2 * v + 1.7) + 0.06);
+            powf_f32(film, 2.2)
+        }
+        // Narkowicz's ACES fit, not the matrix-based RRT + ODT fit.
+        ToneMapping::AcesFilmic => (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+        _ => x,
+    }
+}
+
+fn agx_sigmoid(linear: f32) -> f32 {
+    // Log2 encoding over [-12.47393, 4.026069] stops. Only floating-point narrowing here.
+    let log = soft_ln_f64(f64::from(max_f32(linear, 1.0e-10))) as f32;
+    let x = saturate((log * 1.44269504 + 12.47393) / (4.026069 + 12.47393));
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x
+        + 0.4298 * x2 + 0.1191 * x - 0.00232
+}
+
+fn agx(c: Color) -> Color {
+    // Linear sRGB -> Rec.2020 -> AgX inset -> contrast curve.
+    let r = 0.6274 * c.r + 0.3293 * c.g + 0.0433 * c.b;
+    let g = 0.0691 * c.r + 0.9195 * c.g + 0.0113 * c.b;
+    let b = 0.0164 * c.r + 0.0880 * c.g + 0.8956 * c.b;
+    let x = agx_sigmoid(0.8566272 * r + 0.09512124 * g + 0.048251607 * b);
+    let y = agx_sigmoid(0.13731897 * r + 0.761242 * g + 0.10143904 * b);
+    let z = agx_sigmoid(0.11189821 * r + 0.07679942 * g + 0.8113024 * b);
+    // Outset -> display-linear -> linear sRGB. The caller clips out-of-gamut values.
+    let a = powf_f32(1.1271006 * x - 0.11060664 * y - 0.016493939 * z, 2.2);
+    let d = powf_f32(-0.14132976 * x + 1.1578237 * y - 0.016493939 * z, 2.2);
+    let e = powf_f32(-0.14132976 * x - 0.11060664 * y + 1.2519364 * z, 2.2);
+    Color::new(1.6605 * a - 0.5876 * d - 0.0728 * e,
+        -0.1246 * a + 1.1329 * d - 0.0083 * e, -0.0182 * a - 0.1006 * d + 1.1187 * e)
+}
+
+fn exposed(x: f32, exposure: f32) -> f32 {
+    // Bound even infinite inputs before the quadratic curves. max_f32 maps NaN to zero.
+    min_f32(max_f32(x * exposure, 0.0), 1.0e18)
+}
+
+/// Linear input and output. `None` bypasses exposure; all modes return display-range RGB.
+pub fn apply_tone_mapping_rgb(c: Color, mode: ToneMapping, exposure: f32) -> Color {
+    let gain = if mode == ToneMapping::None { 1.0 } else { max_f32(exposure, 0.0) };
+    let v = Color::new(exposed(c.r, gain), exposed(c.g, gain), exposed(c.b, gain));
+    let rgb = if mode == ToneMapping::AgX { agx(v) } else {
+        Color::new(channel(v.r, mode), channel(v.g, mode), channel(v.b, mode))
+    };
+    Color::new(saturate(rgb.r), saturate(rgb.g), saturate(rgb.b))
+}
+
+#[derive(Clone, Copy)]
+pub struct PhysicalMaterial {
+    pub color: Color,
+    pub roughness: f32,
+    pub metalness: f32,
+    pub emissive: Color,
+    pub emissive_intensity: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub sheen: f32,
+    pub sheen_color: Color,
+    pub sheen_roughness: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub opacity: f32,
+    pub alpha_test: f32,
+    pub transparent: bool,
+    pub side: Side,
+    pub map: Option<u32>,
+    pub normal_map: Option<u32>,
+    pub roughness_map: Option<u32>,
+    pub metalness_map: Option<u32>,
+    pub emissive_map: Option<u32>,
+    pub ao_map: Option<u32>,
+}
+
+impl PhysicalMaterial {
+    pub fn new(color: Color) -> Self {
+        Self {
+            color, roughness: 0.5, metalness: 0.0,
+            emissive: Color::BLACK, emissive_intensity: 1.0,
+            clearcoat: 0.0, clearcoat_roughness: 0.0,
+            sheen: 0.0, sheen_color: Color::BLACK, sheen_roughness: 1.0,
+            transmission: 0.0, ior: 1.5,
+            opacity: 1.0, alpha_test: 0.0, transparent: false, side: Side::Front,
+            map: None, normal_map: None, roughness_map: None, metalness_map: None,
+            emissive_map: None, ao_map: None,
+        }
+    }
+
+    pub fn default_hull() -> Self {
+        let mut m = Self::new(Color::new(0.62, 0.66, 0.71));
+        m.metalness = 0.82;
+        m.roughness = 0.4;
+        m.clearcoat = 0.18;
+        m.clearcoat_roughness = 0.33;
+        m
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RectAreaLight {
+    pub color: Color,
+    pub intensity: f32,
+    pub width: f32,
+    pub height: f32,
+    pub position: Vector3,
+    pub target: Vector3,
+}
+
+fn corner_angle(x: f32, y: f32, z: f32) -> f32 {
+    atan2_f32(x * y, z * sqrt_f32(x * x + y * y + z * z))
+}
+
+impl RectAreaLight {
+    /// Approximate the receiver cosine at the nearest emitter point, but integrate
+    /// the rectangle's solid angle exactly, including off-axis foreshortening.
+    pub fn evaluate_diffuse(&self, world_pos: Vector3, normal: Vector3) -> Color {
+        let forward = (self.target - self.position).normalize();
+        let delta = world_pos - self.position;
+        let z = forward.dot(delta);
+        if z <= 0.0 || self.width <= 0.0 || self.height <= 0.0 || self.intensity <= 0.0 {
+            return Color::BLACK;
+        }
+        let reference = if abs_f32(forward.y) > 0.999 { Vector3::FORWARD } else { Vector3::UP };
+        let right = reference.cross(forward).normalize();
+        let up = forward.cross(right);
+        let x = right.dot(delta);
+        let y = up.dot(delta);
+        let w = self.width * 0.5;
+        let h = self.height * 0.5;
+        let to_light = right * clamp_f32(x, -w, w) + up * clamp_f32(y, -h, h) - delta;
+        let cosine = saturate(normal.normalize().dot(to_light.normalize()));
+        if cosine == 0.0 { return Color::BLACK; }
+        let angle = corner_angle(x + w, y + h, z) + corner_angle(x - w, y - h, z)
+            - corner_angle(x + w, y - h, z) - corner_angle(x - w, y + h, z);
+        self.color.scaled(self.intensity * cosine * saturate(angle / TAU))
+    }
+}

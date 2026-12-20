@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+use crate::vector2::Vector2;
+
+/// Column-major storage; as in Matrix3, arithmetic returns a new matrix.
+#[derive(Clone, Copy)]
+pub struct Matrix2 {
+    pub elements: [f32; 4],
+}
+
+impl Default for Matrix2 {
+    fn default() -> Self { Self::identity() }
+}
+
+impl Matrix2 {
+    pub const fn identity() -> Self {
+        Self { elements: [1.0, 0.0, 0.0, 1.0] }
+    }
+
+    /// Arguments are supplied in row order, not array order.
+    pub fn set(&mut self, n11: f32, n12: f32, n21: f32, n22: f32) -> &mut Self {
+        self.elements = [n11, n21, n12, n22];
+        self
+    }
+
+    pub fn determinant(&self) -> f32 {
+        let m = &self.elements;
+        m[0] * m[3] - m[1] * m[2]
+    }
+
+    pub fn invert(&self) -> Self {
+        let det = self.determinant();
+        if det == 0.0 { return Self { elements: [0.0; 4] }; }
+        let m = &self.elements;
+        let adj = Self { elements: [m[3], -m[1], -m[2], m[0]] };
+        adj.multiply_scalar(1.0 / det)
+    }
+
+    pub fn transpose(&self) -> Self {
+        let m = &self.elements;
+        Self { elements: [m[0], m[2], m[1], m[3]] }
+    }
+
+    pub fn multiply(&self, other: &Self) -> Self {
+        let a = &self.elements;
+        let b = &other.elements;
+        Self { elements: [
+            a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
+            a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        ] }
+    }
+
+    pub fn multiply_scalar(&self, s: f32) -> Self {
+        let m = &self.elements;
+        Self { elements: [m[0] * s, m[1] * s, m[2] * s, m[3] * s] }
+    }
+
+    pub fn transform_vec2(&self, v: Vector2) -> Vector2 {
+        let m = &self.elements;
+        Vector2::new(m[0] * v.x + m[2] * v.y, m[1] * v.x + m[3] * v.y)
+    }
+
+    pub fn from_array(src: &[f32], offset: usize) -> Self {
+        if offset > src.len() || src.len() - offset < 4 { return Self::identity(); }
+        Self { elements: [src[offset], src[offset + 1], src[offset + 2], src[offset + 3]] }
+    }
+
+    pub fn to_array(&self, dst: &mut [f32], offset: usize) {
+        if offset > dst.len() || dst.len() - offset < 4 { return; }
+        let mut i = 0;
+        while i < 4 {
+            dst[offset + i] = self.elements[i];
+            i += 1;
+        }
+    }
+}

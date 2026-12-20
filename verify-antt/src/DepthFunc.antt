@@ -1,0 +1,101 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Formal specification and proofs for `DepthFunc` and `EulerOrder`.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub data DepthFunc : Type 0 where
+  Never : DepthFunc
+  Always : DepthFunc
+  Less : DepthFunc
+  LessEqual : DepthFunc
+  Equal : DepthFunc
+  GreaterEqual : DepthFunc
+  Greater : DepthFunc
+  NotEqual : DepthFunc
+
+abbrev pub reversed : DepthFunc → DepthFunc
+reversed Never = Never
+reversed Always = Always
+reversed Less = Greater
+reversed LessEqual = GreaterEqual
+reversed Equal = Equal
+reversed GreaterEqual = LessEqual
+reversed Greater = Less
+reversed NotEqual = NotEqual
+
+pub reversed_involution : (d : DepthFunc) → reversed (reversed d) ≡ d
+reversed_involution Never = refl
+reversed_involution Always = refl
+reversed_involution Less = refl
+reversed_involution LessEqual = refl
+reversed_involution Equal = refl
+reversed_involution GreaterEqual = refl
+reversed_involution Greater = refl
+reversed_involution NotEqual = refl
+
+abbrev pub to_three : DepthFunc → ℕ
+to_three Never = 0
+to_three Always = 1
+to_three Less = 2
+to_three LessEqual = 3
+to_three Equal = 4
+to_three GreaterEqual = 5
+to_three Greater = 6
+to_three NotEqual = 7
+
+abbrev pub from_three : ℕ → Option DepthFunc
+from_three zero = some Never
+from_three (suc zero) = some Always
+from_three (suc (suc zero)) = some Less
+from_three (suc (suc (suc zero))) = some LessEqual
+from_three (suc (suc (suc (suc zero)))) = some Equal
+from_three (suc (suc (suc (suc (suc zero))))) = some GreaterEqual
+from_three (suc (suc (suc (suc (suc (suc zero)))))) = some Greater
+from_three (suc (suc (suc (suc (suc (suc (suc zero))))))) = some NotEqual
+from_three _ = none
+
+pub from_to_three : (d : DepthFunc) → from_three (to_three d) ≡ some d
+from_to_three Never = refl
+from_to_three Always = refl
+from_to_three Less = refl
+from_to_three LessEqual = refl
+from_to_three Equal = refl
+from_to_three GreaterEqual = refl
+from_to_three Greater = refl
+from_to_three NotEqual = refl
+
+pub data EulerOrder : Type 0 where
+  XYZ : EulerOrder
+  YXZ : EulerOrder
+  ZXY : EulerOrder
+  ZYX : EulerOrder
+  YZX : EulerOrder
+  XZY : EulerOrder
+
+abbrev pub euler_code : EulerOrder → ℕ
+euler_code XYZ = 0
+euler_code YXZ = 1
+euler_code ZXY = 2
+euler_code ZYX = 3
+euler_code YZX = 4
+euler_code XZY = 5
+
+abbrev pub euler_from_code : ℕ → Option EulerOrder
+euler_from_code zero = some XYZ
+euler_from_code (suc zero) = some YXZ
+euler_from_code (suc (suc zero)) = some ZXY
+euler_from_code (suc (suc (suc zero))) = some ZYX
+euler_from_code (suc (suc (suc (suc zero)))) = some YZX
+euler_from_code (suc (suc (suc (suc (suc zero))))) = some XZY
+euler_from_code _ = none
+
+pub euler_code_roundtrip : (o : EulerOrder) → euler_from_code (euler_code o) ≡ some o
+euler_code_roundtrip XYZ = refl
+euler_code_roundtrip YXZ = refl
+euler_code_roundtrip ZXY = refl
+euler_code_roundtrip ZYX = refl
+euler_code_roundtrip YZX = refl
+euler_code_roundtrip XZY = refl

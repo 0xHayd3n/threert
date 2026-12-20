@@ -1,0 +1,73 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Core 3D math primitives for the Rattle rewrite of `threers`.
+//!
+//! Zero heap allocation and zero `std` dependency: depends only on Rattle's `core`.
+
+#![targets("x86_64-linux")]
+
+pub mod box2;
+pub mod box3;
+pub mod color;
+pub mod color_extra;
+pub mod curves;
+pub mod cylindrical;
+pub mod easing;
+pub mod euler;
+pub mod frustum;
+pub mod line3;
+pub mod matrix2;
+pub mod matrix3;
+pub mod matrix4;
+pub mod plane;
+pub mod quaternion;
+pub mod ray;
+pub mod rng;
+pub mod scalar;
+pub mod sh3;
+pub mod sphere;
+pub mod spherical;
+pub mod triangle;
+pub mod triangulate;
+pub mod vector2;
+pub mod vector3;
+pub mod vector4;
+
+pub use box2::Box2;
+pub use box3::Box3;
+pub use color::{
+    Color, linear_to_srgb_f32, linear_to_srgb_u8, srgb_to_linear_f32, srgb_to_linear_u8,
+};
+pub use color_extra::{
+    ColorRamp, ColorStop, OkLCh, OkLab, cbrt_f32, oklab_lerp_color, oklab_to_oklch,
+    oklab_to_rgb, oklch_to_oklab, parse_hex_color, rgb_to_oklab,
+};
+pub use curves::{
+    compute_arc_lengths_3d, eval_catmull_rom_3d, eval_cubic_bezier_2d, eval_cubic_bezier_3d,
+    eval_ellipse_2d, eval_quadratic_bezier_2d, eval_quadratic_bezier_3d, eval_spline_2d,
+    map_u_to_t, triangulate_shape_with_holes,
+};
+pub use cylindrical::Cylindrical;
+pub use easing::{Easing, damp, eval_easing, smootherstep, smoothstep};
+pub use euler::{Euler, EulerOrder};
+pub use frustum::Frustum;
+pub use line3::Line3;
+pub use matrix2::Matrix2;
+pub use matrix3::Matrix3;
+pub use matrix4::Matrix4;
+pub use plane::Plane;
+pub use quaternion::Quaternion;
+pub use ray::{Ray, intersect_triangle_f64};
+pub use rng::Rng;
+pub use sh3::SphericalHarmonics3;
+pub use sphere::Sphere;
+pub use spherical::Spherical;
+pub use triangle::Triangle;
+pub use triangulate::{
+    convex_hull_2d, delaunay_2d, earcut_2d, point_in_polygon_2d, signed_area_2d,
+};
+pub use vector2::Vector2;
+pub use vector3::Vector3;
+pub use vector4::Vector4;

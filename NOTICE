@@ -1,0 +1,22 @@
+Standalone Rattle Port Experiment of threers (name undecided)
+
+Upstream Source Attribution:
+- threers (Three.js-style Rust/wgpu renderer)
+  Repository: https://github.com/eugenehp/threers
+  Commit reviewed: 93657367499209cfab5c48750894cac27f996175 (v0.1.4, 2026-12-18)
+  Copyright (c) 2026 Eugene Hauptmann
+  License: MIT License (see LICENSE). Upstream Cargo.toml declares
+  "MIT AND Apache-2.0" because its postprocessing/cmaa2 WGSL shader ports
+  Intel's CMAA2 (Apache-2.0) with Microsoft MiniEngine R11G11B10 packing (MIT).
+  This experimental port currently derives only from MIT-licensed Rust core
+  modules (threers-math, core scene graph, geometry generators, cameras,
+  lights, materials, raycaster, and headless software rendering concepts) and
+  does not copy CMAA2 or other third-party shaders.
+
+Language & Verification Toolchain Reference:
+- Anthropic Rattle & AnTT
+  Repository: https://github.com/anthropics/rattle
+  Commit reviewed: 3237c1496bb7566637d2bacf51c67d8c984d4e56 (2026-12-17)
+  Copyright 2026 Anthropic PBC
+  License: Apache License 2.0 (not redistributed here; referenced externally via
+  local Bazel/AnTT mounts in an isolated directory).

@@ -1,0 +1,365 @@
+#![dialect(Rust)]
+
+//! Flat scene slots. Visibility is per entity, not inherited from the squad root.
+
+use alloc::vec::Vec;
+use threers_math::scalar::{max_f32, sqrt_f32};
+use threers_math::{Frustum, Sphere, Vector3};
+
+pub const SOA_NO_PARENT: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SoaHandle {
+    pub index: u32,
+    pub generation: u32,
+}
+
+/// Frame-local updates use dense slot indices, not persistent handles.
+#[derive(Clone, Copy)]
+pub struct ReactiveUnitDelta {
+    pub index: u32,
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub qx: f32,
+    pub qy: f32,
+    pub qz: f32,
+    pub qw: f32,
+    pub has_rot: bool,
+}
+
+/// Change hierarchy through `set_parent`; mark `dirty[i]` after direct TRS/radius edits.
+/// All columns have one entry per slot except `world_m` (16 floats per slot).
+pub struct SoaScene {
+    generations: Vec<u32>,
+    free: Vec<u32>,
+    pub alive: Vec<u8>,
+    parent: Vec<u32>,
+    depth: Vec<u16>,
+    pub dirty: Vec<u8>,
+    pub visible: Vec<u8>,
+    pub px: Vec<f32>,
+    pub py: Vec<f32>,
+    pub pz: Vec<f32>,
+    pub qx: Vec<f32>,
+    pub qy: Vec<f32>,
+    pub qz: Vec<f32>,
+    pub qw: Vec<f32>,
+    pub sx: Vec<f32>,
+    pub sy: Vec<f32>,
+    pub sz: Vec<f32>,
+    pub world_m: Vec<f32>,
+    pub local_radius: Vec<f32>,
+    pub world_cx: Vec<f32>,
+    pub world_cy: Vec<f32>,
+    pub world_cz: Vec<f32>,
+    pub world_r: Vec<f32>,
+    pub mesh_id: Vec<u32>,
+    pub material_id: Vec<u32>,
+    pub color_rgba: Vec<[f32; 4]>,
+    depth_order: Vec<u32>,
+    order_dirty: bool,
+    first_child: Vec<u32>,
+    next_sibling: Vec<u32>,
+    dirty_scratch: Vec<u8>,
+}
+
+impl SoaScene {
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            generations: Vec::with_capacity(n), free: Vec::new(),
+            alive: Vec::with_capacity(n), parent: Vec::with_capacity(n),
+            depth: Vec::with_capacity(n), dirty: Vec::with_capacity(n),
+            visible: Vec::with_capacity(n),
+            px: Vec::with_capacity(n), py: Vec::with_capacity(n), pz: Vec::with_capacity(n),
+            qx: Vec::with_capacity(n), qy: Vec::with_capacity(n),
+            qz: Vec::with_capacity(n), qw: Vec::with_capacity(n),
+            sx: Vec::with_capacity(n), sy: Vec::with_capacity(n), sz: Vec::with_capacity(n),
+            world_m: Vec::with_capacity(16 * n), local_radius: Vec::with_capacity(n),
+            world_cx: Vec::with_capacity(n), world_cy: Vec::with_capacity(n),
+            world_cz: Vec::with_capacity(n), world_r: Vec::with_capacity(n),
+            mesh_id: Vec::with_capacity(n), material_id: Vec::with_capacity(n),
+            color_rgba: Vec::with_capacity(n), depth_order: Vec::with_capacity(n),
+            order_dirty: false, first_child: Vec::with_capacity(n),
+            next_sibling: Vec::with_capacity(n), dirty_scratch: Vec::with_capacity(n),
+        }
+    }
+
+    pub fn contains(&self, handle: SoaHandle) -> bool {
+        let i = handle.index as usize;
+        i < self.alive.len() && self.alive[i] != 0 && self.generations[i] == handle.generation
+    }
+
+    /// Create an identity transform. An absent or invalid parent creates a root.
+    pub fn spawn(&mut self, parent: u32) -> SoaHandle {
+        let p = parent as usize;
+        let root = p >= self.alive.len() || self.alive[p] == 0;
+        let i = match self.free.pop() {
+            Some(slot) => {
+                let k = slot as usize;
+                self.alive[k] = 1;
+                self.visible[k] = 1;
+                self.dirty[k] = 1;
+                self.px[k] = 0.0; self.py[k] = 0.0; self.pz[k] = 0.0;
+                self.qx[k] = 0.0; self.qy[k] = 0.0; self.qz[k] = 0.0; self.qw[k] = 1.0;
+                self.sx[k] = 1.0; self.sy[k] = 1.0; self.sz[k] = 1.0;
+                self.local_radius[k] = 1.0;
+                self.mesh_id[k] = 0;
+                self.material_id[k] = 0;
+                self.color_rgba[k] = [1.0; 4];
+                k
+            }
+            None => {
+                let k = self.alive.len();
+                self.generations.push(1);
+                self.alive.push(1);
+                self.parent.push(SOA_NO_PARENT);
+                self.depth.push(0);
+                self.dirty.push(1);
+                self.visible.push(1);
+                self.px.push(0.0); self.py.push(0.0); self.pz.push(0.0);
+                self.qx.push(0.0); self.qy.push(0.0); self.qz.push(0.0); self.qw.push(1.0);
+                self.sx.push(1.0); self.sy.push(1.0); self.sz.push(1.0);
+                let mut j: usize = 0;
+                while j < 16 {
+                    self.world_m.push(0.0);
+                    j += 1;
+                }
+                self.local_radius.push(1.0);
+                self.world_cx.push(0.0); self.world_cy.push(0.0); self.world_cz.push(0.0);
+                self.world_r.push(0.0);
+                self.mesh_id.push(0);
+                self.material_id.push(0);
+                self.color_rgba.push([1.0; 4]);
+                self.first_child.push(SOA_NO_PARENT);
+                self.next_sibling.push(SOA_NO_PARENT);
+                self.dirty_scratch.push(0);
+                k
+            }
+        };
+        self.parent[i] = if root { SOA_NO_PARENT } else { parent };
+        self.order_dirty = true;
+        SoaHandle { index: i as u32, generation: self.generations[i] }
+    }
+
+    pub fn set_parent(&mut self, child: SoaHandle, parent: u32) -> bool {
+        if !self.contains(child) { return false; }
+        let mut p = parent;
+        while p != SOA_NO_PARENT {
+            let i = p as usize;
+            if i >= self.alive.len() || self.alive[i] == 0 || p == child.index { return false; }
+            p = self.parent[i];
+        }
+        let i = child.index as usize;
+        if self.parent[i] != parent {
+            self.parent[i] = parent;
+            self.dirty[i] = 1;
+            self.order_dirty = true;
+        }
+        true
+    }
+
+    /// Detach immediate children before recycling the slot.
+    pub fn despawn(&mut self, handle: SoaHandle) -> bool {
+        if !self.contains(handle) { return false; }
+        let i = handle.index as usize;
+        self.alive[i] = 0;
+        self.visible[i] = 0;
+        self.generations[i] = self.generations[i].wrapping_add(1);
+        self.free.push(handle.index);
+        let mut j: usize = 0;
+        while j < self.parent.len() {
+            if self.parent[j] == handle.index {
+                self.parent[j] = SOA_NO_PARENT;
+                self.dirty[j] = 1;
+            }
+            j += 1;
+        }
+        self.order_dirty = true;
+        true
+    }
+
+    // Breadth-first order doubles as the work queue. Rebuild only on structural edits.
+    fn rebuild_order(&mut self) {
+        self.depth_order.clear();
+        let mut i: usize = 0;
+        while i < self.alive.len() {
+            self.first_child[i] = SOA_NO_PARENT;
+            if self.alive[i] != 0 && self.parent[i] == SOA_NO_PARENT {
+                self.depth[i] = 0;
+                self.depth_order.push(i as u32);
+            }
+            i += 1;
+        }
+        while i > 0 {
+            i -= 1;
+            if self.alive[i] != 0 && self.parent[i] != SOA_NO_PARENT {
+                let p = self.parent[i] as usize;
+                self.next_sibling[i] = self.first_child[p];
+                self.first_child[p] = i as u32;
+            }
+        }
+        while i < self.depth_order.len() {
+            let p = self.depth_order[i] as usize;
+            let d = self.depth[p];
+            let mut child = self.first_child[p];
+            while child != SOA_NO_PARENT {
+                let c = child as usize;
+                self.depth[c] = if d < u16::MAX { d + 1 } else { d };
+                self.depth_order.push(child);
+                child = self.next_sibling[c];
+            }
+            i += 1;
+        }
+        self.order_dirty = false;
+    }
+
+    /// Returns the number of changed writes. Duplicate indices are applied in order.
+    pub fn apply_reactive_deltas(&mut self, deltas: &[ReactiveUnitDelta]) -> usize {
+        let mut changed: usize = 0;
+        let mut j: usize = 0;
+        while j < deltas.len() {
+            let d = deltas[j];
+            let i = d.index as usize;
+            if i < self.alive.len() && self.alive[i] != 0 {
+                let moved = self.px[i] != d.px || self.py[i] != d.py || self.pz[i] != d.pz;
+                let rotated = d.has_rot && (self.qx[i] != d.qx || self.qy[i] != d.qy
+                    || self.qz[i] != d.qz || self.qw[i] != d.qw);
+                if moved {
+                    self.px[i] = d.px; self.py[i] = d.py; self.pz[i] = d.pz;
+                }
+                if rotated {
+                    self.qx[i] = d.qx; self.qy[i] = d.qy; self.qz[i] = d.qz; self.qw[i] = d.qw;
+                }
+                if moved || rotated {
+                    self.dirty[i] = 1;
+                    changed += 1;
+                }
+            }
+            j += 1;
+        }
+        changed
+    }
+
+    pub fn update_world_matrices(&mut self) -> usize {
+        if self.order_dirty { self.rebuild_order(); }
+        let mut updated: usize = 0;
+        let mut j: usize = 0;
+        while j < self.depth_order.len() {
+            let i = self.depth_order[j] as usize;
+            let parent = self.parent[i];
+            // Each live parent's scratch byte has already been overwritten this frame.
+            if self.dirty[i] != 0 || (parent != SOA_NO_PARENT && self.dirty_scratch[parent as usize] != 0) {
+                self.compose_world(i, parent);
+                self.dirty[i] = 0;
+                self.dirty_scratch[i] = 1;
+                updated += 1;
+            } else {
+                self.dirty_scratch[i] = 0;
+            }
+            j += 1;
+        }
+        updated
+    }
+
+    #[inline]
+    fn compose_world(&mut self, i: usize, parent: u32) {
+        let x = self.qx[i]; let y = self.qy[i]; let z = self.qz[i]; let w = self.qw[i];
+        let x2 = x + x; let y2 = y + y; let z2 = z + z;
+        let xx = x * x2; let xy = x * y2; let xz = x * z2;
+        let yy = y * y2; let yz = y * z2; let zz = z * z2;
+        let wx = w * x2; let wy = w * y2; let wz = w * z2;
+        let sx = self.sx[i]; let sy = self.sy[i]; let sz = self.sz[i];
+        let b0 = (1.0 - (yy + zz)) * sx; let b1 = (xy + wz) * sx; let b2 = (xz - wy) * sx;
+        let b4 = (xy - wz) * sy; let b5 = (1.0 - (xx + zz)) * sy; let b6 = (yz + wx) * sy;
+        let b8 = (xz + wy) * sz; let b9 = (yz - wx) * sz; let b10 = (1.0 - (xx + yy)) * sz;
+        let tx = self.px[i]; let ty = self.py[i]; let tz = self.pz[i];
+        let m = &mut self.world_m;
+        let k = i * 16;
+        if parent == SOA_NO_PARENT {
+            m[k] = b0; m[k + 1] = b1; m[k + 2] = b2;
+            m[k + 4] = b4; m[k + 5] = b5; m[k + 6] = b6;
+            m[k + 8] = b8; m[k + 9] = b9; m[k + 10] = b10;
+            m[k + 12] = tx; m[k + 13] = ty; m[k + 14] = tz;
+        } else {
+            // Unrolled parent * local. Both matrices have affine last row (0,0,0,1).
+            let p = (parent as usize) * 16;
+            let a0 = m[p]; let a1 = m[p + 1]; let a2 = m[p + 2];
+            let a4 = m[p + 4]; let a5 = m[p + 5]; let a6 = m[p + 6];
+            let a8 = m[p + 8]; let a9 = m[p + 9]; let a10 = m[p + 10];
+            m[k] = a0 * b0 + a4 * b1 + a8 * b2;
+            m[k + 1] = a1 * b0 + a5 * b1 + a9 * b2;
+            m[k + 2] = a2 * b0 + a6 * b1 + a10 * b2;
+            m[k + 4] = a0 * b4 + a4 * b5 + a8 * b6;
+            m[k + 5] = a1 * b4 + a5 * b5 + a9 * b6;
+            m[k + 6] = a2 * b4 + a6 * b5 + a10 * b6;
+            m[k + 8] = a0 * b8 + a4 * b9 + a8 * b10;
+            m[k + 9] = a1 * b8 + a5 * b9 + a9 * b10;
+            m[k + 10] = a2 * b8 + a6 * b9 + a10 * b10;
+            m[k + 12] = a0 * tx + a4 * ty + a8 * tz + m[p + 12];
+            m[k + 13] = a1 * tx + a5 * ty + a9 * tz + m[p + 13];
+            m[k + 14] = a2 * tx + a6 * ty + a10 * tz + m[p + 14];
+        }
+        m[k + 3] = 0.0; m[k + 7] = 0.0; m[k + 11] = 0.0; m[k + 15] = 1.0;
+        self.world_cx[i] = m[k + 12];
+        self.world_cy[i] = m[k + 13];
+        self.world_cz[i] = m[k + 14];
+        let lx = m[k] * m[k] + m[k + 1] * m[k + 1] + m[k + 2] * m[k + 2];
+        let ly = m[k + 4] * m[k + 4] + m[k + 5] * m[k + 5] + m[k + 6] * m[k + 6];
+        let lz = m[k + 8] * m[k + 8] + m[k + 9] * m[k + 9] + m[k + 10] * m[k + 10];
+        self.world_r[i] = self.local_radius[i] * sqrt_f32(max_f32(max_f32(lx, ly), lz));
+    }
+
+    pub fn cull_frustum_4wide(&self, frustum: &Frustum, out_visible: &mut Vec<u32>) -> usize {
+        out_visible.clear();
+        let pl = &frustum.planes;
+        let x0 = pl[0].normal.x; let y0 = pl[0].normal.y; let z0 = pl[0].normal.z; let d0 = pl[0].constant;
+        let x1 = pl[1].normal.x; let y1 = pl[1].normal.y; let z1 = pl[1].normal.z; let d1 = pl[1].constant;
+        let x2 = pl[2].normal.x; let y2 = pl[2].normal.y; let z2 = pl[2].normal.z; let d2 = pl[2].constant;
+        let x3 = pl[3].normal.x; let y3 = pl[3].normal.y; let z3 = pl[3].normal.z; let d3 = pl[3].constant;
+        let x4 = pl[4].normal.x; let y4 = pl[4].normal.y; let z4 = pl[4].normal.z; let d4 = pl[4].constant;
+        let x5 = pl[5].normal.x; let y5 = pl[5].normal.y; let z5 = pl[5].normal.z; let d5 = pl[5].constant;
+        // Establish the common extent once, before the lane loop.
+        let alive = &self.alive[..];
+        let n = alive.len();
+        let cx = &self.world_cx[..n]; let cy = &self.world_cy[..n]; let cz = &self.world_cz[..n];
+        let radius = &self.world_r[..n];
+        let visible = &self.visible[..n];
+        let mut i: usize = 0;
+        while i + 4 <= n {
+            // Keep the independent lanes separate from the data-dependent compaction.
+            let mut keep = [false; 4];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let k = i + lane;
+                let x = cx[k]; let y = cy[k]; let z = cz[k]; let r = -radius[k];
+                // Same strict rejection and operation order as Frustum::intersects_sphere.
+                let outside = (x0 * x + y0 * y + z0 * z + d0 < r)
+                    | (x1 * x + y1 * y + z1 * z + d1 < r)
+                    | (x2 * x + y2 * y + z2 * z + d2 < r)
+                    | (x3 * x + y3 * y + z3 * z + d3 < r)
+                    | (x4 * x + y4 * y + z4 * z + d4 < r)
+                    | (x5 * x + y5 * y + z5 * z + d5 < r);
+                keep[lane] = (alive[k] != 0) & (visible[k] != 0) & !outside;
+                lane += 1;
+            }
+            if keep[0] { out_visible.push(i as u32); }
+            if keep[1] { out_visible.push((i + 1) as u32); }
+            if keep[2] { out_visible.push((i + 2) as u32); }
+            if keep[3] { out_visible.push((i + 3) as u32); }
+            i += 4;
+        }
+        while i < n {
+            if alive[i] != 0 && visible[i] != 0 {
+                let s = Sphere::new(Vector3::new(cx[i], cy[i], cz[i]), radius[i]);
+                if frustum.intersects_sphere(&s) { out_visible.push(i as u32); }
+            }
+            i += 1;
+        }
+        out_visible.len()
+    }
+}

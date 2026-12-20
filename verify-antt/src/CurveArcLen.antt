@@ -1,0 +1,39 @@
+-- Arc lengths in nonnegative discrete units. Prefix 0 is the initial sample;
+-- count segments have count + 1 samples, including the final endpoint.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from threers_specs.IndirectBatch use offset, offset_monotone
+from threers_specs.Animation use clamp_index, clamp_index_in_bounds
+
+abbrev pub prefix : (ℕ → ℕ) → ℕ → ℕ
+prefix lengths i = offset lengths i
+
+pub prefix_monotone :
+    (lengths : ℕ → ℕ) (i j : ℕ) → i ≤ j → prefix lengths i ≤ prefix lengths j
+prefix_monotone lengths i j h = offset_monotone lengths i j h
+
+pub prefix_bounded_by_total :
+    (lengths : ℕ → ℕ) (count i : ℕ) → i < count
+  → (prefix lengths i ≤ prefix lengths (suc i)) × (prefix lengths (suc i) ≤ prefix lengths count)
+prefix_bounded_by_total lengths count i h =
+  (prefix_monotone lengths i (suc i) omega, prefix_monotone lengths (suc i) count h)
+
+-- The binary search interval is inclusive. A singleton at the final
+-- endpoint is a valid sample, but not a valid segment start.
+abbrev pub midpoint : ℕ → ℕ → ℕ
+midpoint lo hi = lo + (hi - lo) / 2
+
+pub midpoint_sample_in_bounds :
+    (lo hi count : ℕ) → lo ≤ hi → hi ≤ count → midpoint lo hi < suc count
+midpoint_sample_in_bounds lo hi count h b = omega (h, b)
+
+-- When more than one candidate remains we may also read the next sample.
+pub midpoint_in_bounds :
+    (lo hi count : ℕ) → lo < hi → hi ≤ count
+  → (lo ≤ midpoint lo hi) × (midpoint lo hi < hi) × (midpoint lo hi < count)
+midpoint_in_bounds lo hi count h b = (omega, omega h, omega (h, b))
+
+pub clamped_segment_in_bounds :
+    (i count : ℕ) → 0 < count
+  → (clamp_index i count < count) × (suc (clamp_index i count) < suc count)
+clamped_segment_in_bounds i count h =
+  let valid = clamp_index_in_bounds i count h in (valid, omega valid)

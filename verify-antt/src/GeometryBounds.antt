@@ -1,0 +1,59 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Formal vertex/index bounds proofs for `PlaneGeometry` and `BoxGeometry`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub plane_vertices : ℕ → ℕ → ℕ
+plane_vertices gx gy = (gx + 1) * (gy + 1)
+
+abbrev pub plane_indices : ℕ → ℕ → ℕ
+plane_indices gx gy = 6 * (gx * gy)
+
+abbrev pub box_vertices : ℕ → ℕ → ℕ → ℕ
+box_vertices ws hs ds =
+  2 * plane_vertices ds hs + 2 * plane_vertices ws ds + 2 * plane_vertices ws hs
+
+abbrev pub box_indices : ℕ → ℕ → ℕ → ℕ
+box_indices ws hs ds =
+  2 * plane_indices ds hs + 2 * plane_indices ws ds + 2 * plane_indices ws hs
+
+pub default_box_has_24_vertices : box_vertices 1 1 1 ≡ 24
+default_box_has_24_vertices = refl
+
+pub default_box_has_36_indices : box_indices 1 1 1 ≡ 36
+default_box_has_36_indices = refl
+
+pub sphere_32x16_vertices : plane_vertices 32 16 ≡ 561
+sphere_32x16_vertices = refl
+
+-- Monotonicity of multiplication on the right: `a ≤ b → k * a ≤ k * b`.
+pub mul_le_right : (k a b : ℕ) → a ≤ b → k * a ≤ k * b
+mul_le_right zero _ _ _ = omega
+mul_le_right (suc k) a b h = omega (mul_le_right k a b h)
+
+-- For any grid cell `(ix, iy)` with `ix < gx` and `iy < gy`, every corner
+-- index emitted by `PlaneGeometry` / `BoxGeometry::build_plane` lies strictly
+-- below `plane_vertices gx gy = (gx + 1) * (gy + 1)`.
+pub quad_corner_c_in_bounds :
+    (gx gy ix iy : ℕ)
+  → ix < gx
+  → iy < gy
+  → (ix + 1) + (gx + 1) * (iy + 1) < (gx + 1) * (gy + 1)
+quad_corner_c_in_bounds gx gy ix iy hx hy =
+  let step : (gx + 1) * (iy + 1) ≤ (gx + 1) * gy = mul_le_right (gx + 1) (iy + 1) gy (omega hy) in
+  omega step
+
+pub quad_all_corners_in_bounds :
+    (gx gy ix iy : ℕ)
+  → ix < gx
+  → iy < gy
+  → (ix + (gx + 1) * iy < plane_vertices gx gy)
+    × (ix + (gx + 1) * (iy + 1) < plane_vertices gx gy)
+    × ((ix + 1) + (gx + 1) * (iy + 1) < plane_vertices gx gy)
+    × ((ix + 1) + (gx + 1) * iy < plane_vertices gx gy)
+quad_all_corners_in_bounds gx gy ix iy hx hy =
+  let hc = quad_corner_c_in_bounds gx gy ix iy hx hy in
+  let hrow : (gx + 1) * iy ≤ (gx + 1) * (iy + 1) = mul_le_right (gx + 1) iy (iy + 1) omega in
+  (omega (hc, hrow), omega hc, hc, omega (hc, hrow))

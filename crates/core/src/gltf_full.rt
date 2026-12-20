@@ -1,0 +1,941 @@
+#![dialect(Rust)]
+
+//! Embedded glTF 2.0 triangle meshes, PNG images, skins and TRS animation.
+//! Material maps retain glTF texture indices; primitive image fields resolve
+//! the texture indirection. Track object indices are document node indices.
+
+use alloc::vec::Vec;
+use crate::animation::{AnimationClip, Interpolation, KeyframeTrack, TrackTarget, TrackValues};
+use crate::arena::ObjectId;
+use crate::buffer_geometry::BufferGeometry;
+use crate::loaders::GltfPrimitive;
+use crate::materials::Side;
+use crate::mesh_formats::{decimal, decode_bc1_rgba, decode_bc3_rgba, encode_png_rgba, finite,
+    le16, le32, parse_ply, parse_png_rgba, parse_stl, same, space, triangles, unsigned};
+use crate::physical_material::PhysicalMaterial;
+use crate::skinning::{Bone, Skeleton};
+use crate::texture::Texture2D;
+use threers_math::{Color, Matrix4, Quaternion, Vector3};
+use threers_math::scalar::{abs_f32, u32_to_f32};
+
+#[derive(Clone)]
+pub struct GltfFullPrimitive {
+    pub geometry: BufferGeometry,
+    pub material_index: Option<usize>,
+    pub node_matrix: Matrix4,
+    pub skin_indices: Vec<u16>,
+    pub skin_weights: Vec<f32>,
+    pub base_color_image: Option<usize>,
+    pub metallic_roughness_image: Option<usize>,
+    pub normal_image: Option<usize>,
+    pub emissive_image: Option<usize>,
+    pub skin_index: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct GltfFullAsset {
+    pub primitives: Vec<GltfFullPrimitive>,
+    pub materials: Vec<PhysicalMaterial>,
+    pub images: Vec<Texture2D>,
+    pub skins: Vec<Skeleton>,
+    pub animations: Vec<AnimationClip>,
+}
+
+// The animation module owns these types but does not derive Clone. Keep the
+// asset's clone independent, including all sampled keyframe data.
+impl Clone for AnimationClip {
+    fn clone(&self) -> Self {
+        let mut tracks = Vec::with_capacity(self.tracks.len());
+        let mut i = 0;
+        while i < self.tracks.len() {
+            let t = &self.tracks[i];
+            let values = match &t.values {
+                TrackValues::Vector(v) => TrackValues::Vector(v.clone()),
+                TrackValues::Quaternion(v) => TrackValues::Quaternion(v.clone()),
+                TrackValues::Color(v) => TrackValues::Color(v.clone()),
+                TrackValues::Scalar(v) => TrackValues::Scalar(v.clone()),
+            };
+            tracks.push(KeyframeTrack { object: t.object, target: t.target, times: t.times.clone(),
+                values, interpolation: t.interpolation });
+            i += 1;
+        }
+        Self { name: self.name.clone(), duration: self.duration, tracks }
+    }
+}
+
+// JSON. Objects store alternating keys and values. Decode escapes before
+// matching identifiers and names, and bound recursion independently of nodes.
+struct Value { kind: u8, text: Vec<u8>, children: Vec<Value> }
+struct Reader<'a> { bytes: &'a [u8], pos: usize }
+
+impl<'a> Reader<'a> {
+    fn whitespace(&mut self) {
+        while self.pos < self.bytes.len() && space(self.bytes[self.pos]) { self.pos += 1; }
+    }
+
+    fn take(&mut self, b: u8) -> bool {
+        if self.pos == self.bytes.len() || self.bytes[self.pos] != b { return false; }
+        self.pos += 1;
+        true
+    }
+
+    fn hex(&mut self) -> Option<u32> {
+        if self.bytes.len() - self.pos < 4 { return None; }
+        let mut n = 0;
+        let mut i = 0;
+        while i < 4 {
+            let c = self.bytes[self.pos];
+            let d = if c >= b'0' && c <= b'9' { c - b'0' }
+                else if c >= b'A' && c <= b'F' { c - b'A' + 10 }
+                else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else { return None; };
+            n = n * 16 + d as u32;
+            self.pos += 1;
+            i += 1;
+        }
+        Some(n)
+    }
+
+    fn quoted(&mut self) -> Option<Vec<u8>> {
+        if !self.take(b'"') { return None; }
+        let mut bytes = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' { return Some(bytes); }
+            if b < 32 { return None; }
+            if b != b'\\' { bytes.push(b); continue; }
+            if self.pos == self.bytes.len() { return None; }
+            let esc = self.bytes[self.pos];
+            self.pos += 1;
+            if esc == b'u' {
+                let mut c = self.hex()?;
+                if c >= 0xd800 && c <= 0xdbff {
+                    if !self.take(b'\\') || !self.take(b'u') { return None; }
+                    let low = self.hex()?;
+                    if low < 0xdc00 || low > 0xdfff { return None; }
+                    c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                } else if c >= 0xdc00 && c <= 0xdfff { return None; }
+                if c < 128 { bytes.push(c as u8); continue; }
+                if c < 2048 { bytes.push((192 | (c >> 6)) as u8); }
+                else {
+                    if c < 65536 { bytes.push((224 | (c >> 12)) as u8); }
+                    else {
+                        bytes.push((240 | (c >> 18)) as u8);
+                        bytes.push((128 | ((c >> 12) & 63)) as u8);
+                    }
+                    bytes.push((128 | ((c >> 6) & 63)) as u8);
+                }
+                bytes.push((128 | (c & 63)) as u8);
+            } else {
+                bytes.push(match esc {
+                    b'"' | b'\\' | b'/' => esc, b'b' => 8, b'f' => 12, b'n' => 10,
+                    b'r' => 13, b't' => 9, _ => return None,
+                });
+            }
+        }
+        None
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        self.whitespace();
+        if depth > 64 || self.pos == self.bytes.len() { return None; }
+        let kind = self.bytes[self.pos];
+        let mut text = Vec::new();
+        let mut children = Vec::new();
+        if kind == b'"' { text = self.quoted()?; }
+        else if kind == b'{' || kind == b'[' {
+            self.pos += 1;
+            let close = if kind == b'{' { b'}' } else { b']' };
+            self.whitespace();
+            if !self.take(close) {
+                loop {
+                    if kind == b'{' {
+                        children.push(Value { kind: b'"', text: self.quoted()?, children: Vec::new() });
+                        self.whitespace();
+                        if !self.take(b':') { return None; }
+                    }
+                    children.push(self.value(depth + 1)?);
+                    self.whitespace();
+                    if self.take(close) { break; }
+                    if !self.take(b',') { return None; }
+                    self.whitespace();
+                }
+            }
+        } else {
+            let start = self.pos;
+            while self.pos < self.bytes.len() {
+                let c = self.bytes[self.pos];
+                if space(c) || c == b',' || c == b'}' || c == b']' { break; }
+                self.pos += 1;
+            }
+            let raw = &self.bytes[start..self.pos];
+            if !same(raw, b"true") && !same(raw, b"false") && !same(raw, b"null") { decimal(raw, true)?; }
+            text.extend_from_slice(raw);
+        }
+        Some(Value { kind, text, children })
+    }
+}
+
+impl Value {
+    fn is(&self, s: &str) -> bool { self.kind == b'"' && same(&self.text, s.as_bytes()) }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        if self.kind != b'{' { return None; }
+        let mut i = 0;
+        while i < self.children.len() {
+            if self.children[i].is(key) { return Some(&self.children[i + 1]); }
+            i += 2;
+        }
+        None
+    }
+
+    fn array(&self, key: &str) -> Option<&[Value]> {
+        match self.get(key) {
+            Some(v) => if v.kind == b'[' { Some(&v.children[..]) } else { None },
+            None => Some(&[]),
+        }
+    }
+
+    fn name(&self) -> Option<Vec<u8>> {
+        match self.get("name") {
+            Some(v) => if v.kind == b'"' { Some(v.text.clone()) } else { None },
+            None => Some(Vec::new()),
+        }
+    }
+
+    fn uint(&self) -> Option<usize> {
+        if self.kind == b'"' { return None; }
+        Some(unsigned(&self.text)? as usize)
+    }
+
+    fn number(&self) -> Option<f32> {
+        if self.kind == b'"' { return None; }
+        decimal(&self.text, true)
+    }
+
+    fn index(&self, bound: usize) -> Option<usize> {
+        let i = self.uint()?;
+        if i < bound { Some(i) } else { None }
+    }
+
+    fn reference(&self, key: &str, bound: usize) -> Option<Option<usize>> {
+        match self.get(key) { Some(v) => Some(Some(v.index(bound)?)), None => Some(None) }
+    }
+
+    fn integer(&self, key: &str, fallback: usize) -> Option<usize> {
+        match self.get(key) { Some(v) => v.uint(), None => Some(fallback) }
+    }
+
+    fn scalar(&self, key: &str, fallback: f32) -> Option<f32> {
+        match self.get(key) { Some(v) => v.number(), None => Some(fallback) }
+    }
+
+    fn boolean(&self, key: &str) -> Option<bool> {
+        match self.get(key) {
+            None => Some(false),
+            Some(v) => match v.kind { b't' => Some(true), b'f' => Some(false), _ => None },
+        }
+    }
+
+    fn vector(&self, key: &str, out: &mut [f32]) -> Option<()> {
+        if let Some(v) = self.get(key) {
+            if v.kind != b'[' || v.children.len() != out.len() { return None; }
+            let mut i = 0;
+            while i < out.len() { out[i] = v.children[i].number()?; i += 1; }
+        }
+        Some(())
+    }
+}
+
+fn chunks(bytes: &[u8]) -> Option<(Value, &[u8])> {
+    if bytes.len() < 20 || !same(&bytes[..4], b"glTF") || le32(bytes, 4) != 2
+        || le32(bytes, 8) as usize != bytes.len() || !same(&bytes[16..20], b"JSON") { return None; }
+    let mut i = 12;
+    let mut text = None;
+    let mut bin = None;
+    while i < bytes.len() {
+        if bytes.len() - i < 8 { return None; }
+        let size = le32(bytes, i) as usize;
+        let kind = le32(bytes, i + 4);
+        i += 8;
+        if size % 4 != 0 || size > bytes.len() - i { return None; }
+        if kind == 0x4e4f534a {
+            if text.is_some() { return None; }
+            text = Some(&bytes[i..i + size]);
+        } else if kind == 0x004e4942 {
+            if bin.is_some() { return None; }
+            bin = Some(&bytes[i..i + size]);
+        }
+        i += size;
+    }
+    let mut parser = Reader { bytes: text?, pos: 0 };
+    let root = parser.value(0)?;
+    parser.whitespace();
+    if parser.pos != parser.bytes.len() || !root.get("asset")?.get("version")?.is("2.0") { return None; }
+    let buffers = root.array("buffers")?;
+    let mut data = bin?;
+    if buffers.len() > 1 { return None; }
+    if buffers.len() == 1 {
+        let len = buffers[0].get("byteLength")?.uint()?;
+        if buffers[0].get("uri").is_some() || len > data.len() || data.len() - len > 3 { return None; }
+        data = &data[..len];
+    }
+    Some((root, data))
+}
+
+struct View<'a> { bytes: &'a [u8], stride: usize }
+struct Document<'a> { views: Vec<View<'a>>, accessors: &'a [Value], meshes: &'a [Value] }
+struct Accessor<'a> {
+    bytes: &'a [u8], count: usize, stride: usize, width: usize, component: usize,
+    size: usize, normalized: bool,
+}
+
+impl<'a> Document<'a> {
+    fn new(root: &'a Value, bin: &'a [u8]) -> Option<Self> {
+        let entries = root.array("bufferViews")?;
+        let mut views = Vec::with_capacity(entries.len());
+        let mut i = 0;
+        while i < entries.len() {
+            let v = &entries[i];
+            let start = v.integer("byteOffset", 0)?;
+            let length = v.get("byteLength")?.uint()?;
+            let stride = v.integer("byteStride", 0)?;
+            if v.integer("buffer", 0)? != 0 || start > bin.len() || length > bin.len() - start
+                || stride > 252 || stride % 4 != 0 { return None; }
+            views.push(View { bytes: &bin[start..start + length], stride });
+            i += 1;
+        }
+        Some(Self { views, accessors: root.array("accessors")?, meshes: root.array("meshes")? })
+    }
+
+    fn accessor(&self, id: &Value) -> Option<Accessor<'a>> {
+        let a = &self.accessors[id.index(self.accessors.len())?];
+        if a.get("sparse").is_some() { return None; }
+        let view = &self.views[a.get("bufferView")?.index(self.views.len())?];
+        let shape = a.get("type")?;
+        let width = if shape.is("SCALAR") { 1 } else if shape.is("VEC2") { 2 }
+            else if shape.is("VEC3") { 3 } else if shape.is("VEC4") { 4 }
+            else if shape.is("MAT4") { 16 } else { return None; };
+        let component = a.get("componentType")?.uint()?;
+        let size = match component { 5121 => 1, 5123 => 2, 5125 | 5126 => 4, _ => return None };
+        let normalized = a.boolean("normalized")?;
+        let count = a.get("count")?.uint()?;
+        let offset = a.integer("byteOffset", 0)?;
+        let element = width * size;
+        let stride = if view.stride == 0 { element } else { view.stride };
+        // Validate the last complete element by division, before multiplication
+        // or allocating output. All scalar reads below stay inside this view.
+        if count == 0 || stride < element || offset > view.bytes.len()
+            || element > view.bytes.len() - offset || count - 1 > (view.bytes.len() - offset - element) / stride
+            || count > isize::MAX as usize / 4 / width { return None; }
+        Some(Accessor { bytes: &view.bytes[offset..], count, stride, width, component, size, normalized })
+    }
+
+    fn attribute(&self, attrs: &Value, name: &str, width: usize, count: usize) -> Option<Vec<f32>> {
+        if let Some(id) = attrs.get(name) {
+            let a = self.accessor(id)?;
+            let n = if width == 0 && a.width == 4 { 4 } else if width == 0 { 3 } else { width };
+            return a.floats(n, count, true);
+        }
+        Some(Vec::new())
+    }
+
+    fn primitive(&self, p: &Value, world: Matrix4, materials: usize) -> Option<GltfPrimitive> {
+        if p.integer("mode", 4)? != 4 { return None; }
+        let attrs = p.get("attributes")?;
+        let position = self.accessor(attrs.get("POSITION")?)?;
+        let count = position.count;
+        let points = position.floats(3, count, false)?;
+        let normals = self.attribute(attrs, "NORMAL", 3, count)?;
+        let uv = self.attribute(attrs, "TEXCOORD_0", 2, count)?;
+        let colors = self.attribute(attrs, "COLOR_0", 0, count)?;
+        let mut index = None;
+        if let Some(id) = p.get("indices") {
+            let a = self.accessor(id)?;
+            if a.width != 1 || a.normalized || a.component == 5126 { return None; }
+            let mut values = Vec::with_capacity(a.count);
+            let mut i = 0;
+            while i < a.count {
+                let id = a.raw(i, 0);
+                if id as usize >= count { return None; }
+                values.push(id);
+                i += 1;
+            }
+            index = Some(values);
+        }
+        let geometry = triangles(points, normals, uv, colors, index)?;
+        Some(GltfPrimitive { geometry, material_index: p.reference("material", materials)?, node_matrix: world })
+    }
+
+    fn emit(&self, mesh: usize, world: Matrix4, skin_index: Option<usize>, sources: &[usize],
+        out: &mut GltfFullAsset) -> Option<()> {
+        let primitives = self.meshes[mesh].array("primitives")?;
+        if primitives.len() == 0 { return None; }
+        let mut i = 0;
+        while i < primitives.len() {
+            let p = &primitives[i];
+            let base = self.primitive(p, world, out.materials.len())?;
+            let count = base.geometry.vertex_count();
+            let attrs = p.get("attributes")?;
+            let skin_weights = self.attribute(attrs, "WEIGHTS_0", 4, count)?;
+            let mut skin_indices = Vec::new();
+            if let Some(id) = attrs.get("JOINTS_0") {
+                let a = self.accessor(id)?;
+                if a.width != 4 || a.count != count || a.normalized || a.size > 2 { return None; }
+                let mut j = 0;
+                while j < count * 4 {
+                    let joint = a.raw(j / 4, j % 4);
+                    if let Some(skin) = skin_index {
+                        if joint as usize >= out.skins[skin].bones.len() { return None; }
+                    }
+                    skin_indices.push(joint as u16);
+                    j += 1;
+                }
+            }
+            if skin_indices.len() != skin_weights.len() || (skin_index.is_some() && skin_indices.len() == 0) { return None; }
+            let m = match base.material_index {
+                Some(id) => out.materials[id], None => PhysicalMaterial::new(Color::WHITE),
+            };
+            out.primitives.push(GltfFullPrimitive {
+                geometry: base.geometry, material_index: base.material_index, node_matrix: base.node_matrix,
+                skin_indices, skin_weights, skin_index,
+                base_color_image: source(m.map, sources), metallic_roughness_image: source(m.metalness_map, sources),
+                normal_image: source(m.normal_map, sources), emissive_image: source(m.emissive_map, sources),
+            });
+            i += 1;
+        }
+        Some(())
+    }
+}
+
+impl<'a> Accessor<'a> {
+    fn raw(&self, i: usize, channel: usize) -> u32 {
+        let at = i * self.stride + channel * self.size;
+        match self.size {
+            1 => self.bytes[at] as u32, 2 => le16(self.bytes, at) as u32, _ => le32(self.bytes, at),
+        }
+    }
+
+    fn floats(&self, width: usize, count: usize, allow_normalized: bool) -> Option<Vec<f32>> {
+        if self.count != count || self.width != width { return None; }
+        let real = self.component == 5126;
+        if real && self.normalized { return None; }
+        if !real && (!allow_normalized || !self.normalized || self.size > 2) { return None; }
+        let divisor = if self.size == 1 { 255.0 } else { 65535.0 };
+        let mut data = Vec::with_capacity(count * width);
+        let mut i = 0;
+        while i < count {
+            let mut k = 0;
+            while k < width {
+                let bits = self.raw(i, k);
+                let value = if real { f32::from_bits(bits) } else { u32_to_f32(bits) / divisor };
+                if !finite(value) { return None; }
+                data.push(value);
+                k += 1;
+            }
+            i += 1;
+        }
+        Some(data)
+    }
+}
+
+fn texture(v: &Value, key: &str, count: usize) -> Option<Option<u32>> {
+    match v.get(key) {
+        Some(info) => Some(Some(info.get("index")?.index(count)? as u32)), None => Some(None),
+    }
+}
+
+// Texture references and sources are validated when reading the material table.
+fn source(map: Option<u32>, sources: &[usize]) -> Option<usize> {
+    match map { Some(id) => Some(sources[id as usize]), None => None }
+}
+
+fn material(v: &Value, textures: usize) -> Option<PhysicalMaterial> {
+    if v.kind != b'{' { return None; }
+    let mut m = PhysicalMaterial::new(Color::WHITE);
+    m.metalness = 1.0;
+    m.roughness = 1.0;
+    if let Some(pbr) = v.get("pbrMetallicRoughness") {
+        if pbr.kind != b'{' { return None; }
+        let mut base = [1.0; 4];
+        pbr.vector("baseColorFactor", &mut base)?;
+        m.color = Color::new(base[0], base[1], base[2]);
+        m.opacity = base[3];
+        m.metalness = pbr.scalar("metallicFactor", 1.0)?;
+        m.roughness = pbr.scalar("roughnessFactor", 1.0)?;
+        m.map = texture(pbr, "baseColorTexture", textures)?;
+        m.roughness_map = texture(pbr, "metallicRoughnessTexture", textures)?;
+        m.metalness_map = m.roughness_map;
+    }
+    let mut e = [0.0; 3];
+    v.vector("emissiveFactor", &mut e)?;
+    m.emissive = Color::new(e[0], e[1], e[2]);
+    m.emissive_map = texture(v, "emissiveTexture", textures)?;
+    m.normal_map = texture(v, "normalTexture", textures)?;
+    m.ao_map = texture(v, "occlusionTexture", textures)?;
+    if let Some(mode) = v.get("alphaMode") {
+        if mode.is("MASK") { m.alpha_test = v.scalar("alphaCutoff", 0.5)?; }
+        else if mode.is("BLEND") { m.transparent = true; }
+        else if !mode.is("OPAQUE") { return None; }
+    }
+    if v.boolean("doubleSided")? { m.side = Side::Double; }
+    Some(m)
+}
+
+fn resources(root: &Value, doc: &Document<'_>, out: &mut GltfFullAsset) -> Option<Vec<usize>> {
+    let images = root.array("images")?;
+    let textures = root.array("textures")?;
+    let mut sources = Vec::with_capacity(textures.len());
+    let mut i = 0;
+    while i < textures.len() {
+        sources.push(textures[i].get("source")?.index(images.len())?);
+        i += 1;
+    }
+    let mut srgb = Vec::new();
+    srgb.resize(images.len(), false);
+    let materials = root.array("materials")?;
+    i = 0;
+    while i < materials.len() {
+        let m = material(&materials[i], sources.len())?;
+        if let Some(id) = source(m.map, &sources) { srgb[id] = true; }
+        if let Some(id) = source(m.emissive_map, &sources) { srgb[id] = true; }
+        out.materials.push(m);
+        i += 1;
+    }
+    i = 0;
+    while i < images.len() {
+        let image = &images[i];
+        if let Some(mime) = image.get("mimeType") {
+            if !mime.is("image/png") { return None; }
+        }
+        let view = image.get("bufferView")?.index(doc.views.len())?;
+        let png = parse_png_rgba(doc.views[view].bytes)?;
+        out.images.push(Texture2D::new_rgba8(png.width, png.height, png.rgba, srgb[i]));
+        i += 1;
+    }
+    Some(sources)
+}
+
+struct Node {
+    parent: Option<usize>, children: Vec<usize>, local: Matrix4, world: Matrix4,
+    mesh: Option<usize>, skin: Option<usize>,
+}
+
+fn local(v: &Value) -> Option<Matrix4> {
+    if v.get("matrix").is_some() {
+        if v.get("translation").is_some() || v.get("scale").is_some() || v.get("rotation").is_some() { return None; }
+        let mut matrix = Matrix4::identity();
+        v.vector("matrix", &mut matrix.elements)?;
+        return Some(matrix);
+    }
+    let mut t = [0.0; 3];
+    let mut r = [0.0, 0.0, 0.0, 1.0];
+    let mut s = [1.0; 3];
+    v.vector("translation", &mut t)?;
+    v.vector("rotation", &mut r)?;
+    v.vector("scale", &mut s)?;
+    Some(Matrix4::compose(Vector3::new(t[0], t[1], t[2]),
+        Quaternion::new(r[0], r[1], r[2], r[3]).normalize(), Vector3::new(s[0], s[1], s[2])))
+}
+
+// Validate the entire forest, but emit only the selected scene, in root/child
+// order. The explicit stack keeps deep node chains off the call stack.
+fn hierarchy(root: &Value, meshes: usize, skins: usize) -> Option<(Vec<Node>, Vec<usize>)> {
+    let entries = root.array("nodes")?;
+    let mut nodes = Vec::with_capacity(entries.len());
+    let mut i = 0;
+    while i < entries.len() {
+        let v = &entries[i];
+        if v.kind != b'{' { return None; }
+        nodes.push(Node { parent: None, children: Vec::new(), local: local(v)?, world: Matrix4::identity(),
+            mesh: v.reference("mesh", meshes)?, skin: v.reference("skin", skins)? });
+        i += 1;
+    }
+    i = 0;
+    while i < nodes.len() {
+        let children = entries[i].array("children")?;
+        let mut k = 0;
+        while k < children.len() {
+            let child = children[k].index(nodes.len())?;
+            if nodes[child].parent.is_some() { return None; }
+            nodes[child].parent = Some(i);
+            nodes[i].children.push(child);
+            k += 1;
+        }
+        i += 1;
+    }
+    let scenes = root.array("scenes")?;
+    let mut selected = Vec::new();
+    selected.resize(nodes.len(), false);
+    let mut stack = Vec::new();
+    if scenes.len() > 0 {
+        let scene = root.integer("scene", 0)?;
+        if scene >= scenes.len() { return None; }
+        let roots = scenes[scene].array("nodes")?;
+        i = roots.len();
+        while i > 0 {
+            i -= 1;
+            let id = roots[i].index(nodes.len())?;
+            if nodes[id].parent.is_some() || selected[id] { return None; }
+            selected[id] = true;
+            stack.push((id, true));
+        }
+    }
+    i = nodes.len();
+    while i > 0 {
+        i -= 1;
+        if nodes[i].parent.is_none() && !selected[i] { stack.push((i, scenes.len() == 0)); }
+    }
+    let mut visited = 0;
+    let mut order = Vec::new();
+    while let Some((id, visible)) = stack.pop() {
+        let world = match nodes[id].parent {
+            Some(parent) => nodes[parent].world.multiply(&nodes[id].local), None => nodes[id].local,
+        };
+        let mut k = 0;
+        while k < 16 { if !finite(world.elements[k]) { return None; } k += 1; }
+        nodes[id].world = world;
+        if visible { order.push(id); }
+        visited += 1;
+        k = nodes[id].children.len();
+        while k > 0 { k -= 1; stack.push((nodes[id].children[k], visible)); }
+    }
+    // With at most one parent per node, a cycle can only be disconnected.
+    if visited != nodes.len() { return None; }
+    Some((nodes, order))
+}
+
+fn skeleton(doc: &Document<'_>, skin: &Value, nodes: &[Node], entries: &[Value]) -> Option<Skeleton> {
+    let joints = skin.array("joints")?;
+    if joints.len() == 0 { return None; }
+    if let Some(root) = skin.get("skeleton") { root.index(nodes.len())?; }
+    let mut joint_id = Vec::new();
+    joint_id.resize(nodes.len(), None);
+    let mut i = 0;
+    while i < joints.len() {
+        let node = joints[i].index(nodes.len())?;
+        if joint_id[node].is_some() { return None; }
+        joint_id[node] = Some(i);
+        i += 1;
+    }
+    let mut inverse = Vec::new();
+    if let Some(id) = skin.get("inverseBindMatrices") {
+        let a = doc.accessor(id)?;
+        if a.count < joints.len() { return None; }
+        inverse = a.floats(16, a.count, false)?;
+    }
+    let mut bones = Vec::with_capacity(joints.len());
+    i = 0;
+    while i < joints.len() {
+        let node = joints[i].uint()?;
+        let mut local = nodes[node].local;
+        let mut parent = None;
+        let mut ancestor = nodes[node].parent;
+        // A joint can have non-joint ancestors. Fold these into its local TRS
+        // so the skeleton still composes into the document's world space.
+        while let Some(id) = ancestor {
+            if joint_id[id].is_some() { parent = joint_id[id]; break; }
+            local = nodes[id].local.multiply(&local);
+            ancestor = nodes[id].parent;
+        }
+        let (position, rotation, scale) = local.decompose();
+        let mut inverse_bind_matrix = Matrix4::identity();
+        if inverse.len() != 0 {
+            let mut k = 0;
+            while k < 16 { inverse_bind_matrix.elements[k] = inverse[16 * i + k]; k += 1; }
+        }
+        bones.push(Bone { name: entries[node].name()?, parent, position, rotation, scale, inverse_bind_matrix });
+        i += 1;
+    }
+    Some(Skeleton::new(bones))
+}
+
+fn animation(doc: &Document<'_>, v: &Value, node_count: usize) -> Option<AnimationClip> {
+    let samplers = v.array("samplers")?;
+    let channels = v.array("channels")?;
+    if channels.len() == 0 { return None; }
+    let mut tracks = Vec::with_capacity(channels.len());
+    let mut duration = 0.0;
+    let mut i = 0;
+    while i < channels.len() {
+        let c = &channels[i];
+        let target = c.get("target")?;
+        let object = ObjectId::new(target.get("node")?.index(node_count)? as u32, 1);
+        let path = target.get("path")?;
+        let sampler = &samplers[c.get("sampler")?.index(samplers.len())?];
+        let mut interpolation = Interpolation::Linear;
+        if let Some(mode) = sampler.get("interpolation") {
+            if mode.is("STEP") { interpolation = Interpolation::Step; }
+            else if !mode.is("LINEAR") { return None; }
+        }
+        let input = doc.accessor(sampler.get("input")?)?;
+        let times = input.floats(1, input.count, false)?;
+        let mut k = 0;
+        while k < times.len() {
+            if times[k] < 0.0 || (k != 0 && times[k - 1] >= times[k]) { return None; }
+            if times[k] > duration { duration = times[k]; }
+            k += 1;
+        }
+        let output = doc.accessor(sampler.get("output")?)?;
+        let track = if path.is("rotation") {
+            let data = output.floats(4, times.len(), true)?;
+            let mut values = Vec::with_capacity(times.len());
+            k = 0;
+            while k < data.len() {
+                values.push(Quaternion::new(data[k], data[k + 1], data[k + 2], data[k + 3]).normalize());
+                k += 4;
+            }
+            KeyframeTrack::quaternion(object, TrackTarget::Quaternion, times, values)
+        } else {
+            let kind = if path.is("translation") { TrackTarget::Position }
+                else if path.is("scale") { TrackTarget::Scale } else { return None; };
+            let data = output.floats(3, times.len(), false)?;
+            let mut values = Vec::with_capacity(times.len());
+            k = 0;
+            while k < data.len() {
+                values.push(Vector3::new(data[k], data[k + 1], data[k + 2]));
+                k += 3;
+            }
+            KeyframeTrack::vector(object, kind, times, values)
+        };
+        tracks.push(track.with_interpolation(interpolation));
+        i += 1;
+    }
+    Some(AnimationClip { name: v.name()?, duration, tracks })
+}
+
+/// Load a single embedded BIN buffer. Unsupported external resources, sparse
+/// accessors and non-triangle topologies fail instead of yielding partial data.
+pub fn parse_glb_full(bytes: &[u8]) -> Option<GltfFullAsset> {
+    let (root, bin) = chunks(bytes)?;
+    let doc = Document::new(&root, bin)?;
+    let mut out = GltfFullAsset { primitives: Vec::new(), materials: Vec::new(), images: Vec::new(),
+        skins: Vec::new(), animations: Vec::new() };
+    let sources = resources(&root, &doc, &mut out)?;
+    let skins = root.array("skins")?;
+    let entries = root.array("nodes")?;
+    let (nodes, order) = hierarchy(&root, doc.meshes.len(), skins.len())?;
+    let mut i = 0;
+    while i < skins.len() {
+        out.skins.push(skeleton(&doc, &skins[i], &nodes, entries)?);
+        i += 1;
+    }
+    let clips = root.array("animations")?;
+    i = 0;
+    while i < clips.len() { out.animations.push(animation(&doc, &clips[i], nodes.len())?); i += 1; }
+    i = 0;
+    if nodes.len() == 0 {
+        while i < doc.meshes.len() { doc.emit(i, Matrix4::identity(), None, &sources, &mut out)?; i += 1; }
+    } else {
+        while i < order.len() {
+            let node = &nodes[order[i]];
+            if let Some(mesh) = node.mesh { doc.emit(mesh, node.world, node.skin, &sources, &mut out)?; }
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+// Runtime fixtures, including streams compressed independently by zlib.
+fn put32(data: &mut [u8], offset: usize, n: u32) {
+    data[offset] = n as u8;
+    data[offset + 1] = (n >> 8) as u8;
+    data[offset + 2] = (n >> 16) as u8;
+    data[offset + 3] = (n >> 24) as u8;
+}
+
+fn mesh_tests() -> Option<()> {
+    let mut stl = [0u8; 135];
+    stl[0] = b's'; stl[1] = b'o'; stl[2] = b'l'; stl[3] = b'i'; stl[4] = b'd'; stl[5] = b' ';
+    put32(&mut stl, 80, 1);
+    put32(&mut stl, 108, 2.0f32.to_bits());
+    put32(&mut stl, 124, 3.0f32.to_bits());
+    let g = parse_stl(&stl[..134])?;
+    if parse_stl(&stl)?.triangle_count() != 1 || g.triangle_count() != 1 || g.normal.as_ref()?.get_vec3(2)?.z < 0.999
+        || g.bounding_box?.max.y != 3.0 || g.bounding_sphere?.radius < 1.8 || parse_stl(&stl[..133]).is_some() { return None; }
+    let g = parse_stl(b"solid example\nfacet normal 0 -4 0 outer loop vertex 0 0 0 vertex 1e0 0 0 vertex 0 0 .5 endloop endfacet\nendsolid example")?;
+    if g.vertex_count() != 3 || g.normal.as_ref()?.get_vec3(1)?.y > -0.999 || g.bounding_box?.max.z != 0.5 { return None; }
+    let mut ply = Vec::new();
+    ply.extend_from_slice(b"ply\nformat ascii 1.0\ncomment reordered fields\nelement vertex 4\nproperty float y\nproperty float x\nproperty float z\n");
+    ply.extend_from_slice(b"property uchar red\nproperty uchar green\nproperty uchar blue\nproperty float s\nproperty float t\n");
+    ply.extend_from_slice(b"element face 1\nproperty list uchar int vertex_indices\nend_header\n");
+    ply.extend_from_slice(b"0 0 0 255 0 0 0 0\n0 1 0 0 255 0 1 0\n1 1 0 0 0 255 1 1\n1 0 0 0 0 0 0 1\n4 0 1 2 3\n");
+    let g = parse_ply(&ply)?;
+    if g.triangle_count() != 2 || g.triangle_vertex_indices(1)?.1 != 2 || g.triangle_vertex_indices(1)?.2 != 3
+        || g.normal.as_ref()?.get_vec3(0)?.z < 0.999 || g.uv.as_ref()?.get_vec2(2)?.x != 1.0
+        || g.color.as_ref()?.get_vec3(1)?.y != 1.0 { return None; }
+    ply.clear();
+    ply.extend_from_slice(b"ply\r\nformat binary_little_endian 1.0\r\nelement vertex 3\r\nproperty float x\r\nproperty float y\r\nproperty float z\r\n");
+    ply.extend_from_slice(b"element face 1\r\nproperty list uchar ushort vertex_indices\r\nend_header\r\n");
+    let start = ply.len();
+    ply.resize(start + 36, 0);
+    put32(&mut ply, start + 12, 2.0f32.to_bits());
+    put32(&mut ply, start + 28, 3.0f32.to_bits());
+    ply.extend_from_slice(&[3, 0, 0, 1, 0, 2, 0]);
+    let g = parse_ply(&ply)?;
+    if g.triangle_count() != 1 || g.bounding_box?.max.x != 2.0 || g.normal.as_ref()?.get_vec3(1)?.z < 0.999 { return None; }
+    ply[start + 41] = 3;
+    if parse_ply(&ply).is_some() { return None; }
+    Some(())
+}
+
+fn fixed_png() -> [u8; 74] {
+    [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,1,8,6,0,0,0,244,34,127,138,
+        0,0,0,17,73,68,65,84,120,156,99,120,45,24,121,135,239,117,202,127,0,18,250,4,142,164,100,191,220,
+        0,0,0,0,73,69,78,68,174,66,96,130]
+}
+
+fn image_tests() -> Option<()> {
+    let mut pixels = Vec::new();
+    let mut i = 0;
+    while i < 65536 { pixels.push((i * 13) as u8); i += 1; }
+    let mut encoded = encode_png_rgba(&pixels, 256, 64)?;
+    let decoded = parse_png_rgba(&encoded)?;
+    if decoded.width != 256 || decoded.height != 64 || !same(&pixels, &decoded.rgba) { return None; }
+    encoded[51] ^= 1;
+    if parse_png_rgba(&encoded).is_some() { return None; }
+    let fixed = parse_png_rgba(&fixed_png())?;
+    if !same(&fixed.rgba, &[235,17,89,220,14,235,100,255]) { return None; }
+    // zlib level 9, dynamic tree split across IDATs, filters 0/1/2/3/4.
+    let compressed = [137u8,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,1,0,0,0,0,5,8,6,0,0,0,170,200,50,97,
+        0,0,0,22,73,68,65,84,120,218,237,212,193,10,128,32,16,132,225,45,103,35,122,234,14,245,220,37,118,137,
+        105,216,95,221,0,0,0,77,73,68,65,84,110,133,137,226,63,240,29,23,217,17,214,140,16,210,109,134,224,58,
+        20,220,0,244,103,140,7,192,0,116,106,90,230,85,138,215,0,248,197,254,125,118,163,191,236,158,157,166,
+        43,16,90,231,175,103,148,243,253,6,59,84,197,127,83,162,83,149,220,165,22,126,223,255,218,229,4,221,
+        18,50,37,107,164,8,253,0,0,0,0,73,69,78,68,174,66,96,130];
+    let image = parse_png_rgba(&compressed)?;
+    if image.width != 256 || image.height != 5 { return None; }
+    i = 0;
+    while i < 1280 {
+        let x = i % 256;
+        let y = i / 256;
+        let expected = if y == 0 { [0; 4] } else {
+            [(x * 4 + y * 3) as u8, (x * 3 + y * 5) as u8, (x * 5 + y * 4) as u8, 255]
+        };
+        if !same(&image.rgba[i * 4..i * 4 + 4], &expected) { return None; }
+        i += 1;
+    }
+    let bc1 = decode_bc1_rgba(&[0,248,31,0,228,0,0,0], 4, 1)?;
+    if !same(&bc1, &[255,0,0,255,0,0,255,255,170,0,85,255,85,0,170,255]) { return None; }
+    if decode_bc1_rgba(&[0,0,255,255,3,0,0,0], 1, 1)?[3] != 0 { return None; }
+    let bc3 = decode_bc3_rgba(&[0,255,62,0,0,0,0,0,0,0,255,255,15,0,0,0], 2, 1)?;
+    if !same(&bc3, &[170,170,170,0,170,170,170,255]) { return None; }
+    let bc3 = decode_bc3_rgba(&[255,0,2,0,0,0,0,0,0,248,0,0,0,0,0,0], 1, 1)?;
+    if !same(&bc3, &[255,0,0,218]) { return None; }
+    Some(())
+}
+
+fn fixture() -> Vec<u8> {
+    let mut b = Vec::new();
+    b.resize(20, 0);
+    b.extend_from_slice(b"{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":402}],\"bufferViews\":[");
+    b.extend_from_slice(b"{\"buffer\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":24},");
+    b.extend_from_slice(b"{\"buffer\":0,\"byteOffset\":72,\"byteLength\":3},{\"buffer\":0,\"byteOffset\":76,\"byteLength\":128},{\"buffer\":0,\"byteOffset\":204,\"byteLength\":8},");
+    b.extend_from_slice(b"{\"buffer\":0,\"byteOffset\":212,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":236,\"byteLength\":32},{\"buffer\":0,\"byteOffset\":268,\"byteLength\":12},");
+    b.extend_from_slice(b"{\"buffer\":0,\"byteOffset\":280,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":292,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":328,\"byteLength\":74}],");
+    b.extend_from_slice(b"\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},");
+    b.extend_from_slice(b"{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},");
+    b.extend_from_slice(b"{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\",\"normalized\":true},");
+    b.extend_from_slice(b"{\"bufferView\":3,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"},");
+    b.extend_from_slice(b"{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},");
+    b.extend_from_slice(b"{\"bufferView\":5,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},");
+    b.extend_from_slice(b"{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},");
+    b.extend_from_slice(b"{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},");
+    b.extend_from_slice(b"{\"bufferView\":8,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\",\"normalized\":true},");
+    b.extend_from_slice(b"{\"bufferView\":9,\"componentType\":5123,\"count\":3,\"type\":\"VEC2\",\"normalized\":true},");
+    b.extend_from_slice(b"{\"bufferView\":10,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],");
+    b.extend_from_slice(b"\"images\":[{\"bufferView\":11,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0},{\"source\":0}],");
+    b.extend_from_slice(b"\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.25,1,0.5,0.75],\"metallicFactor\":0.8,\"roughnessFactor\":0.4,");
+    b.extend_from_slice(b"\"baseColorTexture\":{\"index\":1},\"metallicRoughnessTexture\":{\"index\":0}},\"normalTexture\":{\"index\":1},\"emissiveTexture\":{\"index\":0},");
+    b.extend_from_slice(b"\"emissiveFactor\":[0,0.2,0],\"alphaMode\":\"MASK\",\"alphaCutoff\":0.3,\"doubleSided\":true}],");
+    b.extend_from_slice(b"\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2,\"COLOR_0\":8,\"TEXCOORD_0\":9,\"NORMAL\":10}}]}],");
+    b.extend_from_slice(b"\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"skin\":0,\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,3,0,0,1],\"children\":[1]},");
+    b.extend_from_slice(b"{\"name\":\"root\",\"translation\":[0,1,0],\"children\":[2]},{\"name\":\"t\\u0069p\",\"translation\":[0,2,0]}],\"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":4}],");
+    b.extend_from_slice(b"\"animations\":[{\"name\":\"move\",\"samplers\":[{\"input\":5,\"output\":6,\"interpolation\":\"LINEAR\"},{\"input\":5,\"output\":7,\"interpolation\":\"STEP\"}],");
+    b.extend_from_slice(b"\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}},{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"rotation\"}}]}]}");
+    while b.len() % 4 != 0 { b.push(32); }
+    let chunk = b.len();
+    let base = chunk + 8;
+    b.resize(base + 328, 0);
+    b.extend_from_slice(&fixed_png());
+    b.resize(base + 404, 0);
+    put32(&mut b, 0, 0x46546c67);
+    put32(&mut b, 4, 2);
+    put32(&mut b, 8, (base + 404) as u32);
+    put32(&mut b, 12, (chunk - 20) as u32);
+    put32(&mut b, 16, 0x4e4f534a);
+    put32(&mut b, chunk, 404);
+    put32(&mut b, chunk + 4, 0x004e4942);
+    let one = 1.0f32.to_bits();
+    put32(&mut b, base + 12, one);
+    put32(&mut b, base + 28, one);
+    let mut i = 0;
+    while i < 3 {
+        b[base + 36 + 4 * i] = if i == 0 { 0 } else { 1 };
+        b[base + 48 + 8 * i] = 255;
+        b[base + 49 + 8 * i] = 255;
+        b[base + 72 + i] = i as u8;
+        b[base + 268 + 5 * i] = 255;
+        b[base + 271 + 4 * i] = 255;
+        put32(&mut b, base + 300 + 12 * i, one);
+        i += 1;
+    }
+    i = 0;
+    while i < 2 {
+        let at = base + 76 + i * 64;
+        let mut k = 0;
+        while k < 4 { put32(&mut b, at + k * 20, one); k += 1; }
+        put32(&mut b, at + 48, (-3.0f32).to_bits());
+        put32(&mut b, at + 52, if i == 0 { (-1.0f32).to_bits() } else { (-3.0f32).to_bits() });
+        i += 1;
+    }
+    put32(&mut b, base + 208, 2.0f32.to_bits());
+    put32(&mut b, base + 216, one);
+    put32(&mut b, base + 224, 2.0f32.to_bits());
+    put32(&mut b, base + 228, 3.0f32.to_bits());
+    put32(&mut b, base + 232, 4.0f32.to_bits());
+    put32(&mut b, base + 248, one);
+    put32(&mut b, base + 256, one);
+    b[base + 284] = 255; b[base + 285] = 255;
+    b[base + 290] = 255; b[base + 291] = 255;
+    b
+}
+
+fn glb_tests() -> Option<()> {
+    let mut bytes = fixture();
+    let asset = parse_glb_full(&bytes)?;
+    if asset.primitives.len() != 1 || asset.materials.len() != 1 || asset.images.len() != 1
+        || asset.skins.len() != 1 || asset.animations.len() != 1 { return None; }
+    let p = &asset.primitives[0];
+    let m = &asset.materials[0];
+    let image = &asset.images[0];
+    if p.geometry.triangle_count() != 1 || p.node_matrix.elements[12] != 3.0 || p.material_index? != 0
+        || p.geometry.color.as_ref()?.get_vec3(1)?.y != 1.0 || p.geometry.uv.as_ref()?.get_vec2(2)?.y != 1.0
+        || p.geometry.normal.as_ref()?.get_vec3(0)?.z != 1.0 || p.skin_index? != 0
+        || p.skin_indices.len() != 12 || p.skin_weights.len() != 12 || p.skin_indices[4] != 1 || p.skin_weights[8] != 1.0
+        || p.base_color_image? != 0 || p.emissive_image? != 0 || p.normal_image? != 0 || p.metallic_roughness_image? != 0
+        || m.map? != 1 || m.color.r != 0.25 || m.opacity != 0.75 || m.metalness != 0.8 || m.roughness != 0.4
+        || m.emissive.g != 0.2 || m.side != Side::Double || m.alpha_test != 0.3 || m.transparent
+        || image.width != 2 || image.height != 1 || !same(&image.data, &[235,17,89,220,14,235,100,255]) { return None; }
+    let skin = &asset.skins[0];
+    if skin.bones.len() != 2 || skin.bones[0].parent.is_some() || skin.bones[1].parent? != 0
+        || !same(&skin.bones[1].name, b"tip") || skin.bones[1].inverse_bind_matrix.elements[13] != -3.0
+        || skin.world_matrices[1].elements[12] != 3.0 || abs_f32(skin.world_matrices[1].elements[13] - 3.0) > 0.00001
+        || abs_f32(skin.bone_palette[1][13]) > 0.00001 { return None; }
+    let clip = &asset.animations[0];
+    if !same(&clip.name, b"move") || clip.duration != 2.0 || clip.tracks.len() != 2
+        || clip.tracks[0].target != TrackTarget::Position || clip.tracks[0].object.index != 1
+        || clip.tracks[0].sample_vector(1.0)?.y != 2.0 || clip.tracks[1].target != TrackTarget::Quaternion
+        || clip.tracks[1].object.index != 2 || clip.tracks[1].interpolation != Interpolation::Step
+        || clip.tracks[1].sample_quaternion(1.0)?.w < 0.999 || clip.tracks[1].sample_quaternion(2.0)?.y < 0.999 { return None; }
+    let base = bytes.len() - 404;
+    bytes[base + 74] = 3;
+    if parse_glb_full(&bytes).is_some() { return None; }
+    put32(&mut bytes, 12, 0xffff_fffc);
+    if parse_glb_full(&bytes).is_some() { return None; }
+    Some(())
+}
+
+pub fn run_mesh_formats_and_gltf_full_tests() -> bool {
+    mesh_tests().is_some() && image_tests().is_some() && glb_tests().is_some()
+}

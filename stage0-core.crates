@@ -1,0 +1,9 @@
+core rattle/rattle/library/core/src/lib.rt
+os rattle/rattle/library/os/src/lib.rt
+access rattle/rattle/library/access/src/lib.rt os
+heap rattle/rattle/library/heap/src/lib.rt access os
+global rattle/rattle/library/global/src/lib.rt
+alloc rattle/rattle/library/alloc/src/lib.rt global
+threers_math crates/math/src/lib.rt
+threers_core crates/core/src/lib.rt alloc threers_math
+verify_runner crates/verify_runner/src/main.rt heap global alloc threers_math threers_core

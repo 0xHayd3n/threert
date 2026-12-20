@@ -1,0 +1,295 @@
+#![dialect(Rust)]
+
+//! Seeded synthetic bright-star sky and camera-relative, Y-up orbital terrain.
+
+use alloc::vec::Vec;
+use crate::atmosphere::{
+    AtmosphereParams, compute_irradiance_lut_f16, compute_scattering_lut_f16,
+    compute_transmittance_lut_f16, eval_cornette_shanks, eval_rayleigh_phase,
+    f16_bits_to_f32, f32_to_f16_bits, transmittance_r_mu_from_uv, transmittance_uv_from_r_mu,
+};
+use crate::volumetric_clouds::{
+    eval_cloud_multi_scatter, generate_cloud_curl_2d_rgba8, generate_cloud_detail_3d_rgba8,
+    generate_cloud_shape_3d_rgba8, generate_local_weather_2d_rgba8, worley_3d_tileable,
+};
+use threers_math::{Rng, Vector3};
+use threers_math::scalar::{
+    PI, TAU, abs_f32, clamp_f32, cos_f32, f32_to_u8_clamped, max_f32, min_f32,
+    sin_f32, soft_ln_f64, sqrt_f32, usize_to_f32,
+};
+
+// Ballesteros B-V temperature, then the Planckian locus approximation in CIE
+// 1931 xy (1667..25000 K). Convert xyY to linear sRGB, leaving magnitude to
+// the renderer so that the color is independent of exposure.
+fn star_color(bv: f32) -> Vector3 {
+    let t = 4600.0 * (1.0 / (0.92 * bv + 1.7) + 1.0 / (0.92 * bv + 0.62));
+    let a = 1000.0 / clamp_f32(t, 1667.0, 25000.0);
+    let x = if t < 4000.0 {
+        ((-0.2661239 * a - 0.2343580) * a + 0.8776956) * a + 0.179910
+    } else {
+        ((-3.0258469 * a + 2.1070379) * a + 0.2226347) * a + 0.240390
+    };
+    let y = if t < 2222.0 {
+        ((-1.1063814 * x - 1.34811020) * x + 2.18555832) * x - 0.20219683
+    } else if t < 4000.0 {
+        ((-0.9549476 * x - 1.37418593) * x + 2.09137015) * x - 0.16748867
+    } else {
+        ((3.0817580 * x - 5.87338670) * x + 3.75112997) * x - 0.37001483
+    };
+    let z = 1.0 - x - y;
+    let red = max_f32(0.0, 3.2406 * x - 1.5372 * y - 0.4986 * z);
+    let green = max_f32(0.0, -0.9689 * x + 1.8758 * y + 0.0415 * z);
+    let blue = max_f32(0.0, 0.0557 * x - 0.2040 * y + 1.0570 * z);
+    Vector3::new(red, green, blue) * (1.0 / max_f32(red, max_f32(green, blue)))
+}
+
+fn star_direction(rng: &mut Rng) -> Vector3 {
+    let mut longitude = rng.range(0.0, TAU);
+    if !rng.chance(0.45) {
+        // Uniform in sin(latitude), not in latitude.
+        let y = rng.range(-1.0, 1.0);
+        let r = sqrt_f32(1.0 - y * y);
+        return Vector3::new(r * cos_f32(longitude), y, r * sin_f32(longitude));
+    }
+    // Triangular density in |b| < 18 degrees, with a narrow meandering dust
+    // lane. Reject only band samples so the isotropic population is unchanged.
+    let mut b = 0.0;
+    let mut tries = 0;
+    while tries < 8 {
+        longitude = rng.range(0.0, TAU);
+        b = (rng.f32() - rng.f32()) * (PI / 10.0);
+        let lane = 0.025 * sin_f32(3.0 * longitude) + 0.012 * sin_f32(7.0 * longitude);
+        if abs_f32(b - lane) > 0.035 || rng.f32() > 0.45 + 0.4 * cos_f32(longitude) { break; }
+        tries += 1;
+    }
+    let x = cos_f32(b) * cos_f32(longitude);
+    let y = cos_f32(b) * sin_f32(longitude);
+    let z = sin_f32(b);
+    // Galactic to J2000 equatorial rotation, with declination along +Y.
+    Vector3::new(-0.05487556 * x + 0.49410943 * y - 0.86766615 * z,
+        -0.48383502 * x + 0.74698224 * y + 0.45598378 * z,
+        -0.87343709 * x - 0.44482963 * y - 0.19807637 * z)
+}
+
+/// Default 9096 stars. Records: direction.xyz, linear RGB, apparent visual
+/// magnitude and a uniform phase seed in [0,1). Not measured catalog entries.
+pub fn generate_star_catalog_f32(count: usize, seed: u32) -> Vec<f32> {
+    if count > 4_194_304 { return Vec::new(); }
+    let mut rng = Rng::new(seed as u64);
+    let mut out = Vec::with_capacity(count * 8);
+    let mut i = 0;
+    while i < count {
+        let direction = star_direction(&mut rng);
+        let class = rng.f32();
+        let bv = if class < 0.11 { rng.range(-0.4, 0.0) }
+            else if class < 0.47 { rng.range(0.0, 0.52) }
+            else if class < 0.68 { rng.range(0.52, 0.82) }
+            else if class < 0.93 { rng.range(0.82, 1.4) }
+            else { rng.range(1.4, 1.95) };
+        let color = star_color(bv);
+        // Inverse CDF of N(<m) proportional to 10^(0.5 m), truncated to
+        // [-1.4, 6.5]. The lower endpoint in units of N(<6.5) is 10^-3.95.
+        let flux_rank = 0.00011220185 + 0.9998878 * rng.f32();
+        let magnitude = 6.5 + 0.86858896 * (soft_ln_f64(flux_rank as f64) as f32);
+        out.push(direction.x);
+        out.push(direction.y);
+        out.push(direction.z);
+        out.push(color.x);
+        out.push(color.y);
+        out.push(color.z);
+        out.push(clamp_f32(magnitude, -1.4, 6.5));
+        out.push(rng.f32());
+        i += 1;
+    }
+    out
+}
+
+/// `grid_res` is the number of vertices per side (normally 340). Warp each
+/// square ring onto a circle with quadratic radial spacing. The origin is
+/// the observer, +Y is local up, and the surface at nadir is y = -altitude.
+/// All lengths use the same units. The outer disk cannot exceed the equator.
+/// Records: xyz, inner UV (8x), outer UV, physical radial fraction.
+pub fn build_curved_terrain_grid_f32(
+    grid_res: usize, outer_radius: f32, planet_radius: f32, altitude: f32,
+) -> Vec<f32> {
+    if grid_res < 2 || grid_res > 340 || !(outer_radius > 0.0 && outer_radius < f32::INFINITY)
+        || !(planet_radius > 0.0 && planet_radius < f32::INFINITY) || !(abs_f32(altitude) < f32::INFINITY) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(grid_res * grid_res * 8);
+    let outer = min_f32(outer_radius, planet_radius);
+    let side = usize_to_f32(grid_res - 1);
+    let mut j = 0;
+    while j < grid_res {
+        let b = 2.0 * usize_to_f32(j) / side - 1.0;
+        let mut i = 0;
+        while i < grid_res {
+            let a = 2.0 * usize_to_f32(i) / side - 1.0;
+            let ring = max_f32(abs_f32(a), abs_f32(b));
+            let t = ring * ring;
+            let r = outer * t;
+            let len = sqrt_f32(a * a + b * b);
+            let scale = if len > 0.0 { t / len } else { 0.0 };
+            let u = a * scale;
+            let v = b * scale;
+            // Rationalized sqrt(R^2 - r^2) - R avoids losing the inner rings.
+            let root = sqrt_f32((planet_radius - r) * (planet_radius + r));
+            let sag = -(r * r) / (planet_radius + root);
+            out.push(u * outer);
+            out.push(sag - altitude);
+            out.push(v * outer);
+            out.push(0.5 + 4.0 * u);
+            out.push(0.5 + 4.0 * v);
+            out.push(0.5 + 0.5 * u);
+            out.push(0.5 + 0.5 * v);
+            out.push(t);
+            i += 1;
+        }
+        j += 1;
+    }
+    out
+}
+
+/// Counterclockwise from above, two triangles per grid cell.
+pub fn build_grid_indices_u32(grid_res: usize) -> Vec<u32> {
+    if grid_res < 2 || grid_res > 340 { return Vec::new(); }
+    let mut out = Vec::with_capacity((grid_res - 1) * (grid_res - 1) * 6);
+    let mut j = 0;
+    while j + 1 < grid_res {
+        let mut i = 0;
+        while i + 1 < grid_res {
+            let a = (j * grid_res + i) as u32;
+            let b = a + grid_res as u32;
+            out.push(a);
+            out.push(b);
+            out.push(a + 1);
+            out.push(a + 1);
+            out.push(b);
+            out.push(b + 1);
+            i += 1;
+        }
+        j += 1;
+    }
+    out
+}
+
+fn atmosphere_tests() -> bool {
+    if f32_to_f16_bits(-0.0) != 0x8000 || f32_to_f16_bits(65504.0) != 0x7bff
+        || f32_to_f16_bits(65520.0) != 0x7c00 || f32_to_f16_bits(1.00048828125) != 0x3c00
+        || f32_to_f16_bits(1.00146484375) != 0x3c02 || f32_to_f16_bits(5.96046448e-8) != 1 {
+        return false;
+    }
+    let mut bits = 0u16;
+    while bits <= 0x7c00 {
+        if f32_to_f16_bits(f16_bits_to_f32(bits)) != bits { return false; }
+        bits += 1;
+    }
+    let p = AtmosphereParams::earth_default();
+    let (u, v) = transmittance_uv_from_r_mu(&p, 6368.0, 0.2, 32, 8);
+    let (r, mu) = transmittance_r_mu_from_uv(&p, u, v, 32, 8);
+    if abs_f32(r - 6368.0) > 0.001 || abs_f32(mu - 0.2) > 0.0001 { return false; }
+    let trans = compute_transmittance_lut_f16(&p, 32, 8);
+    if trans.len() != 32 * 8 * 4 || !(trans[0] > trans[2] && trans[2] > trans[31 * 4 + 2]) { return false; }
+    let mut i = 0;
+    while i < trans.len() {
+        if trans[i] == 0 || trans[i] > 0x3c00 || (i % 4 == 3 && trans[i] != 0x3c00)
+            || (i % 128 >= 4 && trans[i] > trans[i - 4]) { return false; }
+        i += 1;
+    }
+    let irr = compute_irradiance_lut_f16(&p, &trans, 32, 8, 9, 4);
+    if irr.len() != 9 * 4 * 4 || irr[16] == 0 || irr[32] <= irr[16] { return false; }
+    let mut i = 0;
+    while i < irr.len() {
+        if irr[i] >= 0x7c00 || (i % 4 == 3 && irr[i] != 0x3c00)
+            || (i % 36 >= 20 && irr[i] == 0) { return false; }
+        i += 1;
+    }
+    let scatter = compute_scattering_lut_f16(&p, &trans, 32, 8, 4, 8, 8, 3);
+    if scatter.len() != 4 * 8 * 8 * 3 * 4 { return false; }
+    let mut i = 0;
+    while i < scatter.len() {
+        if scatter[i] >= 0x7c00 { return false; }
+        i += 1;
+    }
+    let zenith = (4 * 24 + 15) * 4;
+    let horizon = (7 * 24 + 15) * 4;
+    scatter[zenith + 2] > scatter[zenith] && scatter[zenith] > 0 && scatter[horizon] > 0
+        && scatter[horizon + 3] > 0 && eval_rayleigh_phase(0.0) > 0.0
+        && eval_cornette_shanks(1.0, 0.8) > eval_cornette_shanks(-1.0, 0.8)
+}
+
+fn cloud_tests() -> bool {
+    let noise = worley_3d_tileable(-0.125, 1.25, 3.5, 5);
+    if noise != worley_3d_tileable(4.875, 1.25, 3.5, 5)
+        || noise != worley_3d_tileable(-0.125, -3.75, 3.5, 5)
+        || noise != worley_3d_tileable(-0.125, 1.25, 8.5, 5) { return false; }
+    let shape = generate_cloud_shape_3d_rgba8(8, 11);
+    let detail = generate_cloud_detail_3d_rgba8(8, 0);
+    let curl = generate_cloud_curl_2d_rgba8(16, 11);
+    let weather = generate_local_weather_2d_rgba8(16, 11, 0.0, 0.0);
+    if shape.len() != 2048 || detail.len() != 2048 || curl.len() != 1024 || weather.len() != 1024 { return false; }
+    let mut i = 0;
+    let mut varied = false;
+    while i < 512 {
+        // Compare the bulk periodic splat to an independent nearest-cell query,
+        // including all eight corners and both sides of every wrapped face.
+        let x = (usize_to_f32(i % 8) + 0.5) * 0.75;
+        let y = (usize_to_f32((i / 8) % 8) + 0.5) * 0.75;
+        let z = (usize_to_f32(i / 64) + 0.5) * 0.75;
+        let w = f32_to_u8_clamped(255.0 * worley_3d_tileable(x, y, z, 6) + 0.5);
+        if detail[i * 4] != w || detail[i * 4 + 3] != 255 { return false; }
+        if shape[i * 4] != shape[0] { varied = true; }
+        i += 1;
+    }
+    // Quantizing four samples can leave at most two byte units of residual
+    // in the central-difference divergence, including across the repeat seam.
+    let mut i = 0;
+    while i < 256 {
+        let x = i % 16;
+        let row = i - x;
+        let dx = curl[(row + (x + 1) % 16) * 4] as i32 - curl[(row + (x + 15) % 16) * 4] as i32;
+        let dy = curl[((i + 16) % 256) * 4 + 1] as i32 - curl[((i + 240) % 256) * 4 + 1] as i32;
+        if dx + dy < -2 || dx + dy > 2 || curl[i * 4 + 3] != 255 { return false; }
+        i += 1;
+    }
+    let light = eval_cloud_multi_scatter(1.0, 0.5, 0.8, -0.2);
+    varied && light > 0.0 && light < f32::INFINITY
+}
+
+fn sky_tests() -> bool {
+    let stars = generate_star_catalog_f32(512, 23);
+    if stars.len() != 512 * 8 { return false; }
+    let mut i = 0;
+    while i < stars.len() {
+        let d = Vector3::new(stars[i], stars[i + 1], stars[i + 2]);
+        if !(abs_f32(d.length_sq() - 1.0) < 0.00001 && stars[i + 6] >= -1.4 && stars[i + 6] <= 6.5
+            && stars[i + 7] >= 0.0 && stars[i + 7] < 1.0) { return false; }
+        let mut k = 3;
+        while k < 6 {
+            if !(stars[i + k] >= 0.0 && stars[i + k] <= 1.00001) { return false; }
+            k += 1;
+        }
+        i += 8;
+    }
+    let grid = build_curved_terrain_grid_f32(17, 600.0, 1000.0, 20.0);
+    let indices = build_grid_indices_u32(17);
+    if grid.len() != 17 * 17 * 8 || indices.len() != 16 * 16 * 6 || grid[1] != -220.0
+        || grid[144 * 8 + 1] != -20.0 { return false; }
+    let mut i = 0;
+    while i < grid.len() {
+        let d = Vector3::new(grid[i], grid[i + 1] + 1020.0, grid[i + 2]);
+        if !(abs_f32(d.length() - 1000.0) < 0.001 && grid[i + 7] >= 0.0 && grid[i + 7] <= 1.0
+            && abs_f32(grid[i + 3] - 0.5 - (grid[i + 5] - 0.5) * 8.0) < 0.00001) { return false; }
+        i += 8;
+    }
+    let mut i = 0;
+    while i < indices.len() {
+        if indices[i] >= 17 * 17 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn run_atmosphere_clouds_sky_tests() -> bool {
+    atmosphere_tests() && cloud_tests() && sky_tests()
+}

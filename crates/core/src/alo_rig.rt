@@ -1,0 +1,792 @@
+#![dialect(Rust)]
+
+//! Petroglyph ALO models, compact submesh skinning and unsigned RGTC textures.
+//! A hierarchy index is not a GPU joint index: only a submesh's map is capped.
+
+use alloc::vec::Vec;
+use crate::buffer_geometry::BufferGeometry;
+use crate::mesh_formats::{finite, le16, le32, same, triangles};
+use threers_math::Matrix4;
+
+pub const MAX_SUBMESH_PALETTE_BONES: usize = 24;
+pub const SKIN_ATLAS_ROW_TEXELS: usize = 96;
+const ROW_FLOATS: usize = SKIN_ATLAS_ROW_TEXELS * 4;
+
+#[derive(Clone)]
+pub struct HierarchyBone {
+    pub name: Vec<u8>,
+    pub parent: i32,
+    pub visible: bool,
+    pub billboard: u32,
+    pub local_matrix: Matrix4,
+}
+
+pub struct HierarchyRig {
+    pub bones: Vec<HierarchyBone>,
+    pub world_matrices: Vec<Matrix4>,
+    // Reused only when the file does not already list parents first.
+    state: Vec<u8>,
+    path: Vec<usize>,
+}
+
+impl HierarchyRig {
+    pub fn new(bones: Vec<HierarchyBone>) -> Self {
+        let count = bones.len();
+        let mut rig = Self {
+            bones,
+            world_matrices: Vec::with_capacity(count),
+            state: Vec::with_capacity(count),
+            path: Vec::with_capacity(count),
+        };
+        rig.update_world_matrices();
+        rig
+    }
+
+    pub fn find_bone(&self, name: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < self.bones.len() {
+            if same(&self.bones[i].name, name) { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn update_world_matrices(&mut self) {
+        let count = self.bones.len();
+        self.world_matrices.resize(count, Matrix4::identity());
+        let mut i = 0;
+        while i < count {
+            let bone = &self.bones[i];
+            let parent = bone.parent as usize;
+            if parent < i {
+                self.world_matrices[i] = self.world_matrices[parent].multiply(&bone.local_matrix);
+            } else if parent >= count {
+                // Includes -1, the ALO root sentinel.
+                self.world_matrices[i] = bone.local_matrix;
+            } else {
+                self.resolve_pending(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    // Walk up unresolved chains, then down them in parent-first order. Even a
+    // completely reversed file takes linear time and no recursive calls.
+    fn resolve_pending(&mut self, first: usize) {
+        let count = self.bones.len();
+        self.state.clear();
+        self.state.resize(first, 2);
+        self.state.resize(count, 0);
+        let mut start = first;
+        while start < count {
+            let mut node = start;
+            while node < count && self.state[node] == 0 {
+                self.state[node] = 1;
+                self.path.push(node);
+                node = self.bones[node].parent as usize;
+            }
+            while let Some(child) = self.path.pop() {
+                let bone = &self.bones[child];
+                let parent = bone.parent as usize;
+                // Only follow a resolved edge. A cycle's back edge acts as a root.
+                self.world_matrices[child] = if parent < count && self.state[parent] == 2 {
+                    self.world_matrices[parent].multiply(&bone.local_matrix)
+                } else { bone.local_matrix };
+                self.state[child] = 2;
+            }
+            start += 1;
+        }
+    }
+}
+
+fn clamp_index(index: usize, cap: usize) -> usize {
+    if cap == 0 { 0 } else if index >= cap { cap - 1 } else { index }
+}
+
+pub struct CompactSkinPalette {
+    pub bone_map: Vec<u32>,
+    pub inverse_bind: Vec<Matrix4>,
+    pub palette: [[f32; 16]; MAX_SUBMESH_PALETTE_BONES],
+    pub bone_count: usize,
+}
+
+impl CompactSkinPalette {
+    pub fn new(mut bone_map: Vec<u32>, mut inverse_bind: Vec<Matrix4>) -> Self {
+        if bone_map.len() > MAX_SUBMESH_PALETTE_BONES {
+            bone_map.resize(MAX_SUBMESH_PALETTE_BONES, 0);
+        }
+        let bone_count = bone_map.len();
+        inverse_bind.resize(bone_count, Matrix4::identity());
+        Self { bone_map, inverse_bind, bone_count,
+            palette: [Matrix4::identity().elements; MAX_SUBMESH_PALETTE_BONES] }
+    }
+
+    /// Capture only the bind matrices selected by this submesh, before animation.
+    pub fn from_bind_pose(rig: &HierarchyRig, bone_map: &[u32]) -> Self {
+        let mut map = Vec::new();
+        let mut inverse = Vec::new();
+        let world = &rig.world_matrices;
+        let mut i = 0;
+        while i < bone_map.len() && i < MAX_SUBMESH_PALETTE_BONES {
+            map.push(bone_map[i]);
+            if world.len() != 0 {
+                inverse.push(world[clamp_index(bone_map[i] as usize, world.len())].invert());
+            }
+            i += 1;
+        }
+        Self::new(map, inverse)
+    }
+
+    pub fn evaluate(&mut self, rig: &HierarchyRig) {
+        let world = &rig.world_matrices;
+        let mut i = 0;
+        while i < self.bone_map.len() && i < MAX_SUBMESH_PALETTE_BONES {
+            if world.len() == 0 {
+                self.palette[i] = Matrix4::identity().elements;
+            } else {
+                let bone = clamp_index(self.bone_map[i] as usize, world.len());
+                self.palette[i] = if i < self.inverse_bind.len() {
+                    world[bone].multiply(&self.inverse_bind[i]).elements
+                } else { world[bone].elements };
+            }
+            i += 1;
+        }
+        self.bone_count = i;
+        while i < MAX_SUBMESH_PALETTE_BONES {
+            self.palette[i] = Matrix4::identity().elements;
+            i += 1;
+        }
+    }
+}
+
+pub struct InstancedSkinAtlas {
+    pub data: Vec<f32>,
+    pub dirty_flags: Vec<u8>,
+    pub max_instances: usize,
+}
+
+impl InstancedSkinAtlas {
+    pub fn new(max_instances: usize) -> Self {
+        let mut data = Vec::new();
+        let mut dirty_flags = Vec::new();
+        let rows = if max_instances > isize::MAX as usize / 4 / ROW_FLOATS { 0 } else { max_instances };
+        data.resize(rows * ROW_FLOATS, 0.0);
+        dirty_flags.resize(rows, 0);
+        Self { data, dirty_flags, max_instances: rows }
+    }
+
+    pub fn write_instance_palette(&mut self, instance_idx: usize, palette: &CompactSkinPalette) -> bool {
+        if instance_idx >= self.max_instances || instance_idx >= self.dirty_flags.len()
+            || instance_idx >= self.data.len() / ROW_FLOATS { return false; }
+        let mut offset = instance_idx * ROW_FLOATS;
+        let mut b = 0;
+        while b < MAX_SUBMESH_PALETTE_BONES {
+            let mut k = 0;
+            while k < 16 {
+                self.data[offset + k] = palette.palette[b][k];
+                k += 1;
+            }
+            offset += 16;
+            b += 1;
+        }
+        self.dirty_flags[instance_idx] = 1;
+        true
+    }
+
+    /// Drain contiguous dirty rows as (first instance, instance count).
+    pub fn dirty_row_spans(&mut self) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        let mut i = 0;
+        while i < self.dirty_flags.len() {
+            if self.dirty_flags[i] == 0 { i += 1; continue; }
+            let start = i;
+            while i < self.dirty_flags.len() && self.dirty_flags[i] != 0 {
+                self.dirty_flags[i] = 0;
+                i += 1;
+            }
+            spans.push((start, i - start));
+        }
+        spans
+    }
+}
+
+pub struct AloSubmesh {
+    pub shader_name: Vec<u8>,
+    pub geometry: BufferGeometry,
+    pub skin_indices: Vec<[u16; 4]>,
+    pub skin_weights: Vec<[f32; 4]>,
+    pub bone_map: Vec<u32>,
+}
+
+pub struct AloMesh {
+    pub name: Vec<u8>,
+    pub hidden: bool,
+    pub collision: bool,
+    pub bbox: [f32; 6],
+    pub submeshes: Vec<AloSubmesh>,
+    pub bone: i32,
+}
+
+pub struct AloProxy {
+    pub name: Vec<u8>,
+    pub bone: i32,
+    pub hidden: bool,
+}
+
+pub struct AloModel {
+    pub rig: HierarchyRig,
+    pub meshes: Vec<AloMesh>,
+    pub proxies: Vec<AloProxy>,
+}
+
+// Slice each child out of its parent before reading its fields. The high bit
+// of a regular length is the container flag; mini headers are just two bytes.
+fn chunk<'a>(data: &'a [u8], pos: &mut usize, mini: bool) -> Option<(u32, &'a [u8])> {
+    let p = *pos;
+    let header = if mini { 2 } else { 8 };
+    if data.len() - p < header { return None; }
+    let (kind, size) = if mini { (data[p] as u32, data[p + 1] as usize) }
+        else { (le32(data, p), (le32(data, p + 4) & 0x7fff_ffff) as usize) };
+    let start = p + header;
+    if size > data.len() - start { return None; }
+    *pos = start + size;
+    Some((kind, &data[start..*pos]))
+}
+
+fn label(data: &[u8]) -> Vec<u8> {
+    let mut len = 0;
+    while len < data.len() && data[len] != 0 { len += 1; }
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(&data[..len]);
+    bytes
+}
+
+fn contains(format: &[u8], tag: &[u8]) -> bool {
+    let mut i = 0;
+    while i + tag.len() <= format.len() {
+        if same(&format[i..i + tag.len()], tag) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn word(data: &[u8]) -> Option<u32> {
+    if data.len() < 4 { None } else { Some(le32(data, 0)) }
+}
+
+// All callers first validate a complete matrix, bounding box or vertex record.
+fn scalar(data: &[u8], offset: usize) -> Option<f32> {
+    let value = f32::from_bits(le32(data, offset));
+    if finite(value) { Some(value) } else { None }
+}
+
+fn parse_bone(data: &[u8]) -> Option<HierarchyBone> {
+    let mut name = None;
+    let mut transform = None;
+    let mut pos = 0;
+    while pos < data.len() {
+        let (kind, body) = chunk(data, &mut pos, false)?;
+        if kind == 0x203 { name = Some(label(body)); }
+        if kind == 0x205 || kind == 0x206 {
+            let offset = if kind == 0x206 { 12 } else { 8 };
+            if body.len() < offset + 48 || transform.is_some() { return None; }
+            let parent = le32(body, 0) as i32;
+            let visible = le32(body, 4) != 0;
+            let billboard = if kind == 0x206 { le32(body, 8) } else { 0 };
+            // Three rows of four floats on disk, four columns in Matrix4.
+            let mut matrix = Matrix4::identity();
+            let mut i = 0;
+            while i < 12 {
+                matrix.elements[(i % 4) * 4 + i / 4] = scalar(body, offset + 4 * i)?;
+                i += 1;
+            }
+            transform = Some((parent, visible, billboard, matrix));
+        }
+    }
+    let (parent, visible, billboard, local_matrix) = transform?;
+    Some(HierarchyBone { name: name?, parent, visible, billboard, local_matrix })
+}
+
+fn parse_skeleton(data: &[u8]) -> Option<Vec<HierarchyBone>> {
+    let mut count = None;
+    let mut bones = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let (kind, body) = chunk(data, &mut pos, false)?;
+        if kind == 0x201 {
+            if count.is_some() { return None; }
+            count = Some(word(body)? as usize);
+        } else if kind == 0x202 { bones.push(parse_bone(body)?); }
+    }
+    if bones.len() != count? { return None; }
+    Some(bones)
+}
+
+fn parse_shader(data: &[u8]) -> Option<Vec<u8>> {
+    let mut shader = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let (kind, body) = chunk(data, &mut pos, false)?;
+        if kind == 0x10101 {
+            shader = label(body);
+            let mut i = 0;
+            while i < shader.len() {
+                if shader[i] >= b'A' && shader[i] <= b'Z' { shader[i] += 32; }
+                i += 1;
+            }
+            if i >= 4 && same(&shader[i - 4..], b".fxo") { shader.pop(); }
+        } else if kind >= 0x10102 && kind <= 0x10106 {
+            // Parameters aren't retained, but their mini-chunks must still fit.
+            let mut p = 0;
+            while p < body.len() { chunk(body, &mut p, true)?; }
+        }
+    }
+    Some(shader)
+}
+
+fn parse_submesh(data: &[u8], shader: &[u8]) -> Option<AloSubmesh> {
+    let mut declaration = None;
+    let mut format = Vec::new();
+    let mut vertices = None;
+    let mut indices = None;
+    let mut bone_map = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let (kind, body) = chunk(data, &mut pos, false)?;
+        match kind {
+            0x10001 => {
+                if body.len() < 8 || declaration.is_some() { return None; }
+                declaration = Some((le32(body, 0) as usize, le32(body, 4) as usize));
+            }
+            0x10002 => format = label(body),
+            0x10004 => {
+                if indices.is_some() { return None; }
+                indices = Some(body);
+            }
+            0x10005 | 0x10007 => {
+                if vertices.is_some() { return None; }
+                vertices = Some((body, if kind == 0x10005 { 128 } else { 144 }));
+            }
+            0x10006 => {
+                if body.len() % 4 != 0 { return None; }
+                bone_map.clear();
+                let mut p = 0;
+                while p < body.len() && bone_map.len() < MAX_SUBMESH_PALETTE_BONES {
+                    bone_map.push(le32(body, p));
+                    p += 4;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (n, faces) = declaration?;
+    let (v, stride) = vertices?;
+    let idx = indices?;
+    // Bound allocations by the actual payloads, not the untrusted declaration.
+    if v.len() % stride != 0 || n != v.len() / stride || n == 0 || faces == 0
+        || idx.len() % 6 != 0 || faces != idx.len() / 6 || idx.len() > isize::MAX as usize / 2 {
+        return None;
+    }
+    let mut index = Vec::with_capacity(idx.len() / 2);
+    let mut p = 0;
+    while p < idx.len() {
+        index.push(le16(idx, p) as u32);
+        p += 2;
+    }
+    let rigid = contains(&format, b"RSkin");
+    let skinned = rigid || contains(&format, b"B4I4");
+    let mut positions = Vec::with_capacity(n * 3);
+    let mut normals = Vec::with_capacity(n * 3);
+    let mut uv = Vec::with_capacity(n * 2);
+    let mut skin_indices = Vec::with_capacity(if skinned { n } else { 0 });
+    let mut skin_weights = Vec::with_capacity(if skinned { n } else { 0 });
+    p = 0;
+    while p < v.len() {
+        let mut k = 0;
+        while k < 3 {
+            positions.push(scalar(v, p + k * 4)?);
+            normals.push(scalar(v, p + 12 + k * 4)?);
+            k += 1;
+        }
+        uv.push(scalar(v, p + 24)?);
+        uv.push(scalar(v, p + 28)?);
+        if skinned {
+            // Joint words start at byte 96 (128-byte vertex) or 112 (144).
+            let joints = p + stride - 32;
+            let mut ids = [0u16; 4];
+            let mut weights = [1.0, 0.0, 0.0, 0.0];
+            if rigid {
+                ids = [clamp_index(le32(v, joints) as usize, bone_map.len()) as u16; 4];
+            } else {
+                k = 0;
+                while k < 4 {
+                    ids[k] = clamp_index(le32(v, joints + k * 4) as usize, bone_map.len()) as u16;
+                    weights[k] = scalar(v, joints + 16 + k * 4)?;
+                    k += 1;
+                }
+            }
+            skin_indices.push(ids);
+            skin_weights.push(weights);
+        }
+        p += stride;
+    }
+    let geometry = triangles(positions, normals, uv, Vec::new(), Some(index))?;
+    Some(AloSubmesh { shader_name: label(shader), geometry, skin_indices, skin_weights, bone_map })
+}
+
+fn parse_mesh(data: &[u8]) -> Option<AloMesh> {
+    let mut name = None;
+    let mut info = None;
+    let mut shader = Vec::new();
+    let mut submeshes = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let (kind, body) = chunk(data, &mut pos, false)?;
+        match kind {
+            0x401 => name = Some(label(body)),
+            0x402 => {
+                if body.len() < 40 { return None; }
+                let mut bbox = [0.0; 6];
+                let mut i = 0;
+                while i < 6 {
+                    bbox[i] = scalar(body, 4 + i * 4)?;
+                    i += 1;
+                }
+                info = Some((bbox, le32(body, 32) != 0, le32(body, 36) != 0));
+            }
+            0x10100 => shader = parse_shader(body)?,
+            0x10000 => submeshes.push(parse_submesh(body, &shader)?),
+            _ => {}
+        }
+    }
+    let (bbox, hidden, collision) = info?;
+    Some(AloMesh { name: name?, hidden, collision, bbox, submeshes, bone: -1 })
+}
+
+fn parse_connections(data: &[u8], objects: &[Option<usize>], meshes: &mut [AloMesh],
+    proxies: &mut Vec<AloProxy>) -> Option<()> {
+    let mut pos = 0;
+    while pos < data.len() {
+        let (kind, body) = chunk(data, &mut pos, false)?;
+        if kind < 0x601 || kind > 0x603 { continue; }
+        let mut obj = None;
+        let mut name = None;
+        let mut bone = None;
+        let mut hidden = false;
+        let mut p = 0;
+        while p < body.len() {
+            let (field, value) = chunk(body, &mut p, true)?;
+            if kind == 0x602 {
+                if field == 2 { obj = Some(word(value)? as usize); }
+                if field == 3 { bone = Some(word(value)? as i32); }
+            } else if kind == 0x603 {
+                if field == 5 { name = Some(label(value)); }
+                if field == 6 { bone = Some(word(value)? as i32); }
+                if field == 7 { hidden = word(value)? != 0; }
+            }
+        }
+        if kind == 0x602 {
+            let index = obj?;
+            if index >= objects.len() { return None; }
+            if let Some(mesh) = objects[index] { meshes[mesh].bone = bone?; }
+        } else if kind == 0x603 {
+            proxies.push(AloProxy { name: name?, bone: bone?, hidden });
+        }
+    }
+    Some(())
+}
+
+pub fn parse_alo(bytes: &[u8]) -> Option<AloModel> {
+    let mut skeleton = None;
+    let mut meshes = Vec::new();
+    let mut proxies = Vec::new();
+    let mut objects = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let (kind, body) = chunk(bytes, &mut pos, false)?;
+        match kind {
+            0x200 => {
+                if skeleton.is_some() { return None; }
+                skeleton = Some(parse_skeleton(body)?);
+            }
+            0x400 => {
+                objects.push(Some(meshes.len()));
+                meshes.push(parse_mesh(body)?);
+            }
+            0x1300 => objects.push(None), // Lights also consume ALO object indices.
+            0x600 => parse_connections(body, &objects, &mut meshes, &mut proxies)?,
+            _ => {}
+        }
+    }
+    let bones = skeleton.unwrap_or(Vec::new());
+    if bones.len() == 0 && meshes.len() == 0 && proxies.len() == 0 { return None; }
+    Some(AloModel { rig: HierarchyRig::new(bones), meshes, proxies })
+}
+
+// BC4 is one unsigned BC3-style alpha block. BC5 stores R and G blocks in
+// that order, with independent endpoints and 48 little-endian selector bits.
+fn decode_rgtc(blocks: &[u8], width: u32, height: u32, channels: usize) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || w > isize::MAX as usize / channels / h { return None; }
+    if (w - 1) / 4 + 1 > blocks.len() / (8 * channels) / ((h - 1) / 4 + 1) { return None; }
+    let mut out = Vec::new();
+    out.resize(w * h * channels, 0);
+    let mut p = 0;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let mut c = 0;
+            while c < channels {
+                let a = blocks[p] as u16;
+                let b = blocks[p + 1] as u16;
+                let mut table = [blocks[p], blocks[p + 1], 0, 0, 0, 0, 0, 255];
+                let d = if a > b { 7u16 } else { 5u16 };
+                let mut k = 1u16;
+                while k < d {
+                    table[k as usize + 1] = (((d - k) * a + k * b) / d) as u8;
+                    k += 1;
+                }
+                let mut selectors = le32(blocks, p + 2) as u64 | ((le16(blocks, p + 6) as u64) << 32);
+                let mut i = 0;
+                while i < 16 {
+                    let px = x + i % 4;
+                    let py = y + i / 4;
+                    if px < w && py < h {
+                        out[(py * w + px) * channels + c] = table[(selectors & 7) as usize];
+                    }
+                    selectors >>= 3;
+                    i += 1;
+                }
+                p += 8;
+                c += 1;
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+    Some(out)
+}
+
+pub fn decode_bc4_r8(blocks: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    decode_rgtc(blocks, width, height, 1)
+}
+
+pub fn decode_bc5_rg8(blocks: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    decode_rgtc(blocks, width, height, 2)
+}
+
+fn rig_tests() -> Option<()> {
+    let mut bones = Vec::with_capacity(5123);
+    let mut step = Matrix4::identity();
+    step.elements[12] = 1.0;
+    let mut i = 0;
+    while i < 5123 {
+        bones.push(HierarchyBone { name: Vec::new(), parent: i as i32 - 1,
+            visible: true, billboard: 0, local_matrix: step });
+        i += 1;
+    }
+    bones[5122].name.extend_from_slice(b"tip");
+    let mut rig = HierarchyRig::new(bones);
+    if rig.find_bone(b"tip")? != 5122 || rig.find_bone(b"missing").is_some()
+        || rig.world_matrices[5122].elements[12] != 5123.0 { return None; }
+    let mut map = Vec::new();
+    i = 0;
+    while i < 25 { map.push((5122 - i) as u32); i += 1; }
+    let mut skin = CompactSkinPalette::from_bind_pose(&rig, &map);
+    if skin.bone_count != 24 || skin.bone_map.len() != 24 || skin.inverse_bind.len() != 24 { return None; }
+    rig.bones[5122].local_matrix.elements[12] = 5.0;
+    rig.update_world_matrices();
+    skin.bone_map[23] = u32::MAX;
+    skin.evaluate(&rig);
+    if skin.palette[0][12] != 4.0 || skin.palette[1][12] != 0.0 || skin.palette[23][12] != 27.0 {
+        return None;
+    }
+    let mut atlas = InstancedSkinAtlas::new(6);
+    if atlas.data.len() != 6 * 384 || atlas.write_instance_palette(6, &skin)
+        || !atlas.write_instance_palette(5, &skin) || !atlas.write_instance_palette(1, &skin)
+        || !atlas.write_instance_palette(2, &skin) || !atlas.write_instance_palette(1, &skin)
+        || atlas.data[384 + 12] != 4.0 || atlas.data[5 * 384 + 23 * 16 + 12] != 27.0 { return None; }
+    let spans = atlas.dirty_row_spans();
+    if spans.len() != 2 || spans[0].0 != 1 || spans[0].1 != 2 || spans[1].0 != 5 || spans[1].1 != 1
+        || atlas.dirty_row_spans().len() != 0 { return None; }
+    // Reverse the whole chain and update twice to exercise reusable scratch.
+    i = 0;
+    while i < 5122 { rig.bones[i].parent = i as i32 + 1; i += 1; }
+    rig.bones[5122].parent = -1;
+    rig.update_world_matrices();
+    if rig.world_matrices[0].elements[12] != 5127.0 { return None; }
+    rig.bones[5122].local_matrix = step;
+    rig.update_world_matrices();
+    if rig.world_matrices[0].elements[12] != 5123.0 { return None; }
+    skin.evaluate(&HierarchyRig::new(Vec::new()));
+    if skin.palette[23][12] != 0.0 || skin.palette[23][15] != 1.0 { return None; }
+    Some(())
+}
+
+// Fixture writer: lengths are backpatched so the tests exercise real nested
+// chunk boundaries, including unaligned words after variable-length names.
+fn put32(data: &mut [u8], at: usize, value: u32) {
+    data[at] = value as u8;
+    data[at + 1] = (value >> 8) as u8;
+    data[at + 2] = (value >> 16) as u8;
+    data[at + 3] = (value >> 24) as u8;
+}
+
+fn begin(data: &mut Vec<u8>, kind: u32) -> usize {
+    let at = data.len();
+    data.resize(at + 8, 0);
+    put32(data, at, kind);
+    at + 8
+}
+
+fn finish(data: &mut Vec<u8>, start: usize) {
+    let len = (data.len() - start) as u32;
+    put32(data, start - 4, len | 0x8000_0000);
+}
+
+fn leaf(data: &mut Vec<u8>, kind: u32, body: &[u8]) -> usize {
+    let start = begin(data, kind);
+    put32(data, start - 4, body.len() as u32);
+    data.extend_from_slice(body);
+    start
+}
+
+fn alo_tests() -> Option<()> {
+    let mut bytes = Vec::new();
+    let one = 1.0f32.to_bits();
+    let skeleton = begin(&mut bytes, 0x200);
+    let count = leaf(&mut bytes, 0x201, &[2, 0, 0, 0]);
+    let mut i = 0;
+    while i < 2 {
+        let bone = begin(&mut bytes, 0x202);
+        leaf(&mut bytes, 0x203, if i == 0 { b"base" } else { b"tip\0" });
+        let mut b = [0u8; 60];
+        let offset = 8 + i * 4;
+        if i == 0 { put32(&mut b, 0, u32::MAX); } else { put32(&mut b, 8, 7); }
+        put32(&mut b, 4, 1);
+        if i == 0 {
+            // Rotate about Z so swapping matrix order or transposing twice fails.
+            put32(&mut b, offset + 4, (-1.0f32).to_bits());
+            put32(&mut b, offset + 16, one);
+        } else {
+            put32(&mut b, offset, one);
+            put32(&mut b, offset + 20, one);
+        }
+        put32(&mut b, offset + 40, one);
+        put32(&mut b, offset + 12, 2.0f32.to_bits());
+        put32(&mut b, offset + 28, 3.0f32.to_bits());
+        put32(&mut b, offset + 44, 4.0f32.to_bits());
+        leaf(&mut bytes, 0x205 + i as u32, &b[..offset + 48]);
+        finish(&mut bytes, bone);
+        i += 1;
+    }
+    finish(&mut bytes, skeleton);
+    let mesh = begin(&mut bytes, 0x400);
+    leaf(&mut bytes, 0x401, b"body\0");
+    let info = leaf(&mut bytes, 0x402, &[0; 40]);
+    put32(&mut bytes, info, 2);
+    put32(&mut bytes, info + 24, one);
+    put32(&mut bytes, info + 32, 1);
+    let material = begin(&mut bytes, 0x10100);
+    leaf(&mut bytes, 0x10101, b"Skin.FXO\0");
+    finish(&mut bytes, material);
+    let mut last_index = 0;
+    i = 0;
+    while i < 2 {
+        let sub = begin(&mut bytes, 0x10000);
+        leaf(&mut bytes, 0x10001, &[3, 0, 0, 0, 1, 0, 0, 0]);
+        if i == 0 { leaf(&mut bytes, 0x10002, b"alD3dVertRSkinNU2\0"); }
+        else { leaf(&mut bytes, 0x10002, b"alD3dVertB4I4NU2\0"); }
+        let stride = 128 + 16 * i;
+        let mut v = [0u8; 432];
+        put32(&mut v, stride, one);
+        put32(&mut v, 2 * stride + 4, one);
+        put32(&mut v, 20, one);
+        put32(&mut v, 24, 0.5f32.to_bits());
+        put32(&mut v, stride - 32, 1);
+        put32(&mut v, stride - 20, u32::MAX);
+        put32(&mut v, stride - 16, 0.75f32.to_bits());
+        put32(&mut v, stride - 12, 0.25f32.to_bits());
+        leaf(&mut bytes, if i == 0 { 0x10005 } else { 0x10007 }, &v[..3 * stride]);
+        let map = leaf(&mut bytes, 0x10006, &[0; 100]);
+        put32(&mut bytes, map + 4, 1);
+        last_index = leaf(&mut bytes, 0x10004, &[0, 0, 1, 0, 2, 0]);
+        finish(&mut bytes, sub);
+        i += 1;
+    }
+    finish(&mut bytes, mesh);
+    let connections = begin(&mut bytes, 0x600);
+    leaf(&mut bytes, 0x602, &[2, 4, 0, 0, 0, 0, 3, 4, 1, 0, 0, 0]);
+    let proxy = leaf(&mut bytes, 0x603, &[5, 3, b'f', b'x', 0, 6, 4, 1, 0, 0, 0, 7, 4, 1, 0, 0, 0]);
+    finish(&mut bytes, connections);
+    let mut model = parse_alo(&bytes)?;
+    if model.rig.bones.len() != 2 || model.rig.find_bone(b"tip")? != 1 || model.rig.bones[0].parent != -1
+        || !model.rig.bones[1].visible || model.rig.bones[1].billboard != 7
+        || model.meshes.len() != 1 || model.proxies.len() != 1 { return None; }
+    let world = model.rig.world_matrices[1].elements;
+    let m = &model.meshes[0];
+    let px = &model.proxies[0];
+    if world[1] != 1.0 || world[4] != -1.0 || world[12] != -1.0 || world[13] != 5.0
+        || world[14] != 8.0 || m.submeshes.len() != 2
+        || !same(&m.name, b"body") || m.bone != 1 || !m.hidden || m.collision || m.bbox[5] != 1.0
+        || !same(&px.name, b"fx") || px.bone != 1 || !px.hidden { return None; }
+    let rigid = &m.submeshes[0];
+    let blend = &m.submeshes[1];
+    if !same(&rigid.shader_name, b"skin.fx") || rigid.geometry.vertex_count() != 3
+        || rigid.geometry.triangle_vertex_indices(0)?.2 != 2 || rigid.geometry.position.as_ref()?.get_vec3(1)?.x != 1.0
+        || rigid.geometry.normal.as_ref()?.get_vec3(0)?.z != 1.0 || rigid.geometry.uv.as_ref()?.get_vec2(0)?.x != 0.5
+        || rigid.skin_indices[0][3] != 1 || rigid.skin_weights[0][0] != 1.0 || rigid.skin_weights[0][1] != 0.0
+        || blend.bone_map.len() != 24 || blend.bone_map[1] != 1 || blend.skin_indices[0][0] != 1
+        || blend.skin_indices[0][3] != 23 || blend.skin_weights[0][0] != 0.75 || blend.skin_weights[0][1] != 0.25 {
+        return None;
+    }
+    let mut skin = CompactSkinPalette::from_bind_pose(&model.rig, &blend.bone_map);
+    model.rig.bones[1].local_matrix.elements[12] += 2.0;
+    model.rig.update_world_matrices();
+    skin.evaluate(&model.rig);
+    if skin.palette[1][12] != 0.0 || skin.palette[1][13] != 2.0 { return None; }
+    if parse_alo(&[]).is_some() || parse_alo(&bytes[..7]).is_some()
+        || parse_alo(&bytes[..bytes.len() - 1]).is_some() { return None; }
+    bytes[proxy + 1] = 255;
+    if parse_alo(&bytes).is_some() { return None; }
+    bytes[proxy + 1] = 3;
+    bytes[last_index + 4] = 3;
+    if parse_alo(&bytes).is_some() { return None; }
+    bytes[last_index + 4] = 2;
+    put32(&mut bytes, count, u32::MAX);
+    if parse_alo(&bytes).is_some() { return None; }
+    put32(&mut bytes, count, 2);
+    put32(&mut bytes, info - 4, u32::MAX);
+    if parse_alo(&bytes).is_some() { return None; }
+    Some(())
+}
+
+fn rgtc_tests() -> Option<()> {
+    // Each block selects 0 through 7 twice, including a selector across bit 32.
+    let blocks = [255, 0, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa,
+        10, 211, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa];
+    let eight = [255, 0, 218, 182, 145, 109, 72, 36];
+    let six = [10, 211, 50, 90, 130, 170, 0, 255];
+    let r = decode_bc4_r8(&blocks[..8], 4, 4)?;
+    let g = decode_bc4_r8(&blocks[8..], 4, 4)?;
+    let rg = decode_bc5_rg8(&blocks, 4, 4)?;
+    if r.len() != 16 || g.len() != 16 || rg.len() != 32 { return None; }
+    let mut i = 0;
+    while i < 16 {
+        if r[i] != eight[i % 8] || g[i] != six[i % 8] || rg[2 * i] != r[i] || rg[2 * i + 1] != g[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if !same(&decode_bc4_r8(&blocks, 5, 1)?, &[255, 0, 218, 182, 10])
+        || decode_bc5_rg8(&blocks[..15], 4, 4).is_some() || decode_bc4_r8(&blocks, 0, 1).is_some()
+        || decode_bc5_rg8(&blocks, u32::MAX, u32::MAX).is_some() { return None; }
+    Some(())
+}
+
+pub fn run_eaw_phase12_core_tests() -> bool {
+    rig_tests().is_some() && alo_tests().is_some() && rgtc_tests().is_some()
+}

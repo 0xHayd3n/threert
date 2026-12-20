@@ -1,0 +1,37 @@
+-- Packed morph targets: one row of vertices per target, one stride of
+-- components per vertex. The backend's MAX_MORPH_TARGETS is a parameter.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from threers_specs.DrawRange use min_nat
+from threers_specs.DrawSort use custom_row_in_bounds
+
+abbrev pub active_count : ℕ → ℕ → ℕ
+active_count active limit = min_nat active limit
+
+pub count_clamped :
+    (active limit : ℕ) → (active_count active limit ≤ active) × (active_count active limit ≤ limit)
+count_clamped active limit = (grind, grind)
+
+abbrev pub vertex_offset : ℕ → ℕ → ℕ → ℕ
+vertex_offset target vertices v = target * vertices + v
+
+-- All of row i precedes every vertex of a later row j.
+pub targets_disjoint :
+    (i j vertices v w : ℕ) → i < j → v < vertices
+  → vertex_offset i vertices v < vertex_offset j vertices w
+targets_disjoint i j vertices v w h hv = omega (hv, custom_row_in_bounds j i vertices h)
+
+pub vertex_in_bounds :
+    (active limit target vertices v : ℕ)
+  → target < active_count active limit → v < vertices
+  → vertex_offset target vertices v < limit * vertices
+vertex_in_bounds active limit target vertices v ht hv =
+  let bound : target < limit = omega (ht, (count_clamped active limit).1) in
+  omega (hv, custom_row_in_bounds limit target vertices bound)
+
+pub attribute_in_bounds :
+    (active limit target vertices v stride component : ℕ)
+  → target < active_count active limit → v < vertices → component < stride
+  → vertex_offset target vertices v * stride + component < limit * vertices * stride
+attribute_in_bounds active limit target vertices v stride component ht hv hc =
+  let index = vertex_in_bounds active limit target vertices v ht hv in
+  omega (hc, custom_row_in_bounds (limit * vertices) (vertex_offset target vertices v) stride index)

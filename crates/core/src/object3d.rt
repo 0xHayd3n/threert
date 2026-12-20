@@ -1,0 +1,527 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Scene-graph nodes (`Object3D`, `Mesh`, `ObjectKind`) and hierarchical
+//! `ObjectArena` over our generational `SlotArena` (replacing `slotmap`).
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::{ObjectId, SlotArena};
+use crate::buffer_geometry::BufferGeometry;
+use crate::instanced_mesh::{InstancedMesh, MeshDraw, mesh_draws};
+use crate::layers::Layers;
+use crate::lights::Light;
+use crate::materials::Material;
+use crate::primitives::{LineSegments, Points, Sprite};
+use threers_math::{Euler, EulerOrder, Matrix4, Plane, Quaternion, Vector3};
+
+/// A renderable mesh owning its `BufferGeometry` and primary `Material`.
+pub struct Mesh {
+    pub geometry: BufferGeometry,
+    pub material: Material,
+    pub materials: Vec<Material>,
+}
+
+impl Mesh {
+    pub fn new(geometry: BufferGeometry, material: Material) -> Self {
+        Self {
+            geometry,
+            material,
+            materials: Vec::new(),
+        }
+    }
+
+    pub fn with_materials(geometry: BufferGeometry, materials: Vec<Material>) -> Self {
+        let first = if materials.len() > 0 {
+            materials[0]
+        } else {
+            Material::Basic(crate::materials::BasicMaterial::default())
+        };
+        Self {
+            geometry,
+            material: first,
+            materials,
+        }
+    }
+
+    pub fn is_multi_material(&self) -> bool {
+        self.materials.len() > 0
+    }
+
+    pub fn draws(&self) -> Vec<MeshDraw> {
+        mesh_draws(&self.geometry, self.material, &self.materials)
+    }
+}
+
+pub enum ObjectKind {
+    Group,
+    Mesh(Mesh),
+    InstancedMesh(InstancedMesh),
+    LineSegments(LineSegments),
+    Points(Points),
+    Sprite(Sprite),
+    Light(Light),
+}
+
+fn str_to_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn bytes_eq_str(bytes: &[u8], s: &str) -> bool {
+    let sb = s.as_bytes();
+    if bytes.len() != sb.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] != sb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A node in the scene graph mirroring `threers::core::Object3D` and three.js `Object3D`.
+pub struct Object3D {
+    pub name: Vec<u8>,
+    pub position: Vector3,
+    pub quaternion: Quaternion,
+    pub scale: Vector3,
+    pub up: Vector3,
+    pub visible: bool,
+    pub layers: Layers,
+    pub cast_shadow: bool,
+    pub receive_shadow: bool,
+    pub render_order: i32,
+    pub clip_plane: Option<Plane>,
+    pub kind: ObjectKind,
+    pub is_group: bool,
+    pub matrix: Matrix4,
+    pub matrix_world: Matrix4,
+    pub matrix_auto_update: bool,
+    pub matrix_world_auto_update: bool,
+    pub rotation_order: EulerOrder,
+    pub parent: Option<ObjectId>,
+    pub children: Vec<ObjectId>,
+    cached_pos: Vector3,
+    cached_quat: Quaternion,
+    cached_scale: Vector3,
+    cached_local_valid: bool,
+    cached_world_valid: bool,
+}
+
+impl Object3D {
+    pub fn group() -> Self {
+        let mut o = Self::with_kind(ObjectKind::Group);
+        o.is_group = true;
+        o
+    }
+
+    pub fn mesh(mesh: Mesh) -> Self {
+        Self::with_kind(ObjectKind::Mesh(mesh))
+    }
+
+    pub fn instanced_mesh(im: InstancedMesh) -> Self {
+        Self::with_kind(ObjectKind::InstancedMesh(im))
+    }
+
+    pub fn line_segments(ls: LineSegments) -> Self {
+        Self::with_kind(ObjectKind::LineSegments(ls))
+    }
+
+    pub fn points(pts: Points) -> Self {
+        Self::with_kind(ObjectKind::Points(pts))
+    }
+
+    pub fn sprite(sprite: Sprite) -> Self {
+        Self::with_kind(ObjectKind::Sprite(sprite))
+    }
+
+    pub fn light(light: Light) -> Self {
+        Self::with_kind(ObjectKind::Light(light))
+    }
+
+    fn with_kind(kind: ObjectKind) -> Self {
+        Self {
+            name: Vec::new(),
+            position: Vector3::ZERO,
+            quaternion: Quaternion::IDENTITY,
+            scale: Vector3::ONE,
+            up: Vector3::UP,
+            visible: true,
+            layers: Layers::new(),
+            cast_shadow: false,
+            receive_shadow: false,
+            render_order: 0,
+            clip_plane: None,
+            kind,
+            is_group: false,
+            matrix: Matrix4::identity(),
+            matrix_world: Matrix4::identity(),
+            matrix_auto_update: true,
+            matrix_world_auto_update: true,
+            rotation_order: EulerOrder::XYZ,
+            parent: None,
+            children: Vec::new(),
+            cached_pos: Vector3::ZERO,
+            cached_quat: Quaternion::IDENTITY,
+            cached_scale: Vector3::ONE,
+            cached_local_valid: false,
+            cached_world_valid: false,
+        }
+    }
+
+    pub fn set_name(&mut self, name: &str) -> &mut Self {
+        self.name = str_to_bytes(name);
+        self
+    }
+
+    pub fn has_name(&self, name: &str) -> bool {
+        bytes_eq_str(&self.name, name)
+    }
+
+    pub fn update_matrix(&mut self) {
+        self.matrix = Matrix4::compose(self.position, self.quaternion, self.scale);
+        self.cached_pos = self.position;
+        self.cached_quat = self.quaternion;
+        self.cached_scale = self.scale;
+        self.cached_local_valid = true;
+        self.cached_world_valid = false;
+    }
+
+    pub fn set_matrix(&mut self, m: Matrix4) -> &mut Self {
+        self.matrix = m;
+        self.matrix_auto_update = false;
+        self.cached_local_valid = false;
+        self.cached_world_valid = false;
+        let (p, q, s) = m.decompose();
+        self.position = p;
+        self.quaternion = q;
+        self.scale = s;
+        self
+    }
+
+    pub fn mark_matrix_world_dirty(&mut self) {
+        self.cached_world_valid = false;
+    }
+
+    pub fn rotation(&self) -> Euler {
+        Euler::from_quaternion(self.quaternion, self.rotation_order)
+    }
+
+    pub fn set_rotation(&mut self, euler: Euler) -> &mut Self {
+        self.rotation_order = euler.order;
+        self.quaternion = euler.to_quaternion();
+        self
+    }
+
+    pub fn look_rotation(&self, eye: Vector3, target: Vector3) -> Quaternion {
+        let m = match &self.kind {
+            ObjectKind::Light(_) => Matrix4::target_look_at(eye, target, self.up),
+            _ => Matrix4::target_look_at(target, eye, self.up),
+        };
+        Quaternion::from_rotation_matrix(&m)
+    }
+}
+
+fn vec_contains_id(list: &[ObjectId], id: ObjectId) -> bool {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn vec_remove_id(list: &mut Vec<ObjectId>, id: ObjectId) {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i] == id {
+            list.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Arena-backed scene hierarchy with cycle prevention and matrix propagation.
+pub struct ObjectArena {
+    nodes: SlotArena<Object3D>,
+}
+
+impl ObjectArena {
+    pub fn new() -> Self {
+        Self {
+            nodes: SlotArena::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn insert(&mut self, obj: Object3D) -> ObjectId {
+        self.nodes.insert(obj)
+    }
+
+    pub fn contains(&self, id: ObjectId) -> bool {
+        self.nodes.contains(id)
+    }
+
+    pub fn get(&self, id: ObjectId) -> Option<&Object3D> {
+        self.nodes.get(id)
+    }
+
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object3D> {
+        self.nodes.get_mut(id)
+    }
+
+    fn is_ancestor(&self, candidate: ObjectId, node: ObjectId) -> bool {
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            if id == candidate {
+                return true;
+            }
+            cur = match self.nodes.get(id) {
+                Some(n) => n.parent,
+                None => None,
+            };
+        }
+        false
+    }
+
+    /// Parent `child` under `parent`, detaching from any previous parent and
+    /// refusing cycles (an ancestor cannot become a child of its descendant).
+    pub fn add_child(&mut self, parent: ObjectId, child: ObjectId) -> bool {
+        if !self.nodes.contains(parent) || !self.nodes.contains(child) {
+            return false;
+        }
+        if parent == child || self.is_ancestor(child, parent) {
+            return false;
+        }
+        let prev_parent = match self.nodes.get(child) {
+            Some(c) => c.parent,
+            None => None,
+        };
+        if let Some(prev) = prev_parent {
+            if prev == parent {
+                return true;
+            }
+            if let Some(p) = self.nodes.get_mut(prev) {
+                vec_remove_id(&mut p.children, child);
+            }
+        }
+        if let Some(c) = self.nodes.get_mut(child) {
+            c.parent = Some(parent);
+            c.cached_world_valid = false;
+        }
+        if let Some(p) = self.nodes.get_mut(parent) {
+            if !vec_contains_id(&p.children, child) {
+                p.children.push(child);
+            }
+        }
+        true
+    }
+
+    pub fn remove_child(&mut self, parent: ObjectId, child: ObjectId) {
+        if let Some(p) = self.nodes.get_mut(parent) {
+            vec_remove_id(&mut p.children, child);
+        }
+        if let Some(c) = self.nodes.get_mut(child) {
+            if c.parent == Some(parent) {
+                c.parent = None;
+                c.cached_world_valid = false;
+            }
+        }
+    }
+
+    /// Delete one node, detaching it from its parent and leaving its children parentless.
+    pub fn delete(&mut self, id: ObjectId) -> Option<Object3D> {
+        let removed = self.nodes.remove(id);
+        match removed {
+            Some(node) => {
+                if let Some(parent) = node.parent {
+                    if let Some(p) = self.nodes.get_mut(parent) {
+                        vec_remove_id(&mut p.children, id);
+                    }
+                }
+                let mut i: usize = 0;
+                while i < node.children.len() {
+                    if let Some(c) = self.nodes.get_mut(node.children[i]) {
+                        if c.parent == Some(id) {
+                            c.parent = None;
+                        }
+                    }
+                    i += 1;
+                }
+                Some(node)
+            }
+            None => None,
+        }
+    }
+
+    /// Recursively update `matrix` (when `matrix_auto_update` is true) and
+    /// `matrix_world` for `id` and all descendants, skipping `Matrix4::compose`
+    /// and `Matrix4::multiply` for unchanged subtrees via cached-TRS dirty flags.
+    pub fn update_world_matrices(&mut self, id: ObjectId, parent_world: Matrix4) {
+        let pe = &parent_world.elements;
+        let root_parent_is_id = pe[0] == 1.0 && pe[5] == 1.0 && pe[10] == 1.0 && pe[15] == 1.0
+            && pe[1] == 0.0 && pe[2] == 0.0 && pe[3] == 0.0
+            && pe[4] == 0.0 && pe[6] == 0.0 && pe[7] == 0.0
+            && pe[8] == 0.0 && pe[9] == 0.0 && pe[11] == 0.0
+            && pe[12] == 0.0 && pe[13] == 0.0 && pe[14] == 0.0;
+
+        let mut stack_ids: Vec<ObjectId> = Vec::with_capacity(32);
+        let mut stack_parents: Vec<Matrix4> = Vec::with_capacity(32);
+        let mut stack_dirty: Vec<bool> = Vec::with_capacity(32);
+        let mut stack_pid: Vec<bool> = Vec::with_capacity(32);
+        stack_ids.push(id);
+        stack_parents.push(parent_world);
+        stack_dirty.push(!root_parent_is_id);
+        stack_pid.push(root_parent_is_id);
+
+        while let Some(cur) = stack_ids.pop() {
+            let pworld = match stack_parents.pop() {
+                Some(m) => m,
+                None => Matrix4::identity(),
+            };
+            let parent_dirty = match stack_dirty.pop() {
+                Some(d) => d,
+                None => true,
+            };
+            let parent_is_id = match stack_pid.pop() {
+                Some(b) => b,
+                None => false,
+            };
+            let (world, world_dirty, self_is_id) = match self.nodes.get_mut(cur) {
+                Some(node) => {
+                    if node.matrix_auto_update {
+                        let trs_same = node.cached_local_valid
+                            && node.position.x == node.cached_pos.x
+                            && node.position.y == node.cached_pos.y
+                            && node.position.z == node.cached_pos.z
+                            && node.quaternion.x == node.cached_quat.x
+                            && node.quaternion.y == node.cached_quat.y
+                            && node.quaternion.z == node.cached_quat.z
+                            && node.quaternion.w == node.cached_quat.w
+                            && node.scale.x == node.cached_scale.x
+                            && node.scale.y == node.cached_scale.y
+                            && node.scale.z == node.cached_scale.z;
+                        let mut local_dirty = false;
+                        if !trs_same {
+                            node.matrix = Matrix4::compose(node.position, node.quaternion, node.scale);
+                            node.cached_pos = node.position;
+                            node.cached_quat = node.quaternion;
+                            node.cached_scale = node.scale;
+                            node.cached_local_valid = true;
+                            local_dirty = true;
+                        }
+                        let is_local_id = node.position.x == 0.0 && node.position.y == 0.0 && node.position.z == 0.0
+                            && node.quaternion.x == 0.0 && node.quaternion.y == 0.0 && node.quaternion.z == 0.0 && node.quaternion.w == 1.0
+                            && node.scale.x == 1.0 && node.scale.y == 1.0 && node.scale.z == 1.0;
+                        let need_world = parent_dirty || local_dirty || !node.cached_world_valid;
+                        if need_world {
+                            if parent_is_id {
+                                node.matrix_world = node.matrix;
+                            } else if is_local_id {
+                                node.matrix_world = pworld;
+                            } else {
+                                node.matrix_world = pworld.multiply(&node.matrix);
+                            }
+                            node.cached_world_valid = true;
+                        }
+                        (node.matrix_world, need_world, parent_is_id && is_local_id)
+                    } else {
+                        node.matrix_world = if parent_is_id {
+                            node.matrix
+                        } else {
+                            pworld.multiply(&node.matrix)
+                        };
+                        node.cached_world_valid = true;
+                        (node.matrix_world, true, false)
+                    }
+                }
+                None => continue,
+            };
+            if let Some(node) = self.nodes.get(cur) {
+                let mut k = node.children.len();
+                while k > 0 {
+                    k -= 1;
+                    stack_ids.push(node.children[k]);
+                    stack_parents.push(world);
+                    stack_dirty.push(world_dirty);
+                    stack_pid.push(self_is_id);
+                }
+            }
+        }
+    }
+
+    /// Collect all node IDs (including invisible subtrees) in pre-order traversal.
+    pub fn collect_all_ids(&self, root: ObjectId) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            if let Some(node) = self.nodes.get(cur) {
+                out.push(cur);
+                let mut k = node.children.len();
+                while k > 0 {
+                    k -= 1;
+                    stack.push(node.children[k]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect all visible node IDs in pre-order traversal starting from `root`.
+    pub fn collect_visible_ids(&self, root: ObjectId) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            if let Some(node) = self.nodes.get(cur) {
+                if !node.visible {
+                    continue;
+                }
+                out.push(cur);
+                let mut k = node.children.len();
+                while k > 0 {
+                    k -= 1;
+                    stack.push(node.children[k]);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_object_by_name(&self, root: ObjectId, name: &str) -> Option<ObjectId> {
+        let mut stack = Vec::new();
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            if let Some(node) = self.nodes.get(cur) {
+                if node.has_name(name) {
+                    return Some(cur);
+                }
+                let mut k = node.children.len();
+                while k > 0 {
+                    k -= 1;
+                    stack.push(node.children[k]);
+                }
+            }
+        }
+        None
+    }
+}

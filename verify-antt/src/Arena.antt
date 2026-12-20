@@ -1,0 +1,48 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Formal generational-handle soundness proofs for `SlotArena`.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use cond, false
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Handle : Type 0 where
+  pub idx : ℕ
+  pub gen : ℕ
+
+pub record Slot (A : Type 0) : Type 0 where
+  pub gen : ℕ
+  pub val : Option A
+
+abbrev pub lookup : {A : Type 0} → List (Slot A) → Handle → Option A
+lookup slots h =
+  elim (get_elem? slots h.idx)
+    [ none ↦ none
+    | some s ↦ cond (eqb s.gen h.gen) s.val none
+    ]
+
+pub stale_generation_rejected :
+    {A : Type 0} (slots : List (Slot A)) (h : Handle) (s : Slot A)
+  → get_elem? slots h.idx ≡ some s
+  → eqb s.gen h.gen ≡ false
+  → lookup slots h ≡ none
+stale_generation_rejected slots h s hget hneq =
+  grind (hget, hneq)
+
+pub out_of_bounds_rejected :
+    {A : Type 0} (slots : List (Slot A)) (h : Handle)
+  → length slots ≤ h.idx
+  → lookup slots h ≡ none
+out_of_bounds_rejected slots h hoob =
+  let hnone : get_elem? slots h.idx ≡ none = get_elem?-eq-none slots hoob in
+  grind hnone
+
+abbrev pub bump_gen : ℕ → ℕ
+bump_gen g = suc g
+
+pub bumped_gen_is_fresh : (g : ℕ) → eqb (bump_gen g) g ≡ false
+bumped_gen_is_fresh g = grind

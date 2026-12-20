@@ -1,0 +1,357 @@
+#![dialect(Rust)]
+
+//! XPBD tetrahedral solid. Distances and signed volumes have separate
+//! compliance and accumulated multipliers, reset at each substep.
+use alloc::vec::Vec;
+use threers_math::Vector3;
+use threers_math::scalar::{abs_f32, max_f32, usize_to_f32};
+
+#[derive(Clone, Copy)]
+pub struct TetConstraint {
+    pub i0: usize, pub i1: usize, pub i2: usize, pub i3: usize,
+    pub rest_volume: f32, pub compliance: f32, pub torn: bool,
+}
+#[derive(Clone, Copy)]
+pub struct EdgeConstraint {
+    pub a: usize, pub b: usize, pub rest_len: f32, pub compliance: f32,
+    pub max_stretch: f32, pub torn: bool,
+}
+
+pub fn signed_tet_volume(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> f32 {
+    (b-a).dot((c-a).cross(d-a)) / 6.0
+}
+
+#[derive(Clone)]
+pub struct SoftBodySim {
+    pub positions: Vec<Vector3>, pub velocities: Vec<Vector3>, pub inv_mass: Vec<f32>,
+    pub edges: Vec<EdgeConstraint>, pub tets: Vec<TetConstraint>,
+    pub gravity: Vector3, pub floor_y: f32, pub restitution: f32, pub damping: f32,
+    pub spheres: Vec<(Vector3, f32)>, pub substeps: usize, pub iterations: usize,
+    previous: Vec<Vector3>, edge_lambda: Vec<f32>, tet_lambda: Vec<f32>, tet_edges: Vec<[usize;6]>,
+}
+
+/// Dimensions count cells, not vertices. X varies fastest. Alternating
+/// the central tet's parity gives matching diagonals on every shared face.
+pub fn build_tet_box(nx: usize, ny: usize, nz: usize, spacing: f32) -> SoftBodySim {
+    let w = nx+1;
+    let plane = w*(ny+1);
+    let n = plane*(nz+1);
+    let mut p = Vec::with_capacity(n);
+    let mut velocities = Vec::with_capacity(n);
+    let mut inv_mass = Vec::with_capacity(n);
+    let mut adjacency: Vec<Vec<usize>> = Vec::with_capacity(n);
+    while p.len() < n {
+        let i = p.len();
+        p.push(Vector3::new(usize_to_f32(i%w), usize_to_f32((i%plane)/w), usize_to_f32(i/plane))*spacing);
+        velocities.push(Vector3::ZERO);
+        inv_mass.push(1.0);
+        adjacency.push(Vec::new());
+    }
+    let mut edges: Vec<EdgeConstraint> = Vec::new();
+    let mut edge_lambda = Vec::new();
+    let mut tet_lambda = Vec::with_capacity(5*nx*ny*nz);
+    let mut tets = Vec::with_capacity(5*nx*ny*nz);
+    let mut tet_edges = Vec::with_capacity(5*nx*ny*nz);
+    let stencil = [[0,3,5,6], [1,0,3,5], [2,0,3,6], [4,0,5,6], [7,3,5,6]];
+    let mut cube = 0;
+    while cube < nx*ny*nz {
+        let x = cube % nx;
+        let y = (cube/nx) % ny;
+        let z = cube/(nx*ny);
+        let base = z*plane + y*w + x;
+        let parity = (x+y+z) & 1;
+        let mut local = 0;
+        while local < 5 {
+            let mut ids = [0;4];
+            let mut j = 0;
+            while j < 4 {
+                let c = stencil[local][j] ^ parity;
+                ids[j] = base + (c & 1) + ((c>>1)&1)*w + (c>>2)*plane;
+                j += 1;
+            }
+            let volume = signed_tet_volume(p[ids[0]], p[ids[1]], p[ids[2]], p[ids[3]]);
+            if volume < 0.0 { let tmp = ids[1]; ids[1] = ids[2]; ids[2] = tmp; }
+            tet_lambda.push(0.0);
+            tets.push(TetConstraint { i0: ids[0], i1: ids[1], i2: ids[2], i3: ids[3],
+                rest_volume: abs_f32(volume), compliance: 0.0, torn: false });
+            let mut links = [0;6];
+            let mut slot = 0;
+            let pairs = [[0,1],[0,2],[0,3],[1,2],[1,3],[2,3]];
+            while slot < 6 {
+                let u = ids[pairs[slot][0]];
+                let v = ids[pairs[slot][1]];
+                let (a,b) = if u < v { (u,v) } else { (v,u) };
+                let mut id = edges.len();
+                let mut k = 0;
+                while k < adjacency[a].len() {
+                    let candidate = adjacency[a][k];
+                    if edges[candidate].b == b { id = candidate; break; }
+                    k += 1;
+                }
+                if id == edges.len() {
+                    adjacency[a].push(id);
+                    edge_lambda.push(0.0);
+                    edges.push(EdgeConstraint { a, b, rest_len: p[a].distance_to(p[b]),
+                        compliance: 0.000001, max_stretch: 2.0, torn: false });
+                }
+                links[slot] = id;
+                slot += 1;
+            }
+            tet_edges.push(links);
+            local += 1;
+        }
+        cube += 1;
+    }
+    SoftBodySim {
+        previous: p.clone(), positions: p, velocities, inv_mass, edge_lambda, tet_lambda,
+        edges, tets, tet_edges, gravity: Vector3::new(0.0,-9.81,0.0), floor_y: 0.0,
+        restitution: 0.35, damping: 0.1, spheres: Vec::new(), substeps: 4, iterations: 5,
+    }
+}
+
+impl SoftBodySim {
+    pub fn build_tet_box(nx: usize, ny: usize, nz: usize, spacing: f32) -> Self {
+        build_tet_box(nx, ny, nz, spacing)
+    }
+    pub fn pin(&mut self, i: usize) {
+        self.inv_mass[i] = 0.0;
+        self.velocities[i] = Vector3::ZERO;
+    }
+    pub fn regrow_torn_constraints(&mut self) {
+        let mut i = 0;
+        while i < self.edges.len() { self.edges[i].torn = false; i += 1; }
+        i = 0;
+        while i < self.tets.len() { self.tets[i].torn = false; i += 1; }
+    }
+    pub fn volume(&self) -> f32 {
+        let p = &self.positions;
+        let mut v = 0.0;
+        let mut i = 0;
+        while i < self.tets.len() {
+            let t = self.tets[i];
+            if !t.torn { v += signed_tet_volume(p[t.i0], p[t.i1], p[t.i2], p[t.i3]); }
+            i += 1;
+        }
+        v
+    }
+    fn solve_edges(&mut self, inv_h2: f32) {
+        let p = &mut self.positions;
+        let w = &self.inv_mass;
+        // Test strain before projection so edge order cannot hide a tear.
+        let mut j = 0;
+        while j < self.edges.len() {
+            let e = &mut self.edges[j];
+            if !e.torn && p[e.a].distance_to(p[e.b]) > e.rest_len * e.max_stretch { e.torn = true; }
+            j += 1;
+        }
+        j = 0;
+        while j < self.edges.len() {
+            let i = j;
+            j += 1;
+            let e = self.edges[i];
+            if e.torn || w[e.a]+w[e.b] == 0.0 { continue; }
+            let delta = p[e.b]-p[e.a];
+            let len = delta.length();
+            if len == 0.0 { continue; }
+            let alpha = e.compliance*inv_h2;
+            let dl = (e.rest_len-len-alpha*self.edge_lambda[i])/(w[e.a]+w[e.b]+alpha);
+            self.edge_lambda[i] += dl;
+            p[e.a] = p[e.a] - delta*(dl*w[e.a]/len);
+            p[e.b] = p[e.b] + delta*(dl*w[e.b]/len);
+        }
+    }
+    fn solve_volumes(&mut self, inv_h2: f32) {
+        let p = &mut self.positions;
+        let w = &self.inv_mass;
+        let mut next = 0;
+        while next < self.tets.len() {
+            let i = next;
+            next += 1;
+            let t = &mut self.tets[i];
+            if t.torn { continue; }
+            let mut k = 0;
+            while k < 6 {
+                if self.edges[self.tet_edges[i][k]].torn { t.torn = true; break; }
+                k += 1;
+            }
+            if t.torn { continue; }
+            let ids = [t.i0,t.i1,t.i2,t.i3];
+            let b = p[t.i1]-p[t.i0];
+            let c = p[t.i2]-p[t.i0];
+            let d = p[t.i3]-p[t.i0];
+            let g1 = c.cross(d)*(1.0/6.0);
+            let g2 = d.cross(b)*(1.0/6.0);
+            let g3 = b.cross(c)*(1.0/6.0);
+            let g = [(g1+g2+g3)*-1.0,g1,g2,g3];
+            let alpha = t.compliance*inv_h2;
+            let mut denom = alpha;
+            k = 0;
+            while k < 4 { denom += w[ids[k]]*g[k].length_sq(); k += 1; }
+            if denom <= 0.0 { continue; }
+            let dl = (t.rest_volume-b.dot(g1)-alpha*self.tet_lambda[i])/denom;
+            self.tet_lambda[i] += dl;
+            k = 0;
+            while k < 4 { let j = ids[k]; p[j] = p[j]+g[k]*(w[j]*dl); k += 1; }
+        }
+    }
+    fn collisions(&mut self) {
+        let mut i = 0;
+        while i < self.positions.len() {
+            if self.inv_mass[i] == 0.0 { i += 1; continue; }
+            let p = &mut self.positions[i];
+            let mut j = 0;
+            while j < self.spheres.len() {
+                let (center,radius) = self.spheres[j];
+                j += 1;
+                let delta = *p-center;
+                let d = delta.length();
+                if d < radius {
+                    let normal = if d > 0.0 { delta*(1.0/d) } else { Vector3::UP };
+                    *p = center + normal*radius;
+                }
+            }
+            p.y = max_f32(p.y,self.floor_y);
+            i += 1;
+        }
+    }
+    pub fn step(&mut self, dt: f32) {
+        if dt <= 0.0 || self.substeps == 0 { return; }
+        let h = dt/usize_to_f32(self.substeps);
+        let inv_h2 = 1.0/(h*h);
+        let drag = 1.0/(1.0+self.damping*h);
+        let mut s = 0;
+        while s < self.substeps {
+            let mut i = 0;
+            while i < self.positions.len() {
+                if self.inv_mass[i] == 0.0 { i += 1; continue; }
+                self.previous[i] = self.positions[i];
+                self.velocities[i] = (self.velocities[i]+self.gravity*h)*drag;
+                self.positions[i] = self.previous[i]+self.velocities[i]*h;
+                i += 1;
+            }
+            i = 0;
+            while i < self.edge_lambda.len() { self.edge_lambda[i] = 0.0; i += 1; }
+            i = 0;
+            while i < self.tet_lambda.len() { self.tet_lambda[i] = 0.0; i += 1; }
+            let mut iteration = 0;
+            while iteration < self.iterations {
+                self.solve_edges(inv_h2);
+                self.solve_volumes(inv_h2);
+                self.collisions();
+                iteration += 1;
+            }
+            i = 0;
+            while i < self.positions.len() {
+                if self.inv_mass[i] == 0.0 { i += 1; continue; }
+                let p = self.positions[i];
+                let mut v = (p-self.previous[i])*(1.0/h);
+                if p.y <= self.floor_y && self.velocities[i].y < 0.0 {
+                    v.y = -self.restitution*self.velocities[i].y;
+                }
+                self.velocities[i] = v;
+                i += 1;
+            }
+            s += 1;
+        }
+    }
+}
+
+/// Portable integration checks, callable by a native runner or a WASM host.
+pub fn run_crates_b_tests() -> bool {
+    use crate::animgraph::*;
+    use crate::vfx::{ParticleSystemSim, VfxEmitterConfig};
+    use threers_math::easing::Easing;
+    let zero = Vector3::ZERO;
+    let x = Vector3::RIGHT;
+    let y = Vector3::UP;
+    let mut tween = Tween::new(0.0, 4.0, 1.0, Easing::QuadIn);
+    if tween.step(0.5) != 1.0 || tween.step(1.0) != 4.0 { return false; }
+    let mut spring = Spring1D::new(0.0,100.0,16.0,1.0);
+    let mut spring3 = Spring3D::new(zero,100.0,16.0,1.0);
+    let mut i = 0;
+    while i < 180 { spring.step(2.0,1.0/60.0); spring3.step(x+y,1.0/60.0); i += 1; }
+    if abs_f32(spring.value-2.0) > 0.001 || spring3.value.distance_to(x+y) > 0.001 { return false; }
+    let mut shake = CameraShake::new();
+    shake.add_trauma(1.0);
+    if shake.step(0.02).0.length() == 0.0 || shake.step(1.0).1.length() != 0.0 { return false; }
+    let mut line = BlendSpace1D::new();
+    line.add_sample(2.0); line.add_sample(0.0); line.add_sample(1.0);
+    let a = line.weights(1.25);
+    if a[1] != 0.75 || a[0]+a[1]+a[2] != 1.0 { return false; }
+    let mut plane = BlendSpace2D::new();
+    plane.add_sample(0.0,0.0); plane.add_sample(1.0,0.0); plane.add_sample(0.0,1.0);
+    let b = plane.weights(0.2,0.5);
+    if b[0]+b[1]+b[2] != 1.0 || plane.weights(1.0,0.0)[1] != 1.0 { return false; }
+    let mut sm = AnimStateMachine::new();
+    sm.add_state("idle"); sm.add_state("walk"); sm.add_state("jump");
+    sm.add_param(AnimParam::Float(2.0)); sm.add_param(AnimParam::Bool(true)); sm.add_param(AnimParam::Trigger(true));
+    let mut walk = Vec::new();
+    walk.push(AnimCondition::Greater(0,1.0));
+    let mut jump = Vec::new();
+    jump.push(AnimCondition::Bool(1,true));
+    jump.push(AnimCondition::Trigger(2));
+    sm.transitions.push(AnimTransition { from: 0, to: 1, priority: 1, duration: 0.0, conditions: walk });
+    sm.transitions.push(AnimTransition { from: 0, to: 2, priority: 2, duration: 0.5, conditions: jump });
+    sm.step(0.25);
+    if sm.weight(0) != 0.5 || sm.weight(2) != 0.5 { return false; }
+    match sm.params[2] { AnimParam::Trigger(false) => {}, _ => return false }
+    sm.step(0.25);
+    if sm.active != 2 || sm.events.len() != 3 { return false; }
+    match sm.events[2] { AnimEvent::Exit(0) => {}, _ => return false }
+    let ik = solve_two_bone_ik(zero,x,x*2.0,x+y,y);
+    if ik.end.distance_to(x+y) > 0.0001 || abs_f32(ik.mid.length()-1.0) > 0.0001
+        || abs_f32(ik.mid.distance_to(ik.end)-1.0) > 0.0001 || ik.mid.y < 0.99 { return false; }
+    let mut chain = [zero,x,x*2.0,x*3.0];
+    if !solve_fabrik_ik(&mut chain,x+y*1.5,64,0.0001) || chain[0].length() != 0.0 { return false; }
+    i = 0;
+    while i < 3 { if abs_f32(chain[i].distance_to(chain[i+1])-1.0) > 0.0001 { return false; } i += 1; }
+    let mut straight = [zero,x,x*2.0,x*3.0,x*4.0];
+    if !solve_fabrik_ik(&mut straight,x*2.0,64,0.0001) { return false; }
+    if solve_fabrik_ik(&mut chain,y*8.0,32,0.001) || chain[3].distance_to(y*3.0) > 0.001 { return false; }
+    let cfg = VfxEmitterConfig { burst_count: 3, emission_rate: 0.0, gravity: zero,
+        cone_angle: 0.0, speed_min: 2.0, speed_max: 2.0, lifetime_min: 1.0, lifetime_max: 1.0,
+        ..VfxEmitterConfig::new() };
+    let mut sim = ParticleSystemSim::new(3,cfg,7);
+    sim.step(0.25);
+    if sim.particles.len() != 3 || sim.spawn(1) != 0 || sim.particles[0].position.y < 0.49 { return false; }
+    sim.particles[0].lifetime = 0.3;
+    sim.particles[2].position.x = 4.0;
+    sim.step(0.25);
+    if sim.particles.len() != 2 || sim.particles[0].position.x != 4.0 || sim.particles[0].color[3] != 0.5 { return false; }
+    sim.step(0.5);
+    if sim.particles.len() != 0 { return false; }
+    let mut body = build_tet_box(2,1,1,1.0);
+    if body.positions.len() != 12 || body.tets.len() != 10 || abs_f32(body.volume()-2.0) > 0.001 { return false; }
+    body.substeps = 1;
+    i = 0;
+    while i < body.velocities.len() { body.velocities[i] = y * -2.0; i += 1; }
+    body.step(0.016);
+    if body.velocities[0].y <= 0.0 { return false; }
+    i = 0;
+    while i < body.positions.len() { if body.positions[i].y < 0.0 { return false; } i += 1; }
+    body.pin(0);
+    let anchor = body.positions[0];
+    body.positions[11].y += 0.1;
+    i = 0;
+    while i < 24 { body.step(0.01); i += 1; }
+    if body.positions[0].distance_to(anchor) != 0.0 || abs_f32(body.volume()-2.0) > 0.02 { return false; }
+    body.positions[11].x += 5.0;
+    body.step(0.01);
+    let mut torn_edges = 0;
+    let mut torn_tets = 0;
+    i = 0;
+    while i < body.edges.len() { if body.edges[i].torn { torn_edges += 1; } i += 1; }
+    i = 0;
+    while i < body.tets.len() { if body.tets[i].torn { torn_tets += 1; } i += 1; }
+    if torn_edges == 0 || torn_tets == 0 { return false; }
+    body.regrow_torn_constraints();
+    i = 0;
+    while i < body.edges.len() { if body.edges[i].torn { return false; } i += 1; }
+    i = 0;
+    while i < body.tets.len() { if body.tets[i].torn { return false; } i += 1; }
+    let mut point = build_tet_box(0,0,0,1.0);
+    point.gravity = zero;
+    point.spheres.push((zero,1.0));
+    point.step(0.01);
+    point.positions[0].length() >= 0.999
+}

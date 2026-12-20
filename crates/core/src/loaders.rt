@@ -1,0 +1,1070 @@
+#![dialect(Rust)]
+
+//! In-memory readers for triangle meshes, DDS surface descriptors and binary PPM.
+//! File I/O belongs to the host. All offsets and counts are checked before decoding.
+
+use alloc::vec::Vec;
+use crate::buffer_attribute::BufferAttribute;
+use crate::buffer_geometry::{BufferGeometry, MeshBvh, NamedAttribute};
+use crate::materials::Side;
+use crate::physical_material::{PhysicalMaterial, RectAreaLight, ToneMapping, apply_tone_mapping_rgb};
+use crate::texture::{CubeTexture, PixelFormat, Texture2D, WrapMode};
+use threers_math::{Color, Matrix4, Quaternion, Vector3};
+use threers_math::scalar::{abs_f32, u32_to_f64, u8_to_f32};
+
+#[derive(Clone)]
+pub struct GltfPrimitive {
+    pub geometry: BufferGeometry,
+    pub material_index: Option<usize>,
+    pub node_matrix: Matrix4,
+}
+
+#[derive(Clone)]
+pub struct GltfAsset {
+    pub primitives: Vec<GltfPrimitive>,
+    pub materials: Vec<PhysicalMaterial>,
+}
+
+#[derive(Clone)]
+pub struct DdsSurface {
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    pub format: PixelFormat,
+    pub data_offset: usize,
+    pub data_len: usize,
+}
+
+fn clone_slot(slot: &Option<BufferAttribute>) -> Option<BufferAttribute> {
+    match slot { Some(attr) => Some(attr.clone_attr()), None => None }
+}
+
+// GltfPrimitive owns its geometry, including any caches the caller has built.
+impl Clone for BufferGeometry {
+    fn clone(&self) -> Self {
+        let mut extra_attributes = Vec::with_capacity(self.extra_attributes.len());
+        let mut i = 0;
+        while i < self.extra_attributes.len() {
+            let a = &self.extra_attributes[i];
+            extra_attributes.push(NamedAttribute { name: a.name.clone(), attribute: a.attribute.clone_attr() });
+            i += 1;
+        }
+        let bvh = match &self.bvh {
+            Some(b) => Some(MeshBvh { nodes: b.nodes.clone(), tri_offsets: b.tri_offsets.clone() }),
+            None => None,
+        };
+        Self {
+            position: clone_slot(&self.position), normal: clone_slot(&self.normal),
+            uv: clone_slot(&self.uv), color: clone_slot(&self.color), extra_attributes,
+            index: self.index.clone(), bounding_box: self.bounding_box,
+            bounding_sphere: self.bounding_sphere, bvh, groups: self.groups.clone(),
+            draw_range: self.draw_range, geometry_version: self.geometry_version,
+        }
+    }
+}
+
+fn matches_text(bytes: &[u8], text: &str) -> bool {
+    let s = text.as_bytes();
+    if bytes.len() != s.len() { return false; }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != s[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn whitespace(b: u8) -> bool { b == b' ' || b == b'\r' || b == b'\n' || b == b'\t' }
+fn digit(b: u8) -> bool { b >= b'0' && b <= b'9' }
+fn finite(x: f32) -> bool { x > -f32::INFINITY && x < f32::INFINITY }
+
+fn unsigned(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() == 0 { return None; }
+    let mut value = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !digit(bytes[i]) { return None; }
+        let d = (bytes[i] - b'0') as u32;
+        if value > (u32::MAX - d) / 10 { return None; }
+        value = value * 10 + d;
+        i += 1;
+    }
+    Some(value)
+}
+
+// OBJ additionally permits a leading '+', '.5', '1.' and leading zeroes.
+fn decimal(bytes: &[u8], json: bool) -> Option<f32> {
+    let n = bytes.len();
+    if n == 0 { return None; }
+    let negative = bytes[0] == b'-';
+    let mut i = if negative || (!json && bytes[0] == b'+') { 1 } else { 0 };
+    let start = i;
+    let mut value = 0.0f64;
+    while i < n && digit(bytes[i]) {
+        value = value * 10.0 + u32_to_f64((bytes[i] - b'0') as u32);
+        i += 1;
+    }
+    let whole = i - start;
+    if json && (whole == 0 || (whole > 1 && bytes[start] == b'0')) { return None; }
+    if i < n && bytes[i] == b'.' {
+        i += 1;
+        let fraction = i;
+        let mut place = 0.1f64;
+        while i < n && digit(bytes[i]) {
+            value += u32_to_f64((bytes[i] - b'0') as u32) * place;
+            place *= 0.1;
+            i += 1;
+        }
+        if i == fraction && (whole == 0 || json) { return None; }
+    } else if whole == 0 { return None; }
+    if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        let down = i < n && bytes[i] == b'-';
+        if down || (i < n && bytes[i] == b'+') { i += 1; }
+        let mut power = unsigned(&bytes[i..])?;
+        if power > 400 { power = 400; }
+        while power > 0 {
+            if down { value /= 10.0; } else { value *= 10.0; }
+            power -= 1;
+        }
+    } else if i != n { return None; }
+    // Floating-point narrowing, not an integer conversion.
+    let result = value as f32;
+    if !finite(result) { return None; }
+    Some(if negative { -result } else { result })
+}
+
+// Comments terminate an OBJ line or separate tokens in a PPM header.
+fn word<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    let mut i = *cursor;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' { i += 1; }
+        } else if whitespace(bytes[i]) { i += 1; } else { break; }
+    }
+    let start = i;
+    while i < bytes.len() && !whitespace(bytes[i]) && bytes[i] != b'#' { i += 1; }
+    *cursor = i;
+    if start == i { None } else { Some(&bytes[start..i]) }
+}
+
+fn read_vec3(values: &[f32], index: usize) -> Vector3 {
+    let i = index * 3;
+    Vector3::new(values[i], values[i + 1], values[i + 2])
+}
+
+fn vertex_id(indices: &Option<Vec<u32>>, i: usize) -> usize {
+    match indices { Some(values) => values[i] as usize, None => i }
+}
+
+fn group_id(groups: &[usize], i: usize) -> usize {
+    if groups.len() == 0 { i } else { groups[i] }
+}
+
+/// Accumulate unnormalized face crosses (twice the area). An OBJ UV seam splits
+/// vertices, not smoothing groups. Explicit normals are preserved in mixed files.
+fn finish_geometry(positions: Vec<f32>, mut normals: Vec<f32>, mut uvs: Vec<f32>,
+    indices: Option<Vec<u32>>, groups: &[usize]) -> Option<BufferGeometry> {
+    let count = positions.len() / 3;
+    let elements = match &indices { Some(idx) => idx.len(), None => count };
+    if elements == 0 || elements % 3 != 0 { return None; }
+    if uvs.len() == 0 { uvs.resize(count * 2, 0.0); }
+    if normals.len() == 0 { normals.resize(count * 3, 0.0); }
+    let mut first = 0;
+    while first < count && read_vec3(&normals, first).length_sq() > 0.0 { first += 1; }
+    if first < count {
+        let mut sums = Vec::with_capacity(count);
+        sums.resize(count, Vector3::ZERO);
+        let mut i = 0;
+        while i < elements {
+            let a = vertex_id(&indices, i);
+            let b = vertex_id(&indices, i + 1);
+            let c = vertex_id(&indices, i + 2);
+            let p = read_vec3(&positions, a);
+            let cross = (read_vec3(&positions, b) - p).cross(read_vec3(&positions, c) - p);
+            let ga = group_id(groups, a);
+            let gb = group_id(groups, b);
+            let gc = group_id(groups, c);
+            sums[ga] = sums[ga] + cross;
+            sums[gb] = sums[gb] + cross;
+            sums[gc] = sums[gc] + cross;
+            i += 3;
+        }
+        i = first;
+        while i < count {
+            if read_vec3(&normals, i).length_sq() == 0.0 {
+                let mut v = sums[group_id(groups, i)].normalize();
+                if !(v.length_sq() > 0.0) { v = Vector3::FORWARD; }
+                normals[i * 3] = v.x;
+                normals[i * 3 + 1] = v.y;
+                normals[i * 3 + 2] = v.z;
+            }
+            i += 1;
+        }
+    }
+    let mut g = BufferGeometry::new();
+    g.position = Some(BufferAttribute::new(positions, 3));
+    g.normal = Some(BufferAttribute::new(normals, 3));
+    g.uv = Some(BufferAttribute::new(uvs, 2));
+    g.index = indices;
+    g.compute_bounding_box();
+    let sphere = g.compute_bounding_sphere();
+    if !finite(sphere.radius) { return None; }
+    Some(g)
+}
+
+// OBJ. Each source position heads a small chain of its distinct (UV, normal) pairs.
+struct ObjPosition { point: Vector3, head: usize }
+struct ObjCorner { position: usize, uv: usize, normal: usize, next: usize }
+
+fn obj_index(bytes: &[u8], count: usize) -> Option<usize> {
+    if bytes.len() == 0 { return None; }
+    let negative = bytes[0] == b'-';
+    let offset = if negative || bytes[0] == b'+' { 1 } else { 0 };
+    let n = unsigned(&bytes[offset..])? as usize;
+    if n == 0 || n > count { return None; }
+    Some(if negative { count - n } else { n - 1 })
+}
+
+fn obj_corner(token: &[u8], points: &mut [ObjPosition], uv_count: usize, normal_count: usize,
+    corners: &mut Vec<ObjCorner>) -> Option<u32> {
+    let mut i = 0;
+    while i < token.len() && token[i] != b'/' { i += 1; }
+    let position = obj_index(&token[..i], points.len())?;
+    let mut uv = usize::MAX;
+    let mut normal = usize::MAX;
+    if i < token.len() {
+        i += 1;
+        let start = i;
+        while i < token.len() && token[i] != b'/' { i += 1; }
+        if start != i { uv = obj_index(&token[start..i], uv_count)?; }
+        if i < token.len() { normal = obj_index(&token[i + 1..], normal_count)?; }
+        else if start == i { return None; }
+    }
+    let point = &mut points[position];
+    let mut k = point.head;
+    while k != usize::MAX {
+        let c = &corners[k];
+        if c.uv == uv && c.normal == normal { return Some(k as u32); }
+        k = c.next;
+    }
+    let index = corners.len();
+    if index >= u32::MAX as usize { return None; }
+    corners.push(ObjCorner { position, uv, normal, next: point.head });
+    point.head = index;
+    Some(index as u32)
+}
+
+pub fn parse_obj(bytes: &[u8]) -> Option<BufferGeometry> {
+    let mut points = Vec::new();
+    let mut texcoords = Vec::new();
+    let mut directions = Vec::new();
+    let mut corners = Vec::new();
+    let mut indices = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' { pos += 1; }
+        let line = &bytes[start..pos];
+        pos += 1;
+        let mut i = 0;
+        let kind = match word(line, &mut i) { Some(k) => k, None => continue };
+        if matches_text(kind, "v") || matches_text(kind, "vn") {
+            let x = decimal(word(line, &mut i)?, false)?;
+            let y = decimal(word(line, &mut i)?, false)?;
+            let z = decimal(word(line, &mut i)?, false)?;
+            let point = Vector3::new(x, y, z);
+            if kind.len() == 1 { points.push(ObjPosition { point, head: usize::MAX }); }
+            else { directions.push(point.normalize()); }
+        } else if matches_text(kind, "vt") {
+            let u = decimal(word(line, &mut i)?, false)?;
+            let v = match word(line, &mut i) { Some(t) => decimal(t, false)?, None => 0.0 };
+            texcoords.push([u, v]);
+        } else if matches_text(kind, "f") {
+            let mut first = 0;
+            let mut last = 0;
+            let mut n = 0;
+            while let Some(token) = word(line, &mut i) {
+                let index = obj_corner(token, &mut points[..], texcoords.len(), directions.len(), &mut corners)?;
+                if n == 0 { first = index; }
+                if n >= 2 { indices.push(first); indices.push(last); indices.push(index); }
+                last = index;
+                n += 1;
+            }
+            if n < 3 { return None; }
+        }
+    }
+    let mut positions = Vec::with_capacity(corners.len() * 3);
+    let mut normals = Vec::with_capacity(corners.len() * 3);
+    let mut uvs = Vec::with_capacity(corners.len() * 2);
+    let mut groups = Vec::with_capacity(corners.len());
+    let mut k = 0;
+    while k < corners.len() {
+        let c = &corners[k];
+        let p = &points[c.position];
+        let n = if c.normal == usize::MAX { Vector3::ZERO } else { directions[c.normal] };
+        let uv = if c.uv == usize::MAX { [0.0, 0.0] } else { texcoords[c.uv] };
+        positions.extend_from_slice(&p.point.to_array());
+        normals.extend_from_slice(&n.to_array());
+        uvs.extend_from_slice(&uv);
+        groups.push(p.head);
+        k += 1;
+    }
+    finish_geometry(positions, normals, uvs, Some(indices), &groups)
+}
+
+// GLB JSON: a preorder tape. `next` skips a complete subtree, so member lookup
+// never scans nested objects or confuses e.g. extras.POSITION with attributes.POSITION.
+fn hex_digit(c: u8) -> Option<u8> {
+    if digit(c) { Some(c - b'0') }
+    else if c >= b'a' && c <= b'f' { Some(c - b'a' + 10) }
+    else if c >= b'A' && c <= b'F' { Some(c - b'A' + 10) }
+    else { None }
+}
+
+struct Token { kind: u8, start: usize, end: usize, next: usize }
+
+struct Json<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    tape: Vec<Token>,
+}
+
+impl<'a> Json<'a> {
+    fn skip_space(&mut self) {
+        while self.cursor < self.bytes.len() && whitespace(self.bytes[self.cursor]) { self.cursor += 1; }
+    }
+
+    fn take(&mut self, byte: u8) -> bool {
+        if self.cursor >= self.bytes.len() || self.bytes[self.cursor] != byte { return false; }
+        self.cursor += 1;
+        true
+    }
+
+    fn string(&mut self) -> Option<()> {
+        if !self.take(b'"') { return None; }
+        let start = self.cursor;
+        while self.cursor < self.bytes.len() {
+            let b = self.bytes[self.cursor];
+            self.cursor += 1;
+            if b == b'"' {
+                let next = self.tape.len() + 1;
+                self.tape.push(Token { kind: b'"', start, end: self.cursor - 1, next });
+                return Some(());
+            }
+            if b < 32 { return None; }
+            if b == b'\\' {
+                if self.cursor == self.bytes.len() { return None; }
+                let esc = self.bytes[self.cursor];
+                self.cursor += 1;
+                if esc == b'u' {
+                    let mut n = 0;
+                    while n < 4 {
+                        if self.cursor == self.bytes.len() { return None; }
+                        hex_digit(self.bytes[self.cursor])?;
+                        self.cursor += 1;
+                        n += 1;
+                    }
+                } else if esc != b'"' && esc != b'\\' && esc != b'/' && esc != b'b'
+                    && esc != b'f' && esc != b'n' && esc != b'r' && esc != b't' { return None; }
+            }
+        }
+        None
+    }
+
+    fn value(&mut self, depth: usize) -> Option<()> {
+        self.skip_space();
+        if depth > 64 || self.cursor == self.bytes.len() { return None; }
+        let start = self.cursor;
+        let kind = self.bytes[start];
+        if kind == b'"' { return self.string(); }
+        let id = self.tape.len();
+        if kind == b'{' || kind == b'[' {
+            self.tape.push(Token { kind, start, end: 0, next: 0 });
+            self.cursor += 1;
+            self.skip_space();
+            let close = if kind == b'{' { b'}' } else { b']' };
+            if !self.take(close) {
+                loop {
+                    if kind == b'{' {
+                        self.string()?;
+                        self.skip_space();
+                        if !self.take(b':') { return None; }
+                    }
+                    self.value(depth + 1)?;
+                    self.skip_space();
+                    if self.take(close) { break; }
+                    if !self.take(b',') { return None; }
+                    self.skip_space();
+                }
+            }
+            self.tape[id].next = self.tape.len();
+            self.tape[id].end = self.cursor;
+        } else {
+            while self.cursor < self.bytes.len() {
+                let b = self.bytes[self.cursor];
+                if whitespace(b) || b == b',' || b == b']' || b == b'}' { break; }
+                self.cursor += 1;
+            }
+            let raw = &self.bytes[start..self.cursor];
+            if !matches_text(raw, "true") && !matches_text(raw, "false") && !matches_text(raw, "null") {
+                decimal(raw, true)?;
+            }
+            self.tape.push(Token { kind, start, end: self.cursor, next: id + 1 });
+        }
+        Some(())
+    }
+
+    fn raw(&self, id: usize) -> &[u8] {
+        let t = &self.tape[id];
+        &self.bytes[t.start..t.end]
+    }
+
+    // All recognized glTF keys and enum values are ASCII identifiers. Match a
+    // JSON Unicode escape for an identifier character without allocating a string.
+    fn text(&self, id: usize, expected: &str) -> bool {
+        if self.tape[id].kind != b'"' { return false; }
+        let raw = self.raw(id);
+        let key = expected.as_bytes();
+        if raw.len() == key.len() { return matches_text(raw, expected); }
+        if raw.len() < key.len() + 5 { return false; }
+        let mut i = 0;
+        let mut k = 0;
+        while i < raw.len() && k < key.len() {
+            if raw[i] == b'\\' {
+                if raw.len() - i < 6 || raw[i + 1] != b'u' || raw[i + 2] != b'0' || raw[i + 3] != b'0' {
+                    return false;
+                }
+                // string() already validated both hex digits.
+                let c = hex_digit(raw[i + 4]).unwrap_or(0) * 16 + hex_digit(raw[i + 5]).unwrap_or(0);
+                if c != key[k] { return false; }
+                i += 6;
+            } else {
+                if raw[i] != key[k] { return false; }
+                i += 1;
+            }
+            k += 1;
+        }
+        i == raw.len() && k == key.len()
+    }
+
+    fn get(&self, obj: usize, key: &str) -> Option<usize> {
+        if self.tape[obj].kind != b'{' { return None; }
+        let mut k = obj + 1;
+        while k < self.tape[obj].next {
+            if self.text(k, key) { return Some(k + 1); }
+            k = self.tape[k + 1].next;
+        }
+        None
+    }
+
+    fn array(&self, obj: usize, key: &str) -> Option<Vec<usize>> {
+        let mut items = Vec::new();
+        if let Some(id) = self.get(obj, key) {
+            if self.tape[id].kind != b'[' { return None; }
+            let mut i = id + 1;
+            while i < self.tape[id].next {
+                items.push(i);
+                i = self.tape[i].next;
+            }
+        }
+        Some(items)
+    }
+
+    fn uint(&self, id: usize) -> Option<usize> {
+        if self.tape[id].kind == b'"' { return None; }
+        Some(unsigned(self.raw(id))? as usize)
+    }
+
+    fn number(&self, id: usize) -> Option<f32> {
+        if self.tape[id].kind == b'"' { return None; }
+        decimal(self.raw(id), true)
+    }
+
+    fn integer(&self, obj: usize, key: &str, default: usize) -> Option<usize> {
+        match self.get(obj, key) { Some(id) => self.uint(id), None => Some(default) }
+    }
+
+    fn scalar(&self, obj: usize, key: &str, default: f32) -> Option<f32> {
+        match self.get(obj, key) { Some(id) => self.number(id), None => Some(default) }
+    }
+
+    fn vector(&self, obj: usize, key: &str, values: &mut [f32]) -> Option<()> {
+        if let Some(id) = self.get(obj, key) {
+            if self.tape[id].kind != b'[' || self.tape[id].next - id - 1 != values.len() { return None; }
+            let mut i = 0;
+            while i < values.len() {
+                values[i] = self.number(id + 1 + i)?;
+                i += 1;
+            }
+        }
+        Some(())
+    }
+}
+
+// Binary integers are little endian. Callers validate the entire span first.
+fn le32(bytes: &[u8], i: usize) -> u32 {
+    (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8)
+        | ((bytes[i + 2] as u32) << 16) | ((bytes[i + 3] as u32) << 24)
+}
+
+fn glb_chunks(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < 12 || !matches_text(&bytes[..4], "glTF") || le32(bytes, 4) != 2
+        || le32(bytes, 8) as usize != bytes.len() { return None; }
+    let mut json = None;
+    let mut bin = None;
+    let mut i = 12;
+    while i < bytes.len() {
+        if bytes.len() - i < 8 { return None; }
+        let size = le32(bytes, i) as usize;
+        let kind = le32(bytes, i + 4);
+        i += 8;
+        if size % 4 != 0 || size > bytes.len() - i { return None; }
+        let payload = &bytes[i..i + size];
+        if kind == 0x4e4f534a {
+            if i != 20 { return None; }
+            json = Some(payload);
+        } else if kind == 0x004e4942 {
+            if bin.is_some() { return None; }
+            bin = Some(payload);
+        }
+        i += size;
+    }
+    Some((json?, bin?))
+}
+
+struct Accessor { start: usize, count: usize, stride: usize, element_bytes: usize }
+
+struct Glb<'a> {
+    json: Json<'a>,
+    bin: &'a [u8],
+    views: Vec<usize>,
+    accessors: Vec<usize>,
+    meshes: Vec<usize>,
+}
+
+impl<'a> Glb<'a> {
+    // A scalar here is an unsigned triangle index; vectors are IEEE-754 attributes.
+    fn accessor(&self, index: usize, components: usize) -> Option<Accessor> {
+        let j = &self.json;
+        if index >= self.accessors.len() { return None; }
+        let a = self.accessors[index];
+        let view_id = j.uint(j.get(a, "bufferView")?)?;
+        if view_id >= self.views.len() || j.get(a, "sparse").is_some() { return None; }
+        let view = self.views[view_id];
+        if j.integer(view, "buffer", 0)? != 0 { return None; }
+        let offset = j.integer(view, "byteOffset", 0)?;
+        let length = j.uint(j.get(view, "byteLength")?)?;
+        if offset > self.bin.len() || length > self.bin.len() - offset { return None; }
+        let component = j.uint(j.get(a, "componentType")?)?;
+        let shape = j.get(a, "type")?;
+        let element_bytes = if components == 1 {
+            if !j.text(shape, "SCALAR") { return None; }
+            match component { 5121 => 1, 5123 => 2, 5125 => 4, _ => return None }
+        } else {
+            let vector = if components == 3 { "VEC3" } else { "VEC2" };
+            if component != 5126 || !j.text(shape, vector) { return None; }
+            components * 4
+        };
+        let local = j.integer(a, "byteOffset", 0)?;
+        let count = j.uint(j.get(a, "count")?)?;
+        let stride = j.integer(view, "byteStride", element_bytes)?;
+        if count == 0 || stride < element_bytes || local > length || element_bytes > length - local
+            || count - 1 > (length - local - element_bytes) / stride { return None; }
+        Some(Accessor { start: offset + local, count, stride, element_bytes })
+    }
+
+    fn attribute(&self, index: usize, components: usize, expected: usize) -> Option<Vec<f32>> {
+        let a = self.accessor(index, components)?;
+        if expected != 0 && a.count != expected { return None; }
+        let mut values = Vec::with_capacity(a.count * components);
+        let mut i = 0;
+        while i < a.count {
+            let base = a.start + i * a.stride;
+            let mut k = 0;
+            while k < components {
+                let f = f32::from_bits(le32(self.bin, base + k * 4));
+                if !finite(f) { return None; }
+                values.push(f);
+                k += 1;
+            }
+            i += 1;
+        }
+        Some(values)
+    }
+
+    fn indices(&self, index: usize, vertex_count: usize) -> Option<Vec<u32>> {
+        let a = self.accessor(index, 1)?;
+        let mut indices = Vec::with_capacity(a.count);
+        let mut i = 0;
+        while i < a.count {
+            let base = a.start + i * a.stride;
+            let value = match a.element_bytes {
+                1 => self.bin[base] as u32,
+                2 => (self.bin[base] as u32) | ((self.bin[base + 1] as u32) << 8),
+                _ => le32(self.bin, base),
+            };
+            if value as usize >= vertex_count { return None; }
+            indices.push(value);
+            i += 1;
+        }
+        Some(indices)
+    }
+
+    fn emit_mesh(&self, mesh: usize, world: Matrix4, out: &mut GltfAsset) -> Option<()> {
+        if mesh >= self.meshes.len() { return None; }
+        let j = &self.json;
+        let primitives = j.array(self.meshes[mesh], "primitives")?;
+        if primitives.len() == 0 { return None; }
+        let mut i = 0;
+        while i < primitives.len() {
+            let p = primitives[i];
+            if j.integer(p, "mode", 4)? != 4 { return None; }
+            let attrs = j.get(p, "attributes")?;
+            let pos = self.attribute(j.uint(j.get(attrs, "POSITION")?)?, 3, 0)?;
+            let n = pos.len() / 3;
+            let normals = match j.get(attrs, "NORMAL") {
+                Some(id) => self.attribute(j.uint(id)?, 3, n)?, None => Vec::new(),
+            };
+            let uvs = match j.get(attrs, "TEXCOORD_0") {
+                Some(id) => self.attribute(j.uint(id)?, 2, n)?, None => Vec::new(),
+            };
+            let indices = match j.get(p, "indices") {
+                Some(id) => Some(self.indices(j.uint(id)?, n)?), None => None,
+            };
+            let mut material_index = None;
+            if let Some(id) = j.get(p, "material") {
+                let m = j.uint(id)?;
+                if m >= out.materials.len() { return None; }
+                material_index = Some(m);
+            }
+            let geometry = finish_geometry(pos, normals, uvs, indices, &[])?;
+            out.primitives.push(GltfPrimitive { geometry, material_index, node_matrix: world });
+            i += 1;
+        }
+        Some(())
+    }
+}
+
+fn texture_id(j: &Json<'_>, obj: usize, key: &str) -> Option<Option<u32>> {
+    match j.get(obj, key) {
+        Some(info) => Some(Some(j.uint(j.get(info, "index")?)? as u32)),
+        None => Some(None),
+    }
+}
+
+fn gltf_material(j: &Json<'_>, obj: usize) -> Option<PhysicalMaterial> {
+    if j.tape[obj].kind != b'{' { return None; }
+    let mut m = PhysicalMaterial::new(Color::WHITE);
+    m.metalness = 1.0;
+    m.roughness = 1.0;
+    if let Some(pbr) = j.get(obj, "pbrMetallicRoughness") {
+        let mut c = [1.0; 4];
+        j.vector(pbr, "baseColorFactor", &mut c)?;
+        m.color = Color::new(c[0], c[1], c[2]);
+        m.opacity = c[3];
+        m.metalness = j.scalar(pbr, "metallicFactor", 1.0)?;
+        m.roughness = j.scalar(pbr, "roughnessFactor", 1.0)?;
+        m.map = texture_id(j, pbr, "baseColorTexture")?;
+        m.roughness_map = texture_id(j, pbr, "metallicRoughnessTexture")?;
+        m.metalness_map = m.roughness_map;
+    }
+    m.emissive_map = texture_id(j, obj, "emissiveTexture")?;
+    m.normal_map = texture_id(j, obj, "normalTexture")?;
+    m.ao_map = texture_id(j, obj, "occlusionTexture")?;
+    let mut e = [0.0; 3];
+    j.vector(obj, "emissiveFactor", &mut e)?;
+    m.emissive = Color::new(e[0], e[1], e[2]);
+    if let Some(mode) = j.get(obj, "alphaMode") {
+        if j.text(mode, "BLEND") { m.transparent = true; }
+        else if j.text(mode, "MASK") { m.alpha_test = j.scalar(obj, "alphaCutoff", 0.5)?; }
+        else if !j.text(mode, "OPAQUE") { return None; }
+    }
+    if let Some(id) = j.get(obj, "doubleSided") {
+        if j.tape[id].kind == b't' { m.side = Side::Double; }
+        else if j.tape[id].kind != b'f' { return None; }
+    }
+    Some(m)
+}
+
+fn local_matrix(j: &Json<'_>, node: usize) -> Option<Matrix4> {
+    if j.get(node, "matrix").is_some() {
+        let mut m = Matrix4::identity();
+        j.vector(node, "matrix", &mut m.elements)?;
+        return Some(m);
+    }
+    let mut t = [0.0; 3];
+    let mut r = [0.0, 0.0, 0.0, 1.0];
+    let mut s = [1.0; 3];
+    j.vector(node, "translation", &mut t)?;
+    j.vector(node, "rotation", &mut r)?;
+    j.vector(node, "scale", &mut s)?;
+    Some(Matrix4::compose(Vector3::new(t[0], t[1], t[2]),
+        Quaternion::new(r[0], r[1], r[2], r[3]).normalize(), Vector3::new(s[0], s[1], s[2])))
+}
+
+// Walk the selected scene in document order, without recursing on the graph.
+fn emit_scene(glb: &Glb<'_>, out: &mut GltfAsset) -> Option<()> {
+    let j = &glb.json;
+    let nodes = j.array(0, "nodes")?;
+    let scenes = j.array(0, "scenes")?;
+    let mut children = Vec::with_capacity(nodes.len());
+    let mut parented = Vec::with_capacity(nodes.len());
+    parented.resize(nodes.len(), false);
+    let mut has_mesh = false;
+    let mut i = 0;
+    while i < nodes.len() {
+        let node = nodes[i];
+        if j.tape[node].kind != b'{' { return None; }
+        if let Some(m) = j.get(node, "mesh") {
+            if j.uint(m)? >= glb.meshes.len() { return None; }
+            has_mesh = true;
+        }
+        let mut list = j.array(node, "children")?;
+        let mut k = 0;
+        while k < list.len() {
+            let child = j.uint(list[k])?;
+            if child >= nodes.len() || parented[child] { return None; }
+            parented[child] = true;
+            list[k] = child;
+            k += 1;
+        }
+        children.push(list);
+        i += 1;
+    }
+    if !has_mesh {
+        i = 0;
+        while i < glb.meshes.len() {
+            glb.emit_mesh(i, Matrix4::identity(), out)?;
+            i += 1;
+        }
+        return Some(());
+    }
+    let mut roots = Vec::new();
+    if scenes.len() > 0 {
+        let selected = j.integer(0, "scene", 0)?;
+        if selected >= scenes.len() { return None; }
+        roots = j.array(scenes[selected], "nodes")?;
+        i = 0;
+        while i < roots.len() {
+            let root = j.uint(roots[i])?;
+            if root >= nodes.len() || parented[root] { return None; }
+            roots[i] = root;
+            i += 1;
+        }
+    } else {
+        i = 0;
+        while i < nodes.len() {
+            if !parented[i] { roots.push(i); }
+            i += 1;
+        }
+    }
+    let mut stack = Vec::new();
+    while let Some(root) = roots.pop() { stack.push((root, Matrix4::identity())); }
+    let mut seen = Vec::with_capacity(nodes.len());
+    seen.resize(nodes.len(), false);
+    let mut visited = 0;
+    while let Some((index, parent)) = stack.pop() {
+        if seen[index] { return None; }
+        seen[index] = true;
+        visited += 1;
+        let node = nodes[index];
+        let world = parent.multiply(&local_matrix(j, node)?);
+        let mut k = 0;
+        while k < 16 {
+            if !finite(world.elements[k]) { return None; }
+            k += 1;
+        }
+        if let Some(m) = j.get(node, "mesh") { glb.emit_mesh(j.uint(m)?, world, out)?; }
+        while let Some(child) = children[index].pop() { stack.push((child, world)); }
+    }
+    if scenes.len() == 0 && visited != nodes.len() { return None; }
+    Some(())
+}
+
+/// Binary glTF 2: embedded buffer, triangle primitives, local geometry plus world matrices.
+pub fn parse_glb(bytes: &[u8]) -> Option<GltfAsset> {
+    let (text, mut bin) = glb_chunks(bytes)?;
+    let mut j = Json { bytes: text, cursor: 0, tape: Vec::new() };
+    j.value(0)?;
+    j.skip_space();
+    if j.cursor != text.len() || j.tape[0].kind != b'{' { return None; }
+    let buffers = j.array(0, "buffers")?;
+    if buffers.len() > 0 {
+        let size = j.uint(j.get(buffers[0], "byteLength")?)?;
+        if j.get(buffers[0], "uri").is_some() || size > bin.len() || bin.len() - size > 3 { return None; }
+        bin = &bin[..size];
+    }
+    let views = j.array(0, "bufferViews")?;
+    let accessors = j.array(0, "accessors")?;
+    let meshes = j.array(0, "meshes")?;
+    if meshes.len() == 0 { return None; }
+    let ids = j.array(0, "materials")?;
+    let mut materials = Vec::with_capacity(ids.len());
+    let mut i = 0;
+    while i < ids.len() { materials.push(gltf_material(&j, ids[i])?); i += 1; }
+    let glb = Glb { json: j, bin, views, accessors, meshes };
+    let mut out = GltfAsset { primitives: Vec::new(), materials };
+    emit_scene(&glb, &mut out)?;
+    Some(out)
+}
+
+/// Describe the data without copying or decompressing it. Require all declared
+/// mips of the first surface to be present; subsequent faces/layers remain in the span.
+pub fn parse_dds(bytes: &[u8]) -> Option<DdsSurface> {
+    if bytes.len() < 128 || !matches_text(&bytes[..4], "DDS ") || le32(bytes, 4) != 124
+        || le32(bytes, 76) != 32 { return None; }
+    let width = le32(bytes, 16);
+    let height = le32(bytes, 12);
+    if width == 0 || height == 0 { return None; }
+    let mut mip_count = le32(bytes, 28);
+    if mip_count == 0 { mip_count = 1; }
+    let code = le32(bytes, 84);
+    let mut data_offset = 128;
+    let format = match code {
+        0x31545844 => PixelFormat::Bc1Unorm,
+        0x35545844 => PixelFormat::Bc3Unorm,
+        0x30315844 => {
+            if bytes.len() < 148 { return None; }
+            data_offset = 148;
+            match le32(bytes, 128) {
+                98 | 99 => PixelFormat::Bc7Unorm,
+                28 | 29 => PixelFormat::Rgba8Unorm,
+                _ => return None,
+            }
+        }
+        0 => {
+            if le32(bytes, 80) & 0x40 == 0 || le32(bytes, 88) != 32 { return None; }
+            PixelFormat::Rgba8Unorm
+        }
+        _ => return None,
+    };
+    let data_len = bytes.len() - data_offset;
+    let mut room = data_len;
+    let mut w = width as usize;
+    let mut h = height as usize;
+    let mut level = 0;
+    while level < mip_count {
+        let (columns, rows, step) = if format == PixelFormat::Rgba8Unorm { (w, h, 4) } else {
+            let block = if format == PixelFormat::Bc1Unorm { 8 } else { 16 };
+            ((w - 1) / 4 + 1, (h - 1) / 4 + 1, block)
+        };
+        if columns > room / rows / step { return None; }
+        room -= columns * rows * step;
+        level += 1;
+        if w == 1 && h == 1 && level < mip_count { return None; }
+        if w > 1 { w /= 2; }
+        if h > 1 { h /= 2; }
+    }
+    Some(DdsSurface { width, height, mip_count, format, data_offset, data_len })
+}
+
+pub fn parse_ppm(bytes: &[u8]) -> Option<Texture2D> {
+    let mut i = 0;
+    if !matches_text(word(bytes, &mut i)?, "P6") { return None; }
+    let width = unsigned(word(bytes, &mut i)?)?;
+    let height = unsigned(word(bytes, &mut i)?)?;
+    let peak = unsigned(word(bytes, &mut i)?)?;
+    if width == 0 || height == 0 || peak == 0 || peak > 65535 || i == bytes.len()
+        || !whitespace(bytes[i]) { return None; }
+    // Consume only the raster separator: the first sample can itself be whitespace or '#'.
+    let cr = bytes[i] == b'\r';
+    i += 1;
+    if cr && i < bytes.len() && bytes[i] == b'\n' { i += 1; }
+    let stride = if peak > 255 { 6 } else { 3 };
+    if width as usize > (bytes.len() - i) / stride / height as usize { return None; }
+    let count = width as usize * height as usize;
+    if count > isize::MAX as usize / 4 { return None; }
+    let mut data = Vec::with_capacity(count * 4);
+    let mut pixel = 0;
+    while pixel < count {
+        let mut c = 0;
+        while c < 3 {
+            let mut value = bytes[i] as u32;
+            i += 1;
+            if peak > 255 { value = (value << 8) | bytes[i] as u32; i += 1; }
+            if value > peak { return None; }
+            data.push(((value * 255 + peak / 2) / peak) as u8);
+            c += 1;
+        }
+        data.push(255);
+        pixel += 1;
+    }
+    Some(Texture2D::new_rgba8(width, height, data, true))
+}
+
+// Self-contained runtime checks for both the no_std runner and rt2rs builds.
+fn texture_tests() -> bool {
+    let mut checker = Texture2D::procedural_checker(5, 1);
+    checker.generate_mipmaps();
+    if checker.mips.len() != 2 || checker.mips[0].width != 2 || checker.mips[1].width != 1
+        || checker.mips[1].height != 1 || checker.mips[1].data[0] != 128
+        || checker.mips[1].data[3] != 255 { return false; }
+    let mut line = Texture2D::new_rgba8(2, 1, Vec::new(), false);
+    line.data.extend_from_slice(&[255, 0, 0, 255, 0, 0, 255, 255]);
+    line.generate_mipmaps();
+    if line.mips.len() != 1 || line.mips[0].data[2] != 128
+        || line.sample_rgba(0.0, 0.5)[0] != 0.5 || line.sample_rgba(-0.25, 0.5)[2] != 1.0 { return false; }
+    line.sampler.wrap_s = WrapMode::ClampToEdge;
+    if line.sample_rgba(-0.25, 0.5)[0] != 1.0 { return false; }
+    line.sampler.wrap_s = WrapMode::MirroredRepeat;
+    if line.sample_rgba(1.25, 0.5)[2] != 1.0 { return false; }
+    let (albedo, normal, orm) = Texture2D::procedural_hull_pbr_set(64);
+    if albedo.format != PixelFormat::Rgba8UnormSrgb || normal.format != PixelFormat::Rgba8Unorm
+        || orm.format != PixelFormat::Rgba8Unorm || albedo.data.len() != 16384
+        || normal.data.len() != 16384 || orm.data.len() != 16384 { return false; }
+    let mut beveled = false;
+    let mut flat = false;
+    let mut i = 0;
+    while i < normal.data.len() {
+        let n = Vector3::new(u8_to_f32(normal.data[i]), u8_to_f32(normal.data[i + 1]),
+            u8_to_f32(normal.data[i + 2])) * (2.0 / 255.0) - Vector3::ONE;
+        if !(abs_f32(n.length_sq() - 1.0) < 0.015 && n.z > 0.0) || orm.data[i + 3] != 255 { return false; }
+        if n.z < 0.95 && orm.data[i] < 255 { beveled = true; }
+        if n.z > 0.99 && orm.data[i + 2] > 180 { flat = true; }
+        i += 4;
+    }
+    let cube = CubeTexture::procedural_space_ibl(16);
+    let top = cube.sample_direction(Vector3::UP);
+    let bottom = cube.sample_direction(-Vector3::UP);
+    flat && beveled && top.b > bottom.b && bottom.b > 0.0 && top.b <= 1.0
+}
+
+fn shading_tests() -> bool {
+    let modes = [ToneMapping::AcesFilmic, ToneMapping::AgX, ToneMapping::Reinhard,
+        ToneMapping::Linear, ToneMapping::Cineon, ToneMapping::None];
+    let samples = [0.0, 0.001, 0.01, 0.18, 0.5, 1.0, 2.0, 4.0, 16.0, 100.0];
+    let mut i = 0;
+    while i < modes.len() {
+        let mut last = Color::BLACK;
+        let mut k = 0;
+        while k < samples.len() {
+            let v = apply_tone_mapping_rgb(Color::WHITE.scaled(samples[k]), modes[i], 1.0);
+            if !(v.r >= last.r && v.g >= last.g && v.b >= last.b && v.r <= 1.0
+                && v.g <= 1.0 && v.b <= 1.0) { return false; }
+            last = v;
+            k += 1;
+        }
+        let nan = f32::from_bits(0x7fc00000);
+        let safe = apply_tone_mapping_rgb(Color::new(nan, -1.0, 0.0), modes[i], 1.0);
+        if safe.r != 0.0 || safe.g != 0.0 || safe.b != 0.0 || last.r < 0.9 { return false; }
+        i += 1;
+    }
+    let aces = apply_tone_mapping_rgb(Color::WHITE, ToneMapping::AcesFilmic, 1.0);
+    let agx = apply_tone_mapping_rgb(Color::WHITE, ToneMapping::AgX, 1.0);
+    if abs_f32(aces.r - 0.8037975) > 0.00001 || abs_f32(agx.g - 0.59016) > 0.001 { return false; }
+    let light = RectAreaLight { color: Color::WHITE, intensity: 1.0, width: 2.0, height: 2.0,
+        position: Vector3::UP, target: Vector3::ZERO };
+    let near = light.evaluate_diffuse(Vector3::ZERO, Vector3::UP);
+    let far = light.evaluate_diffuse(Vector3::UP * -5.0, Vector3::UP);
+    let side = light.evaluate_diffuse(Vector3::RIGHT * 3.0, Vector3::UP);
+    abs_f32(near.r - 1.0 / 3.0) < 0.00001 && near.r > far.r && far.r > 0.0
+        && near.r > side.r && side.r > 0.0 && light.evaluate_diffuse(Vector3::ZERO, -Vector3::UP).r == 0.0
+        && light.evaluate_diffuse(Vector3::UP * 2.0, -Vector3::UP).r == 0.0
+}
+
+fn write_word(data: &mut [u8], offset: usize, value: u32) {
+    data[offset] = value as u8;
+    data[offset + 1] = (value >> 8) as u8;
+    data[offset + 2] = (value >> 16) as u8;
+    data[offset + 3] = (value >> 24) as u8;
+}
+
+fn test_glb() -> Vec<u8> {
+    // Interleaved positions/normals, a nonzero view offset and a local index offset.
+    let mut bytes = Vec::new();
+    bytes.resize(20, 0);
+    bytes.extend_from_slice(b"{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":84}],");
+    bytes.extend_from_slice(b"\"bufferViews\":[{\"buffer\":0,\"byteOffset\":4,\"byteLength\":72,\"byteStride\":24},");
+    bytes.extend_from_slice(b"{\"buffer\":0,\"byteOffset\":76,\"byteLength\":8}],\"accessors\":[");
+    bytes.extend_from_slice(b"{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},");
+    bytes.extend_from_slice(b"{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},");
+    bytes.extend_from_slice(b"{\"bufferView\":1,\"byteOffset\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],");
+    bytes.extend_from_slice(b"\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.25,1,0.5,0.75],");
+    bytes.extend_from_slice(b"\"metallicFactor\":8e-1,\"roughnessFactor\":0.35},\"emissiveFactor\":[0,0,0.2],\"alphaMode\":\"BLEND\"}],");
+    bytes.extend_from_slice(b"\"meshes\":[{\"primitives\":[{\"attributes\":{\"\\u0050OSITION\":0,\"NORMAL\":1},\"indices\":2,\"material\":0}]}],");
+    bytes.extend_from_slice(b"\"nodes\":[{\"translation\":[1,2,3],\"scale\":[2,2,2],\"children\":[1]},{\"translation\":[3,0,0],\"mesh\":0}],");
+    bytes.extend_from_slice(b"\"scene\":0,\"scenes\":[{\"nodes\":[0]}]}");
+    while bytes.len() % 4 != 0 { bytes.push(b' '); }
+    let chunk = bytes.len();
+    let bin = chunk + 8;
+    bytes.resize(bin + 84, 0);
+    write_word(&mut bytes, 0, 0x46546c67);
+    write_word(&mut bytes, 4, 2);
+    write_word(&mut bytes, 8, (bin + 84) as u32);
+    write_word(&mut bytes, 12, (chunk - 20) as u32);
+    write_word(&mut bytes, 16, 0x4e4f534a);
+    write_word(&mut bytes, chunk, 84);
+    write_word(&mut bytes, chunk + 4, 0x004e4942);
+    let mut i = 0;
+    while i < 3 {
+        write_word(&mut bytes, bin + 24 + i * 24, 1.0f32.to_bits());
+        bytes[bin + 78 + i * 2] = i as u8;
+        i += 1;
+    }
+    write_word(&mut bytes, bin + 28, 1.0f32.to_bits());
+    write_word(&mut bytes, bin + 56, 1.0f32.to_bits());
+    bytes
+}
+
+fn mesh_tests() -> Option<()> {
+    let obj = parse_obj(b"v 0 0 0\nv 1e0 0 0\nv 1 1 0\nv 0 1 0\nvt .5 .25\nvn 0 0 1\nf 1 2 3 4\nf -4/1 -3//1 -2/1/1 # split\n")?;
+    if obj.triangle_count() != 3 || obj.vertex_count() != 7 || obj.bounding_box.is_none()
+        || obj.bounding_sphere.is_none() || obj.normal.as_ref()?.get_vec3(0)?.z < 0.99
+        || obj.uv.as_ref()?.get_vec2(4)?.y != 0.25 { return None; }
+    if parse_obj(b"v 0 0 0\nf 1 2 3\n").is_some() { return None; }
+    let mut bytes = test_glb();
+    let asset = parse_glb(&bytes)?;
+    if asset.primitives.len() != 1 || asset.materials.len() != 1 { return None; }
+    let p = &asset.primitives[0];
+    let g = &p.geometry;
+    let m = asset.materials[0];
+    if p.material_index? != 0 || p.node_matrix.elements[12] != 7.0 || p.node_matrix.elements[14] != 3.0
+        || g.vertex_count() != 3 || g.triangle_count() != 1 || g.triangle_vertex_indices(0)?.2 != 2
+        || g.position.as_ref()?.get_vec3(2)?.y != 1.0 || g.normal.as_ref()?.get_vec3(1)?.z != 1.0
+        || g.uv.as_ref()?.get_vec2(0)?.x != 0.0 || g.bounding_box.is_none() || g.bounding_sphere.is_none()
+        || !m.transparent || m.color.r != 0.25 || m.opacity != 0.75 || m.roughness != 0.35
+        || m.metalness != 0.8 || m.emissive.b != 0.2 { return None; }
+    let last = bytes.len() - 2;
+    bytes[last] = 3;
+    if parse_glb(&bytes).is_some() { return None; }
+    Some(())
+}
+
+fn image_tests() -> Option<()> {
+    let mut bytes = [0u8; 192];
+    write_word(&mut bytes, 0, 0x20534444);
+    write_word(&mut bytes, 4, 124);
+    write_word(&mut bytes, 12, 4);
+    write_word(&mut bytes, 16, 4);
+    write_word(&mut bytes, 76, 32);
+    write_word(&mut bytes, 80, 4);
+    write_word(&mut bytes, 84, 0x31545844);
+    let dxt = parse_dds(&bytes[..136])?;
+    if dxt.format != PixelFormat::Bc1Unorm || dxt.data_len != 8 || dxt.mip_count != 1 { return None; }
+    write_word(&mut bytes, 84, 0x30315844);
+    write_word(&mut bytes, 128, 98);
+    let bc7 = parse_dds(&bytes[..164])?;
+    if bc7.format != PixelFormat::Bc7Unorm || bc7.data_offset != 148 || bc7.data_len != 16 { return None; }
+    write_word(&mut bytes, 80, 0x41);
+    write_word(&mut bytes, 84, 0);
+    write_word(&mut bytes, 88, 32);
+    let rgba = parse_dds(&bytes)?;
+    if rgba.format != PixelFormat::Rgba8Unorm || rgba.data_len != 64 || parse_dds(&bytes[..191]).is_some() {
+        return None;
+    }
+    let pixels = [10u8, 35, 255, 255, 0, 128, 1, 255];
+    let ppm = crate::exporters::encode_ppm_rgb(2, 1, &pixels);
+    let image = parse_ppm(&ppm)?;
+    if image.width != 2 || image.height != 1 || image.data.len() != pixels.len() { return None; }
+    let mut i = 0;
+    while i < pixels.len() {
+        if image.data[i] != pixels[i] { return None; }
+        i += 1;
+    }
+    Some(())
+}
+
+pub fn run_texture_material_loader_tests() -> bool {
+    texture_tests() && shading_tests() && mesh_tests().is_some() && image_tests().is_some()
+}

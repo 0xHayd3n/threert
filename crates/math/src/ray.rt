@@ -1,0 +1,429 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::box3::Box3;
+use crate::matrix4::Matrix4;
+use crate::plane::Plane;
+use crate::scalar::{abs_f32, max_f32, min_f32, sqrt_f32};
+use crate::sphere::Sphere;
+use crate::triangle::Triangle;
+use crate::vector3::Vector3;
+
+/// Mirrors three.js's `Ray`.
+#[derive(Clone, Copy)]
+pub struct Ray {
+    pub origin: Vector3,
+    pub direction: Vector3,
+}
+
+impl Default for Ray {
+    fn default() -> Self {
+        Self {
+            origin: Vector3::ZERO,
+            direction: Vector3::new(0.0, 0.0, -1.0),
+        }
+    }
+}
+
+impl Ray {
+    pub const fn new(origin: Vector3, direction: Vector3) -> Self {
+        Self { origin, direction }
+    }
+
+    pub fn at(&self, t: f32) -> Vector3 {
+        Vector3 {
+            x: self.origin.x + self.direction.x * t,
+            y: self.origin.y + self.direction.y * t,
+            z: self.origin.z + self.direction.z * t,
+        }
+    }
+
+    pub fn look_at(&mut self, target: Vector3) -> &mut Self {
+        self.direction = (target - self.origin).normalize();
+        self
+    }
+
+    pub fn recast(&self, t: f32) -> Self {
+        Self {
+            origin: self.at(t),
+            direction: self.direction,
+        }
+    }
+
+    pub fn closest_point_to_point(&self, p: Vector3) -> Vector3 {
+        let t = (p - self.origin).dot(self.direction);
+        if t < 0.0 {
+            self.origin
+        } else {
+            self.at(t)
+        }
+    }
+
+    pub fn distance_to_point(&self, p: Vector3) -> f32 {
+        sqrt_f32(self.distance_sq_to_point(p))
+    }
+
+    pub fn distance_sq_to_point(&self, p: Vector3) -> f32 {
+        let t = (p - self.origin).dot(self.direction);
+        if t < 0.0 {
+            (self.origin - p).length_sq()
+        } else {
+            (self.at(t) - p).length_sq()
+        }
+    }
+
+    /// Squared distance between this ray and the segment `v0`–`v1`, returning
+    /// `(sqr_dist, closest_on_ray, closest_on_segment)`.
+    /// Mirrors `threers::math::Ray::distance_sq_to_segment` / three.js
+    /// `distanceSqToSegment` (Geometric Tools `DistRaySegment`), region for region.
+    pub fn distance_sq_to_segment(&self, v0: Vector3, v1: Vector3) -> (f32, Vector3, Vector3) {
+        let seg_center = (v0 + v1) * 0.5;
+        let seg_dir = (v1 - v0).normalize();
+        let diff = self.origin - seg_center;
+        let seg_extent = v0.distance_to(v1) * 0.5;
+        let a01 = -self.direction.dot(seg_dir);
+        let b0 = diff.dot(self.direction);
+        let b1 = -diff.dot(seg_dir);
+        let c = diff.length_sq();
+        let det = abs_f32(1.0 - a01 * a01);
+        let s0: f32;
+        let s1: f32;
+        let sqr_dist: f32;
+        if det > 0.0 {
+            let mut t0 = a01 * b1 - b0;
+            let mut t1 = a01 * b0 - b1;
+            let ext_det = seg_extent * det;
+            if t0 >= 0.0 {
+                if t1 >= -ext_det {
+                    if t1 <= ext_det {
+                        // Region 0: interior points of ray and segment.
+                        let inv_det = 1.0 / det;
+                        t0 *= inv_det;
+                        t1 *= inv_det;
+                        sqr_dist = t0 * (t0 + a01 * t1 + 2.0 * b0)
+                            + t1 * (a01 * t0 + t1 + 2.0 * b1)
+                            + c;
+                    } else {
+                        // Region 1.
+                        t1 = seg_extent;
+                        t0 = max_f32(-(a01 * t1 + b0), 0.0);
+                        sqr_dist = -t0 * t0 + t1 * (t1 + 2.0 * b1) + c;
+                    }
+                } else {
+                    // Region 5.
+                    t1 = -seg_extent;
+                    t0 = max_f32(-(a01 * t1 + b0), 0.0);
+                    sqr_dist = -t0 * t0 + t1 * (t1 + 2.0 * b1) + c;
+                }
+            } else if t1 <= -ext_det {
+                // Region 4.
+                t0 = max_f32(-(-a01 * seg_extent + b0), 0.0);
+                t1 = if t0 > 0.0 {
+                    -seg_extent
+                } else {
+                    min_f32(max_f32(-b1, -seg_extent), seg_extent)
+                };
+                sqr_dist = -t0 * t0 + t1 * (t1 + 2.0 * b1) + c;
+            } else if t1 <= ext_det {
+                // Region 3.
+                t0 = 0.0;
+                t1 = min_f32(max_f32(-b1, -seg_extent), seg_extent);
+                sqr_dist = t1 * (t1 + 2.0 * b1) + c;
+            } else {
+                // Region 2.
+                t0 = max_f32(-(a01 * seg_extent + b0), 0.0);
+                t1 = if t0 > 0.0 {
+                    seg_extent
+                } else {
+                    min_f32(max_f32(-b1, -seg_extent), seg_extent)
+                };
+                sqr_dist = -t0 * t0 + t1 * (t1 + 2.0 * b1) + c;
+            }
+            s0 = t0;
+            s1 = t1;
+        } else {
+            // Parallel.
+            s1 = if a01 > 0.0 { -seg_extent } else { seg_extent };
+            s0 = max_f32(-(a01 * s1 + b0), 0.0);
+            sqr_dist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c;
+        }
+        (
+            max_f32(sqr_dist, 0.0),
+            self.origin + self.direction * s0,
+            seg_center + seg_dir * s1,
+        )
+    }
+
+    /// Ray-sphere intersection matching `threers::math::Ray::intersect_sphere`
+    /// (perpendicular distance form to avoid catastrophic cancellation).
+    pub fn intersect_sphere(&self, s: &Sphere) -> Option<f32> {
+        let ocx = s.center.x - self.origin.x;
+        let ocy = s.center.y - self.origin.y;
+        let ocz = s.center.z - self.origin.z;
+        let dx = self.direction.x;
+        let dy = self.direction.y;
+        let dz = self.direction.z;
+        let tca = ocx * dx + ocy * dy + ocz * dz;
+        let px = ocx - dx * tca;
+        let py = ocy - dy * tca;
+        let pz = ocz - dz * tca;
+        let d2 = px * px + py * py + pz * pz;
+        let r2 = s.radius * s.radius;
+        if d2 > r2 {
+            return None;
+        }
+        let thc = sqrt_f32(r2 - d2);
+        let t0 = tca - thc;
+        let t1 = tca + thc;
+        if t1 < 0.0 {
+            return None;
+        }
+        if t0 < 0.0 {
+            Some(t1)
+        } else {
+            Some(t0)
+        }
+    }
+
+    pub fn intersects_sphere(&self, s: &Sphere) -> bool {
+        match self.intersect_sphere(s) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Slab test using precomputed reciprocal direction `inv_d` (for BVH traversal).
+    #[inline]
+    pub fn intersect_box_inv(&self, inv_d: Vector3, b: &Box3) -> Option<f32> {
+        let ox = self.origin.x;
+        let oy = self.origin.y;
+        let oz = self.origin.z;
+        let (mut tmin, mut tmax) = if inv_d.x >= 0.0 {
+            ((b.min.x - ox) * inv_d.x, (b.max.x - ox) * inv_d.x)
+        } else {
+            ((b.max.x - ox) * inv_d.x, (b.min.x - ox) * inv_d.x)
+        };
+        let (tymin, tymax) = if inv_d.y >= 0.0 {
+            ((b.min.y - oy) * inv_d.y, (b.max.y - oy) * inv_d.y)
+        } else {
+            ((b.max.y - oy) * inv_d.y, (b.min.y - oy) * inv_d.y)
+        };
+        if tmin > tymax || tymin > tmax {
+            return None;
+        }
+        if tymin > tmin || tmin != tmin {
+            tmin = tymin;
+        }
+        if tymax < tmax || tmax != tmax {
+            tmax = tymax;
+        }
+        let (tzmin, tzmax) = if inv_d.z >= 0.0 {
+            ((b.min.z - oz) * inv_d.z, (b.max.z - oz) * inv_d.z)
+        } else {
+            ((b.max.z - oz) * inv_d.z, (b.min.z - oz) * inv_d.z)
+        };
+        if tmin > tzmax || tzmin > tmax {
+            return None;
+        }
+        if tzmin > tmin || tmin != tmin {
+            tmin = tzmin;
+        }
+        if tzmax < tmax || tmax != tmax {
+            tmax = tzmax;
+        }
+        if tmax < 0.0 {
+            return None;
+        }
+        Some(if tmin >= 0.0 { tmin } else { tmax })
+    }
+
+    /// Slab test matching three.js `Ray.intersectBox` (NaN-safe for grazing rays).
+    pub fn intersect_box(&self, b: &Box3) -> Option<f32> {
+        let invx = 1.0 / self.direction.x;
+        let invy = 1.0 / self.direction.y;
+        let invz = 1.0 / self.direction.z;
+        let ox = self.origin.x;
+        let oy = self.origin.y;
+        let oz = self.origin.z;
+        let (mut tmin, mut tmax) = if invx >= 0.0 {
+            ((b.min.x - ox) * invx, (b.max.x - ox) * invx)
+        } else {
+            ((b.max.x - ox) * invx, (b.min.x - ox) * invx)
+        };
+        let (tymin, tymax) = if invy >= 0.0 {
+            ((b.min.y - oy) * invy, (b.max.y - oy) * invy)
+        } else {
+            ((b.max.y - oy) * invy, (b.min.y - oy) * invy)
+        };
+        if tmin > tymax || tymin > tmax {
+            return None;
+        }
+        if tymin > tmin || tmin != tmin {
+            tmin = tymin;
+        }
+        if tymax < tmax || tmax != tmax {
+            tmax = tymax;
+        }
+        let (tzmin, tzmax) = if invz >= 0.0 {
+            ((b.min.z - oz) * invz, (b.max.z - oz) * invz)
+        } else {
+            ((b.max.z - oz) * invz, (b.min.z - oz) * invz)
+        };
+        if tmin > tzmax || tzmin > tmax {
+            return None;
+        }
+        if tzmin > tmin || tmin != tmin {
+            tmin = tzmin;
+        }
+        if tzmax < tmax || tmax != tmax {
+            tmax = tzmax;
+        }
+        if tmax < 0.0 {
+            return None;
+        }
+        Some(if tmin >= 0.0 { tmin } else { tmax })
+    }
+
+    pub fn intersects_box(&self, b: &Box3) -> bool {
+        match self.intersect_box(b) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn intersect_plane(&self, plane: &Plane) -> Option<f32> {
+        let denom = plane.normal.dot(self.direction);
+        if denom == 0.0 {
+            if plane.distance_to_point(self.origin) == 0.0 {
+                return Some(0.0);
+            }
+            return None;
+        }
+        let t = -(self.origin.dot(plane.normal) + plane.constant) / denom;
+        if t >= 0.0 {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    pub fn intersects_plane(&self, plane: &Plane) -> bool {
+        match self.intersect_plane(plane) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn intersect_triangle(&self, tri: &Triangle, backface_culling: bool) -> Option<f32> {
+        match self.intersect_triangle_weights(tri.a, tri.b, tri.c, backface_culling) {
+            Some((t, _, _)) => Some(t),
+            None => None,
+        }
+    }
+
+    /// three.js `Ray.intersectTriangle` in `f64` (inlined scalar math): returns `(t, wb, wc)`.
+    pub fn intersect_triangle_weights(
+        &self,
+        a: Vector3,
+        b: Vector3,
+        c: Vector3,
+        backface_culling: bool,
+    ) -> Option<(f32, f32, f32)> {
+        let ax = a.x as f64; let ay = a.y as f64; let az = a.z as f64;
+        let e1x = (b.x as f64) - ax; let e1y = (b.y as f64) - ay; let e1z = (b.z as f64) - az;
+        let e2x = (c.x as f64) - ax; let e2y = (c.y as f64) - ay; let e2z = (c.z as f64) - az;
+        let nx = e1y * e2z - e1z * e2y;
+        let ny = e1z * e2x - e1x * e2z;
+        let nz = e1x * e2y - e1y * e2x;
+        let dx = self.direction.x as f64;
+        let dy = self.direction.y as f64;
+        let dz = self.direction.z as f64;
+        let mut ddn = dx * nx + dy * ny + dz * nz;
+        let sign = if ddn > 0.0 {
+            if backface_culling {
+                return None;
+            }
+            1.0
+        } else if ddn < 0.0 {
+            ddn = -ddn;
+            -1.0
+        } else {
+            return None;
+        };
+        let qx = (self.origin.x as f64) - ax;
+        let qy = (self.origin.y as f64) - ay;
+        let qz = (self.origin.z as f64) - az;
+        let cx1 = qy * e2z - qz * e2y;
+        let cy1 = qz * e2x - qx * e2z;
+        let cz1 = qx * e2y - qy * e2x;
+        let ddqxe2 = sign * (dx * cx1 + dy * cy1 + dz * cz1);
+        if ddqxe2 < 0.0 {
+            return None;
+        }
+        let cx2 = e1y * qz - e1z * qy;
+        let cy2 = e1z * qx - e1x * qz;
+        let cz2 = e1x * qy - e1y * qx;
+        let dde1xq = sign * (dx * cx2 + dy * cy2 + dz * cz2);
+        if dde1xq < 0.0 || ddqxe2 + dde1xq > ddn {
+            return None;
+        }
+        let qdn = -sign * (qx * nx + qy * ny + qz * nz);
+        if qdn < 0.0 {
+            return None;
+        }
+        let inv_ddn = 1.0 / ddn;
+        Some(((qdn * inv_ddn) as f32, (ddqxe2 * inv_ddn) as f32, (dde1xq * inv_ddn) as f32))
+    }
+
+    pub fn apply_matrix4(&self, m: &Matrix4) -> Self {
+        let origin = self.origin.apply_matrix4(m);
+        let direction = self.direction.transform_direction(m);
+        Self { origin, direction }
+    }
+}
+
+pub fn intersect_triangle_f64(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    backface_culling: bool,
+) -> Option<(f64, f64, f64)> {
+    let e1x = b[0] - a[0]; let e1y = b[1] - a[1]; let e1z = b[2] - a[2];
+    let e2x = c[0] - a[0]; let e2y = c[1] - a[1]; let e2z = c[2] - a[2];
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    let dx = dir[0]; let dy = dir[1]; let dz = dir[2];
+    let mut ddn = dx * nx + dy * ny + dz * nz;
+    let sign = if ddn > 0.0 {
+        if backface_culling {
+            return None;
+        }
+        1.0
+    } else if ddn < 0.0 {
+        ddn = -ddn;
+        -1.0
+    } else {
+        return None;
+    };
+    let qx = origin[0] - a[0]; let qy = origin[1] - a[1]; let qz = origin[2] - a[2];
+    let ddqxe2 = sign * (dx * (qy * e2z - qz * e2y) + dy * (qz * e2x - qx * e2z) + dz * (qx * e2y - qy * e2x));
+    if ddqxe2 < 0.0 {
+        return None;
+    }
+    let dde1xq = sign * (dx * (e1y * qz - e1z * qy) + dy * (e1z * qx - e1x * qz) + dz * (e1x * qy - e1y * qx));
+    if dde1xq < 0.0 || ddqxe2 + dde1xq > ddn {
+        return None;
+    }
+    let qdn = -sign * (qx * nx + qy * ny + qz * nz);
+    if qdn < 0.0 {
+        return None;
+    }
+    let inv_ddn = 1.0 / ddn;
+    Some((qdn * inv_ddn, ddqxe2 * inv_ddn, dde1xq * inv_ddn))
+}

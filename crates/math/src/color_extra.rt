@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+
+//! Perceptual interpolation of linear sRGB colors. Hue is in radians.
+
+use crate::color::Color;
+use crate::scalar::{abs_f32, atan2_f32, cos_f32, lerp_f32, sin_f32, sqrt_f32};
+
+#[derive(Clone, Copy)]
+pub struct OkLab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct OkLCh {
+    pub l: f32,
+    pub c: f32,
+    pub h: f32,
+}
+
+/// Divide the biased exponent by three, then refine with three Halley steps.
+/// Widening the products keeps even the largest finite cube in range.
+pub fn cbrt_f32(x: f32) -> f32 {
+    let mut v = abs_f32(x);
+    if v == 0.0 || !(v < f32::INFINITY) { return x; }
+    let mut scale = if x < 0.0 { -1.0 } else { 1.0 };
+    if v < 1.17549435e-38 {
+        v *= 16777216.0;
+        scale *= 1.0 / 256.0;
+    }
+    let mut y = f32::from_bits(v.to_bits() / 3 + 709921077) as f64;
+    let a = v as f64;
+    let mut i = 0;
+    while i < 3 {
+        let cube = y * y * y;
+        y *= (cube + 2.0 * a) / (2.0 * cube + a);
+        i += 1;
+    }
+    scale * (y as f32)
+}
+
+// Björn Ottosson's linear sRGB <-> Oklab matrices (2021 revision).
+pub fn rgb_to_oklab(c: Color) -> OkLab {
+    let l = cbrt_f32(0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b);
+    let m = cbrt_f32(0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b);
+    let s = cbrt_f32(0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b);
+    OkLab {
+        l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    }
+}
+
+/// No gamut clipping: linear RGB may contain negative or HDR components.
+pub fn oklab_to_rgb(lab: OkLab) -> Color {
+    let l = lab.l + 0.3963377774 * lab.a + 0.2158037573 * lab.b;
+    let m = lab.l - 0.1055613458 * lab.a - 0.0638541728 * lab.b;
+    let s = lab.l - 0.0894841775 * lab.a - 1.2914855480 * lab.b;
+    let l3 = l * l * l;
+    let m3 = m * m * m;
+    let s3 = s * s * s;
+    Color::new(
+        4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+        -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+        -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3,
+    )
+}
+
+pub fn oklab_to_oklch(lab: OkLab) -> OkLCh {
+    OkLCh {
+        l: lab.l,
+        c: sqrt_f32(lab.a * lab.a + lab.b * lab.b),
+        h: atan2_f32(lab.b, lab.a),
+    }
+}
+
+pub fn oklch_to_oklab(lch: OkLCh) -> OkLab {
+    OkLab { l: lch.l, a: lch.c * cos_f32(lch.h), b: lch.c * sin_f32(lch.h) }
+}
+
+/// CSS #RGB, #RGBA, #RRGGBB or #RRGGBBAA. Alpha is validated but not
+/// premultiplied or stored because Color represents only linear RGB.
+pub fn parse_hex_color(bytes: &[u8]) -> Option<Color> {
+    let n = bytes.len();
+    if (n != 4 && n != 5 && n != 7 && n != 9) || bytes[0] != b'#' { return None; }
+    let mut rgb = 0u32;
+    let mut i = 1;
+    while i < n {
+        let b = bytes[i];
+        let digit = if b >= b'0' && b <= b'9' { b - b'0' }
+            else if b >= b'a' && b <= b'f' { b - b'a' + 10 }
+            else if b >= b'A' && b <= b'F' { b - b'A' + 10 }
+            else { return None; };
+        if n <= 5 {
+            if i <= 3 { rgb = (rgb << 8) | (digit as u32 * 17); }
+        } else if i <= 6 {
+            rgb = (rgb << 4) | digit as u32;
+        }
+        i += 1;
+    }
+    Some(Color::from_hex(rgb))
+}
+
+pub fn oklab_lerp_color(a: Color, b: Color, t: f32) -> Color {
+    if t == 0.0 { return a; }
+    if t == 1.0 { return b; }
+    let x = rgb_to_oklab(a);
+    let y = rgb_to_oklab(b);
+    oklab_to_rgb(OkLab {
+        l: lerp_f32(x.l, y.l, t),
+        a: lerp_f32(x.a, y.a, t),
+        b: lerp_f32(x.b, y.b, t),
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct ColorStop {
+    pub t: f32,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy)]
+pub struct ColorRamp {
+    stops: [ColorStop; 16],
+    len: usize,
+}
+
+impl ColorRamp {
+    pub fn new() -> Self {
+        Self { stops: [ColorStop { t: 0.0, color: Color::BLACK }; 16], len: 0 }
+    }
+
+    /// Insert in increasing order or replace a stop at the same position.
+    /// Returns false without modifying the ramp if full or t is not finite.
+    pub fn add_stop(&mut self, t: f32, color: Color) -> bool {
+        if !(abs_f32(t) < f32::INFINITY) { return false; }
+        let mut i = 0;
+        while i < self.len && self.stops[i].t < t { i += 1; }
+        if i < self.len && self.stops[i].t == t {
+            self.stops[i].color = color;
+            return true;
+        }
+        if self.len == self.stops.len() { return false; }
+        let mut j = self.len;
+        while j > i {
+            self.stops[j] = self.stops[j - 1];
+            j -= 1;
+        }
+        self.stops[i] = ColorStop { t, color };
+        self.len += 1;
+        true
+    }
+
+    /// Sample in Oklab. An empty ramp is black; outside the stops hold the endpoints.
+    pub fn sample(&self, t: f32) -> Color { self.interpolate(t, true) }
+
+    pub fn sample_linear(&self, t: f32) -> Color { self.interpolate(t, false) }
+
+    fn interpolate(&self, t: f32, perceptual: bool) -> Color {
+        if self.len == 0 { return Color::BLACK; }
+        let mut a = self.stops[0];
+        if t <= a.t { return a.color; }
+        let mut i = 1;
+        while i < self.len {
+            let b = self.stops[i];
+            if t == b.t { return b.color; }
+            if t < b.t {
+                let f = (t - a.t) / (b.t - a.t);
+                if perceptual { return oklab_lerp_color(a.color, b.color, f); }
+                return a.color.lerp(b.color, f);
+            }
+            a = b;
+            i += 1;
+        }
+        a.color
+    }
+}

@@ -1,0 +1,116 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract AnTT formal proofs for:
+--   1. `DrawPacket` sorting strict-weak-order invariants (`gpu_abi.rt::draw_key_before`)
+--   2. `InstancedMesh` packed custom-column row slice bounds (`instanced_mesh.rt::custom_row`)
+--
+-- Note: Standalone abstract AnTT models (`ℕ` orders/distances, `Bool` transparency),
+-- NOT mechanically linked to the f32/i32 `.rt` implementations or compiled MIR.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+pub record DrawKey : Type 0 where
+  pub transparent : Bool
+  pub order : ℕ
+  pub dist : ℕ
+
+abbrev pub ltb : ℕ → ℕ → Bool
+ltb a b = leb (suc a) b
+
+-- Models `gpu_abi.rt::draw_key_before`:
+--   opaque before transparent;
+--   then `order` ascending;
+--   then `dist` ascending for opaque (front-to-back) and descending for transparent (back-to-front).
+abbrev pub draw_before_bool : Bool → Bool → ℕ → ℕ → ℕ → ℕ → Bool
+draw_before_bool false true _ _ _ _ = true
+draw_before_bool true false _ _ _ _ = false
+draw_before_bool false false oa ob da db =
+  cond (ltb oa ob) true (cond (ltb ob oa) false (ltb da db))
+draw_before_bool true true oa ob da db =
+  cond (ltb oa ob) true (cond (ltb ob oa) false (ltb db da))
+
+abbrev pub draw_before : DrawKey → DrawKey → Bool
+draw_before a b =
+  draw_before_bool a.transparent b.transparent a.order b.order a.dist b.dist
+
+pub opaque_before_transparent :
+    (oa ob da db : ℕ)
+  → draw_before (record { transparent = false; order = oa; dist = da })
+                (record { transparent = true; order = ob; dist = db })
+    ≡ true
+opaque_before_transparent _ _ _ _ = refl
+
+pub transparent_never_before_opaque :
+    (oa ob da db : ℕ)
+  → draw_before (record { transparent = true; order = oa; dist = da })
+                (record { transparent = false; order = ob; dist = db })
+    ≡ false
+transparent_never_before_opaque _ _ _ _ = refl
+
+pub draw_before_irrefl_aux :
+    (t : Bool) (o d : ℕ) → draw_before_bool t t o o d d ≡ false
+draw_before_irrefl_aux false o d = grind
+draw_before_irrefl_aux true o d = grind
+
+pub draw_before_irrefl : (k : DrawKey) → draw_before k k ≡ false
+draw_before_irrefl k = draw_before_irrefl_aux k.transparent k.order k.dist
+
+pub draw_before_asym_aux :
+    (ta tb : Bool) (oa ob da db : ℕ)
+  → draw_before_bool ta tb oa ob da db ≡ true
+  → draw_before_bool tb ta ob oa db da ≡ false
+draw_before_asym_aux false true _ _ _ _ _ = refl
+draw_before_asym_aux true false _ _ _ _ h = grind h
+draw_before_asym_aux false false oa ob da db h = grind h
+draw_before_asym_aux true true oa ob da db h = grind h
+
+pub draw_before_asym :
+    (a b : DrawKey)
+  → draw_before a b ≡ true
+  → draw_before b a ≡ false
+draw_before_asym a b h =
+  draw_before_asym_aux a.transparent b.transparent a.order b.order a.dist b.dist h
+
+pub draw_before_trans_aux :
+    (ta tb tc : Bool) (oa ob oc da db dc : ℕ)
+  → draw_before_bool ta tb oa ob da db ≡ true
+  → draw_before_bool tb tc ob oc db dc ≡ true
+  → draw_before_bool ta tc oa oc da dc ≡ true
+draw_before_trans_aux false false false oa ob oc da db dc h1 h2 = grind (h1, h2)
+draw_before_trans_aux false false true _ _ _ _ _ _ _ _ = refl
+draw_before_trans_aux false true false _ _ _ _ _ _ _ h2 = grind h2
+draw_before_trans_aux false true true _ _ _ _ _ _ _ _ = refl
+draw_before_trans_aux true false _ _ _ _ _ _ _ h1 _ = grind h1
+draw_before_trans_aux true true false _ _ _ _ _ _ _ h2 = grind h2
+draw_before_trans_aux true true true oa ob oc da db dc h1 h2 = grind (h1, h2)
+
+pub draw_before_trans :
+    (a b c : DrawKey)
+  → draw_before a b ≡ true
+  → draw_before b c ≡ true
+  → draw_before a c ≡ true
+draw_before_trans a b c h1 h2 =
+  draw_before_trans_aux
+    a.transparent b.transparent c.transparent
+    a.order b.order c.order
+    a.dist b.dist c.dist
+    h1 h2
+
+-- Monotonicity of multiplication on the left: `a ≤ b → a * k ≤ b * k`.
+pub mul_le_left : (a b k : ℕ) → a ≤ b → a * k ≤ b * k
+mul_le_left _ _ zero _ = omega
+mul_le_left a b (suc k) h = omega (mul_le_left a b k h)
+
+-- Packed `InstancedMesh::custom_row` slice upper bound:
+-- for any `index < count` and `comps` floats per row,
+-- `index * comps + comps ≤ count * comps`.
+pub custom_row_in_bounds :
+    (count index comps : ℕ)
+  → index < count
+  → index * comps + comps ≤ count * comps
+custom_row_in_bounds count index comps hlt =
+  let step : (index + 1) * comps ≤ count * comps = mul_le_left (index + 1) count comps (omega hlt) in
+  omega step

@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+//! Exact, stable far-to-near order for interleaved Gaussian centres.
+
+use alloc::vec::Vec;
+
+pub struct SplatSortResult {
+    pub sorted_indices: Vec<u32>,
+    pub visible_count: usize,
+}
+
+/// Ascending unsigned keys give descending IEEE depth (including signed zero).
+pub fn f32_to_sortable_desc_u32(depth: f32) -> u32 {
+    let bits = depth.to_bits();
+    if bits & 0x8000_0000 == 0 { bits ^ 0x7fff_ffff } else { bits }
+}
+
+fn scatter(keys: &[u32], src: &[u32], dst: &mut [u32], shift: u32) {
+    let mut counts = [0usize; 256];
+    let mut i = 0;
+    while i < src.len() {
+        counts[((keys[src[i] as usize] >> shift) & 255) as usize] += 1;
+        i += 1;
+    }
+    let mut sum = 0;
+    i = 0;
+    while i < 256 {
+        let n = counts[i];
+        counts[i] = sum;
+        sum += n;
+        i += 1;
+    }
+    i = 0;
+    while i < src.len() {
+        let bucket = ((keys[src[i] as usize] >> shift) & 255) as usize;
+        dst[counts[bucket]] = src[i];
+        counts[bucket] += 1;
+        i += 1;
+    }
+}
+
+/// `view_col2` is the view-Z row [2,6,10,14] of the column-major
+/// model-view matrix. The camera looks down -Z; clipping distances are positive.
+pub fn sort_splats_back_to_front(
+    centers_xyz: &[f32], view_col2: [f32; 4], near_clip: f32, far_clip: f32,
+) -> SplatSortResult {
+    let n = centers_xyz.len() / 3;
+    let mut keys = Vec::with_capacity(n);
+    let mut order = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        let depth = -(centers_xyz[3*i] * view_col2[0] + centers_xyz[3*i+1] * view_col2[1]
+            + centers_xyz[3*i+2] * view_col2[2] + view_col2[3]);
+        keys.push(f32_to_sortable_desc_u32(depth));
+        if depth >= near_clip && depth <= far_clip && depth < f32::INFINITY && depth > f32::NEG_INFINITY {
+            order.push(i as u32);
+        }
+        i += 1;
+    }
+    let visible_count = order.len();
+    let mut temp = Vec::new();
+    temp.resize(visible_count, 0);
+    scatter(&keys, &order, &mut temp, 0);
+    scatter(&keys, &temp, &mut order, 8);
+    scatter(&keys, &order, &mut temp, 16);
+    scatter(&keys, &temp, &mut order, 24);
+    SplatSortResult { sorted_indices: order, visible_count }
+}

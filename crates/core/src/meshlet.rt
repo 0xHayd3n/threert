@@ -1,0 +1,362 @@
+#![dialect(Rust)]
+
+//! Spatial patches have independent, crack-free cuts. Each level is a group of
+//! meshlets replacing the previous group atomically (a many-to-many DAG edge).
+//! Patches are contiguous, fine to coarse; only roots have infinite parent error.
+
+use alloc::vec::Vec;
+use threers_math::Vector3;
+use threers_math::scalar::{max_f32, min_f32, sqrt_f32};
+
+#[derive(Clone, Copy)]
+pub struct Meshlet {
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+    /// Byte offset into the packed local triangle indices.
+    pub triangle_offset: u32,
+    pub triangle_count: u32,
+    pub bound_center: [f32; 3],
+    pub bound_radius: f32,
+    pub cone_axis: [f32; 3],
+    /// Sine of the cone half angle; 1 disables cone culling.
+    pub cone_cutoff: f32,
+    pub lod_level: u32,
+    pub parent_error: f32,
+    pub cluster_error: f32,
+}
+
+pub struct MeshletHierarchy {
+    pub meshlets: Vec<Meshlet>,
+    pub meshlet_vertices: Vec<u32>,
+    pub meshlet_triangles: Vec<u8>,
+    pub lod_count: u32,
+}
+
+type Face = [u32; 3];
+const END: usize = usize::MAX;
+const PATCH: usize = 512;
+
+fn point(p: &[f32], id: u32) -> Vector3 {
+    let i = id as usize * 3;
+    Vector3::new(p[i], p[i + 1], p[i + 2])
+}
+
+fn normal(p: &[f32], t: Face) -> Vector3 {
+    let a = point(p, t[0]);
+    (point(p, t[1]) - a).cross(point(p, t[2]) - a)
+}
+
+fn centroid(p: &[f32], t: Face) -> Vector3 {
+    (point(p, t[0]) + point(p, t[1]) + point(p, t[2])) * (1.0 / 3.0)
+}
+
+// Recursive longest-axis partitions put nearby triangles next to each other
+// even for randomly shuffled input. Bound recursion on very skewed meshes.
+fn spatial_order(p: &[f32], faces: &mut [Face], depth: usize) {
+    if faces.len() <= 12 { return; }
+    let mut lo = centroid(p, faces[0]);
+    let mut hi = lo;
+    let mut i = 1;
+    while i < faces.len() {
+        let c = centroid(p, faces[i]);
+        lo = Vector3::new(min_f32(lo.x,c.x), min_f32(lo.y,c.y), min_f32(lo.z,c.z));
+        hi = Vector3::new(max_f32(hi.x,c.x), max_f32(hi.y,c.y), max_f32(hi.z,c.z));
+        i += 1;
+    }
+    let span = hi - lo;
+    let axis = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 };
+    let mid = (lo + hi).to_array()[axis] * 0.5;
+    let mut cut = 0;
+    i = 0;
+    while i < faces.len() {
+        if centroid(p, faces[i]).to_array()[axis] < mid {
+            let t = faces[i];
+            faces[i] = faces[cut];
+            faces[cut] = t;
+            cut += 1;
+        }
+        i += 1;
+    }
+    if depth >= 24 || cut == 0 || cut == faces.len() { cut = faces.len() / 2; }
+    spatial_order(p, &mut faces[..cut], depth + 1);
+    spatial_order(p, &mut faces[cut..], depth + 1);
+}
+
+// Ritter's longest extremal pair, followed by one expansion per outside point.
+fn sphere(p: &[f32], ids: &[u32]) -> (Vector3, f32) {
+    let mut lo = [point(p, ids[0]); 3];
+    let mut hi = lo;
+    let mut i = 1;
+    while i < ids.len() {
+        let v = point(p, ids[i]);
+        if v.x < lo[0].x { lo[0] = v; } if v.x > hi[0].x { hi[0] = v; }
+        if v.y < lo[1].y { lo[1] = v; } if v.y > hi[1].y { hi[1] = v; }
+        if v.z < lo[2].z { lo[2] = v; } if v.z > hi[2].z { hi[2] = v; }
+        i += 1;
+    }
+    let mut k = 0;
+    i = 1;
+    while i < 3 {
+        if lo[i].distance_to_sq(hi[i]) > lo[k].distance_to_sq(hi[k]) { k = i; }
+        i += 1;
+    }
+    let mut c = (lo[k] + hi[k]) * 0.5;
+    let mut r = lo[k].distance_to(hi[k]) * 0.5;
+    i = 0;
+    while i < ids.len() {
+        let v = point(p, ids[i]);
+        let d = c.distance_to(v);
+        if d > r {
+            r = (r + d) * 0.5;
+            c = c + (v - c) * ((d - r) / d);
+        }
+        i += 1;
+    }
+    // Refit at the final centre so roundoff cannot exclude an extreme vertex.
+    let mut radius_sq = 0.0;
+    i = 0;
+    while i < ids.len() {
+        radius_sq = max_f32(radius_sq, c.distance_to_sq(point(p, ids[i])));
+        i += 1;
+    }
+    (c, sqrt_f32(radius_sq) * 1.000001)
+}
+
+fn pack(h: &mut MeshletHierarchy, p: &[f32], faces: &[Face], limits: [usize; 2], level: u32, error: f32) {
+    let mut end = 0;
+    while end < faces.len() {
+        let start = end;
+        let base = h.meshlet_vertices.len();
+        let offset = h.meshlet_triangles.len();
+        let mut axis = Vector3::ZERO;
+        while end < faces.len() && end - start < limits[1] {
+            let face = faces[end];
+            let mut local = [0u8; 3];
+            let mut count = h.meshlet_vertices.len() - base;
+            let mut j = 0;
+            while j < 3 {
+                let mut k = base;
+                while k < h.meshlet_vertices.len() && h.meshlet_vertices[k] != face[j] { k += 1; }
+                if k == h.meshlet_vertices.len() {
+                    local[j] = count as u8;
+                    count += 1;
+                } else { local[j] = (k - base) as u8; }
+                j += 1;
+            }
+            if count > limits[0] { break; }
+            j = 0;
+            while j < 3 {
+                if base + local[j] as usize == h.meshlet_vertices.len() { h.meshlet_vertices.push(face[j]); }
+                j += 1;
+            }
+            h.meshlet_triangles.extend_from_slice(&local);
+            axis = axis + normal(p, face).normalize();
+            end += 1;
+        }
+        let vertices = &h.meshlet_vertices[base..];
+        let (center, radius) = sphere(p, vertices);
+        axis = axis.normalize();
+        let mut cosine = 1.0;
+        let mut i = start;
+        while i < end {
+            cosine = min_f32(cosine, axis.dot(normal(p, faces[i]).normalize()));
+            i += 1;
+        }
+        let cutoff = if cosine > 0.0 { sqrt_f32(1.0 - cosine * cosine) } else { 1.0 };
+        h.meshlets.push(Meshlet {
+            vertex_offset: base as u32, vertex_count: vertices.len() as u32,
+            triangle_offset: offset as u32, triangle_count: (end - start) as u32,
+            bound_center: center.to_array(), bound_radius: radius, cone_axis: axis.to_array(),
+            cone_cutoff: cutoff, lod_level: level, parent_error: f32::INFINITY, cluster_error: error,
+        });
+    }
+    if h.lod_count <= level { h.lod_count = level + 1; }
+}
+
+// Directed opposite edges around a vertex. Only a closed ring can be removed:
+// this pins all exterior edges, attribute seams and patch boundaries at every LOD.
+fn opposite(t: Face, k: usize) -> [u32; 2] { [t[(k+1)%3], t[(k+2)%3]] }
+
+fn collapse_target(p: &[f32], v: u32, ring: &[[u32; 2]], heads: &[usize], next: &[usize], faces: &[Face]) -> u32 {
+    if ring.len() < 3 || ring.len() > 48 { return v; }
+    let mut best = f32::INFINITY;
+    let mut target = v;
+    let mut i = 0;
+    while i < ring.len() {
+        let a = ring[i][0];
+        let mut matches = 0;
+        let mut j = 0;
+        while j < ring.len() {
+            if ring[j][1] == a { matches += 1; }
+            j += 1;
+        }
+        if matches != 1 { return v; }
+        let d = point(p, v).distance_to_sq(point(p, a));
+        if d < best { best = d; target = a; }
+        i += 1;
+    }
+    // Link condition: neighbours shared by both endpoints must be the two
+    // opposite corners of the disappearing faces. Reject flips and folds.
+    let mut corner = heads[target as usize];
+    while corner != END {
+        let edge = opposite(faces[corner/3], corner%3);
+        i = 0;
+        while i < ring.len() {
+            let a = ring[i][0];
+            if (a == edge[0] || a == edge[1]) && ring[i][1] != target {
+                let mut j = 0;
+                while j < ring.len() && !(ring[j][0] == target && ring[j][1] == a) { j += 1; }
+                if j == ring.len() { return v; }
+            }
+            i += 1;
+        }
+        corner = next[corner];
+    }
+    i = 0;
+    while i < ring.len() {
+        let [a,b] = ring[i];
+        if a != target && b != target {
+            let n = normal(p, [v,a,b]);
+            if n.dot(normal(p, [target,a,b])) <= 0.0 { return v; }
+        }
+        i += 1;
+    }
+    target
+}
+
+// Collapse independent short edges in parallel. No two moved vertices share
+// a face; the largest displacement therefore bounds this sweep's deviation.
+fn simplify(p: &[f32], faces: &mut Vec<Face>, heads: &mut [usize], remap: &mut [u32]) -> f32 {
+    let mut next = Vec::with_capacity(faces.len()*3);
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i < faces.len()*3 {
+        let v = faces[i/3][i%3];
+        let j = v as usize;
+        if heads[j] == END { ids.push(v); remap[j] = v; }
+        next.push(heads[j]);
+        heads[j] = i;
+        i += 1;
+    }
+    let mut ring = Vec::new();
+    let mut error = 0.0;
+    i = 0;
+    while i < ids.len() {
+        let v = ids[i];
+        let mut corner = heads[v as usize];
+        ring.clear();
+        while corner != END {
+            let edge = opposite(faces[corner/3], corner%3);
+            if remap[edge[0] as usize] != edge[0] || remap[edge[1] as usize] != edge[1] { break; }
+            ring.push(edge);
+            corner = next[corner];
+        }
+        if corner == END {
+            let t = collapse_target(p, v, &ring, heads, &next, faces);
+            if t != v {
+                remap[v as usize] = t;
+                error = max_f32(error, point(p, v).distance_to(point(p, t)));
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < ids.len() { heads[ids[i] as usize] = END; i += 1; }
+    let mut count = 0;
+    i = 0;
+    while i < faces.len() {
+        let t = faces[i];
+        let a = remap[t[0] as usize]; let b = remap[t[1] as usize]; let c = remap[t[2] as usize];
+        if a != b && b != c && c != a { faces[count] = [a,b,c]; count += 1; }
+        i += 1;
+    }
+    while faces.len() > count { faces.pop(); }
+    error
+}
+
+/// Zero selects the portable defaults. Invalid and degenerate faces are skipped.
+pub fn build_meshlets(positions: &[f32], indices: &[u32], max_verts: usize, max_tris: usize) -> MeshletHierarchy {
+    let limits = [if max_verts == 0 || max_verts > 64 { 64 } else if max_verts < 3 { 3 } else { max_verts },
+                  if max_tris == 0 || max_tris > 124 { 124 } else { max_tris }];
+    let mut h = MeshletHierarchy { meshlets: Vec::new(), meshlet_vertices: Vec::new(),
+        meshlet_triangles: Vec::new(), lod_count: 0 };
+    let n = positions.len()/3;
+    let mut all = Vec::new();
+    let mut i = 0;
+    while i + 2 < indices.len() {
+        let t = [indices[i],indices[i+1],indices[i+2]];
+        if (t[0] as usize) < n && (t[1] as usize) < n && (t[2] as usize) < n {
+            let area_sq = normal(positions, t).length_sq();
+            if area_sq > 0.0 && area_sq < f32::INFINITY { all.push(t); }
+        }
+        i += 3;
+    }
+    if all.len() == 0 { return h; }
+    spatial_order(positions, &mut all, 0);
+    let mut heads = Vec::new(); heads.resize(n, END);
+    let mut remap = Vec::new(); remap.resize(n, 0);
+    let mut faces = Vec::new();
+    let mut start = 0;
+    while start < all.len() {
+        let end = if start + PATCH < all.len() { start + PATCH } else { all.len() };
+        faces.clear();
+        faces.extend_from_slice(&all[start..end]);
+        let mut error = 0.0;
+        let mut level = 0;
+        loop {
+            let first = h.meshlets.len();
+            pack(&mut h, positions, &faces, limits, level, error);
+            if level == 5 || faces.len() <= 8 { break; }
+            let before = faces.len();
+            error += simplify(positions, &mut faces, &mut heads, &mut remap);
+            error += simplify(positions, &mut faces, &mut heads, &mut remap);
+            if faces.len() == 0 || faces.len()*16 >= before*15 { break; }
+            i = first;
+            while i < h.meshlets.len() { h.meshlets[i].parent_error = error; i += 1; }
+            level += 1;
+        }
+        start = end;
+    }
+    h
+}
+
+/// Camera in object space. One distance per patch ensures every child switches
+/// to its parents at the same instant, including at a threshold equality.
+pub fn select_meshlet_cut(hier: &MeshletHierarchy, camera_pos: [f32; 3], proj_scale: f32,
+                          error_threshold_px: f32, backface_cull: bool) -> Vec<u32> {
+    let camera = Vector3::new(camera_pos[0], camera_pos[1], camera_pos[2]);
+    let meshlets = &hier.meshlets;
+    let mut result = Vec::new();
+    let mut i = 0;
+    let mut tolerance = 0.0;
+    while i < meshlets.len() {
+        let first = i;
+        let group = meshlets[i];
+        let mut distance = f32::INFINITY;
+        while i < meshlets.len() && meshlets[i].lod_level == group.lod_level
+            && meshlets[i].parent_error == group.parent_error {
+            let m = meshlets[i];
+            if group.lod_level == 0 {
+                let c = m.bound_center;
+                distance = min_f32(distance, camera.distance_to(Vector3::new(c[0],c[1],c[2])) - m.bound_radius);
+            }
+            i += 1;
+        }
+        if group.lod_level == 0 {
+            tolerance = max_f32(0.0, error_threshold_px) * max_f32(distance, 0.0) / max_f32(proj_scale, 0.000001);
+        }
+        if group.cluster_error <= tolerance && (group.parent_error > tolerance || group.parent_error == f32::INFINITY) {
+            let mut j = first;
+            while j < i {
+                let m = meshlets[j];
+                let c = m.bound_center; let a = m.cone_axis;
+                let v = camera - Vector3::new(c[0],c[1],c[2]);
+                // The radius term accounts for the finite distance to the eye.
+                if !backface_cull || m.cone_cutoff >= 1.0 || v.dot(Vector3::new(a[0],a[1],a[2]))
+                    >= -m.cone_cutoff * v.length() - m.bound_radius { result.push(j as u32); }
+                j += 1;
+            }
+        }
+    }
+    result
+}

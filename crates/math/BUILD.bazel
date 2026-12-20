@@ -1,0 +1,10 @@
+# Derived from threers (https://github.com/eugenehp/threers)
+# Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "threers_math",
+    deps = [],
+    visibility = ["//visibility:public"],
+)

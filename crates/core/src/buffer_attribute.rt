@@ -1,0 +1,110 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use threers_math::{Vector2, Vector3};
+
+/// A typed vertex attribute, equivalent to three.js's `BufferAttribute`.
+pub struct BufferAttribute {
+    pub array: Vec<f32>,
+    pub item_size: usize,
+}
+
+impl BufferAttribute {
+    pub fn new(array: Vec<f32>, item_size: usize) -> Self {
+        Self { array, item_size }
+    }
+
+    pub fn from_f64(values: &[f64], item_size: usize) -> Self {
+        let mut out = Vec::with_capacity(values.len());
+        let mut i: usize = 0;
+        while i < values.len() {
+            out.push(values[i] as f32);
+            i += 1;
+        }
+        Self {
+            array: out,
+            item_size,
+        }
+    }
+
+    /// Subtract `origin` in `f64` before narrowing to `f32` to preserve precision
+    /// for large-world coordinates (matches `threers::core::BufferAttribute::from_f64_relative`).
+    pub fn from_f64_relative(values: &[f64], item_size: usize, origin: &[f64]) -> Self {
+        let mut out = Vec::with_capacity(values.len());
+        if item_size == 0 {
+            return Self { array: out, item_size };
+        }
+        let mut i: usize = 0;
+        while i < values.len() {
+            let c = i % item_size;
+            let o = if c < origin.len() { origin[c] } else { 0.0 };
+            out.push((values[i] - o) as f32);
+            i += 1;
+        }
+        Self {
+            array: out,
+            item_size,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        if self.item_size == 0 {
+            0
+        } else {
+            self.array.len() / self.item_size
+        }
+    }
+
+    pub fn get_vec3(&self, vertex_index: usize) -> Option<Vector3> {
+        if self.item_size < 3 {
+            return None;
+        }
+        let base = vertex_index * self.item_size;
+        if base + 2 >= self.array.len() {
+            return None;
+        }
+        Some(Vector3::new(
+            self.array[base],
+            self.array[base + 1],
+            self.array[base + 2],
+        ))
+    }
+
+    pub fn get_vec2(&self, vertex_index: usize) -> Option<Vector2> {
+        if self.item_size < 2 {
+            return None;
+        }
+        let base = vertex_index * self.item_size;
+        if base + 1 >= self.array.len() {
+            return None;
+        }
+        Some(Vector2::new(self.array[base], self.array[base + 1]))
+    }
+
+    pub fn to_f64(&self) -> Vec<f64> {
+        let mut out = Vec::with_capacity(self.array.len());
+        let mut i: usize = 0;
+        while i < self.array.len() {
+            out.push(self.array[i] as f64);
+            i += 1;
+        }
+        out
+    }
+
+    pub fn clone_attr(&self) -> Self {
+        let mut out = Vec::with_capacity(self.array.len());
+        let mut i: usize = 0;
+        while i < self.array.len() {
+            out.push(self.array[i]);
+            i += 1;
+        }
+        Self {
+            array: out,
+            item_size: self.item_size,
+        }
+    }
+}

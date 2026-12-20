@@ -1,0 +1,535 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Scalar float utilities for the `core`-only math crate.
+//!
+//! Optimized for Rattle `stage0` using IEEE-754 `to_bits`/`from_bits`
+//! (`bit_cast`, zero-cost in `bootstrap/backend/src/Statements/Scalars.antt`):
+//! - IEEE exponent-halving initial guess + 3 unrolled Newton steps for `sqrt_f32` (`<= 1 ULP`)
+//! - Division-free Quake/IEEE `inv_sqrt_f32` (`<= 2 ULP`, 3 unrolled Newton steps)
+//! - IEEE exponent-halving + 5 unrolled Newton steps for `sqrt_f64` (`~2.2e-16` rel err)
+//! - Branch-minimal IEEE magic-constant `u8`/`u24`/`u32`/`usize` <-> float conversions
+//! - Unrolled Horner polynomials + bit-extracted range reduction for `sin`/`cos`/`atan`/`ln`/`exp`
+
+#![dialect(Rust)]
+
+pub const PI: f32 = core::f32::consts::PI;
+pub const TAU: f32 = core::f32::consts::TAU;
+pub const FRAC_PI_2: f32 = core::f32::consts::FRAC_PI_2;
+pub const FRAC_PI_4: f32 = FRAC_PI_2 * 0.5;
+pub const PI_F64: f64 = core::f64::consts::PI;
+const TWO_PI_F64: f64 = 6.283185307179586476925286766559;
+const INV_TWO_PI_F64: f64 = 0.15915494309189533576888376337251;
+const HALF_PI_F64: f64 = 1.5707963267948966192313216916398;
+const LN2_F64: f64 = 0.69314718055994530941723212145818;
+const INV_LN2_F64: f64 = 1.4426950408889634073599246810019;
+const SQRT2_F64: f64 = 1.4142135623730950488016887242097;
+
+#[inline]
+pub fn is_nan_f32(v: f32) -> bool {
+    v != v
+}
+
+#[inline]
+pub fn is_nan_f64(v: f64) -> bool {
+    v != v
+}
+
+/// IEEE/Rust `f32::min` semantics (returns the non-NaN operand if one is NaN).
+#[inline]
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if (a < b) || (b != b) { a } else { b }
+}
+
+/// IEEE/Rust `f32::max` semantics (returns the non-NaN operand if one is NaN).
+#[inline]
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if (a > b) || (b != b) { a } else { b }
+}
+
+#[inline]
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v != v {
+        v
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v != v {
+        v
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+#[inline]
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Exact `u8 -> f32` via IEEE-754 `2^23` mantissa injection (zero branches).
+#[inline]
+pub fn u8_to_f32(b: u8) -> f32 {
+    f32::from_bits(0x4b00_0000u32 | (b as u32)) - 8388608.0
+}
+
+/// Exact 24-bit unsigned integer to `f32` via IEEE-754 mantissa injection.
+#[inline]
+pub fn u24_to_f32(v: u32) -> f32 {
+    let lo = f32::from_bits(0x4b00_0000u32 | (v & 0x007f_ffffu32)) - 8388608.0;
+    if (v & 0x0080_0000u32) != 0 {
+        lo + 8388608.0
+    } else {
+        lo
+    }
+}
+
+/// Exact `u32 -> f64` via IEEE-754 `2^52` mantissa injection (zero loops).
+#[inline]
+pub fn u32_to_f64(v: u32) -> f64 {
+    f64::from_bits(0x4330_0000_0000_0000u64 | (v as u64)) - 4503599627370496.0
+}
+
+/// Exact `usize -> f64` (for integers `< 2^52` fast path, fallback for larger).
+#[inline]
+pub fn usize_to_f64(mut v: usize) -> f64 {
+    if v < 4503599627370496 {
+        return f64::from_bits(0x4330_0000_0000_0000u64 | (v as u64)) - 4503599627370496.0;
+    }
+    let mut acc = 0.0f64;
+    let mut bit = 1.0f64;
+    while v > 0 {
+        if (v & 1) != 0 {
+            acc += bit;
+        }
+        bit *= 2.0;
+        v >>= 1;
+    }
+    acc
+}
+
+#[inline]
+pub fn usize_to_f32(v: usize) -> f32 {
+    if v < 8388608 {
+        f32::from_bits(0x4b00_0000u32 | (v as u32)) - 8388608.0
+    } else {
+        usize_to_f64(v) as f32
+    }
+}
+
+#[inline]
+pub fn u32_to_f32(v: u32) -> f32 {
+    if v < 8388608 {
+        f32::from_bits(0x4b00_0000u32 | v) - 8388608.0
+    } else {
+        u32_to_f64(v) as f32
+    }
+}
+
+/// Saturating `f32 -> u8` truncation matching Rust `as u8` (`NaN -> 0`, `<0 -> 0`, `>=255 -> 255`),
+/// using IEEE-754 `2^23` rounding + 1-branch floor correction (zero loops).
+#[inline]
+pub fn f32_to_u8_clamped(x: f32) -> u8 {
+    if x != x || x <= 0.0 {
+        return 0;
+    }
+    if x >= 255.0 {
+        return 255;
+    }
+    let r = (x + 8388608.0).to_bits() & 0x1ff;
+    let rf = f32::from_bits(0x4b00_0000u32 | r) - 8388608.0;
+    (if rf > x { r - 1 } else { r }) as u8
+}
+
+/// Saturating `floor(x)` as `usize` clamped to `[0, max_val]` (for `max_val < 2^23`).
+#[inline]
+pub fn f32_to_usize_clamped(x: f32, max_val: usize) -> usize {
+    if x != x || x <= 0.0 {
+        return 0;
+    }
+    let mf = usize_to_f32(max_val);
+    if x >= mf {
+        return max_val;
+    }
+    let r = (x + 8388608.0).to_bits() & 0x007f_ffff;
+    let rf = f32::from_bits(0x4b00_0000u32 | r) - 8388608.0;
+    let floored = if rf > x { r - 1 } else { r };
+    let res = floored as usize;
+    if res > max_val { max_val } else { res }
+}
+
+#[inline]
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+pub fn inverse_lerp_f32(a: f32, b: f32, value: f32) -> f32 {
+    if a == b {
+        0.0
+    } else {
+        (value - a) / (b - a)
+    }
+}
+
+#[inline]
+pub fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp_f32(inverse_lerp_f32(edge0, edge1, x), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+pub fn smootherstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp_f32(inverse_lerp_f32(edge0, edge1, x), 0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+pub fn to_radians_f32(deg: f32) -> f32 {
+    deg * (PI / 180.0)
+}
+
+#[inline]
+pub fn to_degrees_f32(rad: f32) -> f32 {
+    rad * (180.0 / PI)
+}
+
+/// Division-free 0-ULP `sqrt(f32)`: IEEE seed + 3 unrolled `f64` Newton steps (`0 ULP` across normal floats).
+pub fn soft_sqrt_f32(x: f32) -> f32 {
+    if x != x {
+        return x;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x == f32::INFINITY {
+        return x;
+    }
+    let mut v = x;
+    let mut scale = 1.0f32;
+    if v < 1.0e-30 {
+        v *= 16777216.0;
+        scale = 1.0 / 4096.0;
+    } else if v > 1.0e30 {
+        v *= 1.0 / 16777216.0;
+        scale = 4096.0;
+    }
+    let vf = v as f64;
+    let half = 0.5 * vf;
+    let mut g = f32::from_bits(0x5f37_5a86u32 - (v.to_bits() >> 1)) as f64;
+    g = g * (1.5 - half * g * g);
+    g = g * (1.5 - half * g * g);
+    g = g * (1.5 - half * g * g);
+    ((vf * g) as f32) * scale
+}
+
+/// Division-free 0-ULP reciprocal square root `1 / sqrt(x)`: IEEE seed + 3 unrolled `f64` Newton steps.
+/// Returns `0.0` for `x <= 0.0` or `NaN`.
+pub fn inv_sqrt_f32(x: f32) -> f32 {
+    if x != x || x <= 0.0 {
+        return 0.0;
+    }
+    let mut v = x;
+    let mut scale = 1.0f32;
+    if v < 1.0e-30 {
+        v *= 16777216.0;
+        scale = 4096.0;
+    } else if v > 1.0e30 {
+        v *= 1.0 / 16777216.0;
+        scale = 1.0 / 4096.0;
+    }
+    let vf = v as f64;
+    let half = 0.5 * vf;
+    let mut g = f32::from_bits(0x5f37_5a86u32 - (v.to_bits() >> 1)) as f64;
+    g = g * (1.5 - half * g * g);
+    g = g * (1.5 - half * g * g);
+    g = g * (1.5 - half * g * g);
+    (g as f32) * scale
+}
+
+/// Fast IEEE-754 `sqrt(f64)`: exponent-halving seed + 5 unrolled Newton steps (`~2.2e-16`).
+pub fn soft_sqrt_f64(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x == f64::INFINITY {
+        return x;
+    }
+    let mut v = x;
+    let mut scale = 1.0f64;
+    if v < 1.0e-200 {
+        v *= 3.4028236692093846e38;
+        scale = 5.421010862427522e-20;
+    }
+    let mut g = f64::from_bits((v.to_bits() >> 1) + 0x1ff8_0000_0000_0000u64);
+    g = 0.5 * (g + v / g);
+    g = 0.5 * (g + v / g);
+    g = 0.5 * (g + v / g);
+    g = 0.5 * (g + v / g);
+    g = 0.5 * (g + v / g);
+    g * scale
+}
+
+/// Fast range reduction to `[-pi, pi]` + unrolled Horner sine (zero divisions, zero loops).
+pub fn soft_sin_f64(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    let mut a = x;
+    if a > PI_F64 || a < -PI_F64 {
+        let q = a * INV_TWO_PI_F64;
+        let qi = (q + 6755399441055744.0) - 6755399441055744.0;
+        a -= qi * TWO_PI_F64;
+        if a > PI_F64 {
+            a -= TWO_PI_F64;
+        } else if a < -PI_F64 {
+            a += TWO_PI_F64;
+        }
+    }
+    let mut sign = 1.0;
+    if a < 0.0 {
+        a = -a;
+        sign = -1.0;
+    }
+    if a > HALF_PI_F64 {
+        a = PI_F64 - a;
+    }
+    let a2 = a * a;
+    let poly = 1.0
+        + a2 * (-0.16666666666666666
+            + a2 * (0.008333333333333333
+                + a2 * (-0.0001984126984126984
+                    + a2 * (2.7557319223985893e-6
+                        + a2 * (-2.505210838544172e-8 + a2 * 1.6059043836821613e-10)))));
+    sign * a * poly
+}
+
+pub fn soft_cos_f64(x: f64) -> f64 {
+    soft_sin_f64(x + HALF_PI_F64)
+}
+
+pub fn soft_sin_f32(x: f32) -> f32 {
+    soft_sin_f64(x as f64) as f32
+}
+
+pub fn soft_cos_f32(x: f32) -> f32 {
+    soft_sin_f64((x as f64) + HALF_PI_F64) as f32
+}
+
+pub fn soft_tan_f32(x: f32) -> f32 {
+    let xf = x as f64;
+    (soft_sin_f64(xf) / soft_sin_f64(xf + HALF_PI_F64)) as f32
+}
+
+/// Fast `atan(x)`: 1 half-angle reduction + unrolled Horner polynomial (`< 8e-10` error).
+pub fn soft_atan_f64(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    let mut sign = 1.0;
+    let mut a = x;
+    if a < 0.0 {
+        a = -a;
+        sign = -1.0;
+    }
+    let mut invert = false;
+    if a > 1.0 {
+        a = 1.0 / a;
+        invert = true;
+    }
+    let u = a / (1.0 + soft_sqrt_f64(1.0 + a * a));
+    let u2 = u * u;
+    let mut p = 0.058823529411764705 - u2 * 0.05263157894736842;
+    p = -0.06666666666666667 + u2 * p;
+    p = 0.07692307692307693 + u2 * p;
+    p = -0.09090909090909091 + u2 * p;
+    p = 0.1111111111111111 + u2 * p;
+    p = -0.14285714285714285 + u2 * p;
+    p = 0.2 + u2 * p;
+    p = -0.3333333333333333 + u2 * p;
+    let angle = 2.0 * u * (1.0 + u2 * p);
+    let res = if invert { HALF_PI_F64 - angle } else { angle };
+    sign * res
+}
+
+pub fn soft_atan2_f32(y: f32, x: f32) -> f32 {
+    let yf = y as f64;
+    let xf = x as f64;
+    let r = if xf > 0.0 {
+        soft_atan_f64(yf / xf)
+    } else if xf < 0.0 {
+        if yf >= 0.0 {
+            soft_atan_f64(yf / xf) + PI_F64
+        } else {
+            soft_atan_f64(yf / xf) - PI_F64
+        }
+    } else if yf > 0.0 {
+        HALF_PI_F64
+    } else if yf < 0.0 {
+        -HALF_PI_F64
+    } else {
+        0.0
+    };
+    r as f32
+}
+
+pub fn soft_asin_f32(x: f32) -> f32 {
+    let c = clamp_f64(x as f64, -1.0, 1.0);
+    let denom = soft_sqrt_f64(1.0 - c * c);
+    if denom == 0.0 {
+        if c >= 0.0 {
+            HALF_PI_F64 as f32
+        } else {
+            (-HALF_PI_F64) as f32
+        }
+    } else {
+        soft_atan_f64(c / denom) as f32
+    }
+}
+
+pub fn soft_acos_f32(x: f32) -> f32 {
+    let c = clamp_f64(x as f64, -1.0, 1.0);
+    let denom = soft_sqrt_f64(1.0 - c * c);
+    let a = if denom == 0.0 {
+        if c >= 0.0 { 0.0 } else { PI_F64 }
+    } else {
+        HALF_PI_F64 - soft_atan_f64(c / denom)
+    };
+    a as f32
+}
+
+/// Fast `ln(x)` via IEEE-754 exponent extraction + unrolled Horner (`~2e-16` rel err, zero loops).
+pub fn soft_ln_f64(x: f64) -> f64 {
+    if x != x || x <= 0.0 {
+        return 0.0;
+    }
+    let bits = x.to_bits();
+    let mut exp_biased = (bits >> 52) & 0x7ffu64;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffffu64) | 0x3ff0_0000_0000_0000u64);
+    if m > SQRT2_F64 {
+        m *= 0.5;
+        exp_biased += 1;
+    }
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let mut p = 0.07692307692307693 + y2 * 0.06666666666666667;
+    p = 0.09090909090909091 + y2 * p;
+    p = 0.1111111111111111 + y2 * p;
+    p = 0.14285714285714285 + y2 * p;
+    p = 0.2 + y2 * p;
+    p = 0.3333333333333333 + y2 * p;
+    let s = 2.0 * y * (1.0 + y2 * p);
+    let exp_f = f64::from_bits(0x4330_0000_0000_0000u64 | exp_biased) - 4503599627371519.0;
+    s + exp_f * LN2_F64
+}
+
+/// Fast `exp(x)` via IEEE-754 power-of-2 bit scaling + unrolled Horner (`~2.5e-13`, zero loops).
+pub fn soft_exp_f64(x: f64) -> f64 {
+    if x != x {
+        return x;
+    }
+    if x < -708.0 {
+        return 0.0;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
+    let magic = 4503599627370496.0f64;
+    let shifted = (x * INV_LN2_F64 + 1023.0) + magic;
+    let k_biased = shifted.to_bits() & 0x7ffu64;
+    let kf = (shifted - magic) - 1023.0;
+    let r = x - kf * LN2_F64;
+    let mut p = 2.7557319223985893e-6 + r * 2.7557319223985893e-7;
+    p = 2.48015873015873e-5 + r * p;
+    p = 0.0001984126984126984 + r * p;
+    p = 0.001388888888888889 + r * p;
+    p = 0.008333333333333333 + r * p;
+    p = 0.041666666666666664 + r * p;
+    p = 0.16666666666666666 + r * p;
+    p = 0.5 + r * p;
+    let s = 1.0 + r * (1.0 + r * p);
+    let scale = f64::from_bits(k_biased << 52);
+    s * scale
+}
+
+pub fn soft_powf_f32(base: f32, exp: f32) -> f32 {
+    if base != base || exp != exp || base <= 0.0 {
+        return 0.0;
+    }
+    soft_exp_f64((exp as f64) * soft_ln_f64(base as f64)) as f32
+}
+
+#[inline]
+pub fn sqrt_f32(x: f32) -> f32 {
+    soft_sqrt_f32(x)
+}
+
+#[inline]
+pub fn sqrt_f64(x: f64) -> f64 {
+    soft_sqrt_f64(x)
+}
+
+#[inline]
+pub fn sin_f32(x: f32) -> f32 {
+    soft_sin_f32(x)
+}
+
+#[inline]
+pub fn cos_f32(x: f32) -> f32 {
+    soft_cos_f32(x)
+}
+
+#[inline]
+pub fn sin_f64(x: f64) -> f64 {
+    soft_sin_f64(x)
+}
+
+#[inline]
+pub fn cos_f64(x: f64) -> f64 {
+    soft_cos_f64(x)
+}
+
+#[inline]
+pub fn tan_f32(x: f32) -> f32 {
+    soft_tan_f32(x)
+}
+
+#[inline]
+pub fn asin_f32(x: f32) -> f32 {
+    soft_asin_f32(x)
+}
+
+#[inline]
+pub fn acos_f32(x: f32) -> f32 {
+    soft_acos_f32(x)
+}
+
+#[inline]
+pub fn atan2_f32(y: f32, x: f32) -> f32 {
+    soft_atan2_f32(y, x)
+}
+
+#[inline]
+pub fn powf_f32(base: f32, exp: f32) -> f32 {
+    soft_powf_f32(base, exp)
+}

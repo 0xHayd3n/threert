@@ -1,0 +1,1062 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Pure-Rattle headless CPU Z-buffered triangle rasterizer (no GPU / no `wgpu` / no `std`).
+//!
+//! Renders a `Scene` + `Camera` into an sRGB RGBA8 buffer via:
+//! - Front-to-back frustum-culled draw sorting for Early-Z overdraw rejection
+//! - Per-mesh vertex pre-transformation into WebGPU `0..1` clip space + world space
+//! - Exact near-plane (`clip_z >= 0`) triangle clipping
+//! - Incremental edge-function rasterization with perspective-correct interpolation
+//! - Pre-baked `PreparedLight`s (single-pass diffuse + Blinn-Phong specular, precomputed
+//!   spot cosines, fast `decay == 2` attenuation) + Reinhard tone mapping + LUT sRGB encode.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::ObjectId;
+use crate::buffer_geometry::BufferGeometry;
+use crate::cameras::Camera;
+use crate::instanced_mesh::MeshDraw;
+use crate::lights::Light;
+use crate::materials::{Material, Side};
+use crate::object3d::ObjectKind;
+use crate::scene::{Scene, WorldLight};
+use threers_math::color::linear_to_srgb_u8;
+use threers_math::scalar::{
+    clamp_f32, cos_f32, f32_to_usize_clamped, inv_sqrt_f32, max_f32, min_f32, powf_f32, sqrt_f32,
+    usize_to_f32,
+};
+use threers_math::{Color, Frustum, Matrix3, Matrix4, Vector3};
+
+pub struct SoftwareRenderer {
+    pub width: usize,
+    pub height: usize,
+    pub tone_mapping: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedLight {
+    /// 0 = Ambient, 1 = Hemisphere, 2 = Directional, 3 = Point, 4 = Spot
+    kind: u8,
+    color_intensity: Color,
+    ground_intensity: Color,
+    world_pos: Vector3,
+    /// Unit vector pointing toward the light (for Directional: `-dir`; for Spot: `spot_dir`).
+    dir: Vector3,
+    cutoff: f32,
+    inv_cutoff: f32,
+    decay: f32,
+    decay_is_two: bool,
+    outer_cos: f32,
+    inner_cos: f32,
+    inv_cos_range: f32,
+}
+
+#[derive(Clone, Copy)]
+struct XformVert {
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    cw: f32,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+}
+
+#[derive(Clone, Copy)]
+struct DrawItem {
+    object: ObjectId,
+    instance_id: Option<usize>,
+    dist_sq: f32,
+}
+
+#[derive(Clone, Copy)]
+struct BakedMaterial {
+    /// 0 = Basic/Sprite, 1 = Lambert, 2 = Standard
+    kind: u8,
+    side: Side,
+    basic_rgba: [u8; 4],
+    diffuse_albedo: Color,
+    emissive: Color,
+    spec_tint: Color,
+    shininess: f32,
+}
+
+fn prepare_lights(world_lights: &[WorldLight]) -> Vec<PreparedLight> {
+    let mut out = Vec::with_capacity(world_lights.len());
+    let mut i: usize = 0;
+    while i < world_lights.len() {
+        let wl = &world_lights[i];
+        let pl = match wl.light {
+            Light::Ambient(a) => PreparedLight {
+                kind: 0,
+                color_intensity: a.color.scaled(a.intensity),
+                ground_intensity: Color::BLACK,
+                world_pos: Vector3::ZERO,
+                dir: Vector3::ZERO,
+                cutoff: 0.0,
+                inv_cutoff: 0.0,
+                decay: 2.0,
+                decay_is_two: true,
+                outer_cos: 0.0,
+                inner_cos: 0.0,
+                inv_cos_range: 0.0,
+            },
+            Light::Hemisphere(h) => PreparedLight {
+                kind: 1,
+                color_intensity: h.sky_color.scaled(h.intensity),
+                ground_intensity: h.ground_color.scaled(h.intensity),
+                world_pos: Vector3::ZERO,
+                dir: Vector3::ZERO,
+                cutoff: 0.0,
+                inv_cutoff: 0.0,
+                decay: 2.0,
+                decay_is_two: true,
+                outer_cos: 0.0,
+                inner_cos: 0.0,
+                inv_cos_range: 0.0,
+            },
+            Light::Directional(d) => PreparedLight {
+                kind: 2,
+                color_intensity: d.color.scaled(d.intensity),
+                ground_intensity: Color::BLACK,
+                world_pos: Vector3::ZERO,
+                dir: -wl.world_direction.normalize(),
+                cutoff: 0.0,
+                inv_cutoff: 0.0,
+                decay: 2.0,
+                decay_is_two: true,
+                outer_cos: 0.0,
+                inner_cos: 0.0,
+                inv_cos_range: 0.0,
+            },
+            Light::Point(p) => PreparedLight {
+                kind: 3,
+                color_intensity: p.color.scaled(p.intensity),
+                ground_intensity: Color::BLACK,
+                world_pos: wl.world_position,
+                dir: Vector3::ZERO,
+                cutoff: p.distance,
+                inv_cutoff: if p.distance > 0.0 { 1.0 / p.distance } else { 0.0 },
+                decay: p.decay,
+                decay_is_two: p.decay == 2.0,
+                outer_cos: 0.0,
+                inner_cos: 0.0,
+                inv_cos_range: 0.0,
+            },
+            Light::Spot(s) => {
+                let outer_cos = cos_f32(s.angle);
+                let inner_cos = cos_f32(s.angle * (1.0 - clamp_f32(s.penumbra, 0.0, 1.0)));
+                let range = inner_cos - outer_cos;
+                PreparedLight {
+                    kind: 4,
+                    color_intensity: s.color.scaled(s.intensity),
+                    ground_intensity: Color::BLACK,
+                    world_pos: wl.world_position,
+                    dir: wl.world_direction.normalize(),
+                    cutoff: s.distance,
+                    inv_cutoff: if s.distance > 0.0 { 1.0 / s.distance } else { 0.0 },
+                    decay: s.decay,
+                    decay_is_two: s.decay == 2.0,
+                    outer_cos,
+                    inner_cos,
+                    inv_cos_range: if range > 1e-7 { 1.0 / range } else { 0.0 },
+                }
+            }
+        };
+        out.push(pl);
+        i += 1;
+    }
+    out
+}
+
+fn bake_material(mat: Material, tint: Color, tone_mapping: bool) -> BakedMaterial {
+    match mat {
+        Material::Basic(m) => {
+            let c = m.color.multiply(tint);
+            let fc = if tone_mapping { c.tone_map_reinhard() } else { c };
+            BakedMaterial {
+                kind: 0,
+                side: m.side,
+                basic_rgba: fc.to_srgb_rgba8(1.0),
+                diffuse_albedo: c,
+                emissive: Color::BLACK,
+                spec_tint: Color::BLACK,
+                shininess: 1.0,
+            }
+        }
+        Material::Sprite(m) => {
+            let c = m.color.multiply(tint);
+            let fc = if tone_mapping { c.tone_map_reinhard() } else { c };
+            BakedMaterial {
+                kind: 0,
+                side: Side::Double,
+                basic_rgba: fc.to_srgb_rgba8(1.0),
+                diffuse_albedo: c,
+                emissive: Color::BLACK,
+                spec_tint: Color::BLACK,
+                shininess: 1.0,
+            }
+        }
+        Material::Lambert(m) => BakedMaterial {
+            kind: 1,
+            side: m.side,
+            basic_rgba: [0, 0, 0, 255],
+            diffuse_albedo: m.color.multiply(tint),
+            emissive: m.emissive.scaled(m.emissive_intensity),
+            spec_tint: Color::BLACK,
+            shininess: 1.0,
+        },
+        Material::Standard(m) => {
+            let base = m.color.multiply(tint);
+            let rough = clamp_f32(m.roughness, 0.04, 1.0);
+            BakedMaterial {
+                kind: 2,
+                side: m.side,
+                basic_rgba: [0, 0, 0, 255],
+                diffuse_albedo: base.scaled(1.0 - m.metalness),
+                emissive: m.emissive.scaled(m.emissive_intensity),
+                spec_tint: Color::new(0.04, 0.04, 0.04).lerp(base, m.metalness),
+                shininess: 2.0 / (rough * rough) - 1.0,
+            }
+        }
+    }
+}
+
+#[inline]
+fn lerp_xform_vert(a: XformVert, b: XformVert, t: f32) -> XformVert {
+    let om = 1.0 - t;
+    XformVert {
+        cx: a.cx * om + b.cx * t,
+        cy: a.cy * om + b.cy * t,
+        cz: a.cz * om + b.cz * t,
+        cw: a.cw * om + b.cw * t,
+        wx: a.wx * om + b.wx * t,
+        wy: a.wy * om + b.wy * t,
+        wz: a.wz * om + b.wz * t,
+        nx: a.nx * om + b.nx * t,
+        ny: a.ny * om + b.ny * t,
+        nz: a.nz * om + b.nz * t,
+    }
+}
+
+#[inline]
+fn eval_point_atten(dist_sq: f32, dist: f32, pl: &PreparedLight) -> f32 {
+    if pl.cutoff > 0.0 && dist >= pl.cutoff {
+        return 0.0;
+    }
+    let denom = if pl.decay_is_two {
+        if dist_sq > 0.01 { dist_sq } else { 0.01 }
+    } else {
+        max_f32(powf_f32(dist, pl.decay), 0.01)
+    };
+    let mut atten = 1.0 / denom;
+    if pl.cutoff > 0.0 {
+        let ratio = dist * pl.inv_cutoff;
+        let r2 = ratio * ratio;
+        let win = clamp_f32(1.0 - r2 * r2, 0.0, 1.0);
+        atten *= win * win;
+    }
+    atten
+}
+
+#[inline]
+fn shade_fragment(
+    bm: &BakedMaterial,
+    lights: &[PreparedLight],
+    px: f32,
+    py: f32,
+    pz: f32,
+    mut nx: f32,
+    mut ny: f32,
+    mut nz: f32,
+    cam_pos: Vector3,
+    tone_mapping: bool,
+) -> [u8; 4] {
+    let n_l2 = nx * nx + ny * ny + nz * nz;
+    if n_l2 > 0.0 {
+        let inv_n = inv_sqrt_f32(n_l2);
+        nx *= inv_n;
+        ny *= inv_n;
+        nz *= inv_n;
+    }
+    let vx0 = cam_pos.x - px;
+    let vy0 = cam_pos.y - py;
+    let vz0 = cam_pos.z - pz;
+    let v_l2 = vx0 * vx0 + vy0 * vy0 + vz0 * vz0;
+    let inv_v = if v_l2 > 0.0 { inv_sqrt_f32(v_l2) } else { 0.0 };
+    let vx = vx0 * inv_v;
+    let vy = vy0 * inv_v;
+    let vz = vz0 * inv_v;
+
+    if nx * vx + ny * vy + nz * vz < 0.0 {
+        nx = -nx;
+        ny = -ny;
+        nz = -nz;
+    }
+
+    let mut ar = bm.emissive.r;
+    let mut ag = bm.emissive.g;
+    let mut ab = bm.emissive.b;
+    let dr = bm.diffuse_albedo.r;
+    let dg = bm.diffuse_albedo.g;
+    let db = bm.diffuse_albedo.b;
+    let is_std = bm.kind == 2;
+
+    let mut li: usize = 0;
+    while li < lights.len() {
+        let pl = &lights[li];
+        if pl.kind == 0 {
+            ar += dr * pl.color_intensity.r;
+            ag += dg * pl.color_intensity.g;
+            ab += db * pl.color_intensity.b;
+        } else if pl.kind == 1 {
+            let w = clamp_f32(0.5 * ny + 0.5, 0.0, 1.0);
+            let om = 1.0 - w;
+            ar += dr * (pl.ground_intensity.r * om + pl.color_intensity.r * w);
+            ag += dg * (pl.ground_intensity.g * om + pl.color_intensity.g * w);
+            ab += db * (pl.ground_intensity.b * om + pl.color_intensity.b * w);
+        } else {
+            let mut lx = 0.0f32;
+            let mut ly = 0.0f32;
+            let mut lz = 0.0f32;
+            let mut rr = 0.0f32;
+            let mut rg = 0.0f32;
+            let mut rb = 0.0f32;
+            let mut active = false;
+
+            if pl.kind == 2 {
+                lx = pl.dir.x;
+                ly = pl.dir.y;
+                lz = pl.dir.z;
+                rr = pl.color_intensity.r;
+                rg = pl.color_intensity.g;
+                rb = pl.color_intensity.b;
+                active = true;
+            } else {
+                let tolx = pl.world_pos.x - px;
+                let toly = pl.world_pos.y - py;
+                let tolz = pl.world_pos.z - pz;
+                let d2 = tolx * tolx + toly * toly + tolz * tolz;
+                if d2 > 0.0 {
+                    let inv_d = inv_sqrt_f32(d2);
+                    let dist = d2 * inv_d;
+                    let mut atten = eval_point_atten(d2, dist, pl);
+                    if atten > 0.0 {
+                        lx = tolx * inv_d;
+                        ly = toly * inv_d;
+                        lz = tolz * inv_d;
+                        if pl.kind == 4 {
+                            let cos_theta = -(lx * pl.dir.x + ly * pl.dir.y + lz * pl.dir.z);
+                            if cos_theta <= pl.outer_cos {
+                                atten = 0.0;
+                            } else if cos_theta < pl.inner_cos && pl.inv_cos_range > 0.0 {
+                                let t = clamp_f32((cos_theta - pl.outer_cos) * pl.inv_cos_range, 0.0, 1.0);
+                                atten *= t * t * (3.0 - 2.0 * t);
+                            }
+                        }
+                        if atten > 0.0 {
+                            rr = pl.color_intensity.r * atten;
+                            rg = pl.color_intensity.g * atten;
+                            rb = pl.color_intensity.b * atten;
+                            active = true;
+                        }
+                    }
+                }
+            }
+
+            if active {
+                let ndl = nx * lx + ny * ly + nz * lz;
+                if ndl > 0.0 {
+                    ar += dr * rr * ndl;
+                    ag += dg * rg * ndl;
+                    ab += db * rb * ndl;
+                    if is_std {
+                        let hx0 = lx + vx;
+                        let hy0 = ly + vy;
+                        let hz0 = lz + vz;
+                        let h2 = hx0 * hx0 + hy0 * hy0 + hz0 * hz0;
+                        if h2 > 0.0 {
+                            let inv_h = inv_sqrt_f32(h2);
+                            let ndh = (nx * hx0 + ny * hy0 + nz * hz0) * inv_h;
+                            if ndh > 1e-4 {
+                                let spec = powf_f32(ndh, bm.shininess) * ndl;
+                                ar += rr * bm.spec_tint.r * spec;
+                                ag += rg * bm.spec_tint.g * spec;
+                                ab += rb * bm.spec_tint.b * spec;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        li += 1;
+    }
+
+    if tone_mapping {
+        ar = ar / (1.0 + ar);
+        ag = ag / (1.0 + ag);
+        ab = ab / (1.0 + ab);
+    }
+    [
+        linear_to_srgb_u8(ar),
+        linear_to_srgb_u8(ag),
+        linear_to_srgb_u8(ab),
+        255,
+    ]
+}
+
+fn rasterize_screen_tri(
+    v0: XformVert,
+    v1_in: XformVert,
+    v2_in: XformVert,
+    bm: &BakedMaterial,
+    lights: &[PreparedLight],
+    cam_pos: Vector3,
+    tone_mapping: bool,
+    width: usize,
+    height: usize,
+    half_w: f32,
+    half_h: f32,
+    pixels: &mut [u8],
+    zbuf: &mut [f32],
+) {
+    if v0.cw <= 1e-6 || v1_in.cw <= 1e-6 || v2_in.cw <= 1e-6 {
+        return;
+    }
+    let inv_w0 = 1.0 / v0.cw;
+    let mut inv_w1 = 1.0 / v1_in.cw;
+    let mut inv_w2 = 1.0 / v2_in.cw;
+
+    let sx0 = (v0.cx * inv_w0 + 1.0) * half_w;
+    let sy0 = (1.0 - v0.cy * inv_w0) * half_h;
+    let z0 = v0.cz * inv_w0;
+
+    let mut sx1 = (v1_in.cx * inv_w1 + 1.0) * half_w;
+    let mut sy1 = (1.0 - v1_in.cy * inv_w1) * half_h;
+    let mut z1 = v1_in.cz * inv_w1;
+
+    let mut sx2 = (v2_in.cx * inv_w2 + 1.0) * half_w;
+    let mut sy2 = (1.0 - v2_in.cy * inv_w2) * half_h;
+    let mut z2 = v2_in.cz * inv_w2;
+
+    let mut v1 = v1_in;
+    let mut v2 = v2_in;
+
+    // Positive `area_ccw` means front-facing CCW in NDC (screen +Y is down).
+    let mut area = (sy1 - sy0) * (sx2 - sx0) - (sx1 - sx0) * (sy2 - sy0);
+    match bm.side {
+        Side::Front => {
+            if area <= 0.0 {
+                return;
+            }
+        }
+        Side::Back => {
+            if area >= 0.0 {
+                return;
+            }
+            area = -area;
+            let tsx = sx1; sx1 = sx2; sx2 = tsx;
+            let tsy = sy1; sy1 = sy2; sy2 = tsy;
+            let tz = z1; z1 = z2; z2 = tz;
+            let tiw = inv_w1; inv_w1 = inv_w2; inv_w2 = tiw;
+            let tv = v1; v1 = v2; v2 = tv;
+        }
+        Side::Double => {
+            if area == 0.0 {
+                return;
+            }
+            if area < 0.0 {
+                area = -area;
+                let tsx = sx1; sx1 = sx2; sx2 = tsx;
+                let tsy = sy1; sy1 = sy2; sy2 = tsy;
+                let tz = z1; z1 = z2; z2 = tz;
+                let tiw = inv_w1; inv_w1 = inv_w2; inv_w2 = tiw;
+                let tv = v1; v1 = v2; v2 = tv;
+            }
+        }
+    }
+
+    let min_xf = min_f32(sx0, min_f32(sx1, sx2));
+    let max_xf = max_f32(sx0, max_f32(sx1, sx2));
+    let min_yf = min_f32(sy0, min_f32(sy1, sy2));
+    let max_yf = max_f32(sy0, max_f32(sy1, sy2));
+
+    let wf = half_w * 2.0;
+    let hf = half_h * 2.0;
+    if max_xf < 0.0 || min_xf >= wf || max_yf < 0.0 || min_yf >= hf {
+        return;
+    }
+
+    let max_x_lim = width - 1;
+    let max_y_lim = height - 1;
+    let min_x = f32_to_usize_clamped(min_xf, max_x_lim);
+    let max_x = f32_to_usize_clamped(max_xf, max_x_lim);
+    let min_y = f32_to_usize_clamped(min_yf, max_y_lim);
+    let max_y = f32_to_usize_clamped(max_yf, max_y_lim);
+
+    let inv_area = 1.0 / area;
+    let de0_dx = sy2 - sy1;
+    let de0_dy = sx1 - sx2;
+    let de1_dx = sy0 - sy2;
+    let de1_dy = sx2 - sx0;
+    let de2_dx = sy1 - sy0;
+    let de2_dy = sx0 - sx1;
+
+    let start_x = usize_to_f32(min_x) + 0.5;
+    let start_y = usize_to_f32(min_y) + 0.5;
+    let mut row_e0 = (sy2 - sy1) * (start_x - sx1) - (sx2 - sx1) * (start_y - sy1);
+    let mut row_e1 = (sy0 - sy2) * (start_x - sx2) - (sx0 - sx2) * (start_y - sy2);
+    let mut row_e2 = (sy1 - sy0) * (start_x - sx0) - (sx1 - sx0) * (start_y - sy0);
+
+    let is_basic = bm.kind == 0;
+    let mut py = min_y;
+    while py <= max_y {
+        let mut e0 = row_e0;
+        let mut e1 = row_e1;
+        let mut e2 = row_e2;
+        let row_off = py * width;
+        let mut px = min_x;
+        while px <= max_x {
+            if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                let b0 = e0 * inv_area;
+                let b1 = e1 * inv_area;
+                let b2 = e2 * inv_area;
+                let depth = z0 * b0 + z1 * b1 + z2 * b2;
+                let pidx = row_off + px;
+                if depth >= 0.0 && depth <= 1.0 && depth < zbuf[pidx] {
+                    zbuf[pidx] = depth;
+                    let rgba = if is_basic {
+                        bm.basic_rgba
+                    } else {
+                        let pw0 = b0 * inv_w0;
+                        let pw1 = b1 * inv_w1;
+                        let pw2 = b2 * inv_w2;
+                        let inv_pw = 1.0 / (pw0 + pw1 + pw2);
+                        let w0 = pw0 * inv_pw;
+                        let w1 = pw1 * inv_pw;
+                        let w2 = pw2 * inv_pw;
+                        let wx = v0.wx * w0 + v1.wx * w1 + v2.wx * w2;
+                        let wy = v0.wy * w0 + v1.wy * w1 + v2.wy * w2;
+                        let wz = v0.wz * w0 + v1.wz * w1 + v2.wz * w2;
+                        let nx = v0.nx * w0 + v1.nx * w1 + v2.nx * w2;
+                        let ny = v0.ny * w0 + v1.ny * w1 + v2.ny * w2;
+                        let nz = v0.nz * w0 + v1.nz * w1 + v2.nz * w2;
+                        shade_fragment(bm, lights, wx, wy, wz, nx, ny, nz, cam_pos, tone_mapping)
+                    };
+                    let o = pidx * 4;
+                    pixels[o] = rgba[0];
+                    pixels[o + 1] = rgba[1];
+                    pixels[o + 2] = rgba[2];
+                    pixels[o + 3] = rgba[3];
+                }
+            }
+            e0 += de0_dx;
+            e1 += de1_dx;
+            e2 += de2_dx;
+            px += 1;
+        }
+        row_e0 += de0_dy;
+        row_e1 += de1_dy;
+        row_e2 += de2_dy;
+        py += 1;
+    }
+}
+
+fn clip_and_rasterize_tri(
+    v0: XformVert,
+    v1: XformVert,
+    v2: XformVert,
+    bm: &BakedMaterial,
+    lights: &[PreparedLight],
+    cam_pos: Vector3,
+    tone_mapping: bool,
+    width: usize,
+    height: usize,
+    half_w: f32,
+    half_h: f32,
+    pixels: &mut [u8],
+    zbuf: &mut [f32],
+) {
+    // Near-plane clipping in WebGPU clip space (`cz >= 0.0` and `cw > 0.0`).
+    let in0 = v0.cz >= 0.0 && v0.cw > 1e-6;
+    let in1 = v1.cz >= 0.0 && v1.cw > 1e-6;
+    let in2 = v2.cz >= 0.0 && v2.cw > 1e-6;
+
+    if in0 && in1 && in2 {
+        // Quick far-plane trivial reject (`cz > cw` on all 3 vertices).
+        if v0.cz > v0.cw && v1.cz > v1.cw && v2.cz > v2.cw {
+            return;
+        }
+        rasterize_screen_tri(
+            v0, v1, v2, bm, lights, cam_pos, tone_mapping, width, height, half_w, half_h, pixels,
+            zbuf,
+        );
+        return;
+    }
+    if !in0 && !in1 && !in2 {
+        return;
+    }
+
+    // Clip against `cz = 0.0`, preserving triangle winding order.
+    let count = (if in0 { 1usize } else { 0 })
+        + (if in1 { 1usize } else { 0 })
+        + (if in2 { 1usize } else { 0 });
+
+    if count == 1 {
+        let (a, b, c) = if in0 {
+            (v0, v1, v2)
+        } else if in1 {
+            (v1, v2, v0)
+        } else {
+            (v2, v0, v1)
+        };
+        let d1 = a.cz - b.cz;
+        let d2 = a.cz - c.cz;
+        if (d1 < 1e-12 && d1 > -1e-12) || (d2 < 1e-12 && d2 > -1e-12) {
+            return;
+        }
+        let ab = lerp_xform_vert(a, b, a.cz / d1);
+        let ac = lerp_xform_vert(a, c, a.cz / d2);
+        rasterize_screen_tri(
+            a, ab, ac, bm, lights, cam_pos, tone_mapping, width, height, half_w, half_h, pixels,
+            zbuf,
+        );
+    } else {
+        // count == 2: rotate so `c` is the single outside vertex.
+        let (a, b, c) = if !in0 {
+            (v1, v2, v0)
+        } else if !in1 {
+            (v2, v0, v1)
+        } else {
+            (v0, v1, v2)
+        };
+        let d_ac = a.cz - c.cz;
+        let d_bc = b.cz - c.cz;
+        if (d_ac < 1e-12 && d_ac > -1e-12) || (d_bc < 1e-12 && d_bc > -1e-12) {
+            return;
+        }
+        let ac = lerp_xform_vert(a, c, a.cz / d_ac);
+        let bc = lerp_xform_vert(b, c, b.cz / d_bc);
+        rasterize_screen_tri(
+            a, b, bc, bm, lights, cam_pos, tone_mapping, width, height, half_w, half_h, pixels,
+            zbuf,
+        );
+        rasterize_screen_tri(
+            a, bc, ac, bm, lights, cam_pos, tone_mapping, width, height, half_w, half_h, pixels,
+            zbuf,
+        );
+    }
+}
+
+fn transform_geometry_vertices(
+    geometry: &BufferGeometry,
+    world: &Matrix4,
+    mvp: &Matrix4,
+    normal_mat: &Matrix3,
+    out: &mut Vec<XformVert>,
+) -> bool {
+    out.clear();
+    let pos_attr = match &geometry.position {
+        Some(p) => p,
+        None => return false,
+    };
+    if pos_attr.item_size < 3 {
+        return false;
+    }
+    let vcount = pos_attr.count();
+    let pos_arr = &pos_attr.array[..];
+    let p_stride = pos_attr.item_size;
+
+    let empty_f32: [f32; 0] = [];
+    let (norm_arr, n_stride) = match &geometry.normal {
+        Some(n) => (&n.array[..], n.item_size),
+        None => (&empty_f32[..], 0usize),
+    };
+    let has_norm = n_stride >= 3;
+
+    let me = &mvp.elements;
+    let we = &world.elements;
+    let ne = &normal_mat.elements;
+
+    let mut i: usize = 0;
+    while i < vcount {
+        let bp = i * p_stride;
+        let lx = pos_arr[bp];
+        let ly = pos_arr[bp + 1];
+        let lz = pos_arr[bp + 2];
+
+        let cx = me[0] * lx + me[4] * ly + me[8] * lz + me[12];
+        let cy = me[1] * lx + me[5] * ly + me[9] * lz + me[13];
+        let cz = me[2] * lx + me[6] * ly + me[10] * lz + me[14];
+        let cw = me[3] * lx + me[7] * ly + me[11] * lz + me[15];
+
+        let wx = we[0] * lx + we[4] * ly + we[8] * lz + we[12];
+        let wy = we[1] * lx + we[5] * ly + we[9] * lz + we[13];
+        let wz = we[2] * lx + we[6] * ly + we[10] * lz + we[14];
+
+        let (nx, ny, nz) = if has_norm {
+            let bn = i * n_stride;
+            if bn + 2 < norm_arr.len() {
+                let lnx = norm_arr[bn];
+                let lny = norm_arr[bn + 1];
+                let lnz = norm_arr[bn + 2];
+                (
+                    ne[0] * lnx + ne[3] * lny + ne[6] * lnz,
+                    ne[1] * lnx + ne[4] * lny + ne[7] * lnz,
+                    ne[2] * lnx + ne[5] * lny + ne[8] * lnz,
+                )
+            } else {
+                (0.0, 1.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        out.push(XformVert {
+            cx,
+            cy,
+            cz,
+            cw,
+            wx,
+            wy,
+            wz,
+            nx,
+            ny,
+            nz,
+        });
+        i += 1;
+    }
+    true
+}
+
+fn rasterize_mesh_draws(
+    geometry: &BufferGeometry,
+    draws: &[MeshDraw],
+    world: &Matrix4,
+    vp: &Matrix4,
+    tint: Color,
+    lights: &[PreparedLight],
+    cam_pos: Vector3,
+    tone_mapping: bool,
+    width: usize,
+    height: usize,
+    half_w: f32,
+    half_h: f32,
+    xform_buf: &mut Vec<XformVert>,
+    pixels: &mut [u8],
+    zbuf: &mut [f32],
+) {
+    if draws.len() == 0 {
+        return;
+    }
+    let mvp = vp.multiply(world);
+    let nm = Matrix3::normal_matrix(world);
+    if !transform_geometry_vertices(geometry, world, &mvp, &nm, xform_buf) {
+        return;
+    }
+    let has_v_normals = match &geometry.normal {
+        Some(n) => n.item_size >= 3,
+        None => false,
+    };
+    let vlen = xform_buf.len();
+
+    let mut di: usize = 0;
+    while di < draws.len() {
+        let d = draws[di];
+        let bm = bake_material(d.material, tint, tone_mapping);
+        let mut j = d.start as usize;
+        let end = d.end as usize;
+        while j + 2 < end {
+            if let Some((ia, ib, ic)) = geometry.triangle_vertex_indices_at_offset(j) {
+                if ia < vlen && ib < vlen && ic < vlen {
+                    let mut v0 = xform_buf[ia];
+                    let mut v1 = xform_buf[ib];
+                    let mut v2 = xform_buf[ic];
+                    if !has_v_normals && bm.kind != 0 {
+                        let e1x = v1.wx - v0.wx;
+                        let e1y = v1.wy - v0.wy;
+                        let e1z = v1.wz - v0.wz;
+                        let e2x = v2.wx - v0.wx;
+                        let e2y = v2.wy - v0.wy;
+                        let e2z = v2.wz - v0.wz;
+                        let fnx = e1y * e2z - e1z * e2y;
+                        let fny = e1z * e2x - e1x * e2z;
+                        let fnz = e1x * e2y - e1y * e2x;
+                        v0.nx = fnx; v0.ny = fny; v0.nz = fnz;
+                        v1.nx = fnx; v1.ny = fny; v1.nz = fnz;
+                        v2.nx = fnx; v2.ny = fny; v2.nz = fnz;
+                    }
+                    clip_and_rasterize_tri(
+                        v0, v1, v2, &bm, lights, cam_pos, tone_mapping, width, height, half_w,
+                        half_h, pixels, zbuf,
+                    );
+                }
+            }
+            j += 3;
+        }
+        di += 1;
+    }
+}
+
+impl SoftwareRenderer {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            tone_mapping: true,
+        }
+    }
+
+    pub fn render_to_rgba<C: Camera>(&self, scene: &mut Scene, camera: &C) -> Vec<u8> {
+        let n_px = self.width * self.height;
+        let bg_rgba = scene.background.to_srgb_rgba8(scene.background_alpha);
+        let mut pixels = Vec::with_capacity(n_px * 4);
+        let mut pi: usize = 0;
+        while pi < n_px {
+            pixels.push(bg_rgba[0]);
+            pixels.push(bg_rgba[1]);
+            pixels.push(bg_rgba[2]);
+            pixels.push(bg_rgba[3]);
+            pi += 1;
+        }
+        if self.width == 0 || self.height == 0 {
+            return pixels;
+        }
+
+        scene.update_world();
+        let raw_lights = scene.collect_visible_lights();
+        let lights = prepare_lights(&raw_lights);
+
+        let view = camera.view_matrix();
+        let proj = camera.projection_matrix();
+        let vp = proj.multiply(&view);
+        let frustum = Frustum::from_projection_matrix(&vp);
+        let cam_pos = camera.position();
+        let cam_layers = camera.layers();
+
+        let mut zbuf = Vec::with_capacity(n_px);
+        let mut zi: usize = 0;
+        while zi < n_px {
+            zbuf.push(1.0001f32);
+            zi += 1;
+        }
+
+        // Collect frustum-culled draw items and sort front-to-back for Early-Z rejection.
+        let mut items: Vec<DrawItem> = Vec::with_capacity(16);
+        let mut stack = [scene.root; 64];
+        let mut sp: usize = 1;
+        let mut overflow: Vec<ObjectId> = Vec::new();
+        while sp > 0 || overflow.len() > 0 {
+            let id = if overflow.len() > 0 {
+                match overflow.pop() {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if let Some(obj) = scene.arena.get(id) {
+                if !obj.visible {
+                    continue;
+                }
+                if cam_layers.test(&obj.layers) {
+                    match &obj.kind {
+                        ObjectKind::Mesh(mesh) => {
+                            let bs = mesh.geometry.bounding_sphere_or_compute();
+                            let visible = if bs.is_empty() {
+                                true
+                            } else {
+                                frustum.intersects_sphere(&bs.apply_matrix4(&obj.matrix_world))
+                            };
+                            if visible {
+                                let e = &obj.matrix_world.elements;
+                                let dx = e[12] - cam_pos.x;
+                                let dy = e[13] - cam_pos.y;
+                                let dz = e[14] - cam_pos.z;
+                                items.push(DrawItem {
+                                    object: id,
+                                    instance_id: None,
+                                    dist_sq: dx * dx + dy * dy + dz * dz,
+                                });
+                            }
+                        }
+                        ObjectKind::InstancedMesh(im) => {
+                            let bs = im.geometry.bounding_sphere_or_compute();
+                            let mut inst: usize = 0;
+                            while inst < im.transforms.len() {
+                                let world = obj.matrix_world.multiply(&im.transforms[inst]);
+                                let visible = if bs.is_empty() {
+                                    true
+                                } else {
+                                    frustum.intersects_sphere(&bs.apply_matrix4(&world))
+                                };
+                                if visible {
+                                    let e = &world.elements;
+                                    let dx = e[12] - cam_pos.x;
+                                    let dy = e[13] - cam_pos.y;
+                                    let dz = e[14] - cam_pos.z;
+                                    items.push(DrawItem {
+                                        object: id,
+                                        instance_id: Some(inst),
+                                        dist_sq: dx * dx + dy * dy + dz * dz,
+                                    });
+                                }
+                                inst += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut k = obj.children.len();
+                while k > 0 {
+                    k -= 1;
+                    let child = obj.children[k];
+                    if sp < 64 {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
+            }
+        }
+
+        // Front-to-back insertion sort.
+        let mut si: usize = 1;
+        while si < items.len() {
+            let key = items[si];
+            let mut sk = si;
+            while sk > 0 && key.dist_sq < items[sk - 1].dist_sq {
+                items[sk] = items[sk - 1];
+                sk -= 1;
+            }
+            items[sk] = key;
+            si += 1;
+        }
+
+        let half_w = usize_to_f32(self.width) * 0.5;
+        let half_h = usize_to_f32(self.height) * 0.5;
+        let mut xform_buf: Vec<XformVert> = Vec::with_capacity(256);
+
+        let mut ii: usize = 0;
+        while ii < items.len() {
+            let item = items[ii];
+            if let Some(obj) = scene.arena.get(item.object) {
+                match (&obj.kind, item.instance_id) {
+                    (ObjectKind::Mesh(mesh), None) => {
+                        if mesh.materials.len() == 0 {
+                            if let Some((start, end)) = mesh.geometry.draw_span(None) {
+                                let single = [MeshDraw {
+                                    start,
+                                    end,
+                                    material: mesh.material,
+                                    material_index: 0,
+                                }];
+                                rasterize_mesh_draws(
+                                    &mesh.geometry,
+                                    &single,
+                                    &obj.matrix_world,
+                                    &vp,
+                                    Color::WHITE,
+                                    &lights,
+                                    cam_pos,
+                                    self.tone_mapping,
+                                    self.width,
+                                    self.height,
+                                    half_w,
+                                    half_h,
+                                    &mut xform_buf,
+                                    &mut pixels[..],
+                                    &mut zbuf[..],
+                                );
+                            }
+                        } else {
+                            let draws = mesh.draws();
+                            rasterize_mesh_draws(
+                                &mesh.geometry,
+                                &draws,
+                                &obj.matrix_world,
+                                &vp,
+                                Color::WHITE,
+                                &lights,
+                                cam_pos,
+                                self.tone_mapping,
+                                self.width,
+                                self.height,
+                                half_w,
+                                half_h,
+                                &mut xform_buf,
+                                &mut pixels[..],
+                                &mut zbuf[..],
+                            );
+                        }
+                    }
+                    (ObjectKind::InstancedMesh(im), Some(inst)) => {
+                        let world = match im.get_matrix_at(inst) {
+                            Some(m) => obj.matrix_world.multiply(&m),
+                            None => obj.matrix_world,
+                        };
+                        let tint = im.color_at(inst);
+                        if im.materials.len() == 0 {
+                            if let Some((start, end)) = im.geometry.draw_span(None) {
+                                let single = [MeshDraw {
+                                    start,
+                                    end,
+                                    material: im.material,
+                                    material_index: 0,
+                                }];
+                                rasterize_mesh_draws(
+                                    &im.geometry,
+                                    &single,
+                                    &world,
+                                    &vp,
+                                    tint,
+                                    &lights,
+                                    cam_pos,
+                                    self.tone_mapping,
+                                    self.width,
+                                    self.height,
+                                    half_w,
+                                    half_h,
+                                    &mut xform_buf,
+                                    &mut pixels[..],
+                                    &mut zbuf[..],
+                                );
+                            }
+                        } else {
+                            let draws = im.draws();
+                            rasterize_mesh_draws(
+                                &im.geometry,
+                                &draws,
+                                &world,
+                                &vp,
+                                tint,
+                                &lights,
+                                cam_pos,
+                                self.tone_mapping,
+                                self.width,
+                                self.height,
+                                half_w,
+                                half_h,
+                                &mut xform_buf,
+                                &mut pixels[..],
+                                &mut zbuf[..],
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ii += 1;
+        }
+
+        pixels
+    }
+}

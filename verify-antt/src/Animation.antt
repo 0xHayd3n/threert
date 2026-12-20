@@ -1,0 +1,54 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract AnTT model proofs for:
+--   1. `KeyframeTrack` clamped index safety (`animation.rt::clamp_index`)
+--   2. Bounds-checked ray-hit lookup (`raycaster.rt::hit_at`) on empty / OOB lists
+--   3. Interval-union retention across separated bounds (`box3.rt::union` / `instanced_mesh.rt`)
+--
+-- Note: Standalone abstract AnTT models (`ℕ` / `List`), NOT mechanically linked
+-- to the `.rt` implementations or compiled MIR.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use get_elem?, get_elem?-eq-none, length
+from std.Bool use cond
+from std.List use List, []
+from std.Option use Option, none
+from std.Path use refl, ◌≡◌
+
+abbrev pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = cond (leb a b) a b
+
+abbrev pub max_nat : ℕ → ℕ → ℕ
+max_nat a b = cond (leb a b) b a
+
+abbrev pub clamp_index : ℕ → ℕ → ℕ
+clamp_index i len = min_nat i (len - 1)
+
+-- Any clamped index (including `i` and `i + 1`) into a non-empty value list
+-- is strictly below `len`.
+pub clamp_index_in_bounds : (i len : ℕ) → 0 < len → clamp_index i len < len
+clamp_index_in_bounds i len hpos = grind hpos
+
+abbrev pub hit_at : {A : Type 0} → List A → ℕ → Option A
+hit_at xs idx = get_elem? xs idx
+
+pub hit_at_empty_none : {A : Type 0} (idx : ℕ) → hit_at {A = A} [] idx ≡ none
+hit_at_empty_none _ = refl
+
+pub hit_at_oob_none :
+    {A : Type 0} (xs : List A) (idx : ℕ)
+  → length xs ≤ idx
+  → hit_at xs idx ≡ none
+hit_at_oob_none xs idx hoob = get_elem?-eq-none xs hoob
+
+-- 1D interval-union retention: uniting `[a_min, a_max]` and `[b_min, b_max]`
+-- preserves containment of both lower bounds and both upper bounds.
+pub interval_union_retains_both :
+    (a_min a_max b_min b_max : ℕ)
+  → (min_nat a_min b_min ≤ a_min)
+    × (min_nat a_min b_min ≤ b_min)
+    × (a_max ≤ max_nat a_max b_max)
+    × (b_max ≤ max_nat a_max b_max)
+interval_union_retains_both a_min a_max b_min b_max =
+  (grind, grind, grind, grind)

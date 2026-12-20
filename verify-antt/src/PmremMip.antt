@@ -1,0 +1,30 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract PMREM specular mip ladder and square BRDF lookup table.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from threers_specs.DrawRange use max_nat
+from threers_specs.DrawSort use custom_row_in_bounds
+from threers_specs.GeometryBounds use mul_le_right
+
+pub mip_face_bytes_pos : (size : ℕ) → 1 ≤ size → 0 < 4 * size * size
+mip_face_bytes_pos size h = omega (h, mul_le_right (4 * size) 1 size h)
+
+abbrev pub mip_count : ℕ → ℕ
+mip_count requested = max_nat 1 requested
+
+abbrev pub max_mip : ℕ → ℕ
+max_mip requested = mip_count requested - 1
+
+pub mip_count_positive : (requested : ℕ) → 1 ≤ mip_count requested
+mip_count_positive requested = grind
+
+-- Bound the discrete numerator before division. A single level has mip 0.
+pub roughness_num_le_den :
+    (requested mip : ℕ) → mip < mip_count requested → mip ≤ max_mip requested
+roughness_num_le_den requested mip h = omega h
+
+pub brdf_texel_in_bounds :
+    (size x y : ℕ) → x < size → y < size → y * size + x < size * size
+brdf_texel_in_bounds size x y hx hy =
+  omega (hx, custom_row_in_bounds size y size hy)

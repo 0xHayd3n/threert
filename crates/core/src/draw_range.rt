@@ -1,0 +1,80 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Draw range and geometry group span clamping.
+//!
+//! Written in plain Rattle (`#[total]`, overflow-free) with formal bounds
+//! postconditions matching `threers::core::DrawRange` / `GeometryGroup`.
+
+/// One entry of `BufferGeometry::groups` — three.js `{ start, count, materialIndex }`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GeometryGroup {
+    pub start: u32,
+    pub count: u32,
+    pub material_index: u32,
+}
+
+/// three.js `BufferGeometry.drawRange`: `{ start, count }`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DrawRange {
+    pub start: u32,
+    pub count: u32,
+}
+
+impl Default for DrawRange {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl DrawRange {
+    pub const ALL: Self = Self {
+        start: 0,
+        count: u32::MAX,
+    };
+
+    /// Saturating `start + count` without overflow.
+    #[total]
+    pub const fn end(&self) -> u32
+        ensures { self.now.start ≤ result }
+    {
+        let room = u32::MAX - self.start;
+        if self.count >= room {
+            u32::MAX
+        } else {
+            self.start + self.count
+        }
+    }
+
+    /// Clamp this draw range (optionally intersected with a `GeometryGroup`)
+    /// to `[0, total]` so downstream triangle indexing is statically in bounds.
+    #[total]
+    pub const fn clamp_to_total(&self, total: u32) -> (u32, u32)
+        ensures { (result.0 ≤ result.1) × (result.1 ≤ total) }
+    {
+        let s = if self.start > total { total } else { self.start };
+        let avail = total - s;
+        let len = if self.count > avail { avail } else { self.count };
+        (s, s + len)
+    }
+
+    /// Intersect this draw range with `group` and clamp to `[0, total]`.
+    #[total]
+    pub const fn intersect_group(&self, group: GeometryGroup, total: u32) -> (u32, u32)
+        ensures { (result.0 ≤ result.1) × (result.1 ≤ total) }
+    {
+        let (ds, de) = self.clamp_to_total(total);
+        let gs = if group.start > total { total } else { group.start };
+        let gavail = total - gs;
+        let glen = if group.count > gavail { gavail } else { group.count };
+        let ge = gs + glen;
+        let start = if ds > gs { ds } else { gs };
+        let end = if de < ge { de } else { ge };
+        if start > end {
+            (start, start)
+        } else {
+            (start, end)
+        }
+    }
+}

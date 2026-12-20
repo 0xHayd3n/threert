@@ -1,0 +1,372 @@
+#![dialect(Rust)]
+
+//! Mesh-space bind poses, relative morph targets and four-influence skinning.
+
+use alloc::vec::Vec;
+use crate::buffer_attribute::BufferAttribute;
+use crate::buffer_geometry::BufferGeometry;
+use crate::geometries::BoxGeometry;
+use crate::materials::Material;
+use threers_math::scalar::{cos_f32, sin_f32};
+use threers_math::{Box3, Matrix4, Quaternion, Vector3};
+
+#[derive(Clone)]
+pub struct Bone {
+    pub name: Vec<u8>,
+    pub parent: Option<usize>,
+    pub position: Vector3,
+    pub rotation: Quaternion,
+    pub scale: Vector3,
+    pub inverse_bind_matrix: Matrix4,
+}
+
+impl Bone {
+    pub fn new(name: &str, parent: Option<usize>, position: Vector3) -> Self {
+        let bytes = name.as_bytes();
+        let mut label = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            label.push(bytes[i]);
+            i += 1;
+        }
+        Self {
+            name: label,
+            parent,
+            position,
+            rotation: Quaternion::IDENTITY,
+            scale: Vector3::ONE,
+            inverse_bind_matrix: Matrix4::identity(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Skeleton {
+    pub bones: Vec<Bone>,
+    pub local_matrices: Vec<Matrix4>,
+    pub world_matrices: Vec<Matrix4>,
+    /// Column-major, directly uploadable to an array of GPU mat4s.
+    pub bone_palette: Vec<[f32; 16]>,
+}
+
+impl Skeleton {
+    pub fn new(bones: Vec<Bone>) -> Self {
+        let count = bones.len();
+        let mut rig = Self {
+            bones,
+            local_matrices: Vec::with_capacity(count),
+            world_matrices: Vec::with_capacity(count),
+            bone_palette: Vec::with_capacity(count),
+        };
+        rig.update();
+        rig
+    }
+
+    pub fn update(&mut self) {
+        let count = self.bones.len();
+        self.local_matrices.clear();
+        self.world_matrices.clear();
+        self.bone_palette.clear();
+        // The normal parent-first case needs no per-frame scratch allocations.
+        let mut first_pending = count;
+        let mut i = 0;
+        while i < count {
+            let bone = &self.bones[i];
+            let local = Matrix4::compose(bone.position, bone.rotation, bone.scale);
+            let mut world = local;
+            if i < first_pending {
+                if let Some(parent) = bone.parent {
+                    if parent < i { world = self.world_matrices[parent].multiply(&local); }
+                    else if parent < count { first_pending = i; }
+                }
+            }
+            self.local_matrices.push(local);
+            self.world_matrices.push(world);
+            i += 1;
+        }
+        if first_pending < count { self.resolve_pending(first_pending); }
+        let mut j = 0;
+        while j < count {
+            let skin = self.world_matrices[j].multiply(&self.bones[j].inverse_bind_matrix);
+            self.bone_palette.push(skin.elements);
+            j += 1;
+        }
+    }
+
+    // Iterative parent-first traversal: 0 = unseen, 1 = on stack, 2 = done.
+    // Each bone is visited once, even when the input is in reverse order.
+    fn resolve_pending(&mut self, first: usize) {
+        let count = self.bones.len();
+        let mut state: Vec<u8> = Vec::with_capacity(count);
+        let mut i = 0;
+        while i < count {
+            state.push(if i < first { 2 } else { 0 });
+            i += 1;
+        }
+        let mut stack: Vec<usize> = Vec::new();
+        let mut start = first;
+        while start < count {
+            let mut node = start;
+            while state[node] == 0 {
+                state[node] = 1;
+                stack.push(node);
+                match self.bones[node].parent {
+                    Some(parent) => {
+                        if parent >= count { break; }
+                        node = parent;
+                    }
+                    None => break,
+                }
+            }
+            while let Some(child) = stack.pop() {
+                // Treat a missing parent or the back edge of a cycle as a root.
+                if let Some(parent) = self.bones[child].parent {
+                    if parent < count && state[parent] == 2 {
+                        self.world_matrices[child] = self.world_matrices[parent]
+                            .multiply(&self.local_matrices[child]);
+                    }
+                }
+                state[child] = 2;
+            }
+            start += 1;
+        }
+    }
+
+    pub fn compute_inverse_bind_matrices(&mut self) {
+        self.update();
+        let mut i = 0;
+        while i < self.bones.len() {
+            // This port's Matrix4::invert already falls back to identity when singular.
+            self.bones[i].inverse_bind_matrix = self.world_matrices[i].invert();
+            i += 1;
+        }
+        self.update();
+    }
+
+    /// Y up, facing +Z. Leg pivots sit inside the hip and knee armor.
+    pub fn build_walker_rig() -> Self {
+        let mut bones = Vec::with_capacity(6);
+        bones.push(Bone::new("pelvis", None, Vector3::new(0.0, 1.85, 0.0)));
+        bones.push(Bone::new("upper_hull", Some(0), Vector3::new(0.0, 0.25, 0.0)));
+        bones.push(Bone::new("left_hip", Some(0), Vector3::new(-0.48, 0.0, 0.0)));
+        bones.push(Bone::new("left_shin", Some(2), Vector3::new(0.0, -0.85, 0.16)));
+        bones.push(Bone::new("right_hip", Some(0), Vector3::new(0.48, 0.0, 0.0)));
+        bones.push(Bone::new("right_shin", Some(4), Vector3::new(0.0, -0.85, 0.16)));
+        let mut rig = Self::new(bones);
+        rig.compute_inverse_bind_matrices();
+        rig
+    }
+
+    pub fn animate_walker_rig(&mut self, time_s: f32) {
+        if self.bones.len() >= 6 {
+            let phase = time_s * 3.6;
+            let stride = sin_f32(phase);
+            let lift = cos_f32(phase);
+            self.bones[0].position.x = 0.055 * lift;
+            self.bones[0].position.y = 1.85 - 0.075 * stride * stride;
+            self.bones[1].rotation = Quaternion::from_axis_angle(Vector3::UP, 0.68 * sin_f32(time_s * 0.83));
+            let mut side = 0;
+            while side < 2 {
+                let sign = if side == 0 { 1.0 } else { -1.0 };
+                let swing = 1.0 + sign * lift;
+                let bend = 0.14 * swing * swing;
+                let hip = 2 + side * 2;
+                self.bones[hip].rotation = Quaternion::from_axis_angle(Vector3::RIGHT, 0.34 * sign * stride - 0.5 * bend);
+                self.bones[hip + 1].rotation = Quaternion::from_axis_angle(Vector3::RIGHT, bend);
+                side += 1;
+            }
+        }
+        self.update();
+    }
+}
+
+#[derive(Clone)]
+pub struct MorphTarget {
+    pub name: Vec<u8>,
+    pub position_deltas: Vec<f32>,
+    pub normal_deltas: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub struct SkinnedMesh {
+    pub geometry: BufferGeometry,
+    pub material: Material,
+    pub skeleton: Skeleton,
+    pub skin_indices: Vec<[u16; 4]>,
+    pub skin_weights: Vec<[f32; 4]>,
+    pub morph_targets: Vec<MorphTarget>,
+    pub morph_weights: Vec<f32>,
+}
+
+fn push_xyz(out: &mut Vec<f32>, value: Vector3) {
+    out.push(value.x);
+    out.push(value.y);
+    out.push(value.z);
+}
+
+fn read_xyz(values: &[f32], offset: usize) -> Vector3 {
+    if offset + 2 < values.len() {
+        Vector3::new(values[offset], values[offset + 1], values[offset + 2])
+    } else {
+        Vector3::ZERO
+    }
+}
+
+fn linear_part(m: &[f32; 16], v: Vector3) -> Vector3 {
+    Vector3::new(
+        m[0] * v.x + m[4] * v.y + m[8] * v.z,
+        m[1] * v.x + m[5] * v.y + m[9] * v.z,
+        m[2] * v.x + m[6] * v.y + m[10] * v.z,
+    )
+}
+
+impl SkinnedMesh {
+    pub fn evaluate_cpu_skinned(&self) -> (Vec<f32>, Vec<f32>) {
+        let count = self.geometry.vertex_count();
+        let mut positions = Vec::with_capacity(count * 3);
+        let mut normals = Vec::with_capacity(count * 3);
+        let mut i = 0;
+        while i < count {
+            let mut p = Vector3::ZERO;
+            let mut n = Vector3::UP;
+            if let Some(a) = &self.geometry.position {
+                p = read_xyz(&a.array, i * a.item_size);
+            }
+            if let Some(a) = &self.geometry.normal {
+                n = read_xyz(&a.array, i * a.item_size);
+            }
+            let mut j = 0;
+            while j < self.morph_targets.len() && j < self.morph_weights.len() {
+                let w = self.morph_weights[j];
+                if w != 0.0 {
+                    let target = &self.morph_targets[j];
+                    p = p + read_xyz(&target.position_deltas, i * 3) * w;
+                    n = n + read_xyz(&target.normal_deltas, i * 3) * w;
+                }
+                j += 1;
+            }
+
+            if i < self.skin_indices.len() && i < self.skin_weights.len() {
+                let mut sp = Vector3::ZERO;
+                let mut sn = Vector3::ZERO;
+                let mut influenced = false;
+                let mut k = 0;
+                while k < 4 {
+                    let bone = self.skin_indices[i][k] as usize;
+                    let w = self.skin_weights[i][k];
+                    if w != 0.0 && bone < self.skeleton.bone_palette.len() {
+                        let m = &self.skeleton.bone_palette[bone];
+                        // Positions use w=1, normals w=0. Normalize only after blending.
+                        sp = sp + (linear_part(m, p) + Vector3::new(m[12], m[13], m[14])) * w;
+                        sn = sn + linear_part(m, n) * w;
+                        influenced = true;
+                    }
+                    k += 1;
+                }
+                if influenced {
+                    p = sp;
+                    if sn.length_sq() > 0.0 { n = sn; }
+                }
+            }
+            push_xyz(&mut positions, p);
+            push_xyz(&mut normals, if n.length_sq() > 0.0 { n.normalize() } else { Vector3::UP });
+            i += 1;
+        }
+        (positions, normals)
+    }
+
+    pub fn compute_skinned_bounding_box(&self) -> Box3 {
+        let (positions, _) = self.evaluate_cpu_skinned();
+        let mut bounds = Box3::empty();
+        let mut i = 0;
+        while i + 2 < positions.len() {
+            bounds.expand_by_point(read_xyz(&positions, i));
+            i += 3;
+        }
+        bounds
+    }
+
+    pub fn build_skinned_walker(material: Material) -> Self {
+        let skeleton = Skeleton::build_walker_rig();
+        // Each piece is rigid armor. Centers are local to the indicated joint;
+        // bake them into mesh space once, keeping split normals and UV seams.
+        // (joint, center x/y/z, width/height/depth)
+        let parts = [
+            (0u16, 0.0, 0.0, 0.0, 1.18, 0.28, 0.72),
+            (0, 0.0, 0.18, 0.0, 0.72, 0.12, 0.58),
+            (1, 0.0, 0.32, 0.0, 1.28, 0.68, 1.12),
+            (1, 0.0, 0.70, -0.05, 1.12, 0.10, 0.94),
+            (1, 0.0, 0.48, 0.60, 1.02, 0.18, 0.14),
+            (1, 0.0, 0.61, 0.59, 1.36, 0.08, 0.26),
+            (1, -0.64, 0.18, 0.30, 0.22, 0.25, 0.84),
+            (1,  0.64, 0.18, 0.30, 0.22, 0.25, 0.84),
+            (1, -0.64, 0.18, 1.03, 0.10, 0.10, 0.64),
+            (1,  0.64, 0.18, 1.03, 0.10, 0.10, 0.64),
+            (1, -0.64, 0.18, 1.36, 0.16, 0.16, 0.18),
+            (1,  0.64, 0.18, 1.36, 0.16, 0.16, 0.18),
+            (2, 0.0, -0.40, 0.07, 0.25, 0.84, 0.32),
+            (4, 0.0, -0.40, 0.07, 0.25, 0.84, 0.32),
+            (3, 0.0, 0.0, 0.0, 0.38, 0.28, 0.42),
+            (5, 0.0, 0.0, 0.0, 0.38, 0.28, 0.42),
+            (3, 0.0, -0.48, -0.08, 0.20, 0.80, 0.24),
+            (5, 0.0, -0.48, -0.08, 0.20, 0.80, 0.24),
+            (3, 0.0, -0.90, 0.0, 0.46, 0.20, 0.76),
+            (5, 0.0, -0.90, 0.0, 0.46, 0.20, 0.76),
+        ];
+        let cube = BoxGeometry::new(1.0, 1.0, 1.0);
+        let count = parts.len() * cube.vertex_count();
+        let mut positions = Vec::with_capacity(3 * count);
+        let mut normals = Vec::with_capacity(3 * count);
+        let mut uvs = Vec::with_capacity(2 * count);
+        let mut indices = Vec::with_capacity(parts.len() * cube.index_or_vertex_count());
+        let mut skin_indices = Vec::with_capacity(count);
+        let mut skin_weights = Vec::with_capacity(count);
+        let mut i = 0;
+        while i < parts.len() {
+            let (joint, x, y, z, w, h, d) = parts[i];
+            let bind = &skeleton.world_matrices[joint as usize];
+            let base = (positions.len() / 3) as u32;
+            let mut v = 0;
+            while v < cube.vertex_count() {
+                if let Some(a) = &cube.position {
+                    let p = read_xyz(&a.array, v * 3);
+                    let local = Vector3::new(x + w * p.x, y + h * p.y, z + d * p.z);
+                    push_xyz(&mut positions, local.apply_matrix4(bind));
+                }
+                if let Some(a) = &cube.normal {
+                    push_xyz(&mut normals, read_xyz(&a.array, v * 3).transform_direction(bind));
+                }
+                if let Some(a) = &cube.uv {
+                    uvs.push(a.array[2 * v]);
+                    uvs.push(a.array[2 * v + 1]);
+                }
+                skin_indices.push([joint, 0, 0, 0]);
+                skin_weights.push([1.0, 0.0, 0.0, 0.0]);
+                v += 1;
+            }
+            if let Some(triangles) = &cube.index {
+                let mut j = 0;
+                while j < triangles.len() {
+                    indices.push(base + triangles[j]);
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        let mut geometry = BufferGeometry::new();
+        geometry.set_attribute("position", BufferAttribute::new(positions, 3));
+        geometry.set_attribute("normal", BufferAttribute::new(normals, 3));
+        geometry.set_attribute("uv", BufferAttribute::new(uvs, 2));
+        geometry.set_index(indices);
+        geometry.compute_bounding_sphere();
+        Self {
+            geometry,
+            material,
+            skeleton,
+            skin_indices,
+            skin_weights,
+            morph_targets: Vec::new(),
+            morph_weights: Vec::new(),
+        }
+    }
+}

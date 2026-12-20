@@ -1,0 +1,56 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract counting-sort model of `IndirectFrameBuilder`. Counts and indices
+-- are unbounded naturals, not the machine integers of the GPU implementation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt, le_ind
+from std.Path use ◌≡◌
+
+-- Exclusive prefix sum: bucket b occupies [offset b, offset (suc b)).
+abbrev pub offset : (ℕ → ℕ) → ℕ → ℕ
+offset _ zero = 0
+offset count (suc b) = offset count b + count b
+
+abbrev pub total_instances : (ℕ → ℕ) → ℕ → ℕ
+total_instances count buckets = offset count buckets
+
+abbrev pub scatter_index : (ℕ → ℕ) → ℕ → ℕ → ℕ
+scatter_index count b k = offset count b + k
+
+pub offset_step : (count : ℕ → ℕ) (b : ℕ) → offset count b ≤ offset count (suc b)
+offset_step count b = omega
+
+pub offset_monotone :
+    (count : ℕ → ℕ) (b1 b2 : ℕ) → b1 ≤ b2 → offset count b1 ≤ offset count b2
+offset_monotone count b1 b2 h =
+  le_ind {n = b1} (λ j. offset count b1 ≤ offset count j) omega
+    (λ j _ ih. omega (ih, offset_step count j)) b2 h
+
+pub scatter_in_bounds :
+    (count : ℕ → ℕ) (buckets b k : ℕ)
+  → b < buckets → k < count b
+  → scatter_index count b k < total_instances count buckets
+scatter_in_bounds count buckets b k hb hk =
+  omega (hk, offset_monotone count (suc b) buckets hb)
+
+-- The first write is even below the start of b2, regardless of k2.
+pub scatter_disjoint :
+    (count : ℕ → ℕ) (b1 b2 k1 k2 : ℕ)
+  → b1 < b2 → k1 < count b1
+  → scatter_index count b1 k1 < scatter_index count b2 k2
+scatter_disjoint count b1 b2 k1 k2 hlt hk =
+  omega (scatter_in_bounds count b2 b1 k1 hlt hk)
+
+-- No gaps: every slot in the buffer comes from a valid bucket and local index.
+pub instances_conserved :
+    (count : ℕ → ℕ) (buckets idx : ℕ) → idx < total_instances count buckets
+  → (b : ℕ) × (k : ℕ) × (b < buckets) × (k < count b) × (scatter_index count b k ≡ idx)
+instances_conserved count zero idx h = absurd omega
+instances_conserved count (suc n) idx h =
+  elim (dec_lt idx (offset count n))
+    [ yes before ↦
+        let prev = instances_conserved count n idx before in
+        (prev.0, prev.1, omega prev.2, prev.3, prev.4)
+    | no last ↦ (n, idx - offset count n, omega, omega (h, last), omega last)
+    ]

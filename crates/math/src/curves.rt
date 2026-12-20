@@ -1,0 +1,348 @@
+#![dialect(Rust)]
+
+//! Three.js curve evaluation, sampled arc-length inversion and planar shapes.
+
+extern crate alloc;
+use self::alloc::vec::Vec;
+use crate::scalar::{TAU, abs_f32, clamp_f32, cos_f32, f32_to_usize_clamped, sin_f32, sqrt_f32, usize_to_f32};
+use crate::triangulate::{earcut_2d, signed_area_2d};
+use crate::vector2::Vector2;
+use crate::vector3::Vector3;
+
+pub fn eval_quadratic_bezier_2d(p0: Vector2, p1: Vector2, p2: Vector2, t: f32) -> Vector2 {
+    let s = 1.0 - t;
+    p0 * (s * s) + p1 * (2.0 * s * t) + p2 * (t * t)
+}
+
+pub fn eval_quadratic_bezier_3d(p0: Vector3, p1: Vector3, p2: Vector3, t: f32) -> Vector3 {
+    let s = 1.0 - t;
+    p0 * (s * s) + p1 * (2.0 * s * t) + p2 * (t * t)
+}
+
+pub fn eval_cubic_bezier_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: f32) -> Vector2 {
+    let s = 1.0 - t;
+    p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t)
+}
+
+pub fn eval_cubic_bezier_3d(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: f32) -> Vector3 {
+    let s = 1.0 - t;
+    p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t)
+}
+
+fn knot_step(a: Vector3, b: Vector3, chordal: bool) -> f32 {
+    let distance = a.distance_to(b);
+    if chordal { distance } else { sqrt_f32(distance) }
+}
+
+// Nonuniform Catmull-Rom derivative at b, rescaled to a unit segment.
+fn tangent(a: Vector3, b: Vector3, c: Vector3, d0: f32, d1: f32, span: f32) -> Vector3 {
+    ((b - a) * (1.0 / d0) - (c - a) * (1.0 / (d0 + d1)) + (c - b) * (1.0 / d1)) * span
+}
+
+/// curve_type: 0 centripetal, 1 chordal, 2 uniform with explicit tension.
+pub fn eval_catmull_rom_3d(points: &[Vector3], closed: bool, curve_type: u32, tension: f32, t: f32) -> Vector3 {
+    let n = points.len();
+    if n == 0 { return Vector3::ZERO; }
+    if n == 1 { return points[0]; }
+    // Loops are periodic even when a caller samples before or after one lap.
+    let mut t = t;
+    if closed && (t < 0.0 || t > 1.0) {
+        let magnitude = abs_f32(t);
+        // All finite binary32 values from 2^23 onwards are whole turns.
+        if magnitude >= 8388608.0 { return points[0]; }
+        let fraction = magnitude - usize_to_f32(f32_to_usize_clamped(magnitude, 8388607));
+        t = if t < 0.0 { 1.0 - fraction } else { fraction };
+    }
+    if t <= 0.0 { return points[0]; }
+    if t >= 1.0 { return if closed { points[0] } else { points[n - 1] }; }
+    let spans = if closed { n } else { n - 1 };
+    let p = t * usize_to_f32(spans);
+    let i = f32_to_usize_clamped(p, spans - 1);
+    let u = p - usize_to_f32(i);
+    let a = points[i];
+    let b = points[(i + 1) % n];
+    let prev = if i > 0 { points[i - 1] } else if closed { points[n - 1] } else { a * 2.0 - b };
+    let next = if closed || i + 2 < n { points[(i + 2) % n] } else { b * 2.0 - a };
+    let (m0, m1) = if curve_type == 2 {
+        ((b - prev) * tension, (next - a) * tension)
+    } else {
+        let chordal = curve_type == 1;
+        let mut d0 = knot_step(prev, a, chordal);
+        let mut d1 = knot_step(a, b, chordal);
+        let mut d2 = knot_step(b, next, chordal);
+        if d1 < 0.0001 { d1 = 1.0; }
+        if d0 < 0.0001 { d0 = d1; }
+        if d2 < 0.0001 { d2 = d1; }
+        (tangent(prev, a, b, d0, d1, d1), tangent(a, b, next, d1, d2, d1))
+    };
+    let c = (b - a) * 3.0 - m0 * 2.0 - m1;
+    let d = (a - b) * 2.0 + m0 + m1;
+    a + m0 * u + c * (u * u) + d * (u * u * u)
+}
+
+pub fn eval_spline_2d(points: &[Vector2], t: f32) -> Vector2 {
+    let n = points.len();
+    if n == 0 { return Vector2::ZERO; }
+    if n == 1 || t <= 0.0 { return points[0]; }
+    if t >= 1.0 { return points[n - 1]; }
+    let p = t * usize_to_f32(n - 1);
+    let i = f32_to_usize_clamped(p, n - 2);
+    let u = p - usize_to_f32(i);
+    let a = points[i];
+    let b = points[i + 1];
+    let prev = if i == 0 { a } else { points[i - 1] };
+    let next = if i + 2 == n { b } else { points[i + 2] };
+    let m0 = (b - prev) * 0.5;
+    let m1 = (next - a) * 0.5;
+    let c = (b - a) * 3.0 - m0 * 2.0 - m1;
+    let d = (a - b) * 2.0 + m0 + m1;
+    a + m0 * u + c * (u * u) + d * (u * u * u)
+}
+
+// Reduce whole turns by binary subtraction rather than looping once per turn.
+fn ellipse_sweep(delta: f32, clockwise: bool) -> f32 {
+    let mut d = abs_f32(delta);
+    if d < 2.220446e-16 || !(d < f32::INFINITY) { return 0.0; }
+    let mut step = TAU;
+    while step <= d * 0.5 { step *= 2.0; }
+    while step >= TAU {
+        if d >= step { d -= step; }
+        step *= 0.5;
+    }
+    if d == 0.0 { return if clockwise { -TAU } else { TAU }; }
+    if delta < 0.0 { d = TAU - d; }
+    if clockwise { d - TAU } else { d }
+}
+
+pub fn eval_ellipse_2d(ax: f32, ay: f32, x_radius: f32, y_radius: f32,
+    start_angle: f32, end_angle: f32, clockwise: bool, rotation: f32, t: f32) -> Vector2 {
+    let angle = start_angle + t * ellipse_sweep(end_angle - start_angle, clockwise);
+    let x = x_radius * cos_f32(angle);
+    let y = y_radius * sin_f32(angle);
+    let c = cos_f32(rotation);
+    let s = sin_f32(rotation);
+    Vector2::new(ax + x * c - y * s, ay + x * s + y * c)
+}
+
+pub fn compute_arc_lengths_3d(samples: &[Vector3]) -> Vec<f32> {
+    let mut lengths = Vec::with_capacity(samples.len());
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < samples.len() {
+        if i > 0 { total += samples[i].distance_to(samples[i - 1]); }
+        lengths.push(total);
+        i += 1;
+    }
+    lengths
+}
+
+/// Invert the piecewise linear distance function of uniformly spaced samples.
+pub fn map_u_to_t(arc_lengths: &[f32], u: f32) -> f32 {
+    if arc_lengths.len() < 2 || !(u > 0.0) { return 0.0; }
+    let count = arc_lengths.len() - 1;
+    let total = arc_lengths[count];
+    if !(total > 0.0) { return 0.0; }
+    if u >= 1.0 { return 1.0; }
+    let distance = u * total;
+    let mut lo = 0;
+    let mut hi = count;
+    // Use the inclusive search interval of Curve.getUtoTmapping: the exact
+    // midpoint chosen on a run of zero-length segments is observable.
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if arc_lengths[mid] == distance { return usize_to_f32(mid) / usize_to_f32(count); }
+        if arc_lengths[mid] < distance {
+            lo = mid + 1;
+        } else {
+            if mid == 0 { return 0.0; }
+            hi = mid - 1;
+        }
+    }
+    if hi >= count { return 1.0; }
+    let span = arc_lengths[hi + 1] - arc_lengths[hi];
+    let fraction = if span > 0.0 { clamp_f32((distance - arc_lengths[hi]) / span, 0.0, 1.0) } else { 0.0 };
+    (usize_to_f32(hi) + fraction) / usize_to_f32(count)
+}
+
+// Indices always address the original flat input, even when a ring has a
+// repeated closing point or its winding needs to be reversed.
+fn same(a: Vector2, b: Vector2) -> bool { a.x == b.x && a.y == b.y }
+
+fn ring_indices(ring: &[Vector2], base: usize, outer: bool) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let area = signed_area_2d(ring);
+    if area == 0.0 || !(abs_f32(area) < f32::INFINITY) { return indices; }
+    let forward = (area > 0.0) == outer;
+    let mut i = 0;
+    while i < ring.len() {
+        let j = if forward { i } else { ring.len() - 1 - i };
+        if indices.len() == 0 || !same(ring[j], ring[indices[indices.len() - 1] - base]) {
+            indices.push(base + j);
+        }
+        i += 1;
+    }
+    if indices.len() > 1 && same(ring[indices[0] - base], ring[indices[indices.len() - 1] - base]) {
+        indices.pop();
+    }
+    indices
+}
+
+fn turn(a: Vector2, b: Vector2, c: Vector2) -> f64 {
+    let x = a.x as f64;
+    let y = a.y as f64;
+    (b.x as f64 - x) * (c.y as f64 - y) - (b.y as f64 - y) * (c.x as f64 - x)
+}
+
+fn inside_triangle(a: Vector2, b: Vector2, c: Vector2, p: Vector2) -> bool {
+    turn(a, b, p) >= 0.0 && turn(b, c, p) >= 0.0 && turn(c, a, p) >= 0.0
+}
+
+fn left_of(a: Vector2, b: Vector2) -> bool { a.x < b.x || (a.x == b.x && a.y < b.y) }
+
+// Eberly's left ray: start with the left endpoint of the closest crossing,
+// then refine to a visible vertex of minimum angle in the intervening triangle.
+fn bridge(points: &[Vector2], ring: &[usize], hole: Vector2) -> Option<usize> {
+    let n = ring.len();
+    let mut best = n;
+    let mut hit = -f32::INFINITY;
+    let mut i = 0;
+    while i < n {
+        let j = (i + 1) % n;
+        let a = points[ring[i]];
+        let b = points[ring[j]];
+        if a.y >= hole.y && b.y <= hole.y && a.y != b.y {
+            let x = a.x + (hole.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if x <= hole.x && x > hit {
+                hit = x;
+                best = if a.x < b.x { i } else { j };
+            }
+        }
+        i += 1;
+    }
+    if best == n || hit == hole.x { return None; }
+    let end = points[ring[best]];
+    let q = Vector2::new(hit, hole.y);
+    let (a, b) = if end.y > hole.y { (q, hole) } else { (hole, q) };
+    let mut slope = f32::INFINITY;
+    let mut candidate = None;
+    i = 0;
+    while i < n {
+        let p = points[ring[i]];
+        if p.x >= end.x && p.x < hole.x && inside_triangle(a, b, end, p) {
+            let prev = points[ring[(i + n - 1) % n]];
+            let next = points[ring[(i + 1) % n]];
+            let before = turn(prev, p, hole) >= 0.0;
+            let after = turn(p, next, hole) >= 0.0;
+            let visible = if turn(prev, p, next) > 0.0 { before && after } else { before || after };
+            let angle = abs_f32(hole.y - p.y) / (hole.x - p.x);
+            if visible && (angle < slope || (angle == slope && p.x > points[ring[best]].x)) {
+                slope = angle;
+                best = i;
+                candidate = Some(i);
+            }
+        }
+        i += 1;
+    }
+    candidate
+}
+
+// The two sides of a bridge share endpoint IDs. Clip just enough ears to
+// eliminate those repeats (or fit the 256-point scratch buffer), then hand
+// the remaining simple polygon to the shared earcut implementation.
+fn clip_ring(points: &[Vector2], mut ring: Vec<usize>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(3 * (ring.len() - 2));
+    let mut occurrences = Vec::new();
+    occurrences.resize(points.len(), 0usize);
+    let mut repeats = 0;
+    let mut i = 0;
+    while i < ring.len() {
+        if occurrences[ring[i]] != 0 { repeats += 1; }
+        occurrences[ring[i]] += 1;
+        i += 1;
+    }
+    while repeats > 0 || ring.len() > 256 {
+        let n = ring.len();
+        if n <= 3 { return Vec::new(); }
+        i = 0;
+        while i < n {
+            let a = ring[(i + n - 1) % n];
+            let b = ring[i];
+            let c = ring[(i + 1) % n];
+            if turn(points[a], points[b], points[c]) > 0.0 {
+                let mut j = 0;
+                while j < n {
+                    let k = ring[j];
+                    if k != a && k != b && k != c && inside_triangle(points[a], points[b], points[c], points[k]) { break; }
+                    j += 1;
+                }
+                if j == n {
+                    out.extend_from_slice(&[a as u32, b as u32, c as u32]);
+                    if occurrences[b] > 1 { repeats -= 1; }
+                    occurrences[b] -= 1;
+                    ring.remove(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if i == n { return Vec::new(); }
+    }
+    let mut simple = [Vector2::ZERO; 256];
+    let mut local = [0u32; 3 * 254];
+    i = 0;
+    while i < ring.len() {
+        simple[i] = points[ring[i]];
+        i += 1;
+    }
+    let count = earcut_2d(&simple[..ring.len()], &mut local);
+    if count == 0 { return Vec::new(); }
+    i = 0;
+    while i < count {
+        out.push(ring[local[i] as usize] as u32);
+        i += 1;
+    }
+    out
+}
+
+/// CCW triangles indexed into contour followed by each hole in input order.
+pub fn triangulate_shape_with_holes(contour: &[Vector2], holes: &[Vec<Vector2>]) -> Vec<u32> {
+    let mut ring = ring_indices(contour, 0, true);
+    if ring.len() < 3 { return Vec::new(); }
+    let mut points = Vec::new();
+    points.extend_from_slice(contour);
+    let mut pending: Vec<Vec<usize>> = Vec::new();
+    let mut i = 0;
+    while i < holes.len() {
+        let hole = ring_indices(&holes[i], points.len(), false);
+        points.extend_from_slice(&holes[i]);
+        if hole.len() >= 3 {
+            let mut left = 0;
+            let mut k = 1;
+            while k < hole.len() {
+                if left_of(points[hole[k]], points[hole[left]]) { left = k; }
+                k += 1;
+            }
+            let mut ordered = Vec::with_capacity(hole.len());
+            ordered.extend_from_slice(&hole[left..]);
+            ordered.extend_from_slice(&hole[..left]);
+            // Keep the leftmost unprocessed hole at the end for pop().
+            k = pending.len();
+            while k > 0 && left_of(points[pending[k - 1][0]], points[ordered[0]]) { k -= 1; }
+            pending.insert(k, ordered);
+        }
+        i += 1;
+    }
+    while let Some(hole) = pending.pop() {
+        let at = match bridge(&points, &ring, points[hole[0]]) {
+            Some(k) => k,
+            None => return Vec::new(),
+        };
+        let mut merged = Vec::with_capacity(ring.len() + hole.len() + 2);
+        merged.extend_from_slice(&ring[..at + 1]);
+        merged.extend_from_slice(&hole);
+        merged.push(hole[0]);
+        merged.extend_from_slice(&ring[at..]);
+        ring = merged;
+    }
+    clip_ring(&points, ring)
+}

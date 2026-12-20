@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+
+//! Unit-time easing curves and frame-rate independent interpolation.
+
+use crate::scalar::{
+    FRAC_PI_2, PI, TAU, cos_f32, lerp_f32, sin_f32, smootherstep_f32, smoothstep_f32,
+    soft_exp_f64, sqrt_f32,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Easing {
+    Linear,
+    QuadIn, QuadOut, QuadInOut,
+    CubicIn, CubicOut, CubicInOut,
+    QuartIn, QuartOut, QuartInOut,
+    QuintIn, QuintOut, QuintInOut,
+    SineIn, SineOut, SineInOut,
+    ExpoIn, ExpoOut, ExpoInOut,
+    CircIn, CircOut, CircInOut,
+    BackIn, BackOut, BackInOut,
+    ElasticOut, BounceOut,
+}
+
+fn exp2(x: f32) -> f32 { soft_exp_f64((x as f64) * 0.6931471805599453) as f32 }
+
+fn back(t: f32, s: f32) -> f32 { t * t * ((s + 1.0) * t - s) }
+
+fn bounce_out(t: f32) -> f32 {
+    let (x, base) = if t < 1.0 / 2.75 { (t, 0.0) }
+        else if t < 2.0 / 2.75 { (t - 1.5 / 2.75, 0.75) }
+        else if t < 2.5 / 2.75 { (t - 2.25 / 2.75, 0.9375) }
+        else { (t - 2.625 / 2.75, 0.984375) };
+    7.5625 * x * x + base
+}
+
+/// Time is clamped, not the result: back and elastic curves can overshoot.
+pub fn eval_easing(kind: Easing, t: f32) -> f32 {
+    if t <= 0.0 { return 0.0; }
+    if t >= 1.0 { return 1.0; }
+    let u = 1.0 - t;
+    // The symmetric curves use an ease-in on each half, reflected about 0.5.
+    let x = if t < 0.5 { 2.0 * t } else { 2.0 * u };
+    let half = match kind {
+        Easing::Linear => return t,
+        Easing::QuadIn => return t * t,
+        Easing::QuadOut => return 1.0 - u * u,
+        Easing::QuadInOut => x * x,
+        Easing::CubicIn => return t * t * t,
+        Easing::CubicOut => return 1.0 - u * u * u,
+        Easing::CubicInOut => x * x * x,
+        Easing::QuartIn => return t * t * t * t,
+        Easing::QuartOut => return 1.0 - u * u * u * u,
+        Easing::QuartInOut => x * x * x * x,
+        Easing::QuintIn => return t * t * t * t * t,
+        Easing::QuintOut => return 1.0 - u * u * u * u * u,
+        Easing::QuintInOut => x * x * x * x * x,
+        Easing::SineIn => return 1.0 - cos_f32(t * FRAC_PI_2),
+        Easing::SineOut => return sin_f32(t * FRAC_PI_2),
+        Easing::SineInOut => return 0.5 * (1.0 - cos_f32(t * PI)),
+        Easing::ExpoIn => return exp2(-10.0 * u),
+        Easing::ExpoOut => return 1.0 - exp2(-10.0 * t),
+        Easing::ExpoInOut => exp2(10.0 * (x - 1.0)),
+        Easing::CircIn => return 1.0 - sqrt_f32(1.0 - t * t),
+        Easing::CircOut => return sqrt_f32(1.0 - u * u),
+        Easing::CircInOut => 1.0 - sqrt_f32(1.0 - x * x),
+        Easing::BackIn => return back(t, 1.70158),
+        Easing::BackOut => return 1.0 - back(u, 1.70158),
+        Easing::BackInOut => back(x, 1.70158 * 1.525),
+        Easing::ElasticOut => return 1.0 - exp2(-10.0 * t) * cos_f32(t * TAU / 0.3),
+        Easing::BounceOut => return bounce_out(t),
+    };
+    if t < 0.5 { 0.5 * half } else { 1.0 - 0.5 * half }
+}
+
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    smoothstep_f32(edge0, edge1, x)
+}
+
+pub fn smootherstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    smootherstep_f32(edge0, edge1, x)
+}
+
+/// Decay the distance to target by exp(-lambda * dt), with dt in seconds.
+pub fn damp(current: f32, target: f32, lambda: f32, dt: f32) -> f32 {
+    if dt <= 0.0 || lambda <= 0.0 { return current; }
+    let t = 1.0 - soft_exp_f64(-(lambda as f64) * (dt as f64));
+    lerp_f32(current, target, t as f32)
+}

@@ -1,0 +1,26 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract RGBA8 scanlines in the raw payload of PNG stored blocks.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from threers_specs.DrawSort use custom_row_in_bounds
+
+-- Each encoded scanline starts with one filter byte.
+abbrev pub row_bytes : ℕ → ℕ
+row_bytes w = 1 + 4 * w
+
+abbrev pub raw_len : ℕ → ℕ → ℕ
+raw_len w h = h * row_bytes w
+
+pub row_bytes_gt_payload : (w : ℕ) → 4 * w < row_bytes w
+row_bytes_gt_payload w = omega
+
+pub row_offset_in_bounds :
+    (w h y : ℕ) → y < h → y * row_bytes w + row_bytes w ≤ raw_len w h
+row_offset_in_bounds w h y hy = custom_row_in_bounds h y (row_bytes w) hy
+
+-- The source buffer has no filter bytes. All four bytes of this pixel fit.
+pub rgba_offset_in_bounds :
+    (w h x y : ℕ) → x < w → y < h → y * (4 * w) + 4 * x + 4 ≤ 4 * w * h
+rgba_offset_in_bounds w h x y hx hy =
+  omega (hx, custom_row_in_bounds h y (4 * w) hy)

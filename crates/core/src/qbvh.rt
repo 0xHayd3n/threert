@@ -1,0 +1,351 @@
+#![dialect(Rust)]
+
+//! Flat four-way BVH for visible unit AABBs. Leaf indices address the packed
+//! primitive columns, not the scene; queries never have to chase scene slots.
+
+use alloc::vec::Vec;
+use crate::soa_scene::SoaScene;
+use threers_math::scalar::{max_f32, min_f32};
+use threers_math::{Ray, Vector3};
+
+const EMPTY: u32 = u32::MAX;
+const LEAF: u32 = 0x8000_0000;
+const LEAF_SIZE: usize = 8;
+
+#[derive(Clone, Copy)]
+pub struct Qbvh4Node {
+    pub min_x: [f32; 4],
+    pub min_y: [f32; 4],
+    pub min_z: [f32; 4],
+    pub max_x: [f32; 4],
+    pub max_y: [f32; 4],
+    pub max_z: [f32; 4],
+    pub child: [u32; 4],
+    pub leaf_count: [u16; 4],
+}
+
+impl Qbvh4Node {
+    fn empty() -> Self {
+        Self {
+            min_x: [f32::INFINITY; 4], min_y: [f32::INFINITY; 4], min_z: [f32::INFINITY; 4],
+            max_x: [f32::NEG_INFINITY; 4], max_y: [f32::NEG_INFINITY; 4], max_z: [f32::NEG_INFINITY; 4],
+            child: [EMPTY; 4], leaf_count: [0; 4],
+        }
+    }
+}
+
+pub struct Qbvh4 {
+    pub nodes: Vec<Qbvh4Node>,
+    pub prim_ids: Vec<u32>,
+    prim_min_x: Vec<f32>,
+    prim_min_y: Vec<f32>,
+    prim_min_z: Vec<f32>,
+    prim_max_x: Vec<f32>,
+    prim_max_y: Vec<f32>,
+    prim_max_z: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct BuildRange {
+    node: usize,
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+// Partition just the indices. Moving six more AABB columns at every split
+// costs more than gathering them once, after the final leaf order is known.
+fn split(scene: &SoaScene, ids: &mut [u32], start: usize, end: usize, depth: usize) -> usize {
+    let count = end - start;
+    if count <= LEAF_SIZE { return end; }
+    let half = start + count / 2;
+    // Bound even adversarial midpoint splits. With 31-bit spans and 8-wide leaves,
+    // at most 14 further balanced four-way levels are needed after the first 7.
+    // A depth-first traversal therefore has at most 1 + 3 * 21 pending entries.
+    if depth >= 7 { return half; }
+    let first = ids[start] as usize;
+    let mut lx = scene.world_cx[first]; let mut hx = lx;
+    let mut ly = scene.world_cy[first]; let mut hy = ly;
+    let mut lz = scene.world_cz[first]; let mut hz = lz;
+    let mut i = start + 1;
+    while i < end {
+        let id = ids[i] as usize;
+        let x = scene.world_cx[id]; let y = scene.world_cy[id]; let z = scene.world_cz[id];
+        if x < lx { lx = x; } if x > hx { hx = x; }
+        if y < ly { ly = y; } if y > hy { hy = y; }
+        if z < lz { lz = z; } if z > hz { hz = z; }
+        i += 1;
+    }
+    let ex = hx - lx; let ey = hy - ly; let ez = hz - lz;
+    let (axis, pivot) = if ex >= ey && ex >= ez {
+        (&scene.world_cx[..], (lx + hx) * 0.5)
+    } else if ey >= ez {
+        (&scene.world_cy[..], (ly + hy) * 0.5)
+    } else {
+        (&scene.world_cz[..], (lz + hz) * 0.5)
+    };
+    let mut left = start;
+    let mut right = end;
+    while left < right {
+        if axis[ids[left] as usize] < pivot {
+            left += 1;
+        } else {
+            right -= 1;
+            if axis[ids[right] as usize] < pivot {
+                let t = ids[left];
+                ids[left] = ids[right];
+                ids[right] = t;
+                left += 1;
+            }
+        }
+    }
+    if left == start || left == end { half } else { left }
+}
+
+#[inline]
+fn min4(v: &[f32; 4]) -> f32 {
+    min_f32(min_f32(v[0], v[1]), min_f32(v[2], v[3]))
+}
+
+#[inline]
+fn max4(v: &[f32; 4]) -> f32 {
+    max_f32(max_f32(v[0], v[1]), max_f32(v[2], v[3]))
+}
+
+// Sign selects are constant across the whole ray. Fold each end into a running
+// interval, so a grazing 0 * infinity is ignored by min_f32/max_f32 rather than
+// replacing the opposite end of that slab. An origin inside a box hits at t=0.
+#[inline]
+fn ray_entry(
+    o: Vector3, inv: Vector3, best: f32,
+    lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32,
+) -> f32 {
+    let ax = (lx - o.x) * inv.x; let bx = (hx - o.x) * inv.x;
+    let ay = (ly - o.y) * inv.y; let by = (hy - o.y) * inv.y;
+    let az = (lz - o.z) * inv.z; let bz = (hz - o.z) * inv.z;
+    let (nx, fx) = if inv.x < 0.0 { (bx, ax) } else { (ax, bx) };
+    let (ny, fy) = if inv.y < 0.0 { (by, ay) } else { (ay, by) };
+    let (nz, fz) = if inv.z < 0.0 { (bz, az) } else { (az, bz) };
+    let near = max_f32(max_f32(max_f32(0.0, nx), ny), nz);
+    let far = min_f32(min_f32(min_f32(best, fx), fy), fz);
+    if near <= far { near } else { f32::INFINITY }
+}
+
+impl Qbvh4 {
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(n / LEAF_SIZE + 1),
+            prim_ids: Vec::with_capacity(n),
+            prim_min_x: Vec::with_capacity(n), prim_min_y: Vec::with_capacity(n),
+            prim_min_z: Vec::with_capacity(n), prim_max_x: Vec::with_capacity(n),
+            prim_max_y: Vec::with_capacity(n), prim_max_z: Vec::with_capacity(n),
+        }
+    }
+
+    pub fn build_from_soa(&mut self, scene: &SoaScene) {
+        self.nodes.clear();
+        self.prim_ids.clear();
+        self.prim_min_x.clear(); self.prim_min_y.clear(); self.prim_min_z.clear();
+        self.prim_max_x.clear(); self.prim_max_y.clear(); self.prim_max_z.clear();
+        let mut i: usize = 0;
+        while i < scene.alive.len() {
+            if scene.alive[i] != 0 && scene.visible[i] != 0 {
+                self.prim_ids.push(i as u32);
+            }
+            i += 1;
+        }
+        let n = self.prim_ids.len();
+        if n == 0 { return; }
+        self.nodes.push(Qbvh4Node::empty());
+        let root = BuildRange { node: 0, start: 0, end: n, depth: 0 };
+        let mut stack = [root; 64];
+        let mut sp: usize = 1;
+        while sp > 0 {
+            sp -= 1;
+            let task = stack[sp];
+            let ids = &mut self.prim_ids[..];
+            let mid = split(scene, ids, task.start, task.end, task.depth);
+            let left = split(scene, ids, task.start, mid, task.depth);
+            let right = split(scene, ids, mid, task.end, task.depth);
+            let cuts = [task.start, left, mid, right, task.end];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let start = cuts[lane];
+                let end = cuts[lane + 1];
+                if end - start > LEAF_SIZE {
+                    let node = self.nodes.len();
+                    self.nodes[task.node].child[lane] = node as u32;
+                    self.nodes.push(Qbvh4Node::empty());
+                    stack[sp] = BuildRange { node, start, end, depth: task.depth + 1 };
+                    sp += 1;
+                } else if end > start {
+                    self.nodes[task.node].child[lane] = LEAF | (start as u32);
+                    self.nodes[task.node].leaf_count[lane] = (end - start) as u16;
+                }
+                lane += 1;
+            }
+        }
+        i = 0;
+        while i < n {
+            let id = self.prim_ids[i] as usize;
+            let r = scene.world_r[id];
+            let x = scene.world_cx[id]; let y = scene.world_cy[id]; let z = scene.world_cz[id];
+            self.prim_min_x.push(x - r); self.prim_max_x.push(x + r);
+            self.prim_min_y.push(y - r); self.prim_max_y.push(y + r);
+            self.prim_min_z.push(z - r); self.prim_max_z.push(z + r);
+            i += 1;
+        }
+        self.reduce_bounds();
+    }
+
+    // Children were allocated after their parents. A single reverse pass computes
+    // exact internal bounds, without revisiting any primitives above the leaves.
+    fn reduce_bounds(&mut self) {
+        let mut i = self.nodes.len();
+        while i > 0 {
+            i -= 1;
+            let mut node = self.nodes[i];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let child = node.child[lane];
+                if child < LEAF {
+                    let c = &self.nodes[child as usize];
+                    node.min_x[lane] = min4(&c.min_x); node.max_x[lane] = max4(&c.max_x);
+                    node.min_y[lane] = min4(&c.min_y); node.max_y[lane] = max4(&c.max_y);
+                    node.min_z[lane] = min4(&c.min_z); node.max_z[lane] = max4(&c.max_z);
+                } else if child != EMPTY {
+                    let mut k = (child & !LEAF) as usize;
+                    let end = k + node.leaf_count[lane] as usize;
+                    while k < end {
+                        node.min_x[lane] = min_f32(node.min_x[lane], self.prim_min_x[k]);
+                        node.min_y[lane] = min_f32(node.min_y[lane], self.prim_min_y[k]);
+                        node.min_z[lane] = min_f32(node.min_z[lane], self.prim_min_z[k]);
+                        node.max_x[lane] = max_f32(node.max_x[lane], self.prim_max_x[k]);
+                        node.max_y[lane] = max_f32(node.max_y[lane], self.prim_max_y[k]);
+                        node.max_z[lane] = max_f32(node.max_z[lane], self.prim_max_z[k]);
+                        k += 1;
+                    }
+                }
+                lane += 1;
+            }
+            self.nodes[i] = node;
+        }
+    }
+
+    pub fn raycast_first(&self, ray: &Ray) -> Option<(u32, f32)> {
+        if self.nodes.len() == 0 { return None; }
+        let d = ray.direction;
+        let inv = Vector3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let mut best_t = f32::INFINITY;
+        let mut best_id = EMPTY;
+        let mut stack = [0u32; 64];
+        let mut counts = [0u16; 64];
+        let mut entries = [0.0f32; 64];
+        let mut sp: usize = 1;
+        while sp > 0 {
+            sp -= 1;
+            if entries[sp] > best_t { continue; }
+            let item = stack[sp];
+            if (item & LEAF) != 0 {
+                let mut i = (item & !LEAF) as usize;
+                let end = i + counts[sp] as usize;
+                while i < end {
+                    let t = ray_entry(ray.origin, inv, best_t,
+                        self.prim_min_x[i], self.prim_min_y[i], self.prim_min_z[i],
+                        self.prim_max_x[i], self.prim_max_y[i], self.prim_max_z[i]);
+                    let id = self.prim_ids[i];
+                    if t < f32::INFINITY && (t < best_t || (t == best_t && id < best_id)) {
+                        best_t = t;
+                        best_id = id;
+                    }
+                    i += 1;
+                }
+            } else {
+                let node = &self.nodes[item as usize];
+                let mut distances = [0.0f32; 4];
+                let mut lane: usize = 0;
+                while lane < 4 {
+                    distances[lane] = ray_entry(ray.origin, inv, best_t,
+                        node.min_x[lane], node.min_y[lane], node.min_z[lane],
+                        node.max_x[lane], node.max_y[lane], node.max_z[lane]);
+                    lane += 1;
+                }
+                // Sort only the four new siblings. Nearest is popped first, whether
+                // it is a leaf or an internal node. Equal entries remain candidates.
+                let base = sp;
+                lane = 0;
+                while lane < 4 {
+                    let t = distances[lane];
+                    if node.child[lane] != EMPTY && t < f32::INFINITY {
+                        let mut k = sp;
+                        while k > base && entries[k - 1] < t {
+                            entries[k] = entries[k - 1];
+                            counts[k] = counts[k - 1];
+                            stack[k] = stack[k - 1];
+                            k -= 1;
+                        }
+                        entries[k] = t;
+                        counts[k] = node.leaf_count[lane];
+                        stack[k] = node.child[lane];
+                        sp += 1;
+                    }
+                    lane += 1;
+                }
+            }
+        }
+        if best_id == EMPTY { None } else { Some((best_id, best_t)) }
+    }
+
+    /// Closed intervals: touching the marquee counts, including at a face or corner.
+    pub fn query_box_overlaps(
+        &self, min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32,
+        out_ids: &mut Vec<u32>,
+    ) -> (usize, u64) {
+        out_ids.clear();
+        if self.nodes.len() == 0 { return (0, 0); }
+        let mut stack = [0u32; 64];
+        let mut sp: usize = 1;
+        let mut sum: u64 = 0;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            let mut overlap = [false; 4];
+            let mut lane: usize = 0;
+            while lane < 4 {
+                overlap[lane] = (node.min_x[lane] <= max_x) & (node.max_x[lane] >= min_x)
+                    & (node.min_y[lane] <= max_y) & (node.max_y[lane] >= min_y)
+                    & (node.min_z[lane] <= max_z) & (node.max_z[lane] >= min_z);
+                lane += 1;
+            }
+            lane = 0;
+            while lane < 4 {
+                let item = node.child[lane];
+                if overlap[lane] && item != EMPTY {
+                    if (item & LEAF) == 0 {
+                        stack[sp] = item;
+                        sp += 1;
+                    } else {
+                        let mut i = (item & !LEAF) as usize;
+                        let end = i + node.leaf_count[lane] as usize;
+                        while i < end {
+                            if self.prim_min_x[i] <= max_x && self.prim_max_x[i] >= min_x
+                                && self.prim_min_y[i] <= max_y && self.prim_max_y[i] >= min_y
+                                && self.prim_min_z[i] <= max_z && self.prim_max_z[i] >= min_z {
+                                let id = self.prim_ids[i];
+                                out_ids.push(id);
+                                sum += id as u64;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                lane += 1;
+            }
+        }
+        (out_ids.len(), sum)
+    }
+}

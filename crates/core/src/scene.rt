@@ -1,0 +1,161 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Root scene container mirroring `threers::Scene`.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::ObjectId;
+use crate::buffer_geometry::BufferGeometry;
+use crate::instanced_mesh::InstancedMesh;
+use crate::lights::Light;
+use crate::materials::Material;
+use crate::object3d::{Mesh, Object3D, ObjectArena, ObjectKind};
+use crate::primitives::{LineSegments, Points, Sprite};
+use threers_math::{Color, Matrix4, Vector3};
+
+/// Fog parameters mirroring three.js `Fog` (`mode = 1`) and `FogExp2` (`mode = 2`).
+#[derive(Clone, Copy)]
+pub struct FogParams {
+    pub color: Color,
+    pub near: f32,
+    pub far: f32,
+    pub density: f32,
+    pub mode: u32,
+}
+
+impl Default for FogParams {
+    fn default() -> Self {
+        Self {
+            color: Color::WHITE,
+            near: 1.0,
+            far: 1000.0,
+            density: 0.0,
+            mode: 0,
+        }
+    }
+}
+
+/// Flattened light entry evaluated in world space for rendering.
+#[derive(Clone, Copy)]
+pub struct WorldLight {
+    pub light: Light,
+    pub world_position: Vector3,
+    pub world_direction: Vector3,
+}
+
+pub struct Scene {
+    pub arena: ObjectArena,
+    pub root: ObjectId,
+    pub background: Color,
+    pub background_alpha: f32,
+    pub fog: FogParams,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        let mut arena = ObjectArena::new();
+        let mut root_obj = Object3D::group();
+        root_obj.set_name("Scene");
+        let root = arena.insert(root_obj);
+        Self {
+            arena,
+            root,
+            background: Color::from_hex(0x111111),
+            background_alpha: 1.0,
+            fog: FogParams::default(),
+        }
+    }
+
+    pub fn add(&mut self, obj: Object3D) -> ObjectId {
+        let id = self.arena.insert(obj);
+        self.arena.add_child(self.root, id);
+        id
+    }
+
+    pub fn add_mesh(&mut self, geometry: BufferGeometry, material: Material) -> ObjectId {
+        self.add(Object3D::mesh(Mesh::new(geometry, material)))
+    }
+
+    pub fn add_instanced_mesh(&mut self, im: InstancedMesh) -> ObjectId {
+        self.add(Object3D::instanced_mesh(im))
+    }
+
+    pub fn add_line_segments(&mut self, ls: LineSegments) -> ObjectId {
+        self.add(Object3D::line_segments(ls))
+    }
+
+    pub fn add_points(&mut self, pts: Points) -> ObjectId {
+        self.add(Object3D::points(pts))
+    }
+
+    pub fn add_sprite(&mut self, sprite: Sprite) -> ObjectId {
+        self.add(Object3D::sprite(sprite))
+    }
+
+    pub fn add_light(&mut self, light: Light) -> ObjectId {
+        self.add(Object3D::light(light))
+    }
+
+    pub fn add_to(&mut self, parent: ObjectId, obj: Object3D) -> ObjectId {
+        let id = self.arena.insert(obj);
+        self.arena.add_child(parent, id);
+        id
+    }
+
+    pub fn set_root_transform(&mut self, matrix: Matrix4) {
+        if let Some(root) = self.arena.get_mut(self.root) {
+            root.matrix = matrix;
+            root.matrix_auto_update = false;
+            root.matrix_world_auto_update = true;
+            root.mark_matrix_world_dirty();
+        }
+    }
+
+    pub fn get(&self, id: ObjectId) -> Option<&Object3D> {
+        self.arena.get(id)
+    }
+
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object3D> {
+        self.arena.get_mut(id)
+    }
+
+    pub fn update_world(&mut self) {
+        let auto = match self.arena.get(self.root) {
+            Some(r) => r.matrix_world_auto_update,
+            None => false,
+        };
+        if !auto {
+            return;
+        }
+        self.arena.update_world_matrices(self.root, Matrix4::identity());
+    }
+
+    pub fn collect_visible_lights(&self) -> Vec<WorldLight> {
+        let ids = self.arena.collect_visible_ids(self.root);
+        let mut lights = Vec::new();
+        let mut i: usize = 0;
+        while i < ids.len() {
+            if let Some(obj) = self.arena.get(ids[i]) {
+                if let ObjectKind::Light(l) = &obj.kind {
+                    let e = &obj.matrix_world.elements;
+                    let world_pos = Vector3::new(e[12], e[13], e[14]);
+                    let world_dir = match l {
+                        Light::Directional(d) => d.direction.transform_direction(&obj.matrix_world),
+                        Light::Spot(s) => s.direction.transform_direction(&obj.matrix_world),
+                        _ => Vector3::new(0.0, -1.0, 0.0),
+                    };
+                    lights.push(WorldLight {
+                        light: *l,
+                        world_position: world_pos,
+                        world_direction: world_dir,
+                    });
+                }
+            }
+            i += 1;
+        }
+        lights
+    }
+}

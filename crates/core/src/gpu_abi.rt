@@ -1,0 +1,714 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! C-ABI POD packet layouts for an external GPU host bridge (wgpu / Vulkan / WebGPU).
+//!
+//! Optimized with direct attribute-slice vertex packing, shared per-`InstancedMesh`
+//! vertex packing, stack-based scene traversal, zero-alloc single-material fast path,
+//! and reusable `FramePacketBuilder` scratch buffers.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::ObjectId;
+use crate::buffer_geometry::BufferGeometry;
+use crate::cameras::Camera;
+use crate::instanced_mesh::MeshDraw;
+use crate::materials::Material;
+use crate::object3d::ObjectKind;
+use crate::scene::Scene;
+use threers_math::scalar::u32_to_f32;
+use threers_math::{Color, Frustum, Matrix3, Matrix4, Sphere, Vector3};
+
+/// Interleaved 48-byte vertex matching standard PBR GPU input layouts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+/// Per-frame camera uniform block (16-byte aligned for std140 / WGSL).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuCameraUniforms {
+    pub view: [f32; 16],
+    pub projection: [f32; 16],
+    pub view_projection: [f32; 16],
+    pub camera_pos: [f32; 4],
+}
+
+/// Per-draw object + material uniform block.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuDrawUniforms {
+    pub model: [f32; 16],
+    pub normal_matrix_cols: [[f32; 4]; 3],
+    pub base_color: [f32; 4],
+    pub roughness_metalness_side_flags: [f32; 4],
+}
+
+/// Host-consumable draw packet extracted from a `Scene` after frustum + layer culling.
+pub struct DrawPacket {
+    pub vertices: Vec<GpuVertex>,
+    pub indices: Vec<u32>,
+    pub uniforms: GpuDrawUniforms,
+    pub render_order: i32,
+    pub transparent: bool,
+    pub distance_sq: f32,
+    pub instance_id: Option<usize>,
+}
+
+fn draw_key_before(a: (usize, bool, i32, f32), b: (usize, bool, i32, f32)) -> bool {
+    if a.1 != b.1 {
+        return !a.1;
+    }
+    if a.2 != b.2 {
+        return a.2 < b.2;
+    }
+    if !a.1 {
+        a.3 < b.3
+    } else {
+        a.3 > b.3
+    }
+}
+
+pub struct FramePacket {
+    pub camera: GpuCameraUniforms,
+    pub clear_color: [f32; 4],
+    pub draws: Vec<DrawPacket>,
+}
+
+/// Lightweight draw-call descriptor referencing geometry by `ObjectId` + index range
+/// without cloning vertex/index buffers every frame (zero-copy GPU upload / steady-state prep).
+#[derive(Clone, Copy)]
+pub struct DrawCommand {
+    pub object: ObjectId,
+    pub instance_id: Option<usize>,
+    pub index_start: u32,
+    pub index_count: u32,
+    pub uniforms: GpuDrawUniforms,
+    pub render_order: i32,
+    pub transparent: bool,
+    pub distance_sq: f32,
+}
+
+/// Reusable steady-state frame builder that avoids per-frame vertex/index copies
+/// and reuses its internal command & traversal scratch vectors across frames.
+pub struct FramePacketBuilder {
+    pub camera: GpuCameraUniforms,
+    pub clear_color: [f32; 4],
+    pub commands: Vec<DrawCommand>,
+    sort_keys: Vec<(usize, bool, i32, f32)>,
+    raw_cmds: Vec<DrawCommand>,
+}
+
+impl FramePacketBuilder {
+    pub fn new() -> Self {
+        Self {
+            camera: GpuCameraUniforms {
+                view: Matrix4::identity().elements,
+                projection: Matrix4::identity().elements,
+                view_projection: Matrix4::identity().elements,
+                camera_pos: [0.0, 0.0, 0.0, 1.0],
+            },
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            commands: Vec::with_capacity(32),
+            sort_keys: Vec::with_capacity(32),
+            raw_cmds: Vec::with_capacity(32),
+        }
+    }
+
+    pub fn build_commands<C: Camera>(&mut self, scene: &Scene, camera: &C) {
+        let view = camera.view_matrix();
+        let proj = camera.projection_matrix();
+        let vp = proj.multiply(&view);
+        let cam_pos = camera.position();
+        let frustum = Frustum::from_projection_matrix(&vp);
+        let cam_layers = camera.layers();
+
+        self.camera = GpuCameraUniforms {
+            view: view.elements,
+            projection: proj.elements,
+            view_projection: vp.elements,
+            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
+        };
+        self.clear_color = [
+            scene.background.r,
+            scene.background.g,
+            scene.background.b,
+            scene.background_alpha,
+        ];
+        self.commands.clear();
+        self.raw_cmds.clear();
+        self.sort_keys.clear();
+
+        let mut stack = [scene.root; 64];
+        let mut sp: usize = 1;
+        let mut overflow: Vec<ObjectId> = Vec::new();
+        while sp > 0 || overflow.len() > 0 {
+            let id = if overflow.len() > 0 {
+                match overflow.pop() {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if let Some(obj) = scene.arena.get(id) {
+                if !obj.visible {
+                    continue;
+                }
+                if cam_layers.test(&obj.layers) {
+                    match &obj.kind {
+                        ObjectKind::Mesh(mesh) => {
+                            let bs = mesh.geometry.bounding_sphere_or_compute();
+                            if mesh.materials.len() == 0 {
+                                if let Some((start, end)) = mesh.geometry.draw_span(None) {
+                                    let single = [MeshDraw {
+                                        start,
+                                        end,
+                                        material: mesh.material,
+                                        material_index: 0,
+                                    }];
+                                    push_draw_commands(
+                                        id,
+                                        &single,
+                                        &obj.matrix_world,
+                                        bs,
+                                        Color::WHITE,
+                                        obj.render_order,
+                                        None,
+                                        &frustum,
+                                        cam_pos,
+                                        &mut self.raw_cmds,
+                                        &mut self.sort_keys,
+                                    );
+                                }
+                            } else {
+                                let draws = mesh.draws();
+                                push_draw_commands(
+                                    id,
+                                    &draws,
+                                    &obj.matrix_world,
+                                    bs,
+                                    Color::WHITE,
+                                    obj.render_order,
+                                    None,
+                                    &frustum,
+                                    cam_pos,
+                                    &mut self.raw_cmds,
+                                    &mut self.sort_keys,
+                                );
+                            }
+                        }
+                        ObjectKind::InstancedMesh(im) => {
+                            let bs = im.geometry.bounding_sphere_or_compute();
+                            if im.materials.len() == 0 {
+                                if let Some((start, end)) = im.geometry.draw_span(None) {
+                                    let single = [MeshDraw {
+                                        start,
+                                        end,
+                                        material: im.material,
+                                        material_index: 0,
+                                    }];
+                                    let mut inst: usize = 0;
+                                    while inst < im.transforms.len() {
+                                        let world = obj.matrix_world.multiply(&im.transforms[inst]);
+                                        let tint = im.color_at(inst);
+                                        push_draw_commands(
+                                            id,
+                                            &single,
+                                            &world,
+                                            bs,
+                                            tint,
+                                            obj.render_order,
+                                            Some(inst),
+                                            &frustum,
+                                            cam_pos,
+                                            &mut self.raw_cmds,
+                                            &mut self.sort_keys,
+                                        );
+                                        inst += 1;
+                                    }
+                                }
+                            } else {
+                                let draws = im.draws();
+                                let mut inst: usize = 0;
+                                while inst < im.transforms.len() {
+                                    let world = obj.matrix_world.multiply(&im.transforms[inst]);
+                                    let tint = im.color_at(inst);
+                                    push_draw_commands(
+                                        id,
+                                        &draws,
+                                        &world,
+                                        bs,
+                                        tint,
+                                        obj.render_order,
+                                        Some(inst),
+                                        &frustum,
+                                        cam_pos,
+                                        &mut self.raw_cmds,
+                                        &mut self.sort_keys,
+                                    );
+                                    inst += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut k = obj.children.len();
+                while k > 0 {
+                    k -= 1;
+                    let child = obj.children[k];
+                    if sp < 64 {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
+            }
+        }
+
+        let mut sj: usize = 1;
+        while sj < self.sort_keys.len() {
+            let key = self.sort_keys[sj];
+            let mut sk = sj;
+            while sk > 0 && draw_key_before(key, self.sort_keys[sk - 1]) {
+                self.sort_keys[sk] = self.sort_keys[sk - 1];
+                sk -= 1;
+            }
+            self.sort_keys[sk] = key;
+            sj += 1;
+        }
+
+        let mut di: usize = 0;
+        while di < self.sort_keys.len() {
+            self.commands.push(self.raw_cmds[self.sort_keys[di].0]);
+            di += 1;
+        }
+    }
+}
+
+fn push_draw_commands(
+    object: ObjectId,
+    draws: &[MeshDraw],
+    world: &Matrix4,
+    bs: Sphere,
+    tint: Color,
+    render_order: i32,
+    instance_id: Option<usize>,
+    frustum: &Frustum,
+    cam_pos: Vector3,
+    raw_cmds: &mut Vec<DrawCommand>,
+    sort_keys: &mut Vec<(usize, bool, i32, f32)>,
+) {
+    if draws.len() == 0 {
+        return;
+    }
+    if !bs.is_empty() {
+        let world_bs = bs.apply_matrix4(world);
+        if !frustum.intersects_sphere(&world_bs) {
+            return;
+        }
+    }
+    let dx = world.elements[12] - cam_pos.x;
+    let dy = world.elements[13] - cam_pos.y;
+    let dz = world.elements[14] - cam_pos.z;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let nm = Matrix3::normal_matrix(world).elements;
+
+    let mut di: usize = 0;
+    while di < draws.len() {
+        let d = draws[di];
+        let (base_c, rough, metal, opacity, side_u) = match &d.material {
+            Material::Basic(m) => (m.color, 1.0, 0.0, m.opacity, m.side.to_three()),
+            Material::Lambert(m) => (m.color, 1.0, 0.0, m.opacity, m.side.to_three()),
+            Material::Standard(m) => (m.color, m.roughness, m.metalness, m.opacity, m.side.to_three()),
+            Material::Sprite(m) => (m.color, 1.0, 0.0, m.opacity, crate::materials::Side::Double.to_three()),
+        };
+        let tinted = base_c.multiply(tint);
+        let is_trans = d.material.is_transparent();
+        let slot_idx = raw_cmds.len();
+        raw_cmds.push(DrawCommand {
+            object,
+            instance_id,
+            index_start: d.start,
+            index_count: if d.end > d.start { d.end - d.start } else { 0 },
+            uniforms: GpuDrawUniforms {
+                model: world.elements,
+                normal_matrix_cols: [
+                    [nm[0], nm[1], nm[2], 0.0],
+                    [nm[3], nm[4], nm[5], 0.0],
+                    [nm[6], nm[7], nm[8], 0.0],
+                ],
+                base_color: [tinted.r, tinted.g, tinted.b, opacity],
+                roughness_metalness_side_flags: [rough, metal, u32_to_f32(side_u), 0.0],
+            },
+            render_order,
+            transparent: is_trans,
+            distance_sq: dist_sq,
+        });
+        sort_keys.push((slot_idx, is_trans, render_order, dist_sq));
+        di += 1;
+    }
+}
+
+fn pack_geometry_vertices(geometry: &BufferGeometry) -> Vec<GpuVertex> {
+    let vcount = geometry.vertex_count();
+    let mut verts = Vec::with_capacity(vcount);
+    let empty_f32: [f32; 0] = [];
+    let (pos_arr, pos_stride) = match &geometry.position {
+        Some(a) => (&a.array[..], a.item_size),
+        None => (&empty_f32[..], 0usize),
+    };
+    let (norm_arr, norm_stride) = match &geometry.normal {
+        Some(a) => (&a.array[..], a.item_size),
+        None => (&empty_f32[..], 0usize),
+    };
+    let (uv_arr, uv_stride) = match &geometry.uv {
+        Some(a) => (&a.array[..], a.item_size),
+        None => (&empty_f32[..], 0usize),
+    };
+    let has_pos = pos_stride >= 3;
+    let has_norm = norm_stride >= 3;
+    let has_uv = uv_stride >= 2;
+    let mut vi: usize = 0;
+    while vi < vcount {
+        let p = if has_pos {
+            let b = vi * pos_stride;
+            if b + 2 < pos_arr.len() {
+                [pos_arr[b], pos_arr[b + 1], pos_arr[b + 2]]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let n = if has_norm {
+            let b = vi * norm_stride;
+            if b + 2 < norm_arr.len() {
+                [norm_arr[b], norm_arr[b + 1], norm_arr[b + 2]]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let uv = if has_uv {
+            let b = vi * uv_stride;
+            if b + 1 < uv_arr.len() {
+                [uv_arr[b], uv_arr[b + 1]]
+            } else {
+                [0.0, 0.0]
+            }
+        } else {
+            [0.0, 0.0]
+        };
+        verts.push(GpuVertex {
+            position: p,
+            normal: n,
+            uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        vi += 1;
+    }
+    verts
+}
+
+fn clone_gpu_verts(src: &[GpuVertex]) -> Vec<GpuVertex> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+fn push_mesh_draw_packets(
+    geometry: &BufferGeometry,
+    shared_verts: Option<&[GpuVertex]>,
+    draws: &[MeshDraw],
+    world: &Matrix4,
+    bs: Sphere,
+    tint: Color,
+    render_order: i32,
+    instance_id: Option<usize>,
+    frustum: &Frustum,
+    cam_pos: Vector3,
+    raw_draws: &mut Vec<Option<DrawPacket>>,
+    sort_keys: &mut Vec<(usize, bool, i32, f32)>,
+) {
+    if draws.len() == 0 {
+        return;
+    }
+    if !bs.is_empty() {
+        let world_bs = bs.apply_matrix4(world);
+        if !frustum.intersects_sphere(&world_bs) {
+            return;
+        }
+    }
+
+    let dx = world.elements[12] - cam_pos.x;
+    let dy = world.elements[13] - cam_pos.y;
+    let dz = world.elements[14] - cam_pos.z;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let nm = Matrix3::normal_matrix(world).elements;
+
+    let mut di: usize = 0;
+    while di < draws.len() {
+        let d = draws[di];
+        let verts = match shared_verts {
+            Some(sv) => clone_gpu_verts(sv),
+            None => pack_geometry_vertices(geometry),
+        };
+        let est = if d.end > d.start { (d.end - d.start) as usize } else { 0 };
+        let mut indices = Vec::with_capacity(est);
+        match &geometry.index {
+            Some(idx) => {
+                let mut k = d.start as usize;
+                let end = d.end as usize;
+                let lim = if end < idx.len() { end } else { idx.len() };
+                while k < lim {
+                    indices.push(idx[k]);
+                    k += 1;
+                }
+            }
+            None => {
+                let mut k = d.start;
+                while k < d.end {
+                    indices.push(k);
+                    k += 1;
+                }
+            }
+        }
+        let (base_c, rough, metal, opacity, side_u) = match &d.material {
+            Material::Basic(m) => (m.color, 1.0, 0.0, m.opacity, m.side.to_three()),
+            Material::Lambert(m) => (m.color, 1.0, 0.0, m.opacity, m.side.to_three()),
+            Material::Standard(m) => (m.color, m.roughness, m.metalness, m.opacity, m.side.to_three()),
+            Material::Sprite(m) => (m.color, 1.0, 0.0, m.opacity, crate::materials::Side::Double.to_three()),
+        };
+        let tinted = base_c.multiply(tint);
+        let is_trans = d.material.is_transparent();
+        let slot_idx = raw_draws.len();
+
+        raw_draws.push(Some(DrawPacket {
+            vertices: verts,
+            indices,
+            uniforms: GpuDrawUniforms {
+                model: world.elements,
+                normal_matrix_cols: [
+                    [nm[0], nm[1], nm[2], 0.0],
+                    [nm[3], nm[4], nm[5], 0.0],
+                    [nm[6], nm[7], nm[8], 0.0],
+                ],
+                base_color: [tinted.r, tinted.g, tinted.b, opacity],
+                roughness_metalness_side_flags: [rough, metal, u32_to_f32(side_u), 0.0],
+            },
+            render_order,
+            transparent: is_trans,
+            distance_sq: dist_sq,
+            instance_id,
+        }));
+        sort_keys.push((slot_idx, is_trans, render_order, dist_sq));
+        di += 1;
+    }
+}
+
+/// Extract a GPU-ready `FramePacket` (frustum-culled, layer-filtered, multi-material
+/// & instanced, and sorted opaque-front-to-back then transparent-back-to-front).
+pub fn build_frame_packet<C: Camera>(scene: &Scene, camera: &C) -> FramePacket {
+    let view = camera.view_matrix();
+    let proj = camera.projection_matrix();
+    let vp = proj.multiply(&view);
+    let cam_pos = camera.position();
+    let frustum = Frustum::from_projection_matrix(&vp);
+    let cam_layers = camera.layers();
+
+    let cam_uniforms = GpuCameraUniforms {
+        view: view.elements,
+        projection: proj.elements,
+        view_projection: vp.elements,
+        camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
+    };
+
+    let mut raw_draws: Vec<Option<DrawPacket>> = Vec::with_capacity(16);
+    let mut sort_keys: Vec<(usize, bool, i32, f32)> = Vec::with_capacity(16);
+
+    let mut stack = [scene.root; 64];
+    let mut sp: usize = 1;
+    let mut overflow: Vec<ObjectId> = Vec::new();
+    while sp > 0 || overflow.len() > 0 {
+        let id = if overflow.len() > 0 {
+            match overflow.pop() {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            sp -= 1;
+            stack[sp]
+        };
+        if let Some(obj) = scene.arena.get(id) {
+            if !obj.visible {
+                continue;
+            }
+            if cam_layers.test(&obj.layers) {
+                match &obj.kind {
+                    ObjectKind::Mesh(mesh) => {
+                        let bs = mesh.geometry.bounding_sphere_or_compute();
+                        if mesh.materials.len() == 0 {
+                            if let Some((start, end)) = mesh.geometry.draw_span(None) {
+                                let single = [MeshDraw {
+                                    start,
+                                    end,
+                                    material: mesh.material,
+                                    material_index: 0,
+                                }];
+                                push_mesh_draw_packets(
+                                    &mesh.geometry,
+                                    None,
+                                    &single,
+                                    &obj.matrix_world,
+                                    bs,
+                                    Color::WHITE,
+                                    obj.render_order,
+                                    None,
+                                    &frustum,
+                                    cam_pos,
+                                    &mut raw_draws,
+                                    &mut sort_keys,
+                                );
+                            }
+                        } else {
+                            let draws = mesh.draws();
+                            push_mesh_draw_packets(
+                                &mesh.geometry,
+                                None,
+                                &draws,
+                                &obj.matrix_world,
+                                bs,
+                                Color::WHITE,
+                                obj.render_order,
+                                None,
+                                &frustum,
+                                cam_pos,
+                                &mut raw_draws,
+                                &mut sort_keys,
+                            );
+                        }
+                    }
+                    ObjectKind::InstancedMesh(im) => {
+                        let bs = im.geometry.bounding_sphere_or_compute();
+                        let packed_once = pack_geometry_vertices(&im.geometry);
+                        if im.materials.len() == 0 {
+                            if let Some((start, end)) = im.geometry.draw_span(None) {
+                                let single = [MeshDraw {
+                                    start,
+                                    end,
+                                    material: im.material,
+                                    material_index: 0,
+                                }];
+                                let mut inst: usize = 0;
+                                while inst < im.transforms.len() {
+                                    let world = obj.matrix_world.multiply(&im.transforms[inst]);
+                                    let tint = im.color_at(inst);
+                                    push_mesh_draw_packets(
+                                        &im.geometry,
+                                        Some(&packed_once[..]),
+                                        &single,
+                                        &world,
+                                        bs,
+                                        tint,
+                                        obj.render_order,
+                                        Some(inst),
+                                        &frustum,
+                                        cam_pos,
+                                        &mut raw_draws,
+                                        &mut sort_keys,
+                                    );
+                                    inst += 1;
+                                }
+                            }
+                        } else {
+                            let draws = im.draws();
+                            let mut inst: usize = 0;
+                            while inst < im.transforms.len() {
+                                let world = obj.matrix_world.multiply(&im.transforms[inst]);
+                                let tint = im.color_at(inst);
+                                push_mesh_draw_packets(
+                                    &im.geometry,
+                                    Some(&packed_once[..]),
+                                    &draws,
+                                    &world,
+                                    bs,
+                                    tint,
+                                    obj.render_order,
+                                    Some(inst),
+                                    &frustum,
+                                    cam_pos,
+                                    &mut raw_draws,
+                                    &mut sort_keys,
+                                );
+                                inst += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut k = obj.children.len();
+            while k > 0 {
+                k -= 1;
+                let child = obj.children[k];
+                if sp < 64 {
+                    stack[sp] = child;
+                    sp += 1;
+                } else {
+                    overflow.push(child);
+                }
+            }
+        }
+    }
+
+    // Insertion sort draw keys: opaque first (render_order asc, front-to-back),
+    // then transparent (render_order asc, back-to-front).
+    let mut sj: usize = 1;
+    while sj < sort_keys.len() {
+        let key = sort_keys[sj];
+        let mut sk = sj;
+        while sk > 0 && draw_key_before(key, sort_keys[sk - 1]) {
+            sort_keys[sk] = sort_keys[sk - 1];
+            sk -= 1;
+        }
+        sort_keys[sk] = key;
+        sj += 1;
+    }
+
+    let mut draws = Vec::with_capacity(sort_keys.len());
+    let mut di: usize = 0;
+    while di < sort_keys.len() {
+        let idx = sort_keys[di].0;
+        if let Some(pkt) = raw_draws[idx].take() {
+            draws.push(pkt);
+        }
+        di += 1;
+    }
+
+    FramePacket {
+        camera: cam_uniforms,
+        clear_color: [
+            scene.background.r,
+            scene.background.g,
+            scene.background.b,
+            scene.background_alpha,
+        ],
+        draws,
+    }
+}

@@ -1,0 +1,344 @@
+#![dialect(Rust)]
+
+//! Seconds-based motion, animation weights, transitions and position IK.
+use alloc::vec::Vec;
+use threers_math::Vector3;
+use threers_math::easing::{Easing, eval_easing};
+use threers_math::scalar::{abs_f32, acos_f32, clamp_f32, lerp_f32, max_f32, min_f32, sin_f32, sqrt_f32, usize_to_f32};
+
+#[derive(Clone, Copy)]
+pub struct Tween {
+    pub from: f32, pub to: f32, pub elapsed: f32, pub duration: f32, pub easing: Easing,
+}
+
+impl Tween {
+    pub fn new(from: f32, to: f32, duration: f32, easing: Easing) -> Self {
+        Self { from, to, elapsed: 0.0, duration, easing }
+    }
+    pub fn step(&mut self, dt: f32) -> f32 {
+        self.elapsed += max_f32(0.0, dt);
+        if self.elapsed >= self.duration { return self.to; }
+        lerp_f32(self.from, self.to, eval_easing(self.easing, self.elapsed / self.duration))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Spring1D {
+    pub value: f32, pub velocity: f32, pub stiffness: f32, pub damping: f32, pub mass: f32,
+}
+
+impl Spring1D {
+    pub fn new(value: f32, stiffness: f32, damping: f32, mass: f32) -> Self {
+        Self { value, velocity: 0.0, stiffness, damping, mass }
+    }
+    // Solve the end-of-step spring and drag forces together. Stable even
+    // when a skipped frame exceeds the period of a stiff spring.
+    pub fn step(&mut self, target: f32, dt: f32) -> f32 {
+        if dt > 0.0 && self.mass > 0.0 {
+            let k = self.stiffness * dt;
+            self.velocity = (self.mass * self.velocity + k * (target - self.value))
+                / (self.mass + dt * (self.damping + k));
+            self.value += dt * self.velocity;
+        }
+        self.value
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Spring3D {
+    pub value: Vector3, pub velocity: Vector3, pub stiffness: f32, pub damping: f32, pub mass: f32,
+}
+
+impl Spring3D {
+    pub fn new(value: Vector3, stiffness: f32, damping: f32, mass: f32) -> Self {
+        Self { value, velocity: Vector3::ZERO, stiffness, damping, mass }
+    }
+    pub fn step(&mut self, target: Vector3, dt: f32) -> Vector3 {
+        if dt > 0.0 && self.mass > 0.0 {
+            let k = self.stiffness * dt;
+            self.velocity = (self.velocity * self.mass + (target - self.value) * k)
+                * (1.0 / (self.mass + dt * (self.damping + k)));
+            self.value = self.value + self.velocity * dt;
+        }
+        self.value
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CameraShake {
+    pub trauma: f32, pub decay: f32, pub frequency: f32,
+    pub translation: f32, pub rotation: f32, pub time: f32,
+}
+
+impl CameraShake {
+    pub fn new() -> Self {
+        Self { trauma: 0.0, decay: 1.5, frequency: 32.0, translation: 0.2, rotation: 0.06, time: 0.0 }
+    }
+    pub fn add_trauma(&mut self, amount: f32) {
+        self.trauma = clamp_f32(self.trauma + amount, 0.0, 1.0);
+    }
+    /// Absolute translation and Euler offsets, never accumulated onto the previous frame.
+    pub fn step(&mut self, dt: f32) -> (Vector3, Vector3) {
+        let delta = max_f32(dt, 0.0);
+        self.time += delta;
+        self.add_trauma(-delta * self.decay);
+        let t = self.time * self.frequency;
+        let a = self.trauma * self.trauma;
+        (Vector3::new(sin_f32(t), sin_f32(t*1.31+2.0), sin_f32(t*0.71)) * (a*self.translation),
+         Vector3::new(sin_f32(t*1.7), sin_f32(t*0.87), sin_f32(t*1.13+1.0)) * (a*self.rotation))
+    }
+}
+
+fn zero_weights(n: usize) -> Vec<f32> {
+    let mut w = Vec::with_capacity(n);
+    while w.len() < n { w.push(0.0); }
+    w
+}
+
+#[derive(Clone)]
+pub struct BlendSpace1D { pub thresholds: Vec<f32> }
+
+impl BlendSpace1D {
+    pub fn new() -> Self { Self { thresholds: Vec::new() } }
+    /// Duplicate thresholds share a sample. Weights are in threshold order.
+    pub fn add_sample(&mut self, x: f32) -> usize {
+        let mut i = 0;
+        while i < self.thresholds.len() && self.thresholds[i] < x { i += 1; }
+        let mut j = self.thresholds.len();
+        if i < j && self.thresholds[i] == x { return i; }
+        self.thresholds.push(x);
+        while j > i { self.thresholds[j] = self.thresholds[j-1]; j -= 1; }
+        self.thresholds[i] = x;
+        i
+    }
+    pub fn weights(&self, x: f32) -> Vec<f32> {
+        let n = self.thresholds.len();
+        let mut w = zero_weights(n);
+        if n == 0 { return w; }
+        let mut i = 0;
+        while i < n && x > self.thresholds[i] { i += 1; }
+        if i == 0 { w[0] = 1.0; }
+        else if i == n { w[n-1] = 1.0; }
+        else {
+            let lo = self.thresholds[i-1];
+            w[i] = (x - lo) / (self.thresholds[i] - lo);
+            w[i-1] = 1.0 - w[i];
+        }
+        w
+    }
+}
+
+#[derive(Clone)]
+pub struct BlendSpace2D { pub samples: Vec<[f32; 2]> }
+
+impl BlendSpace2D {
+    pub fn new() -> Self { Self { samples: Vec::new() } }
+    pub fn add_sample(&mut self, x: f32, y: f32) { self.samples.push([x,y]); }
+    pub fn weights(&self, x: f32, y: f32) -> Vec<f32> {
+        let n = self.samples.len();
+        let mut w = zero_weights(n);
+        let mut sum = 0.0;
+        let mut i = 0;
+        while i < n {
+            let p = self.samples[i];
+            let dx = x - p[0];
+            let dy = y - p[1];
+            let d = sqrt_f32(dx*dx + dy*dy);
+            if d == 0.0 {
+                let mut j = 0;
+                while j < i { w[j] = 0.0; j += 1; }
+                w[i] = 1.0;
+                return w;
+            }
+            w[i] = 1.0 / d;
+            sum += w[i];
+            i += 1;
+        }
+        let mut prefix = 0.0;
+        i = 0;
+        while i < n {
+            let remaining = 1.0 - prefix;
+            w[i] = if i+1 == n { remaining } else { min_f32(remaining, w[i] / sum) };
+            prefix += w[i];
+            i += 1;
+        }
+        w
+    }
+}
+
+/// State and parameter handles are dense indices. A transition requires all
+/// its conditions; triggers are consumed only by the winning transition.
+#[derive(Clone, Copy)]
+pub enum AnimParam { Float(f32), Bool(bool), Trigger(bool) }
+#[derive(Clone, Copy)]
+pub enum AnimCondition { Greater(usize, f32), Less(usize, f32), Bool(usize, bool), Trigger(usize) }
+#[derive(Clone)]
+pub struct AnimTransition {
+    pub from: usize, pub to: usize, pub priority: i32, pub duration: f32,
+    pub conditions: Vec<AnimCondition>,
+}
+#[derive(Clone, Copy)]
+pub enum AnimEvent { Enter(usize), Exit(usize) }
+
+#[derive(Clone)]
+pub struct AnimStateMachine {
+    pub states: Vec<Vec<u8>>, pub params: Vec<AnimParam>, pub transitions: Vec<AnimTransition>,
+    pub active: usize, pub target: Option<usize>, pub blend: f32, pub events: Vec<AnimEvent>,
+    duration: f32, elapsed: f32,
+}
+
+impl AnimStateMachine {
+    pub fn new() -> Self {
+        Self { states: Vec::new(), params: Vec::new(), transitions: Vec::new(), active: 0,
+            target: None, blend: 0.0, events: Vec::new(), duration: 0.0, elapsed: 0.0 }
+    }
+    pub fn add_state(&mut self, name: &str) -> usize {
+        let id = self.states.len();
+        let bytes = name.as_bytes();
+        let mut label = Vec::with_capacity(bytes.len());
+        while label.len() < bytes.len() { label.push(bytes[label.len()]); }
+        self.states.push(label);
+        if id == 0 { self.events.push(AnimEvent::Enter(0)); }
+        id
+    }
+    pub fn add_param(&mut self, value: AnimParam) -> usize {
+        self.params.push(value);
+        self.params.len()-1
+    }
+    fn param(&self, i: usize) -> Option<AnimParam> {
+        if i < self.params.len() { Some(self.params[i]) } else { None }
+    }
+    fn matches(&self, c: AnimCondition) -> bool {
+        match c {
+            AnimCondition::Greater(i, v) => match self.param(i) { Some(AnimParam::Float(x)) => x > v, _ => false },
+            AnimCondition::Less(i, v) => match self.param(i) { Some(AnimParam::Float(x)) => x < v, _ => false },
+            AnimCondition::Bool(i, v) => match self.param(i) { Some(AnimParam::Bool(x)) => x == v, _ => false },
+            AnimCondition::Trigger(i) => match self.param(i) { Some(AnimParam::Trigger(x)) => x, _ => false },
+        }
+    }
+    /// Events are queued until the caller drains them. Ties use insertion order.
+    pub fn step(&mut self, dt: f32) {
+        if self.target.is_none() {
+            let mut best = self.transitions.len();
+            let mut i = 0;
+            while i < self.transitions.len() {
+                let t = &self.transitions[i];
+                if t.from == self.active && t.to < self.states.len() && t.to != t.from
+                    && (best == self.transitions.len() || t.priority > self.transitions[best].priority) {
+                    let mut j = 0;
+                    while j < t.conditions.len() && self.matches(t.conditions[j]) { j += 1; }
+                    if j == t.conditions.len() { best = i; }
+                }
+                i += 1;
+            }
+            if best < self.transitions.len() {
+                let t = &self.transitions[best];
+                let mut j = 0;
+                while j < t.conditions.len() {
+                    if let AnimCondition::Trigger(id) = t.conditions[j] { self.params[id] = AnimParam::Trigger(false); }
+                    j += 1;
+                }
+                self.target = Some(t.to);
+                self.duration = t.duration;
+                self.elapsed = 0.0;
+                self.events.push(AnimEvent::Enter(t.to));
+            }
+        }
+        if let Some(id) = self.target {
+            self.elapsed += max_f32(0.0, dt);
+            if self.elapsed >= self.duration {
+                self.events.push(AnimEvent::Exit(self.active));
+                self.active = id;
+                self.target = None;
+                self.blend = 0.0;
+            } else { self.blend = self.elapsed / self.duration; }
+        }
+    }
+    pub fn weight(&self, state: usize) -> f32 {
+        if state >= self.states.len() { return 0.0; }
+        if state == self.active { 1.0 - self.blend }
+        else if Some(state) == self.target { self.blend } else { 0.0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TwoBoneSolution {
+    pub root: Vector3, pub mid: Vector3, pub end: Vector3,
+    /// Interior angle at the hinge in radians (pi at full extension).
+    pub hinge_angle: f32,
+}
+
+fn direction(v: Vector3, fallback: Vector3) -> Vector3 {
+    if v.length_sq() > 1.0e-14 { v.normalize() } else { fallback }
+}
+fn orthogonal(axis: Vector3) -> Vector3 {
+    let v = if abs_f32(axis.y) < 0.9 { Vector3::UP } else { Vector3::RIGHT };
+    (v - axis * axis.dot(v)).normalize()
+}
+
+pub fn solve_two_bone_ik(root: Vector3, mid: Vector3, end: Vector3, target: Vector3, pole: Vector3) -> TwoBoneSolution {
+    let a = mid.distance_to(root);
+    let b = end.distance_to(mid);
+    let axis = direction(target-root, direction(end-root, Vector3::RIGHT));
+    let d = clamp_f32(target.distance_to(root), abs_f32(a-b), a+b);
+    let hint = pole-root;
+    let bend = direction(hint - axis * axis.dot(hint), orthogonal(axis));
+    let along = if d > 0.0 { (d*d + (a-b)*(a+b)) / (2.0*d) } else { 0.0 };
+    let height = sqrt_f32(max_f32(0.0, a*a-along*along));
+    let hinge_angle = if a*b > 0.0 { acos_f32(clamp_f32((a*a+b*b-d*d)/(2.0*a*b), -1.0, 1.0)) } else { 0.0 };
+    TwoBoneSolution { root, mid: root + axis*along + bend*height, end: root + axis*d, hinge_angle }
+}
+
+/// Returns whether the end effector reached tolerance. A forward pass always
+/// restores the fixed root and segment lengths, even for unreachable targets.
+pub fn solve_fabrik_ik(joints: &mut [Vector3], target: Vector3, iterations: usize, tolerance: f32) -> bool {
+    if joints.len() == 0 { return false; }
+    let root = joints[0];
+    let n = joints.len()-1;
+    let mut lengths = Vec::with_capacity(n);
+    let mut reach = 0.0;
+    let mut i = 0;
+    while i < n {
+        let len = joints[i].distance_to(joints[i+1]);
+        lengths.push(len);
+        reach += len;
+        i += 1;
+    }
+    let axis = direction(target-root, Vector3::RIGHT);
+    if root.distance_to(target) >= reach {
+        i = 0;
+        while i < n { joints[i+1] = joints[i] + axis*lengths[i]; i += 1; }
+    } else {
+        let mut step = 0;
+        while step < iterations {
+            if joints[n].distance_to(target) <= tolerance { break; }
+            // Break the straight-chain singularity for targets on the chain axis.
+            i = 1;
+            while i < n && (joints[i]-root).cross(axis).length_sq() < 1.0e-12 { i += 1; }
+            if n > 1 && i == n {
+                let bend = orthogonal(axis);
+                let distance = root.distance_to(target);
+                let height = 0.5*sqrt_f32(max_f32(0.0,reach*reach-distance*distance));
+                i = 1;
+                while i < n {
+                    let t = usize_to_f32(i)/usize_to_f32(n);
+                    joints[i] = root + axis*(distance*t) + bend*(4.0*height*t*(1.0-t));
+                    i += 1;
+                }
+            }
+            joints[n] = target;
+            i = n;
+            while i > 0 {
+                i -= 1;
+                joints[i] = joints[i+1] + direction(joints[i]-joints[i+1], axis * -1.0)*lengths[i];
+            }
+            joints[0] = root;
+            while i < n {
+                joints[i+1] = joints[i] + direction(joints[i+1]-joints[i], axis)*lengths[i];
+                i += 1;
+            }
+            step += 1;
+        }
+    }
+    joints[n].distance_to(target) <= tolerance
+}

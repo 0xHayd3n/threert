@@ -1,0 +1,47 @@
+{
+  "name": "threert",
+  "version": "1.0.0",
+  "description": "three.rt — Three.js-style 3D engine with a Rattle core, import-free WASM SIMD128, WebGPU and WebGL2 renderers, and TypeScript declarations",
+  "engines": { "node": ">=22" },
+  "license": "MIT",
+  "author": "0xHayd3n",
+  "repository": { "type": "git", "url": "https://github.com/0xHayd3n/threert.git" },
+  "homepage": "https://github.com/0xHayd3n/threert#readme",
+  "bugs": { "url": "https://github.com/0xHayd3n/threert/issues" },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/threejs_shim.mjs",
+  "module": "./src/threejs_shim.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": { "types": "./types/index.d.ts", "import": "./src/threejs_shim.mjs" },
+    "./webgpu": { "types": "./types/index.d.ts", "import": "./src/three_rattle_webgpu.mjs" },
+    "./webgl2": { "types": "./types/index.d.ts", "import": "./src/three_rattle_webgl2.mjs" },
+    "./scene": { "types": "./types/index.d.ts", "import": "./src/scene.mjs" },
+    "./tsl": { "types": "./types/index.d.ts", "import": "./src/three_tsl.mjs" },
+    "./splats": { "types": "./types/index.d.ts", "import": "./src/addon_splats.mjs" },
+    "./meshlet": { "types": "./types/index.d.ts", "import": "./src/addon_meshlet.mjs" },
+    "./nav": { "types": "./types/index.d.ts", "import": "./src/addon_nav.mjs" },
+    "./animgraph": { "types": "./types/index.d.ts", "import": "./src/addon_animgraph.mjs" },
+    "./vfx": { "types": "./types/index.d.ts", "import": "./src/addon_vfx.mjs" },
+    "./softbody": { "types": "./types/index.d.ts", "import": "./src/addon_softbody.mjs" },
+    "./wasm": "./wasm/threert_engine.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/", "wasm/", "types/", "crates/", "verify-antt/", "tools/rt2rs/", "examples/",
+    "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"
+  ],
+  "scripts": {
+    "demo": "node examples/standalone/serve.mjs --port 8080",
+    "build:wasm": "python tools/rt2rs/rt2rs.py --engine",
+    "test": "node --test tests/*.mjs",
+    "test:abi": "node --test tests/test_engine_abi.mjs tests/test_wasm_engine.mjs",
+    "typecheck": "tsc -p types/tsconfig.json --noEmit"
+  },
+  "keywords": [
+    "three", "three.js", "threert", "rattle", "webgpu", "webgl2", "webassembly", "wasm", "simd128",
+    "typescript", "3d", "renderer", "pbr", "gltf", "glb", "hdr", "animation", "webxr", "web-audio",
+    "atmosphere", "clouds", "terrain", "shaders", "wgsl", "glsl"
+  ]
+}

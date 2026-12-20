@@ -1,0 +1,516 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::buffer_attribute::BufferAttribute;
+use crate::draw_range::{DrawRange, GeometryGroup};
+use threers_math::scalar::{max_f32, min_f32};
+use threers_math::{Box3, Sphere, Vector3};
+
+/// Flat binary BVH node for fast CPU raycasting (`count == 0` => interior node
+/// with children `left_or_first` and `left_or_first + 1`; `count > 0` => leaf
+/// referencing `tri_offsets[left_or_first .. left_or_first + count]`).
+#[derive(Clone, Copy)]
+pub struct BvhNode {
+    pub min: Vector3,
+    pub max: Vector3,
+    pub left_or_first: u32,
+    pub count: u32,
+}
+
+/// Compact flat binary BVH over triangle element offsets (`0, 3, 6, ...`).
+pub struct MeshBvh {
+    pub nodes: Vec<BvhNode>,
+    pub tri_offsets: Vec<u32>,
+}
+
+pub struct NamedAttribute {
+    pub name: Vec<u8>,
+    pub attribute: BufferAttribute,
+}
+
+fn bytes_eq_str(bytes: &[u8], s: &str) -> bool {
+    let sb = s.as_bytes();
+    if bytes.len() != sb.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] != sb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn str_to_bytes(s: &str) -> Vec<u8> {
+    let sb = s.as_bytes();
+    let mut out = Vec::with_capacity(sb.len());
+    let mut i: usize = 0;
+    while i < sb.len() {
+        out.push(sb[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Vertex attributes + optional index buffer, mirroring `threers::core::BufferGeometry`.
+///
+/// Uses strongly typed slots for standard attributes (`position`, `normal`, `uv`, `color`)
+/// plus a `Vec<NamedAttribute>` for custom attributes so the crate remains `core + alloc`
+/// without requiring `std::collections::HashMap`.
+pub struct BufferGeometry {
+    pub position: Option<BufferAttribute>,
+    pub normal: Option<BufferAttribute>,
+    pub uv: Option<BufferAttribute>,
+    pub color: Option<BufferAttribute>,
+    pub extra_attributes: Vec<NamedAttribute>,
+    pub index: Option<Vec<u32>>,
+    pub bounding_box: Option<Box3>,
+    pub bounding_sphere: Option<Sphere>,
+    pub bvh: Option<MeshBvh>,
+    pub groups: Vec<GeometryGroup>,
+    pub draw_range: DrawRange,
+    pub geometry_version: u32,
+}
+
+impl BufferGeometry {
+    pub fn new() -> Self {
+        Self {
+            position: None,
+            normal: None,
+            uv: None,
+            color: None,
+            extra_attributes: Vec::new(),
+            index: None,
+            bounding_box: None,
+            bounding_sphere: None,
+            bvh: None,
+            groups: Vec::new(),
+            draw_range: DrawRange::ALL,
+            geometry_version: 1,
+        }
+    }
+
+    pub fn bump_version(&mut self) -> &mut Self {
+        self.geometry_version = self.geometry_version.wrapping_add(1);
+        self
+    }
+
+    pub fn set_attribute(&mut self, name: &str, attr: BufferAttribute) -> &mut Self {
+        let nb = name.as_bytes();
+        if bytes_eq_str(nb, "position") {
+            self.position = Some(attr);
+            self.bounding_box = None;
+            self.bounding_sphere = None;
+            self.bvh = None;
+        } else if bytes_eq_str(nb, "normal") {
+            self.normal = Some(attr);
+        } else if bytes_eq_str(nb, "uv") {
+            self.uv = Some(attr);
+        } else if bytes_eq_str(nb, "color") {
+            self.color = Some(attr);
+        } else {
+            let mut found = false;
+            let mut i: usize = 0;
+            while i < self.extra_attributes.len() {
+                if bytes_eq_str(&self.extra_attributes[i].name, name) {
+                    self.extra_attributes[i].attribute = attr;
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found {
+                self.extra_attributes.push(NamedAttribute {
+                    name: str_to_bytes(name),
+                    attribute: attr,
+                });
+            }
+        }
+        self.bump_version();
+        self
+    }
+
+    pub fn get_attribute(&self, name: &str) -> Option<&BufferAttribute> {
+        let nb = name.as_bytes();
+        if bytes_eq_str(nb, "position") {
+            match &self.position {
+                Some(a) => Some(a),
+                None => None,
+            }
+        } else if bytes_eq_str(nb, "normal") {
+            match &self.normal {
+                Some(a) => Some(a),
+                None => None,
+            }
+        } else if bytes_eq_str(nb, "uv") {
+            match &self.uv {
+                Some(a) => Some(a),
+                None => None,
+            }
+        } else if bytes_eq_str(nb, "color") {
+            match &self.color {
+                Some(a) => Some(a),
+                None => None,
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < self.extra_attributes.len() {
+                if bytes_eq_str(&self.extra_attributes[i].name, name) {
+                    return Some(&self.extra_attributes[i].attribute);
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+
+    pub fn set_index(&mut self, indices: Vec<u32>) -> &mut Self {
+        self.index = Some(indices);
+        self.bvh = None;
+        self.bump_version();
+        self
+    }
+
+    pub fn add_group(&mut self, start: u32, count: u32, material_index: u32) -> &mut Self {
+        self.groups.push(GeometryGroup {
+            start,
+            count,
+            material_index,
+        });
+        self
+    }
+
+    pub fn clear_groups(&mut self) -> &mut Self {
+        self.groups.clear();
+        self
+    }
+
+    pub fn set_draw_range(&mut self, start: u32, count: u32) -> &mut Self {
+        self.draw_range = DrawRange { start, count };
+        self
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        match &self.position {
+            Some(pos) => pos.count(),
+            None => 0,
+        }
+    }
+
+    pub fn index_or_vertex_count(&self) -> usize {
+        match &self.index {
+            Some(idx) => idx.len(),
+            None => self.vertex_count(),
+        }
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.index_or_vertex_count() / 3
+    }
+
+    pub fn effective_draw_span(&self) -> (u32, u32) {
+        let total = self.index_or_vertex_count() as u32;
+        self.draw_range.clamp_to_total(total)
+    }
+
+    /// Span `(start, end)` of `draw_range` (optionally intersected with `group`),
+    /// returning `None` if empty — mirrors `threers::core::BufferGeometry::draw_span`.
+    pub fn draw_span(&self, group: Option<GeometryGroup>) -> Option<(u32, u32)> {
+        let total = self.index_or_vertex_count() as u32;
+        let (s, e) = match group {
+            Some(g) => self.draw_range.intersect_group(g, total),
+            None => self.draw_range.clamp_to_total(total),
+        };
+        if s < e {
+            Some((s, e))
+        } else {
+            None
+        }
+    }
+
+    pub fn bounding_box_or_compute(&self) -> Box3 {
+        if let Some(bb) = self.bounding_box {
+            return bb;
+        }
+        let mut bb = Box3::empty();
+        if let Some(pos) = &self.position {
+            let count = pos.count();
+            let mut i: usize = 0;
+            while i < count {
+                if let Some(v) = pos.get_vec3(i) {
+                    bb.expand_by_point(v);
+                }
+                i += 1;
+            }
+        }
+        bb
+    }
+
+    pub fn bounding_sphere_or_compute(&self) -> Sphere {
+        if let Some(bs) = self.bounding_sphere {
+            return bs;
+        }
+        let bb = self.bounding_box_or_compute();
+        if bb.is_empty() {
+            return Sphere::empty();
+        }
+        let center = bb.center();
+        let mut max_r2 = 0.0f32;
+        if let Some(pos) = &self.position {
+            let count = pos.count();
+            let mut i: usize = 0;
+            while i < count {
+                if let Some(v) = pos.get_vec3(i) {
+                    let d2 = (v - center).length_sq();
+                    if d2 > max_r2 {
+                        max_r2 = d2;
+                    }
+                }
+                i += 1;
+            }
+        }
+        Sphere::new(center, threers_math::scalar::sqrt_f32(max_r2))
+    }
+
+    pub fn compute_bounding_box(&mut self) -> Box3 {
+        let mut bb = Box3::empty();
+        if let Some(pos) = &self.position {
+            let count = pos.count();
+            let mut i: usize = 0;
+            while i < count {
+                if let Some(v) = pos.get_vec3(i) {
+                    bb.expand_by_point(v);
+                }
+                i += 1;
+            }
+        }
+        self.bounding_box = Some(bb);
+        bb
+    }
+
+    pub fn compute_bounding_sphere(&mut self) -> Sphere {
+        let bb = match self.bounding_box {
+            Some(b) => b,
+            None => self.compute_bounding_box(),
+        };
+        if bb.is_empty() {
+            let s = Sphere::empty();
+            self.bounding_sphere = Some(s);
+            return s;
+        }
+        let center = bb.center();
+        let mut max_r2 = 0.0f32;
+        if let Some(pos) = &self.position {
+            let count = pos.count();
+            let mut i: usize = 0;
+            while i < count {
+                if let Some(v) = pos.get_vec3(i) {
+                    let d2 = (v - center).length_sq();
+                    if d2 > max_r2 {
+                        max_r2 = d2;
+                    }
+                }
+                i += 1;
+            }
+        }
+        let s = Sphere::new(center, threers_math::scalar::sqrt_f32(max_r2));
+        self.bounding_sphere = Some(s);
+        s
+    }
+
+    /// Fetch the three vertex indices `(i0, i1, i2)` starting at index/vertex
+    /// offset `offset` (`offset`, `offset + 1`, `offset + 2`), returning `None`
+    /// if the triple or any referenced vertex index is out of bounds.
+    pub fn triangle_vertex_indices_at_offset(&self, offset: usize) -> Option<(usize, usize, usize)> {
+        let vcount = self.vertex_count();
+        match &self.index {
+            Some(idx) => {
+                if offset + 2 >= idx.len() {
+                    return None;
+                }
+                let a = idx[offset] as usize;
+                let b = idx[offset + 1] as usize;
+                let c = idx[offset + 2] as usize;
+                if a >= vcount || b >= vcount || c >= vcount {
+                    return None;
+                }
+                Some((a, b, c))
+            }
+            None => {
+                if offset + 2 >= vcount {
+                    return None;
+                }
+                Some((offset, offset + 1, offset + 2))
+            }
+        }
+    }
+
+    /// Fetch the three vertex indices `(i0, i1, i2)` of triangle `tri_index`,
+    /// returning `None` if out of bounds.
+    pub fn triangle_vertex_indices(&self, tri_index: usize) -> Option<(usize, usize, usize)> {
+        self.triangle_vertex_indices_at_offset(tri_index * 3)
+    }
+
+    /// Build and cache a flat binary BVH over all valid triangles for O(log N) raycasting.
+    pub fn compute_bvh(&mut self) {
+        let pos_attr = match &self.position {
+            Some(p) => p,
+            None => {
+                self.bvh = None;
+                return;
+            }
+        };
+        let total = self.index_or_vertex_count();
+        let est_tris = total / 3;
+        if est_tris == 0 || pos_attr.item_size < 3 {
+            self.bvh = None;
+            return;
+        }
+        let pos_arr = &pos_attr.array;
+        let stride = pos_attr.item_size;
+        let mut tri_offsets: Vec<u32> = Vec::with_capacity(est_tris);
+        let mut tri_mins: Vec<Vector3> = Vec::with_capacity(est_tris);
+        let mut tri_maxs: Vec<Vector3> = Vec::with_capacity(est_tris);
+        let mut tri_cents: Vec<Vector3> = Vec::with_capacity(est_tris);
+
+        let mut off: usize = 0;
+        while off + 2 < total {
+            if let Some((ia, ib, ic)) = self.triangle_vertex_indices_at_offset(off) {
+                let ba = ia * stride;
+                let bb = ib * stride;
+                let bc = ic * stride;
+                if ba + 2 < pos_arr.len() && bb + 2 < pos_arr.len() && bc + 2 < pos_arr.len() {
+                    let ax = pos_arr[ba]; let ay = pos_arr[ba + 1]; let az = pos_arr[ba + 2];
+                    let bx = pos_arr[bb]; let by = pos_arr[bb + 1]; let bz = pos_arr[bb + 2];
+                    let cx = pos_arr[bc]; let cy = pos_arr[bc + 1]; let cz = pos_arr[bc + 2];
+                    tri_offsets.push(off as u32);
+                    tri_mins.push(Vector3::new(
+                        min_f32(ax, min_f32(bx, cx)),
+                        min_f32(ay, min_f32(by, cy)),
+                        min_f32(az, min_f32(bz, cz)),
+                    ));
+                    tri_maxs.push(Vector3::new(
+                        max_f32(ax, max_f32(bx, cx)),
+                        max_f32(ay, max_f32(by, cy)),
+                        max_f32(az, max_f32(bz, cz)),
+                    ));
+                    tri_cents.push(Vector3::new(ax + bx + cx, ay + by + cy, az + bz + cz));
+                }
+            }
+            off += 3;
+        }
+
+        let n_tris = tri_offsets.len();
+        if n_tris == 0 {
+            self.bvh = None;
+            return;
+        }
+
+        let mut nodes: Vec<BvhNode> = Vec::with_capacity(n_tris * 2);
+        nodes.push(BvhNode {
+            min: Vector3::ZERO,
+            max: Vector3::ZERO,
+            left_or_first: 0,
+            count: n_tris as u32,
+        });
+
+        let mut stack: Vec<(usize, usize, usize, u32)> = Vec::with_capacity(48);
+        stack.push((0, 0, n_tris, 0));
+
+        while let Some((node_idx, start, count, depth)) = stack.pop() {
+            let mut nmin = tri_mins[start];
+            let mut nmax = tri_maxs[start];
+            let mut cmin = tri_cents[start];
+            let mut cmax = tri_cents[start];
+            let end = start + count;
+            let mut i = start + 1;
+            while i < end {
+                let mn = tri_mins[i];
+                let mx = tri_maxs[i];
+                let ct = tri_cents[i];
+                if mn.x < nmin.x { nmin.x = mn.x; }
+                if mn.y < nmin.y { nmin.y = mn.y; }
+                if mn.z < nmin.z { nmin.z = mn.z; }
+                if mx.x > nmax.x { nmax.x = mx.x; }
+                if mx.y > nmax.y { nmax.y = mx.y; }
+                if mx.z > nmax.z { nmax.z = mx.z; }
+                if ct.x < cmin.x { cmin.x = ct.x; }
+                if ct.y < cmin.y { cmin.y = ct.y; }
+                if ct.z < cmin.z { cmin.z = ct.z; }
+                if ct.x > cmax.x { cmax.x = ct.x; }
+                if ct.y > cmax.y { cmax.y = ct.y; }
+                if ct.z > cmax.z { cmax.z = ct.z; }
+                i += 1;
+            }
+            nodes[node_idx].min = nmin;
+            nodes[node_idx].max = nmax;
+
+            if count <= 4 || depth >= 20 {
+                nodes[node_idx].left_or_first = start as u32;
+                nodes[node_idx].count = count as u32;
+                continue;
+            }
+
+            let ex = cmax.x - cmin.x;
+            let ey = cmax.y - cmin.y;
+            let ez = cmax.z - cmin.z;
+            let mut axis: usize = 0;
+            let mut best_ext = ex;
+            if ey > best_ext {
+                axis = 1;
+                best_ext = ey;
+            }
+            if ez > best_ext {
+                axis = 2;
+                best_ext = ez;
+            }
+
+            let mut mid = start + (count / 2);
+            if best_ext > 1e-7 {
+                let split_val = if axis == 0 {
+                    0.5 * (cmin.x + cmax.x)
+                } else if axis == 1 {
+                    0.5 * (cmin.y + cmax.y)
+                } else {
+                    0.5 * (cmin.z + cmax.z)
+                };
+                let mut left = start;
+                let mut right = end;
+                while left < right {
+                    let c = tri_cents[left];
+                    let v = if axis == 0 { c.x } else if axis == 1 { c.y } else { c.z };
+                    if v < split_val {
+                        left += 1;
+                    } else {
+                        right -= 1;
+                        let to = tri_offsets[left]; tri_offsets[left] = tri_offsets[right]; tri_offsets[right] = to;
+                        let tmn = tri_mins[left]; tri_mins[left] = tri_mins[right]; tri_mins[right] = tmn;
+                        let tmx = tri_maxs[left]; tri_maxs[left] = tri_maxs[right]; tri_maxs[right] = tmx;
+                        let tc = tri_cents[left]; tri_cents[left] = tri_cents[right]; tri_cents[right] = tc;
+                    }
+                }
+                if left > start && left < end {
+                    mid = left;
+                }
+            }
+
+            let left_idx = nodes.len();
+            let right_idx = left_idx + 1;
+            nodes.push(BvhNode { min: Vector3::ZERO, max: Vector3::ZERO, left_or_first: 0, count: 0 });
+            nodes.push(BvhNode { min: Vector3::ZERO, max: Vector3::ZERO, left_or_first: 0, count: 0 });
+            nodes[node_idx].left_or_first = left_idx as u32;
+            nodes[node_idx].count = 0;
+
+            stack.push((right_idx, mid, end - mid, depth + 1));
+            stack.push((left_idx, start, mid - start, depth + 1));
+        }
+
+        self.bvh = Some(MeshBvh { nodes, tri_offsets });
+    }
+}

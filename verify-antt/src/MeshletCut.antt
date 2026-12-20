@@ -1,0 +1,42 @@
+-- A streaming cut admits a triangle only when both budgets permit it.
+-- Otherwise it begins a new meshlet with just this triangle. Budgets are
+-- parameters; even the first triangle must fit. Counts are in Nat units.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use cond
+from threers_specs.DrawRange use max_nat
+from threers_specs.IndirectBatch use offset, offset_monotone, scatter_index, scatter_disjoint
+
+abbrev pub cut_count : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+cut_count verts tris fresh mv mt first =
+  cond (leb (verts + fresh) mv) (cond (leb (tris + 1) mt) (verts + fresh) first) first
+
+abbrev pub cut_triangles : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+cut_triangles verts tris fresh mv mt =
+  cond (leb (verts + fresh) mv) (cond (leb (tris + 1) mt) (tris + 1) 1) 1
+
+pub vertex_bound : (v t added MAX_VERTS MAX_TRIS first : ℕ) → first ≤ MAX_VERTS
+  → cut_count v t added MAX_VERTS MAX_TRIS first ≤ MAX_VERTS
+vertex_bound v t added mv mt first h = grind
+
+pub triangle_bound : (v t added MAX_VERTS MAX_TRIS : ℕ) → 1 ≤ MAX_TRIS
+  → cut_triangles v t added MAX_VERTS MAX_TRIS ≤ MAX_TRIS
+triangle_bound v t added mv mt h = grind
+
+-- Applies separately to the vertex and primitive streams. Empty clusters
+-- have an empty half-open slice and may share a boundary.
+pub slices_disjoint : (counts : ℕ → ℕ) (i j : ℕ) → i < j
+  → offset counts i + counts i ≤ offset counts j
+slices_disjoint counts i j h = offset_monotone counts (suc i) j h
+
+pub writes_disjoint : (counts : ℕ → ℕ) (i j u v : ℕ) → i < j → u < counts i
+  → scatter_index counts i u < scatter_index counts j v
+writes_disjoint counts i j u v h b = scatter_disjoint counts i j u v h b
+
+-- Fold a pair of child error bounds into the measured simplification error.
+abbrev pub parent_error : ℕ → ℕ → ℕ → ℕ
+parent_error a b measured = max_nat (max_nat a b) measured
+
+pub parent_error_monotone : (a b m : ℕ)
+  → (a ≤ parent_error a b m) × (b ≤ parent_error a b m) × (m ≤ parent_error a b m)
+parent_error_monotone a b m = (grind, grind, grind)

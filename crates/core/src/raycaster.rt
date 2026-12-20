@@ -1,0 +1,977 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! CPU raycaster mirroring `threers::core::Raycaster` and three.js `Raycaster`.
+//!
+//! Supports `Mesh` (single- and multi-material via `mesh_draws`), `InstancedMesh`,
+//! `LineSegments` (plain list + `Line`/`LineLoop` strip), and `Points`.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::ObjectId;
+use crate::buffer_geometry::BufferGeometry;
+use crate::cameras::Camera;
+use crate::instanced_mesh::{InstancedMesh, MeshDraw};
+use crate::layers::Layers;
+use crate::materials::{Material, Side};
+use crate::object3d::{Mesh, Object3D, ObjectKind};
+use crate::primitives::{LineSegments, Points, Sprite};
+use crate::scene::Scene;
+use threers_math::scalar::{abs_f32, cos_f32, min_f32, sin_f32, sqrt_f32};
+use threers_math::{Box3, Matrix4, Ray, Sphere, Triangle, Vector2, Vector3};
+
+#[derive(Clone, Copy)]
+pub struct Face {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    /// Local-space geometric normal of `(a, b, c)` — unflipped even for `BackSide`.
+    pub normal: Vector3,
+    pub material_index: usize,
+}
+
+/// Ray hit record mirroring `threers::core::Intersection` / three.js `Intersection`.
+#[derive(Clone, Copy)]
+pub struct Intersection {
+    pub distance: f32,
+    pub point: Vector3,
+    pub face_index: usize,
+    pub object: ObjectId,
+    pub face: Option<Face>,
+    pub normal: Option<Vector3>,
+    pub uv: Option<Vector2>,
+    pub barycoord: Option<Vector3>,
+    pub instance_id: Option<usize>,
+    pub index: Option<usize>,
+    pub distance_to_ray: Option<f32>,
+}
+
+impl Intersection {
+    pub const fn new(distance: f32, point: Vector3, object: ObjectId) -> Self {
+        Self {
+            distance,
+            point,
+            face_index: 0,
+            object,
+            face: None,
+            normal: None,
+            uv: None,
+            barycoord: None,
+            instance_id: None,
+            index: None,
+            distance_to_ray: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ThresholdParams {
+    pub threshold: f32,
+}
+
+impl Default for ThresholdParams {
+    fn default() -> Self {
+        Self { threshold: 1.0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RaycasterParams {
+    pub line: ThresholdParams,
+    pub points: ThresholdParams,
+}
+
+impl Default for RaycasterParams {
+    fn default() -> Self {
+        Self {
+            line: ThresholdParams::default(),
+            points: ThresholdParams::default(),
+        }
+    }
+}
+
+/// Camera snapshot used for view-plane billboard (`Sprite`) raycasting,
+/// mirroring `threers::core::RaycastCamera`.
+#[derive(Clone, Copy)]
+pub struct RaycastCamera {
+    pub matrix_world: Matrix4,
+    pub matrix_world_inverse: Matrix4,
+    pub perspective: bool,
+}
+
+impl RaycastCamera {
+    pub fn from_camera<C: Camera>(camera: &C) -> Self {
+        let view = camera.view_matrix();
+        let proj = camera.projection_matrix();
+        Self {
+            matrix_world: view.invert(),
+            matrix_world_inverse: view,
+            perspective: proj.elements[15] == 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Raycaster {
+    pub ray: Ray,
+    pub near: f32,
+    pub far: f32,
+    pub layers: Layers,
+    pub params: RaycasterParams,
+    pub camera: Option<RaycastCamera>,
+    pub first_hit_only: bool,
+    pub include_invisible: bool,
+}
+
+struct HitCollector {
+    list: Vec<Intersection>,
+    first_only: bool,
+}
+
+impl HitCollector {
+    fn new(first_only: bool) -> Self {
+        Self {
+            list: Vec::new(),
+            first_only,
+        }
+    }
+
+    fn limit(&self, far: f32) -> f32 {
+        if self.first_only && self.list.len() > 0 {
+            min_f32(self.list[0].distance, far)
+        } else {
+            far
+        }
+    }
+
+    fn push(&mut self, hit: Intersection) {
+        if !self.first_only || self.list.len() == 0 {
+            self.list.push(hit);
+        } else if hit.distance < self.list[0].distance {
+            self.list[0] = hit;
+        }
+    }
+}
+
+impl Raycaster {
+    pub fn new(origin: Vector3, direction: Vector3) -> Self {
+        Self {
+            ray: Ray::new(origin, direction.normalize()),
+            near: 0.0,
+            far: f32::INFINITY,
+            layers: Layers::new(),
+            params: RaycasterParams::default(),
+            camera: None,
+            first_hit_only: false,
+            include_invisible: false,
+        }
+    }
+
+    pub fn set_from_camera<C: Camera>(&mut self, ndc_x: f32, ndc_y: f32, camera: &C) {
+        self.ray = camera.ray_from_ndc(ndc_x, ndc_y);
+        self.layers = camera.layers();
+        self.camera = Some(RaycastCamera::from_camera(camera));
+    }
+
+    /// Validate that a ray-intersection slice has exact length `expected`
+    /// before indexing into it.
+    pub fn expect_hits_len(hits: &[Intersection], expected: usize) -> bool {
+        hits.len() == expected
+    }
+
+    /// Bounds-checked access to an intersection entry, returning `None` for
+    /// empty or out-of-range indices.
+    pub fn hit_at<'a>(hits: &'a [Intersection], index: usize) -> Option<&'a Intersection> {
+        if index < hits.len() {
+            Some(&hits[index])
+        } else {
+            None
+        }
+    }
+
+    fn cast_mesh_draws(
+        &self,
+        object: ObjectId,
+        geometry: &BufferGeometry,
+        draws: &[MeshDraw],
+        matrix_world: &Matrix4,
+        local_sphere: Sphere,
+        local_bounds: Box3,
+        instance_id: Option<usize>,
+        hits: &mut HitCollector,
+    ) {
+        if draws.len() == 0 || local_sphere.is_empty() {
+            return;
+        }
+        let pos_attr = match &geometry.position {
+            Some(p) => p,
+            None => return,
+        };
+
+        let far = hits.limit(self.far);
+        if far < self.near {
+            return;
+        }
+
+        // World-space bounding sphere cull with ulp growth matching upstream threers.
+        let mut sphere = local_sphere.apply_matrix4(matrix_world);
+        sphere.radius += (sphere.radius + (sphere.center - self.ray.origin).length()) * 1e-6;
+        let from_near = self.ray.recast(self.near);
+        if !sphere.contains_point(from_near.origin) {
+            match from_near.intersect_sphere(&sphere) {
+                Some(t) => {
+                    if t > far - self.near {
+                        return;
+                    }
+                }
+                None => return,
+            }
+        }
+
+        let inv_world = matrix_world.invert();
+        let local_ray = self.ray.apply_matrix4(&inv_world);
+        let inv_dir = Vector3::new(
+            1.0 / local_ray.direction.x,
+            1.0 / local_ray.direction.y,
+            1.0 / local_ray.direction.z,
+        );
+        if !local_bounds.is_empty() && local_ray.intersect_box_inv(inv_dir, &local_bounds).is_none() {
+            return;
+        }
+
+        let pos_arr = &pos_attr.array;
+        let pos_stride = pos_attr.item_size;
+        if pos_stride < 3 {
+            return;
+        }
+
+        // Fast BVH path: single full-range draw with precomputed `MeshBvh`.
+        let total_elems = geometry.index_or_vertex_count() as u32;
+        if draws.len() == 1 && draws[0].start == 0 && draws[0].end == total_elems {
+            if let Some(bvh) = &geometry.bvh {
+                let draw = draws[0];
+                let side = draw.material.side();
+                let backface_cull = match side {
+                    Side::Front => true,
+                    Side::Back => true,
+                    Side::Double => false,
+                };
+                let flip_winding = match side {
+                    Side::Back => true,
+                    _ => false,
+                };
+                let me = &matrix_world.elements;
+                let ldx = local_ray.direction.x;
+                let ldy = local_ray.direction.y;
+                let ldz = local_ray.direction.z;
+                let wdx = me[0] * ldx + me[4] * ldy + me[8] * ldz;
+                let wdy = me[1] * ldx + me[5] * ldy + me[9] * ldz;
+                let wdz = me[2] * ldx + me[6] * ldy + me[10] * ldz;
+                let world_scale = sqrt_f32(wdx * wdx + wdy * wdy + wdz * wdz);
+                let inv_world_scale = if world_scale > 1e-12 { 1.0 / world_scale } else { 0.0 };
+                let mut best_local_t = if hits.first_only && inv_world_scale > 0.0 && far < f32::INFINITY {
+                    far * inv_world_scale * 1.0002
+                } else {
+                    f32::INFINITY
+                };
+
+                let mut stack = [0usize; 48];
+                let mut sp: usize = 1;
+                stack[0] = 0;
+
+                while sp > 0 {
+                    sp -= 1;
+                    let ni = stack[sp];
+                    let node = bvh.nodes[ni];
+                    if node.count > 0 {
+                        let first = node.left_or_first as usize;
+                        let end_tri = first + (node.count as usize);
+                        let mut k = first;
+                        while k < end_tri {
+                            let offset = bvh.tri_offsets[k] as usize;
+                            k += 1;
+                            if let Some((ia, ib, ic)) = geometry.triangle_vertex_indices_at_offset(offset) {
+                                let ba = ia * pos_stride;
+                                let bb = ib * pos_stride;
+                                let bc = ic * pos_stride;
+                                if ba + 2 >= pos_arr.len() || bb + 2 >= pos_arr.len() || bc + 2 >= pos_arr.len() {
+                                    continue;
+                                }
+                                let pa = Vector3::new(pos_arr[ba], pos_arr[ba + 1], pos_arr[ba + 2]);
+                                let pb = Vector3::new(pos_arr[bb], pos_arr[bb + 1], pos_arr[bb + 2]);
+                                let pc = Vector3::new(pos_arr[bc], pos_arr[bc + 1], pos_arr[bc + 2]);
+
+                                let hit_w = if flip_winding {
+                                    match local_ray.intersect_triangle_weights(pa, pc, pb, backface_cull) {
+                                        Some((t_local, w_c, w_b)) => Some((t_local, w_b, w_c)),
+                                        None => None,
+                                    }
+                                } else {
+                                    local_ray.intersect_triangle_weights(pa, pb, pc, backface_cull)
+                                };
+
+                                if let Some((t_local, wb, wc)) = hit_w {
+                                    if hits.first_only && t_local > best_local_t {
+                                        continue;
+                                    }
+                                    let wa = 1.0 - wb - wc;
+                                    let local_pt = Vector3::new(
+                                        pa.x * wa + pb.x * wb + pc.x * wc,
+                                        pa.y * wa + pb.y * wb + pc.y * wc,
+                                        pa.z * wa + pb.z * wb + pc.z * wc,
+                                    );
+                                    let world_pt = local_pt.apply_matrix4(matrix_world);
+                                    let dist = (world_pt - self.ray.origin).length();
+                                    if dist >= self.near && dist <= hits.limit(self.far) {
+                                        if hits.first_only && t_local < best_local_t {
+                                            best_local_t = t_local * 1.0002;
+                                        }
+                                        let face_n = Triangle::new(pa, pb, pc).normal();
+                                        let interp_normal = match &geometry.normal {
+                                            Some(na) => match (na.get_vec3(ia), na.get_vec3(ib), na.get_vec3(ic)) {
+                                                (Some(n0), Some(n1), Some(n2)) => {
+                                                    let mut n = n0 * wa + n1 * wb + n2 * wc;
+                                                    if n.dot(local_ray.direction) > 0.0 {
+                                                        n = -n;
+                                                    }
+                                                    Some(n)
+                                                }
+                                                _ => None,
+                                            },
+                                            None => None,
+                                        };
+                                        let interp_uv = match &geometry.uv {
+                                            Some(ua) => match (ua.get_vec2(ia), ua.get_vec2(ib), ua.get_vec2(ic)) {
+                                                (Some(u0), Some(u1), Some(u2)) => Some(u0 * wa + u1 * wb + u2 * wc),
+                                                _ => None,
+                                            },
+                                            None => None,
+                                        };
+                                        let mut hit = Intersection::new(dist, world_pt, object);
+                                        hit.face_index = offset / 3;
+                                        hit.face = Some(Face {
+                                            a: ia,
+                                            b: ib,
+                                            c: ic,
+                                            normal: face_n,
+                                            material_index: draw.material_index as usize,
+                                        });
+                                        hit.normal = interp_normal;
+                                        hit.uv = interp_uv;
+                                        hit.barycoord = Some(Vector3::new(wa, wb, wc));
+                                        hit.instance_id = instance_id;
+                                        hits.push(hit);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let li = node.left_or_first as usize;
+                        let ri = li + 1;
+                        let ln = bvh.nodes[li];
+                        let rn = bvh.nodes[ri];
+                        let tl = local_ray.intersect_box_inv(inv_dir, &Box3 { min: ln.min, max: ln.max });
+                        let tr = local_ray.intersect_box_inv(inv_dir, &Box3 { min: rn.min, max: rn.max });
+                        match (tl, tr) {
+                            (Some(dl), Some(dr)) => {
+                                let ok_l = !hits.first_only || dl <= best_local_t;
+                                let ok_r = !hits.first_only || dr <= best_local_t;
+                                if ok_l && ok_r {
+                                    if dl <= dr {
+                                        if sp + 2 <= 48 {
+                                            stack[sp] = ri;
+                                            stack[sp + 1] = li;
+                                            sp += 2;
+                                        }
+                                    } else if sp + 2 <= 48 {
+                                        stack[sp] = li;
+                                        stack[sp + 1] = ri;
+                                        sp += 2;
+                                    }
+                                } else if ok_l && sp < 48 {
+                                    stack[sp] = li;
+                                    sp += 1;
+                                } else if ok_r && sp < 48 {
+                                    stack[sp] = ri;
+                                    sp += 1;
+                                }
+                            }
+                            (Some(dl), None) => {
+                                if (!hits.first_only || dl <= best_local_t) && sp < 48 {
+                                    stack[sp] = li;
+                                    sp += 1;
+                                }
+                            }
+                            (None, Some(dr)) => {
+                                if (!hits.first_only || dr <= best_local_t) && sp < 48 {
+                                    stack[sp] = ri;
+                                    sp += 1;
+                                }
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        let mut di: usize = 0;
+        while di < draws.len() {
+            let draw = draws[di];
+            let side = draw.material.side();
+            let backface_cull = match side {
+                Side::Front => true,
+                Side::Back => true,
+                Side::Double => false,
+            };
+            let flip_winding = match side {
+                Side::Back => true,
+                _ => false,
+            };
+
+            let mut j = draw.start as usize;
+            let end = draw.end as usize;
+            while j < end {
+                let ti = j / 3;
+                let offset = j;
+                j += 3;
+                if let Some((ia, ib, ic)) = geometry.triangle_vertex_indices_at_offset(offset) {
+                    let pa = match pos_attr.get_vec3(ia) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let pb = match pos_attr.get_vec3(ib) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let pc = match pos_attr.get_vec3(ic) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+
+                    let hit_w = if flip_winding {
+                        match local_ray.intersect_triangle_weights(pa, pc, pb, backface_cull) {
+                            Some((t_local, w_c, w_b)) => Some((t_local, w_b, w_c)),
+                            None => None,
+                        }
+                    } else {
+                        local_ray.intersect_triangle_weights(pa, pb, pc, backface_cull)
+                    };
+
+                    if let Some((_t_local, wb, wc)) = hit_w {
+                        let wa = 1.0 - wb - wc;
+                        let local_pt = pa * wa + pb * wb + pc * wc;
+                        let world_pt = local_pt.apply_matrix4(matrix_world);
+                        let dist = (world_pt - self.ray.origin).length();
+                        if dist >= self.near && dist <= hits.limit(self.far) {
+                            // Upstream parity: face.normal is always geometric normal of
+                            // (pa, pb, pc) in local space (never flipped); interpolated
+                            // normal is flipped to face local_ray and not renormalized.
+                            let face_n = Triangle::new(pa, pb, pc).normal();
+                            let interp_normal = match &geometry.normal {
+                                Some(na) => match (na.get_vec3(ia), na.get_vec3(ib), na.get_vec3(ic)) {
+                                    (Some(n0), Some(n1), Some(n2)) => {
+                                        let mut n = n0 * wa + n1 * wb + n2 * wc;
+                                        if n.dot(local_ray.direction) > 0.0 {
+                                            n = -n;
+                                        }
+                                        Some(n)
+                                    }
+                                    _ => None,
+                                },
+                                None => None,
+                            };
+                            let interp_uv = match &geometry.uv {
+                                Some(ua) => match (ua.get_vec2(ia), ua.get_vec2(ib), ua.get_vec2(ic)) {
+                                    (Some(u0), Some(u1), Some(u2)) => Some(u0 * wa + u1 * wb + u2 * wc),
+                                    _ => None,
+                                },
+                                None => None,
+                            };
+                            let mut hit = Intersection::new(dist, world_pt, object);
+                            hit.face_index = ti;
+                            hit.face = Some(Face {
+                                a: ia,
+                                b: ib,
+                                c: ic,
+                                normal: face_n,
+                                material_index: draw.material_index as usize,
+                            });
+                            hit.normal = interp_normal;
+                            hit.uv = interp_uv;
+                            hit.barycoord = Some(Vector3::new(wa, wb, wc));
+                            hit.instance_id = instance_id;
+                            hits.push(hit);
+                        }
+                    }
+                }
+            }
+            di += 1;
+        }
+    }
+
+    pub fn intersect_mesh(
+        &self,
+        object: ObjectId,
+        mesh: &Mesh,
+        matrix_world: &Matrix4,
+        out: &mut Vec<Intersection>,
+    ) {
+        let draws = mesh.draws();
+        let sphere = mesh.geometry.bounding_sphere_or_compute();
+        let bounds = mesh.geometry.bounding_box_or_compute();
+        let mut collector = HitCollector::new(self.first_hit_only);
+        self.cast_mesh_draws(
+            object,
+            &mesh.geometry,
+            &draws,
+            matrix_world,
+            sphere,
+            bounds,
+            None,
+            &mut collector,
+        );
+        let mut i: usize = 0;
+        while i < collector.list.len() {
+            out.push(collector.list[i]);
+            i += 1;
+        }
+    }
+
+    fn raycast_mesh(&self, id: ObjectId, obj: &Object3D, mesh: &Mesh, hits: &mut HitCollector) {
+        let sphere = mesh.geometry.bounding_sphere_or_compute();
+        let bounds = mesh.geometry.bounding_box_or_compute();
+        if mesh.materials.len() == 0 {
+            if let Some((start, end)) = mesh.geometry.draw_span(None) {
+                let single = [MeshDraw {
+                    start,
+                    end,
+                    material: mesh.material,
+                    material_index: 0,
+                }];
+                self.cast_mesh_draws(
+                    id,
+                    &mesh.geometry,
+                    &single,
+                    &obj.matrix_world,
+                    sphere,
+                    bounds,
+                    None,
+                    hits,
+                );
+            }
+            return;
+        }
+        let draws = mesh.draws();
+        self.cast_mesh_draws(
+            id,
+            &mesh.geometry,
+            &draws,
+            &obj.matrix_world,
+            sphere,
+            bounds,
+            None,
+            hits,
+        );
+    }
+
+    fn raycast_instanced(
+        &self,
+        id: ObjectId,
+        obj: &Object3D,
+        im: &InstancedMesh,
+        hits: &mut HitCollector,
+    ) {
+        let sphere = im.geometry.bounding_sphere_or_compute();
+        let bounds = im.geometry.bounding_box_or_compute();
+        if im.materials.len() == 0 {
+            let (start, end) = match im.geometry.draw_span(None) {
+                Some(s) => s,
+                None => return,
+            };
+            let single = [MeshDraw {
+                start,
+                end,
+                material: im.material,
+                material_index: 0,
+            }];
+            let mut inst: usize = 0;
+            while inst < im.transforms.len() {
+                let world = obj.matrix_world.multiply(&im.transforms[inst]);
+                self.cast_mesh_draws(
+                    id,
+                    &im.geometry,
+                    &single,
+                    &world,
+                    sphere,
+                    bounds,
+                    Some(inst),
+                    hits,
+                );
+                inst += 1;
+            }
+            return;
+        }
+        let draws = im.draws();
+        if draws.len() == 0 {
+            return;
+        }
+        let mut inst: usize = 0;
+        while inst < im.transforms.len() {
+            let world = obj.matrix_world.multiply(&im.transforms[inst]);
+            self.cast_mesh_draws(
+                id,
+                &im.geometry,
+                &draws,
+                &world,
+                sphere,
+                bounds,
+                Some(inst),
+                hits,
+            );
+            inst += 1;
+        }
+    }
+
+    fn threshold_setup(
+        &self,
+        geometry: &BufferGeometry,
+        obj: &Object3D,
+        threshold: f32,
+        hits: &HitCollector,
+    ) -> Option<(Ray, f32)> {
+        let mut sphere = geometry.bounding_sphere_or_compute();
+        if sphere.is_empty() {
+            return None;
+        }
+        sphere = sphere.apply_matrix4(&obj.matrix_world);
+        sphere.radius += threshold;
+        if !self.ray.intersects_sphere(&sphere) {
+            return None;
+        }
+        if !sphere.contains_point(self.ray.origin) {
+            if let Some(t) = self.ray.intersect_sphere(&sphere) {
+                if t > hits.limit(self.far) {
+                    return None;
+                }
+            }
+        }
+        let inv_world = obj.matrix_world.invert();
+        let local = self.ray.apply_matrix4(&inv_world);
+        let avg_scale = (obj.scale.x + obj.scale.y + obj.scale.z) / 3.0;
+        if abs_f32(avg_scale) < 1e-12 {
+            return None;
+        }
+        let local_threshold = threshold / avg_scale;
+        Some((local, local_threshold * local_threshold))
+    }
+
+    fn raycast_line_segments(
+        &self,
+        id: ObjectId,
+        obj: &Object3D,
+        ls: &LineSegments,
+        hits: &mut HitCollector,
+    ) {
+        let (geometry, step, closed) = match &ls.strip {
+            Some(strip) => (&strip.geometry, 1usize, strip.closed),
+            None => (&ls.geometry, 2usize, false),
+        };
+        let pos_attr = match &geometry.position {
+            Some(p) => p,
+            None => return,
+        };
+        let (local, local_threshold_sq) = match self.threshold_setup(
+            geometry,
+            obj,
+            self.params.line.threshold,
+            hits,
+        ) {
+            Some(v) => v,
+            None => return,
+        };
+
+        let count = geometry.index_or_vertex_count();
+        let mut start = geometry.draw_range.start as usize;
+        if start > count {
+            start = count;
+        }
+        let mut end = geometry.draw_range.end() as usize;
+        if end > count {
+            end = count;
+        }
+
+        let mut i = start;
+        while i + 1 < end {
+            let a = match &geometry.index {
+                Some(idx) => idx[i] as usize,
+                None => i,
+            };
+            let b = match &geometry.index {
+                Some(idx) => idx[i + 1] as usize,
+                None => i + 1,
+            };
+            if let (Some(va), Some(vb)) = (pos_attr.get_vec3(a), pos_attr.get_vec3(b)) {
+                let (dist_sq, on_ray, on_seg) = local.distance_sq_to_segment(va, vb);
+                if dist_sq <= local_threshold_sq {
+                    let distance =
+                        (on_ray.apply_matrix4(&obj.matrix_world) - self.ray.origin).length();
+                    if distance >= self.near && distance <= hits.limit(self.far) {
+                        let mut hit = Intersection::new(
+                            distance,
+                            on_seg.apply_matrix4(&obj.matrix_world),
+                            id,
+                        );
+                        hit.face_index = (i - start) / step;
+                        hit.index = Some(a);
+                        hits.push(hit);
+                    }
+                }
+            }
+            i += step;
+        }
+
+        if closed && end > start {
+            let a = match &geometry.index {
+                Some(idx) => idx[end - 1] as usize,
+                None => end - 1,
+            };
+            let b = match &geometry.index {
+                Some(idx) => idx[start] as usize,
+                None => start,
+            };
+            if let (Some(va), Some(vb)) = (pos_attr.get_vec3(a), pos_attr.get_vec3(b)) {
+                let (dist_sq, on_ray, on_seg) = local.distance_sq_to_segment(va, vb);
+                if dist_sq <= local_threshold_sq {
+                    let distance =
+                        (on_ray.apply_matrix4(&obj.matrix_world) - self.ray.origin).length();
+                    if distance >= self.near && distance <= hits.limit(self.far) {
+                        let mut hit = Intersection::new(
+                            distance,
+                            on_seg.apply_matrix4(&obj.matrix_world),
+                            id,
+                        );
+                        hit.face_index = end - start - 1;
+                        hit.index = Some(a);
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+    }
+
+    fn raycast_points(
+        &self,
+        id: ObjectId,
+        obj: &Object3D,
+        pts: &Points,
+        hits: &mut HitCollector,
+    ) {
+        let geometry = &pts.geometry;
+        let pos_attr = match &geometry.position {
+            Some(p) => p,
+            None => return,
+        };
+        let (local, local_threshold_sq) = match self.threshold_setup(
+            geometry,
+            obj,
+            self.params.points.threshold,
+            hits,
+        ) {
+            Some(v) => v,
+            None => return,
+        };
+
+        let count = geometry.index_or_vertex_count();
+        let mut start = geometry.draw_range.start as usize;
+        if start > count {
+            start = count;
+        }
+        let mut end = geometry.draw_range.end() as usize;
+        if end > count {
+            end = count;
+        }
+
+        let mut i = start;
+        while i < end {
+            let v = match &geometry.index {
+                Some(idx) => idx[i] as usize,
+                None => i,
+            };
+            if let Some(p) = pos_attr.get_vec3(v) {
+                let dist_sq = local.distance_sq_to_point(p);
+                // Upstream threers/three.js parity: strict `<` for points.
+                if dist_sq < local_threshold_sq {
+                    let point = local
+                        .closest_point_to_point(p)
+                        .apply_matrix4(&obj.matrix_world);
+                    let distance = (point - self.ray.origin).length();
+                    if distance >= self.near && distance <= hits.limit(self.far) {
+                        let mut hit = Intersection::new(distance, point, id);
+                        hit.face_index = v;
+                        hit.index = Some(v);
+                        hit.distance_to_ray = Some(sqrt_f32(dist_sq));
+                        hits.push(hit);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn raycast_sprite(
+        &self,
+        id: ObjectId,
+        obj: &Object3D,
+        sprite: &Sprite,
+        hits: &mut HitCollector,
+    ) {
+        let camera = match self.camera {
+            Some(c) => c,
+            None => return,
+        };
+        let e = &obj.matrix_world.elements;
+        let mut world_scale = Vector3::new(
+            Vector3::new(e[0], e[1], e[2]).length(),
+            Vector3::new(e[4], e[5], e[6]).length(),
+            Vector3::new(e[8], e[9], e[10]).length(),
+        );
+        let model_view = camera.matrix_world_inverse.multiply(&obj.matrix_world);
+        let mv = &model_view.elements;
+        let mv_position = Vector3::new(mv[12], mv[13], mv[14]);
+        let (rotation, size_attenuation) = match sprite.material {
+            Material::Sprite(m) => (m.rotation, m.size_attenuation),
+            _ => (0.0, true),
+        };
+        if camera.perspective && !size_attenuation {
+            world_scale = world_scale * (-mv_position.z);
+        }
+        let sin_r = sin_f32(rotation);
+        let cos_r = cos_f32(rotation);
+        let center = sprite.center;
+
+        let va = sprite_corner(-0.5, -0.5, center, world_scale, rotation, sin_r, cos_r, mv_position, &camera.matrix_world);
+        let mut vb = sprite_corner(0.5, -0.5, center, world_scale, rotation, sin_r, cos_r, mv_position, &camera.matrix_world);
+        let vc = sprite_corner(0.5, 0.5, center, world_scale, rotation, sin_r, cos_r, mv_position, &camera.matrix_world);
+        let uv_a = Vector2::new(0.0, 0.0);
+        let mut uv_b = Vector2::new(1.0, 0.0);
+        let uv_c = Vector2::new(1.0, 1.0);
+
+        let t = match self.ray.intersect_triangle_weights(va, vb, vc, false) {
+            Some((t_hit, _, _)) => t_hit,
+            None => {
+                vb = sprite_corner(-0.5, 0.5, center, world_scale, rotation, sin_r, cos_r, mv_position, &camera.matrix_world);
+                uv_b = Vector2::new(0.0, 1.0);
+                match self.ray.intersect_triangle_weights(va, vc, vb, false) {
+                    Some((t_hit, _, _)) => t_hit,
+                    None => return,
+                }
+            }
+        };
+        let point = self.ray.at(t);
+        let distance = (point - self.ray.origin).length();
+        if distance < self.near || distance > hits.limit(self.far) {
+            return;
+        }
+        let w = Triangle::new(va, vb, vc).barycoord(point);
+        let uv = Vector2::new(
+            uv_a.x * w.x + uv_b.x * w.y + uv_c.x * w.z,
+            uv_a.y * w.x + uv_b.y * w.y + uv_c.y * w.z,
+        );
+        let mut hit = Intersection::new(distance, point, id);
+        hit.uv = Some(uv);
+        hits.push(hit);
+    }
+
+    pub fn intersect_scene(&self, scene: &Scene) -> Vec<Intersection> {
+        let mut collector = HitCollector::new(self.first_hit_only);
+        let mut fixed_stack = [scene.root; 64];
+        let mut sp: usize = 1;
+        let mut overflow: Vec<ObjectId> = Vec::new();
+        while sp > 0 || overflow.len() > 0 {
+            let id = if overflow.len() > 0 {
+                match overflow.pop() {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                sp -= 1;
+                fixed_stack[sp]
+            };
+            if let Some(obj) = scene.arena.get(id) {
+                if !self.include_invisible && !obj.visible {
+                    continue;
+                }
+                if self.layers.test(&obj.layers) {
+                    match &obj.kind {
+                        ObjectKind::Mesh(mesh) => {
+                            self.raycast_mesh(id, obj, mesh, &mut collector);
+                        }
+                        ObjectKind::InstancedMesh(im) => {
+                            self.raycast_instanced(id, obj, im, &mut collector);
+                        }
+                        ObjectKind::LineSegments(ls) => {
+                            self.raycast_line_segments(id, obj, ls, &mut collector);
+                        }
+                        ObjectKind::Points(pts) => {
+                            self.raycast_points(id, obj, pts, &mut collector);
+                        }
+                        ObjectKind::Sprite(sprite) => {
+                            self.raycast_sprite(id, obj, sprite, &mut collector);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut k = obj.children.len();
+                while k > 0 {
+                    k -= 1;
+                    let child = obj.children[k];
+                    if sp < 64 {
+                        fixed_stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
+            }
+        }
+        // Stable insertion sort by ascending distance (avoids std slice sort deps).
+        let mut hits = collector.list;
+        let mut j: usize = 1;
+        while j < hits.len() {
+            let key = hits[j];
+            let mut k = j;
+            while k > 0 && hits[k - 1].distance > key.distance {
+                hits[k] = hits[k - 1];
+                k -= 1;
+            }
+            hits[k] = key;
+            j += 1;
+        }
+        hits
+    }
+}
+
+fn sprite_corner(
+    x: f32,
+    y: f32,
+    center: Vector2,
+    world_scale: Vector3,
+    rotation: f32,
+    sin_r: f32,
+    cos_r: f32,
+    mv_position: Vector3,
+    cam_world: &Matrix4,
+) -> Vector3 {
+    let ax = (x - center.x + 0.5) * world_scale.x;
+    let ay = (y - center.y + 0.5) * world_scale.y;
+    let (rx, ry) = if rotation != 0.0 {
+        (cos_r * ax - sin_r * ay, sin_r * ax + cos_r * ay)
+    } else {
+        (ax, ay)
+    };
+    Vector3::new(mv_position.x + rx, mv_position.y + ry, mv_position.z).apply_matrix4(cam_world)
+}

@@ -1,0 +1,274 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Perspective and orthographic cameras mirroring `threers::cameras`.
+
+#![dialect(Rust)]
+
+use crate::layers::Layers;
+use threers_math::scalar::{abs_f32, max_f32, tan_f32, to_degrees_f32, to_radians_f32};
+use threers_math::{Frustum, Matrix4, Ray, Vector3};
+
+#[derive(Clone, Copy)]
+pub struct ViewOffset {
+    pub full_width: f32,
+    pub full_height: f32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ViewOffset {
+    pub fn apply(&self, proj: Matrix4) -> Matrix4 {
+        proj.sub_view(
+            (self.full_width, self.full_height),
+            (self.x, self.y, self.width, self.height),
+        )
+    }
+}
+
+pub trait Camera {
+    fn view_matrix(&self) -> Matrix4;
+    fn projection_matrix(&self) -> Matrix4;
+    fn position(&self) -> Vector3;
+    fn near_far(&self) -> (f32, f32);
+    fn layers(&self) -> Layers;
+    fn ray_from_ndc(&self, ndc_x: f32, ndc_y: f32) -> Ray;
+
+    fn view_projection(&self) -> Matrix4 {
+        self.projection_matrix().multiply(&self.view_matrix())
+    }
+
+    fn frustum(&self) -> Frustum {
+        Frustum::from_projection_matrix(&self.view_projection())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PerspectiveCamera {
+    pub position: Vector3,
+    pub target: Vector3,
+    pub up: Vector3,
+    /// Vertical field of view in radians (`new` takes degrees, as in three.js).
+    pub fov: f32,
+    pub aspect: f32,
+    pub near: f32,
+    pub far: f32,
+    pub shift_x: f32,
+    pub shift_y: f32,
+    pub layers: Layers,
+    pub view_offset: Option<ViewOffset>,
+    pub zoom: f32,
+}
+
+impl PerspectiveCamera {
+    pub fn new(fov_deg: f32, aspect: f32, near: f32, far: f32) -> Self {
+        Self {
+            position: Vector3::new(0.0, 0.0, 5.0),
+            target: Vector3::ZERO,
+            up: Vector3::UP,
+            fov: to_radians_f32(fov_deg),
+            aspect,
+            near,
+            far,
+            shift_x: 0.0,
+            shift_y: 0.0,
+            layers: Layers::new(),
+            view_offset: None,
+            zoom: 1.0,
+        }
+    }
+
+    pub fn fov_degrees(&self) -> f32 {
+        to_degrees_f32(self.fov)
+    }
+
+    pub fn set_fov_degrees(&mut self, degrees: f32) {
+        self.fov = to_radians_f32(degrees);
+    }
+
+    pub fn look_at(&mut self, target: Vector3) -> &mut Self {
+        self.target = target;
+        self
+    }
+
+    pub fn set_view_offset(
+        &mut self,
+        full_width: f32,
+        full_height: f32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> &mut Self {
+        self.view_offset = Some(ViewOffset {
+            full_width,
+            full_height,
+            x,
+            y,
+            width,
+            height,
+        });
+        self
+    }
+
+    pub fn clear_view_offset(&mut self) -> &mut Self {
+        self.view_offset = None;
+        self
+    }
+
+    pub fn full_projection(&self) -> Matrix4 {
+        if abs_f32(self.shift_x) > 1e-8 || abs_f32(self.shift_y) > 1e-8 {
+            Matrix4::perspective_with_shift(
+                self.fov,
+                self.aspect,
+                self.near,
+                self.far,
+                self.shift_x,
+                self.shift_y,
+            )
+        } else {
+            Matrix4::perspective(self.fov, self.aspect, self.near, self.far)
+        }
+    }
+
+    pub fn to_screen(&self, point: Vector3, width: f32, height: f32) -> Option<(f32, f32, f32)> {
+        let forward = (self.target - self.position).normalize();
+        let right = forward.cross(self.up).normalize();
+        let up = right.cross(forward);
+        let d = point - self.position;
+        let depth = d.dot(forward);
+        if depth < max_f32(self.near, 1e-6) {
+            return None;
+        }
+        let half = tan_f32(self.fov * 0.5) * depth;
+        let x = d.dot(right) / (half * self.aspect);
+        let y = d.dot(up) / half;
+        Some(((x + 1.0) * 0.5 * width, (1.0 - y) * 0.5 * height, depth))
+    }
+}
+
+impl Camera for PerspectiveCamera {
+    fn view_matrix(&self) -> Matrix4 {
+        Matrix4::look_at(self.position, self.target, self.up)
+    }
+
+    fn projection_matrix(&self) -> Matrix4 {
+        let m = self.full_projection();
+        match self.view_offset {
+            Some(v) => v.apply(m),
+            None => m,
+        }
+    }
+
+    fn position(&self) -> Vector3 {
+        self.position
+    }
+
+    fn near_far(&self) -> (f32, f32) {
+        (self.near, self.far)
+    }
+
+    fn layers(&self) -> Layers {
+        self.layers
+    }
+
+    fn ray_from_ndc(&self, ndc_x: f32, ndc_y: f32) -> Ray {
+        let view = self.view_matrix();
+        let proj = self.projection_matrix();
+        let far_world = Vector3::new(ndc_x, ndc_y, 0.5).unproject(&view, &proj);
+        let dir = (far_world - self.position).normalize();
+        Ray::new(self.position, dir)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct OrthographicCamera {
+    pub position: Vector3,
+    pub target: Vector3,
+    pub up: Vector3,
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub near: f32,
+    pub far: f32,
+    pub layers: Layers,
+    pub view_offset: Option<ViewOffset>,
+    pub zoom: f32,
+}
+
+impl OrthographicCamera {
+    pub fn new(left: f32, right: f32, top: f32, bottom: f32, near: f32, far: f32) -> Self {
+        Self {
+            position: Vector3::new(0.0, 0.0, 5.0),
+            target: Vector3::ZERO,
+            up: Vector3::UP,
+            left,
+            right,
+            top,
+            bottom,
+            near,
+            far,
+            layers: Layers::new(),
+            view_offset: None,
+            zoom: 1.0,
+        }
+    }
+
+    pub fn look_at(&mut self, target: Vector3) -> &mut Self {
+        self.target = target;
+        self
+    }
+
+    pub fn set_aspect(&mut self, aspect: f32) {
+        let v_half = abs_f32(self.top - self.bottom) * 0.5;
+        let h_half = v_half * aspect;
+        let cx = (self.left + self.right) * 0.5;
+        self.left = cx - h_half;
+        self.right = cx + h_half;
+    }
+}
+
+impl Camera for OrthographicCamera {
+    fn view_matrix(&self) -> Matrix4 {
+        Matrix4::look_at(self.position, self.target, self.up)
+    }
+
+    fn projection_matrix(&self) -> Matrix4 {
+        let m = Matrix4::orthographic(
+            self.left,
+            self.right,
+            self.top,
+            self.bottom,
+            self.near,
+            self.far,
+        );
+        match self.view_offset {
+            Some(v) => v.apply(m),
+            None => m,
+        }
+    }
+
+    fn position(&self) -> Vector3 {
+        self.position
+    }
+
+    fn near_far(&self) -> (f32, f32) {
+        (self.near, self.far)
+    }
+
+    fn layers(&self) -> Layers {
+        self.layers
+    }
+
+    fn ray_from_ndc(&self, ndc_x: f32, ndc_y: f32) -> Ray {
+        let view = self.view_matrix();
+        let proj = self.projection_matrix();
+        let p_near = Vector3::new(ndc_x, ndc_y, 0.0).unproject(&view, &proj);
+        let p_far = Vector3::new(ndc_x, ndc_y, 1.0).unproject(&view, &proj);
+        Ray::new(p_near, (p_far - p_near).normalize())
+    }
+}

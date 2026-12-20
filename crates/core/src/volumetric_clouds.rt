@@ -1,0 +1,408 @@
+#![dialect(Rust)]
+
+//! Deterministic tileable cloud textures. Coordinates are sampled at voxel
+//! centers, not at duplicate endpoints. Use Repeat on every axis and linear
+//! (non-sRGB) RGBA8, with x varying fastest, then y, then z.
+
+use alloc::vec::Vec;
+use crate::atmosphere::eval_cornette_shanks;
+use threers_math::Vector3;
+use threers_math::scalar::{
+    abs_f32, f32_to_u8_clamped, f32_to_usize_clamped, lerp_f32,
+    max_f32, smoothstep_f32, soft_exp_f64, sqrt_f32, u32_to_f32, usize_to_f32,
+};
+
+#[inline]
+fn hash3(x: usize, y: usize, z: usize, seed: u32) -> u32 {
+    let mut h = seed ^ (x as u32).wrapping_mul(0x8da6_b343)
+        ^ (y as u32).wrapping_mul(0xd816_3841) ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+    h ^ (h >> 16)
+}
+
+#[inline]
+fn byte(x: f32) -> u8 { f32_to_u8_clamped(x * 255.0 + 0.5) }
+
+#[inline]
+fn feature(x: usize, y: usize, z: usize, seed: u32) -> Vector3 {
+    let h = hash3(x, y, z, seed);
+    Vector3::new((u32_to_f32(h & 1023) + 0.5) / 1024.0,
+        (u32_to_f32((h >> 10) & 1023) + 0.5) / 1024.0,
+        (u32_to_f32((h >> 20) & 1023) + 0.5) / 1024.0)
+}
+
+// Lattice coordinate and subcell offset, including samples on the negative
+// side of a repeat boundary. At |x| >= 2^23 the f32 has no fraction.
+fn split(x: f32, period: usize) -> (usize, f32) {
+    let mut a = abs_f32(x);
+    let mut shift = 0;
+    while a >= 8388608.0 && shift < 106 {
+        a *= 0.5;
+        shift += 1;
+    }
+    let i = f32_to_usize_clamped(a, 8388607);
+    let mut cell = i % period;
+    let mut f = a - usize_to_f32(i);
+    while shift > 0 {
+        f *= 2.0;
+        cell *= 2;
+        if f >= 1.0 { f -= 1.0; cell += 1; }
+        cell %= period;
+        shift -= 1;
+    }
+    if x < 0.0 {
+        if f > 0.0 { return (period - 1 - cell, 1.0 - f); }
+        return ((period - cell) % period, 0.0);
+    }
+    (cell, f)
+}
+
+/// Inverted cellular F1, truncated at unit distance. Coordinates are in cell
+/// units, so adding `period` to any input repeats the same feature points.
+pub fn worley_3d_tileable(x: f32, y: f32, z: f32, period: usize) -> f32 {
+    if period == 0 || period > 8388607 { return 0.0; }
+    let (ix, fx) = split(x, period);
+    let (iy, fy) = split(y, period);
+    let (iz, fz) = split(z, period);
+    let mut best = 1.0;
+    let mut k = 0;
+    while k < 3 {
+        let mut j = 0;
+        while j < 3 {
+            let mut i = 0;
+            while i < 3 {
+                let point = feature((ix + period + i - 1) % period, (iy + period + j - 1) % period,
+                    (iz + period + k - 1) % period, 0);
+                let dx = fx - (usize_to_f32(i) - 1.0 + point.x);
+                let dy = fy - (usize_to_f32(j) - 1.0 + point.y);
+                let dz = fz - (usize_to_f32(k) - 1.0 + point.z);
+                let d = dx * dx + dy * dy + dz * dz;
+                if d < best { best = d; }
+                i += 1;
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+    1.0 - sqrt_f32(best)
+}
+
+// Invert the neighborhood search for bulk volumes: splat each feature into
+// its unit support once, including one periodic ghost cell on either side.
+// The inner loop is contiguous, has no hashes, no modulo and no square root.
+fn worley_volume(size: usize, period: usize, seed: u32) -> Vec<f32> {
+    let n = size * size * size;
+    let mut field = Vec::with_capacity(n);
+    field.resize(n, 1.0);
+    let stride = usize_to_f32(size) / usize_to_f32(period);
+    let mut coords = Vec::with_capacity(size);
+    let mut i = 0;
+    while i < size {
+        coords.push((usize_to_f32(i) + 0.5) / stride);
+        i += 1;
+    }
+    let mut k = 0;
+    while k < period + 2 {
+        let mut j = 0;
+        while j < period + 2 {
+            let mut i = 0;
+            while i < period + 2 {
+                let p = feature((period + i - 1) % period, (period + j - 1) % period,
+                    (period + k - 1) % period, seed);
+                let cx = usize_to_f32(i) - 1.0 + p.x;
+                let cy = usize_to_f32(j) - 1.0 + p.y;
+                let cz = usize_to_f32(k) - 1.0 + p.z;
+                let x0 = f32_to_usize_clamped((cx - 1.0) * stride + 0.5, size);
+                let x1 = f32_to_usize_clamped((cx + 1.0) * stride + 0.5, size);
+                let y0 = f32_to_usize_clamped((cy - 1.0) * stride + 0.5, size);
+                let y1 = f32_to_usize_clamped((cy + 1.0) * stride + 0.5, size);
+                let mut z = f32_to_usize_clamped((cz - 1.0) * stride + 0.5, size);
+                let z1 = f32_to_usize_clamped((cz + 1.0) * stride + 0.5, size);
+                while z < z1 {
+                    let dz = coords[z] - cz;
+                    let mut y = y0;
+                    while y < y1 {
+                        let dy = coords[y] - cy;
+                        let d2 = dy * dy + dz * dz;
+                        if d2 < 1.0 {
+                            let base = (z * size + y) * size;
+                            let mut x = x0;
+                            while x < x1 {
+                                let dx = coords[x] - cx;
+                                let d = d2 + dx * dx;
+                                if d < field[base + x] { field[base + x] = d; }
+                                x += 1;
+                            }
+                        }
+                        y += 1;
+                    }
+                    z += 1;
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+    let mut i = 0;
+    while i < n {
+        field[i] = 1.0 - sqrt_f32(field[i]);
+        i += 1;
+    }
+    field
+}
+
+#[inline]
+fn fade(t: f32) -> f32 { t * t * t * (t * (6.0 * t - 15.0) + 10.0) }
+
+fn gradient(h: u32) -> Vector3 {
+    let a = if h & 1 == 0 { 1.0 } else { -1.0 };
+    let b = if h & 2 == 0 { 1.0 } else { -1.0 };
+    let plane = (h >> 2) % 3;
+    if plane == 0 { Vector3::new(a, b, 0.0) }
+    else if plane == 1 { Vector3::new(a, 0.0, b) }
+    else { Vector3::new(0.0, a, b) }
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    lo: usize,
+    hi: usize,
+    f: f32,
+    t: f32,
+}
+
+#[inline]
+fn perlin_line(g: &[Vector3], base: usize, x: Axis, y: f32, z: f32) -> f32 {
+    let a = g[base + x.lo];
+    let b = g[base + x.hi];
+    lerp_f32(a.x * x.f + a.y * y + a.z * z, b.x * (x.f - 1.0) + b.y * y + b.z * z, x.t)
+}
+
+fn perlin_octave(field: &mut [f32], size: usize, period: usize, seed: u32, weight: f32) {
+    let mut gradients = Vec::with_capacity(period * period * period);
+    let mut i = 0;
+    while i < period * period * period {
+        gradients.push(gradient(hash3(i % period, (i / period) % period, i / (period * period), seed)));
+        i += 1;
+    }
+    let mut axis = Vec::with_capacity(size);
+    let mut i = 0;
+    while i < size {
+        let a = (usize_to_f32(i) + 0.5) * usize_to_f32(period) / usize_to_f32(size);
+        let lo = f32_to_usize_clamped(a, period - 1);
+        let f = a - usize_to_f32(lo);
+        axis.push(Axis { lo, hi: (lo + 1) % period, f, t: fade(f) });
+        i += 1;
+    }
+    let mut k = 0;
+    while k < size {
+        let z = axis[k];
+        let mut j = 0;
+        while j < size {
+            let y = axis[j];
+            let b0 = (z.lo * period + y.lo) * period;
+            let b1 = (z.lo * period + y.hi) * period;
+            let b2 = (z.hi * period + y.lo) * period;
+            let b3 = (z.hi * period + y.hi) * period;
+            let base = (k * size + j) * size;
+            let mut i = 0;
+            while i < size {
+                let x = axis[i];
+                let a = perlin_line(&gradients, b0, x, y.f, z.f);
+                let b = perlin_line(&gradients, b1, x, y.f - 1.0, z.f);
+                let c = perlin_line(&gradients, b2, x, y.f, z.f - 1.0);
+                let d = perlin_line(&gradients, b3, x, y.f - 1.0, z.f - 1.0);
+                field[base + i] += weight * lerp_f32(lerp_f32(a, b, y.t), lerp_f32(c, d, y.t), z.t);
+                i += 1;
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+}
+
+/// 64³ or 128³. R: Perlin remapped over low-frequency inverted Worley.
+/// GBA: successively finer three-octave Worley FBMs (weights 5:2:1).
+pub fn generate_cloud_shape_3d_rgba8(size: usize, seed: u32) -> Vec<u8> {
+    if size == 0 || size > 256 { return Vec::new(); }
+    let n = size * size * size;
+    let mut out = Vec::with_capacity(n * 4);
+    out.resize(n * 4, 0);
+    let mut perlin = Vec::with_capacity(n);
+    perlin.resize(n, 0.0);
+    let mut o = 0;
+    let mut weight = 0.8;
+    while o < 4 {
+        perlin_octave(&mut perlin, size, 4 << o, seed ^ (0xb529_7a4d + o), weight);
+        weight *= 0.5;
+        o += 1;
+    }
+    let mut a = worley_volume(size, 4, seed);
+    let mut b = worley_volume(size, 8, seed ^ 1);
+    let mut channel = 1;
+    while channel <= 3 {
+        let c = worley_volume(size, 8 << channel, seed ^ (channel as u32 + 1));
+        let mut i = 0;
+        while i < n {
+            let fbm = 0.625 * a[i] + 0.25 * b[i] + 0.125 * c[i];
+            if channel == 1 {
+                let billow = smoothstep_f32(0.0, 1.0, 0.5 + perlin[i]);
+                out[i * 4] = byte(lerp_f32(fbm, 1.0, billow));
+            }
+            out[i * 4 + channel] = byte(fbm);
+            i += 1;
+        }
+        a = b;
+        b = c;
+        channel += 1;
+    }
+    out
+}
+
+/// 32³. Individual higher-frequency erosion octaves in RGB, opaque alpha.
+pub fn generate_cloud_detail_3d_rgba8(size: usize, seed: u32) -> Vec<u8> {
+    if size == 0 || size > 256 { return Vec::new(); }
+    let n = size * size * size;
+    let mut out = Vec::with_capacity(n * 4);
+    out.resize(n * 4, 255);
+    let mut c = 0;
+    while c < 3 {
+        let w = worley_volume(size, 6 << c, seed ^ (c as u32));
+        let mut i = 0;
+        while i < n {
+            out[i * 4 + c] = byte(w[i]);
+            i += 1;
+        }
+        c += 1;
+    }
+    out
+}
+
+#[inline]
+fn gradient_dot(x: usize, y: usize, dx: f32, dy: f32, seed: u32) -> f32 {
+    let h = hash3(x, y, 0, seed);
+    let a = if h & 1 == 0 { dx } else { -dx };
+    let b = if h & 2 == 0 { dy } else { -dy };
+    if h & 4 == 0 { (a + b) * 0.70710678 } else if h & 8 == 0 { a } else { b }
+}
+
+// u and v are nonnegative; integer anisotropy and shear preserve the period.
+fn fbm_2d(u: f32, v: f32, px: usize, py: usize, seed: u32) -> f32 {
+    let mut sum = 0.0;
+    let mut weight = 1.0;
+    let mut i = 0;
+    while i < 5 {
+        let w = px << i;
+        let h = py << i;
+        let x = u * usize_to_f32(w);
+        let y = v * usize_to_f32(h);
+        let ix = f32_to_usize_clamped(x, 8388607);
+        let iy = f32_to_usize_clamped(y, 8388607);
+        let fx = x - usize_to_f32(ix);
+        let fy = y - usize_to_f32(iy);
+        let x0 = ix % w;
+        let x1 = (ix + 1) % w;
+        let y0 = iy % h;
+        let y1 = (iy + 1) % h;
+        let s = seed ^ i;
+        let a = gradient_dot(x0, y0, fx, fy, s);
+        let b = gradient_dot(x1, y0, fx - 1.0, fy, s);
+        let c = gradient_dot(x0, y1, fx, fy - 1.0, s);
+        let d = gradient_dot(x1, y1, fx - 1.0, fy - 1.0, s);
+        sum += weight * lerp_f32(lerp_f32(a, b, fade(fx)), lerp_f32(c, d, fade(fx)), fade(fy));
+        weight *= 0.5;
+        i += 1;
+    }
+    sum
+}
+
+/// 128². Central differences of one periodic potential commute, so the
+/// discrete divergence of (dP/dy, -dP/dx) is zero before byte quantization.
+/// Scale globally rather than normalizing each vector (which adds divergence).
+pub fn generate_cloud_curl_2d_rgba8(size: usize, seed: u32) -> Vec<u8> {
+    if size == 0 || size > 4096 { return Vec::new(); }
+    let mut potential = Vec::with_capacity(size * size);
+    let mut out = Vec::with_capacity(size * size * 4);
+    let mut i = 0;
+    while i < size * size {
+        let u = (usize_to_f32(i % size) + 0.5) / usize_to_f32(size);
+        let v = (usize_to_f32(i / size) + 0.5) / usize_to_f32(size);
+        potential.push(fbm_2d(u, v, 5, 5, seed));
+        i += 1;
+    }
+    let mut scale = 0.00001;
+    let mut pass = 0;
+    while pass < 2 {
+        let mut y = 0;
+        while y < size {
+            let mut x = 0;
+            while x < size {
+                let dx = potential[((y + 1) % size) * size + x] - potential[((y + size - 1) % size) * size + x];
+                let dy = potential[y * size + (x + size - 1) % size] - potential[y * size + (x + 1) % size];
+                if pass == 0 {
+                    scale = max_f32(scale, max_f32(abs_f32(dx), abs_f32(dy)));
+                } else {
+                    out.push(byte(0.5 + 0.5 * dx / scale));
+                    out.push(byte(0.5 + 0.5 * dy / scale));
+                    out.push(byte(0.5 + potential[y * size + x]));
+                    out.push(255);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        pass += 1;
+    }
+    out
+}
+
+/// 256². Signed biases (zero is neutral). R low/mid coverage, G vertical
+/// profile (stratus to anvil), B sheared cirrus, A precipitation/density.
+pub fn generate_local_weather_2d_rgba8(
+    size: usize, seed: u32, coverage_bias: f32, anvil_bias: f32,
+) -> Vec<u8> {
+    if size == 0 || size > 4096 { return Vec::new(); }
+    let mut out = Vec::with_capacity(size * size * 4);
+    let mut i = 0;
+    while i < size * size {
+        let u = (usize_to_f32(i % size) + 0.5) / usize_to_f32(size);
+        let v = (usize_to_f32(i / size) + 0.5) / usize_to_f32(size);
+        let front = fbm_2d(u, v, 3, 4, seed);
+        let cells = fbm_2d(u, v, 9, 9, seed ^ 0x8571_7289);
+        let coverage = smoothstep_f32(-0.35, 0.4, front + 0.42 * cells + coverage_bias);
+        let profile = smoothstep_f32(-0.45, 0.52, fbm_2d(u, v, 4, 3, seed ^ 0x1224_63af)
+            + 0.35 * front + anvil_bias);
+        let cirrus = fbm_2d(u, v + u + 1.0 + 0.06 * front, 3, 19, seed ^ 0xa23f_6845);
+        let rain = coverage * smoothstep_f32(0.35, 1.25, profile + 0.55 * coverage + 0.3 * cells);
+        out.push(byte(coverage));
+        out.push(byte(profile));
+        out.push(byte(smoothstep_f32(-0.05, 0.48, cirrus)));
+        out.push(byte(rain));
+        i += 1;
+    }
+    out
+}
+
+/// Eight successive Beer-Powder lobes. Supply a negative backward g. Later
+/// orders lose energy and directionality while probing a shorter optical path.
+pub fn eval_cloud_multi_scatter(optical_depth: f32, cos_theta: f32, g_fwd: f32, g_back: f32) -> f32 {
+    let mut tau = max_f32(0.0, optical_depth);
+    let mut weight = 1.0;
+    let mut anisotropy = 1.0;
+    let mut light = 0.0;
+    let mut i = 0;
+    while i < 8 {
+        let beer = soft_exp_f64(-(tau as f64)) as f32;
+        let powder = 1.0 - beer * beer;
+        let phase = 0.8 * eval_cornette_shanks(cos_theta, g_fwd * anisotropy)
+            + 0.2 * eval_cornette_shanks(cos_theta, g_back * anisotropy);
+        light += weight * beer * (2.0 * powder) * phase;
+        weight *= 0.5;
+        tau *= 0.5;
+        anisotropy *= 0.6;
+        i += 1;
+    }
+    light
+}

@@ -1,0 +1,94 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Level-of-detail node (`Lod` / `LodLevel`) mirroring `threers::core::Lod`
+//! and three.js r165 `LOD` distance + hysteresis selection.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::arena::ObjectId;
+use threers_math::scalar::abs_f32;
+
+#[derive(Clone, Copy)]
+pub struct LodLevel {
+    pub object: ObjectId,
+    pub distance: f32,
+    pub hysteresis: f32,
+}
+
+pub struct Lod {
+    /// Sorted by ascending `distance`.
+    pub levels: Vec<LodLevel>,
+    pub auto_update: bool,
+    pub current: usize,
+}
+
+impl Lod {
+    pub fn new() -> Self {
+        Self {
+            levels: Vec::new(),
+            auto_update: true,
+            current: 0,
+        }
+    }
+
+    pub fn current_level(&self) -> usize {
+        self.current
+    }
+
+    /// Insert a level in ascending distance order (after equal distances),
+    /// matching three.js `LOD.addLevel`.
+    pub fn insert_level(&mut self, object: ObjectId, distance: f32, hysteresis: f32) {
+        let d = abs_f32(distance);
+        let mut at = self.levels.len();
+        let mut i: usize = 0;
+        while i < self.levels.len() {
+            if d < self.levels[i].distance {
+                at = i;
+                break;
+            }
+            i += 1;
+        }
+        self.levels.insert(
+            at,
+            LodLevel {
+                object,
+                distance: d,
+                hysteresis,
+            },
+        );
+    }
+
+    /// Select the active level index for `distance` given current level state
+    /// (applying `level.hysteresis` when a level is currently active).
+    pub fn select_level_index(&mut self, distance: f32) -> Option<usize> {
+        if self.levels.len() == 0 {
+            return None;
+        }
+        let mut chosen: usize = 0;
+        let mut i: usize = 1;
+        while i < self.levels.len() {
+            let lvl = self.levels[i];
+            let mut threshold = lvl.distance;
+            if self.current >= i {
+                threshold -= threshold * lvl.hysteresis;
+            }
+            if distance < threshold {
+                break;
+            }
+            chosen = i;
+            i += 1;
+        }
+        self.current = chosen;
+        Some(chosen)
+    }
+
+    pub fn object_for_distance(&mut self, distance: f32) -> Option<ObjectId> {
+        match self.select_level_index(distance) {
+            Some(idx) => Some(self.levels[idx].object),
+            None => None,
+        }
+    }
+}

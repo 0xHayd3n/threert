@@ -1,0 +1,595 @@
+#![dialect(Rust)]
+
+//! Spherical atmosphere in km, inverse km and linear RGB. All LUTs are
+//! x-fastest RGBA16F. Use clamp-to-edge, linear filtering and no mipmaps.
+//! The angular parameterization and single-scattering packing follow Bruneton;
+//! higher orders use a local isotropic transfer solve, not an order-by-order LUT.
+
+use alloc::vec::Vec;
+use threers_math::Vector3;
+use threers_math::scalar::{
+    PI, abs_f32, clamp_f32, cos_f32, f32_to_usize_clamped, lerp_f32, max_f32,
+    smoothstep_f32, soft_exp_f64, sqrt_f32, u32_to_f32, usize_to_f32,
+};
+
+#[derive(Clone, Copy)]
+pub struct AtmosphereParams {
+    pub bottom_radius_km: f32,
+    pub top_radius_km: f32,
+    pub rayleigh_scattering: [f32; 3],
+    pub rayleigh_scale_height_km: f32,
+    pub mie_scattering: [f32; 3],
+    pub mie_extinction: [f32; 3],
+    pub mie_scale_height_km: f32,
+    pub mie_phase_g: f32,
+    pub ozone_absorption: [f32; 3],
+    pub ozone_center_km: f32,
+    pub ozone_width_km: f32,
+    pub ground_albedo: [f32; 3],
+    pub solar_irradiance: [f32; 3],
+}
+
+impl AtmosphereParams {
+    pub fn earth_default() -> Self {
+        Self {
+            bottom_radius_km: 6360.0, top_radius_km: 6420.0,
+            rayleigh_scattering: [5.802e-3, 1.3558e-2, 3.31e-2], rayleigh_scale_height_km: 8.0,
+            mie_scattering: [3.996e-3; 3], mie_extinction: [4.44e-3; 3],
+            mie_scale_height_km: 1.2, mie_phase_g: 0.8,
+            ozone_absorption: [0.65e-3, 1.881e-3, 0.085e-3],
+            ozone_center_km: 25.0, ozone_width_km: 15.0,
+            ground_albedo: [0.12, 0.14, 0.18], solar_irradiance: [1.474, 1.8504, 1.91198],
+        }
+    }
+
+    /// Earth-like atmosphere with custom radii, molecular spectrum and surface.
+    /// All coefficients are public for further tuning before baking.
+    pub fn custom(bottom: f32, top: f32, rayleigh: [f32; 3], albedo: [f32; 3]) -> Self {
+        let mut p = Self::earth_default();
+        p.bottom_radius_km = bottom;
+        p.top_radius_km = top;
+        p.rayleigh_scattering = rayleigh;
+        p.ground_albedo = albedo;
+        p
+    }
+
+    /// Art-directed presets: 0 Earth/Abregado Rae, 1 Coruscant, 2 Endor,
+    /// 3 Mustafar, 4 Tatooine, 5 Hoth. Unrecognized IDs use Earth.
+    pub fn for_planet(id: u32) -> Self {
+        let mut p = Self::earth_default();
+        let mut aerosol = 1.0;
+        if id == 1 {
+            p.ground_albedo = [0.24, 0.22, 0.21];
+            p.mie_scale_height_km = 2.2;
+            aerosol = 2.5;
+        } else if id == 2 {
+            p.ground_albedo = [0.07, 0.19, 0.08];
+            p.rayleigh_scale_height_km = 9.5;
+            aerosol = 1.4;
+        } else if id == 3 {
+            p = Self::custom(2100.0, 2140.0, [0.025, 0.012, 0.006], [0.16, 0.05, 0.02]);
+            p.solar_irradiance = [2.2, 1.25, 0.7];
+            p.ozone_absorption = [0.0; 3];
+            p.mie_scale_height_km = 3.0;
+            aerosol = 5.0;
+        } else if id == 4 {
+            p.ground_albedo = [0.42, 0.30, 0.16];
+            p.solar_irradiance = [2.5, 2.2, 1.7];
+            p.mie_phase_g = 0.72;
+            aerosol = 3.0;
+        } else if id == 5 {
+            p.ground_albedo = [0.78, 0.84, 0.9];
+            p.rayleigh_scale_height_km = 6.5;
+            aerosol = 0.55;
+        }
+        p.mie_scattering = [3.996e-3 * aerosol; 3];
+        p.mie_extinction = [4.44e-3 * aerosol; 3];
+        p
+    }
+}
+
+/// IEEE binary32 to binary16, round-to-nearest/ties-to-even. Keep signed zero,
+/// infinities and the high NaN payload bits (quiet signaling NaNs).
+#[inline]
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mag = bits & 0x7fff_ffff;
+    let e = mag >> 23;
+    if e > 142 {
+        if mag > 0x7f80_0000 { return sign | 0x7e00 | ((mag >> 13) & 0x03ff) as u16; }
+        return sign | 0x7c00;
+    }
+    if e < 102 { return sign; }
+    if e < 113 {
+        let m = (mag & 0x007f_ffff) | 0x0080_0000;
+        let shift = 126 - e;
+        let bias = (1u32 << (shift - 1)) - 1 + ((m >> shift) & 1);
+        return sign | ((m + bias) >> shift) as u16;
+    }
+    sign | ((mag - 0x3800_0000 + 0x0fff + ((mag >> 13) & 1)) >> 13) as u16
+}
+
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let mag = (bits as u32) & 0x7fff;
+    if mag < 1024 {
+        return f32::from_bits(sign | (u32_to_f32(mag) * 5.96046448e-8).to_bits());
+    }
+    let bias = if mag >= 0x7c00 { 0x7000_0000 } else { 0x3800_0000 };
+    f32::from_bits(sign | ((mag << 13) + bias))
+}
+
+#[inline]
+pub fn eval_rayleigh_phase(cos_theta: f32) -> f32 {
+    let c = clamp_f32(cos_theta, -1.0, 1.0);
+    (3.0 / (16.0 * PI)) * (1.0 + c * c)
+}
+
+#[inline]
+pub fn eval_cornette_shanks(cos_theta: f32, g: f32) -> f32 {
+    let g = clamp_f32(g, -0.999, 0.999);
+    let c = clamp_f32(cos_theta, -1.0, 1.0);
+    let d = 1.0 + g * g - 2.0 * g * c;
+    (3.0 / (8.0 * PI)) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * d * sqrt_f32(d))
+}
+
+#[inline]
+fn rgb(a: [f32; 3]) -> Vector3 { Vector3::new(a[0], a[1], a[2]) }
+
+#[inline]
+fn product(a: Vector3, b: Vector3) -> Vector3 { Vector3::new(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+#[inline]
+fn attenuate(tau: f32) -> f32 { soft_exp_f64(-(tau as f64)) as f32 }
+
+#[inline]
+fn unit(x: f32) -> f32 { clamp_f32(x, 0.0, 1.0) }
+
+#[inline]
+fn fraction(i: usize, n: usize) -> f32 {
+    if n <= 1 { 0.5 } else { usize_to_f32(i) / usize_to_f32(n - 1) }
+}
+
+fn center(x: f32, n: usize) -> f32 {
+    if n <= 1 { 0.5 } else { (0.5 + unit(x) * usize_to_f32(n - 1)) / usize_to_f32(n) }
+}
+
+fn uncenter(u: f32, n: usize) -> f32 {
+    if n <= 1 { 0.5 } else { unit((u * usize_to_f32(n) - 0.5) / usize_to_f32(n - 1)) }
+}
+
+#[inline]
+fn rho(r: f32, bottom: f32) -> f32 { sqrt_f32(max_f32(0.0, (r - bottom) * (r + bottom))) }
+
+// Rationalizing the outward branch preserves the last few meters near the top.
+#[inline]
+fn top_distance(q: f32, k: f32) -> f32 {
+    let root = sqrt_f32(q * q + k);
+    if q > 0.0 { k / (root + q) } else { root - q }
+}
+
+pub fn distance_to_top_atmosphere_boundary(p: &AtmosphereParams, r: f32, mu: f32) -> f32 {
+    let top = p.top_radius_km;
+    top_distance(r * mu, (top - r) * (top + r))
+}
+
+/// Valid for non-ground-intersecting rays. Both axes include the half-texel inset.
+pub fn transmittance_uv_from_r_mu(
+    p: &AtmosphereParams, r: f32, mu: f32, width: usize, height: usize,
+) -> (f32, f32) {
+    let h = rho(p.top_radius_km, p.bottom_radius_km);
+    let y = rho(r, p.bottom_radius_km);
+    let d_min = p.top_radius_km - r;
+    let d = distance_to_top_atmosphere_boundary(p, r, mu);
+    (center((d - d_min) / (h + y - d_min), width), center(y / h, height))
+}
+
+fn altitude_radius(p: &AtmosphereParams, y: f32) -> f32 {
+    let bottom = p.bottom_radius_km;
+    let a = y * rho(p.top_radius_km, bottom);
+    clamp_f32(sqrt_f32(bottom * bottom + a * a), bottom, p.top_radius_km)
+}
+
+fn outward_mu(p: &AtmosphereParams, r: f32, d: f32) -> f32 {
+    if d == 0.0 { return 1.0; }
+    let k = (p.top_radius_km - r) * (p.top_radius_km + r);
+    clamp_f32((k - d * d) / (2.0 * r * d), -1.0, 1.0)
+}
+
+pub fn transmittance_r_mu_from_uv(
+    p: &AtmosphereParams, u: f32, v: f32, width: usize, height: usize,
+) -> (f32, f32) {
+    let y = uncenter(v, height);
+    let r = altitude_radius(p, y);
+    let d_max = (1.0 + y) * rho(p.top_radius_km, p.bottom_radius_km);
+    let d = lerp_f32(p.top_radius_km - r, d_max, uncenter(u, width));
+    (r, outward_mu(p, r, d))
+}
+
+fn valid(p: &AtmosphereParams) -> bool {
+    p.bottom_radius_km > 0.0 && p.top_radius_km > p.bottom_radius_km
+        && p.top_radius_km < f32::INFINITY && p.rayleigh_scale_height_km > 0.0
+        && p.mie_scale_height_km > 0.0 && p.ozone_width_km > 0.0
+}
+
+// Bound a single upload to 128 MiB and guard arithmetic even on wasm32.
+fn fits(w: usize, h: usize, d: usize) -> bool {
+    w > 0 && h > 0 && d > 0 && w <= 16_777_216 / h / d
+}
+
+#[inline]
+fn densities(p: &AtmosphereParams, height: f32) -> Vector3 {
+    Vector3::new(attenuate(height / p.rayleigh_scale_height_km),
+        attenuate(height / p.mie_scale_height_km),
+        max_f32(0.0, 1.0 - abs_f32(height - p.ozone_center_km) / p.ozone_width_km))
+}
+
+#[inline]
+fn extinction(p: &AtmosphereParams, density: Vector3) -> Vector3 {
+    rgb(p.rayleigh_scattering) * density.x + rgb(p.mie_extinction) * density.y
+        + rgb(p.ozone_absorption) * density.z
+}
+
+fn push_rgba(out: &mut Vec<u16>, c: Vector3, a: f32) {
+    out.push(f32_to_f16_bits(c.x));
+    out.push(f32_to_f16_bits(c.y));
+    out.push(f32_to_f16_bits(c.z));
+    out.push(f32_to_f16_bits(a));
+}
+
+/// Default 256 x 64. Composite Simpson integration of the three density
+/// profiles; the smallest positive half represents optically opaque paths.
+pub fn compute_transmittance_lut_f16(p: &AtmosphereParams, width: usize, height: usize) -> Vec<u16> {
+    if !valid(p) || !fits(width, height, 1) { return Vec::new(); }
+    let mut out = Vec::with_capacity(width * height * 4);
+    let mut y = 0;
+    while y < height {
+        let mut prev = Vector3::ONE;
+        let mut x = 0;
+        while x < width {
+            let (r, mu) = transmittance_r_mu_from_uv(p, center(fraction(x, width), width),
+                center(fraction(y, height), height), width, height);
+            let ds = distance_to_top_atmosphere_boundary(p, r, mu) / 128.0;
+            let mut optical = Vector3::ZERO;
+            let mut i = 0;
+            while i <= 128 {
+                let d = usize_to_f32(i) * ds;
+                let h = sqrt_f32(r * r + d * (2.0 * r * mu + d)) - p.bottom_radius_km;
+                let w = if i == 0 || i == 128 { 1.0 } else if i & 1 == 0 { 2.0 } else { 4.0 };
+                optical = optical + densities(p, max_f32(h, 0.0)) * w;
+                i += 1;
+            }
+            let tau = extinction(p, optical * (ds / 3.0));
+            let t = Vector3::new(attenuate(tau.x), attenuate(tau.y), attenuate(tau.z));
+            // Suppress sub-texel quadrature ripples near grazing incidence.
+            prev = Vector3::new(clamp_f32(t.x, 5.96046448e-8, prev.x),
+                clamp_f32(t.y, 5.96046448e-8, prev.y), clamp_f32(t.z, 5.96046448e-8, prev.z));
+            push_rgba(&mut out, prev, 1.0);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+// Expand halves once, not at each of the millions of integration points.
+struct Table {
+    data: Vec<Vector3>,
+    w: usize,
+    h: usize,
+}
+
+impl Table {
+    fn new(w: usize, h: usize) -> Self {
+        Self { data: Vec::with_capacity(w * h), w, h }
+    }
+
+    fn decode(src: &[u16], w: usize, h: usize) -> Self {
+        let mut table = Self::new(w, h);
+        let mut i = 0;
+        while i < w * h * 4 {
+            table.data.push(Vector3::new(f16_bits_to_f32(src[i]), f16_bits_to_f32(src[i + 1]),
+                f16_bits_to_f32(src[i + 2])));
+            i += 4;
+        }
+        table
+    }
+
+    #[inline]
+    fn sample(&self, u: f32, v: f32) -> Vector3 {
+        let x = unit(u) * usize_to_f32(self.w - 1);
+        let y = unit(v) * usize_to_f32(self.h - 1);
+        let i = f32_to_usize_clamped(x, self.w - 1);
+        let j = f32_to_usize_clamped(y, self.h - 1);
+        let a = j * self.w + i;
+        let b = if i + 1 < self.w { a + 1 } else { a };
+        let dy = if j + 1 < self.h { self.w } else { 0 };
+        let t = x - usize_to_f32(i);
+        self.data[a].lerp(self.data[b], t).lerp(self.data[a + dy].lerp(self.data[b + dy], t),
+            y - usize_to_f32(j))
+    }
+}
+
+// Radial terms shared by every sun direction at one integration point.
+struct Layer {
+    r: f32,
+    horizon: f32,
+    v: f32,
+    k: f32,
+    d_min: f32,
+    inv_span: f32,
+}
+
+impl Layer {
+    fn new(p: &AtmosphereParams, r: f32) -> Self {
+        let h = rho(p.top_radius_km, p.bottom_radius_km);
+        let horizon = rho(r, p.bottom_radius_km);
+        let d_min = p.top_radius_km - r;
+        Self { r, horizon, v: horizon / h, k: d_min * (p.top_radius_km + r), d_min,
+            inv_span: 1.0 / (h + horizon - d_min) }
+    }
+
+    // q = dot(position, sun_direction) in km. Soften the planet shadow by
+    // the angular radius of the sun rather than lighting through the planet.
+    #[inline]
+    fn sunlight(&self, trans: &Table, q: f32) -> Vector3 {
+        let edge = self.r * 0.004675;
+        if q + self.horizon <= -edge { return Vector3::ZERO; }
+        let u = (top_distance(q, self.k) - self.d_min) * self.inv_span;
+        let t = trans.sample(u, self.v);
+        if q + self.horizon >= edge { t } else { t * smoothstep_f32(-edge, edge, q + self.horizon) }
+    }
+}
+
+struct Step {
+    layer: Layer,
+    distance: f32,
+    ray: Vector3,
+    mie: Vector3,
+}
+
+// Analytic integral of Beer attenuation inside a piecewise constant segment.
+fn segment_weight(t: f32, extinction: f32, ds: f32) -> f32 {
+    if extinction * ds < 0.0001 { ds } else { (1.0 - t) / extinction }
+}
+
+// Integrate the view leg once per (r, mu); only illumination changes with
+// (mu_s, nu). Bias samples toward the dense end on steep paths.
+fn view_path(p: &AtmosphereParams, r: f32, mu: f32, length: f32, steps: &mut Vec<Step>) -> Vector3 {
+    steps.clear();
+    let mut view = Vector3::ONE;
+    if length <= 0.0 { return view; }
+    let mut start = 0.0;
+    let mut i = 1;
+    while i <= 24 {
+        let x = usize_to_f32(i) / 24.0;
+        let end = length * if mu >= 0.0 { x * x } else if r * mu + length <= 0.0 { x * (2.0 - x) } else { x };
+        let d = (start + end) * 0.5;
+        let ds = end - start;
+        let radius = clamp_f32(sqrt_f32(r * r + d * (2.0 * r * mu + d)), p.bottom_radius_km, p.top_radius_km);
+        let density = densities(p, radius - p.bottom_radius_km);
+        let k = extinction(p, density);
+        let t = Vector3::new(attenuate(k.x * ds), attenuate(k.y * ds), attenuate(k.z * ds));
+        let weight = product(view, Vector3::new(segment_weight(t.x, k.x, ds),
+            segment_weight(t.y, k.y, ds), segment_weight(t.z, k.z, ds)));
+        steps.push(Step { layer: Layer::new(p, radius), distance: d,
+            ray: product(weight, rgb(p.rayleigh_scattering)) * density.x,
+            mie: product(weight, rgb(p.mie_scattering)) * density.y });
+        view = product(view, t);
+        start = end;
+        i += 1;
+    }
+    view
+}
+
+// Angular average for a unit sun. The sky table additionally weights each
+// upward direction by its projected solid angle for the irradiance integral.
+struct Diffuse {
+    ambient: Table,
+    sky: Table,
+}
+
+fn diffuse_u(mu_s: f32) -> f32 { (mu_s + 0.5) / 1.5 }
+
+fn amplification(f: f32) -> f32 { 1.0 / (1.0 - clamp_f32(f, 0.0, 0.999)) }
+
+fn diffuse_field(p: &AtmosphereParams, trans: &Table) -> Diffuse {
+    const W: usize = 48;
+    const H: usize = 16;
+    let mut ambient = Table::new(W, H);
+    let mut sky = Table::new(W, H);
+    let ground = Layer::new(p, p.bottom_radius_km);
+    let mut steps = Vec::with_capacity(24);
+    let mut y = 0;
+    while y < H {
+        let r = altitude_radius(p, fraction(y, H));
+        let horizon = rho(r, p.bottom_radius_km);
+        let mut mean = [Vector3::ZERO; W];
+        let mut upper = [Vector3::ZERO; W];
+        let mut f_ms = Vector3::ZERO;
+        let mut f_up = Vector3::ZERO;
+        let mut j = 0;
+        while j < 16 {
+            // Quadratic stratification in cosine gives extra samples near the limb.
+            let t = (usize_to_f32(j) - 7.5) / 8.0;
+            let mu = t * abs_f32(t);
+            let q = r * mu;
+            let hit = q < -horizon;
+            let length = if hit { -q - sqrt_f32(q * q - horizon * horizon) }
+                else { distance_to_top_atmosphere_boundary(p, r, mu) };
+            let view = view_path(p, r, mu, length, &mut steps);
+            let reflect = if hit { product(view, rgb(p.ground_albedo)) } else { Vector3::ZERO };
+            let mut transfer = reflect;
+            let mut i = 0;
+            while i < steps.len() {
+                transfer = transfer + steps[i].ray + steps[i].mie;
+                i += 1;
+            }
+            let weight = abs_f32(t) / 8.0;
+            let up = 4.0 * PI * max_f32(mu, 0.0) * weight;
+            f_ms = f_ms + transfer * weight;
+            f_up = f_up + transfer * up;
+            let mut x = 0;
+            while x < W {
+                let sun = 1.5 * fraction(x, W) - 0.5;
+                let span = sqrt_f32((1.0 - mu * mu) * (1.0 - sun * sun));
+                let mut sum = Vector3::ZERO;
+                let mut a = 0;
+                while a < 6 {
+                    let nu = mu * sun + span * cos_f32((usize_to_f32(a) + 0.5) * PI / 6.0);
+                    let pr = eval_rayleigh_phase(nu);
+                    let pm = eval_cornette_shanks(nu, p.mie_phase_g);
+                    let mut k = 0;
+                    while k < steps.len() {
+                        let s = &steps[k];
+                        let light = s.layer.sunlight(trans, r * sun + s.distance * nu);
+                        sum = sum + product(s.ray * pr + s.mie * pm, light);
+                        k += 1;
+                    }
+                    if hit {
+                        let q_sun = r * sun + length * nu;
+                        let cosine = max_f32(q_sun / ground.r, 0.0);
+                        sum = sum + product(reflect, ground.sunlight(trans, q_sun)) * (cosine / PI);
+                    }
+                    a += 1;
+                }
+                mean[x] = mean[x] + sum * (weight / 6.0);
+                upper[x] = upper[x] + sum * (up / 6.0);
+                x += 1;
+            }
+            j += 1;
+        }
+        // L = L1 + f_ms L, including Lambertian feedback from the ground.
+        let gain = Vector3::new(amplification(f_ms.x), amplification(f_ms.y), amplification(f_ms.z));
+        let mut x = 0;
+        while x < W {
+            let l = product(mean[x], gain);
+            ambient.data.push(l);
+            sky.data.push(upper[x] + product(f_up, l));
+            x += 1;
+        }
+        y += 1;
+    }
+    Diffuse { ambient, sky }
+}
+
+/// Default 64 x 16. Linear u = (mu_s+1)/2, v = altitude / thickness
+/// (endpoints on texel centers). Direct plus hemispherical sky irradiance.
+pub fn compute_irradiance_lut_f16(
+    p: &AtmosphereParams, trans_rgba16: &[u16], trans_w: usize, trans_h: usize,
+    width: usize, height: usize,
+) -> Vec<u16> {
+    if !valid(p) || !fits(width, height, 1) || !fits(trans_w, trans_h, 1)
+        || trans_rgba16.len() < trans_w * trans_h * 4 { return Vec::new(); }
+    let trans = Table::decode(trans_rgba16, trans_w, trans_h);
+    let field = diffuse_field(p, &trans);
+    let mut out = Vec::with_capacity(width * height * 4);
+    let mut y = 0;
+    while y < height {
+        let r = lerp_f32(p.bottom_radius_km, p.top_radius_km, fraction(y, height));
+        let layer = Layer::new(p, r);
+        let mut x = 0;
+        while x < width {
+            let sun = 2.0 * fraction(x, width) - 1.0;
+            let direct = layer.sunlight(&trans, r * sun) * max_f32(sun, 0.0);
+            let sky = field.sky.sample(diffuse_u(sun), layer.v);
+            push_rgba(&mut out, product(direct + sky, rgb(p.solar_irradiance)), 1.0);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+// Bruneton distance warp at the surface, with minimum solar cosine -0.5.
+fn sun_cosine(p: &AtmosphereParams, x: f32) -> f32 {
+    let bottom = p.bottom_radius_km;
+    let d_min = p.top_radius_km - bottom;
+    let span = rho(p.top_radius_km, bottom) - d_min;
+    let a = (distance_to_top_atmosphere_boundary(p, bottom, -0.5) - d_min) / span;
+    let d = d_min + span * a * (1.0 - x) / (1.0 + a * x);
+    outward_mu(p, bottom, d)
+}
+
+// Lower half: horizon to nadir (ground hit). Upper: zenith to horizon.
+fn view_ray(p: &AtmosphereParams, r: f32, row: usize, rows: usize) -> (f32, f32) {
+    let mid = rows / 2;
+    let horizon = rho(r, p.bottom_radius_km);
+    if row < mid {
+        let d = lerp_f32(horizon, r - p.bottom_radius_km, fraction(row, mid));
+        if d == 0.0 { return (-1.0, 0.0); }
+        return (clamp_f32(-(horizon * horizon + d * d) / (2.0 * r * d), -1.0, 0.0), d);
+    }
+    let d = lerp_f32(p.top_radius_km - r, horizon + rho(p.top_radius_km, p.bottom_radius_km),
+        fraction(row - mid, rows - mid));
+    (outward_mu(p, r, d), d)
+}
+
+/// Default (16, 64, 32, 8) -> 256 x 64 x 16. x = nu_index * mu_s_w + sun_index,
+/// y = mu_index, z = rho/H slice. Interpolate adjacent nu blocks manually at
+/// (nu+1)/2 * (nu_slices-1); use texel-center insets within each block.
+/// For the horizontal sun warp let a = (d - thickness)/(H - thickness), d
+/// the top-boundary distance from the surface at mu_s. With A = a(-0.5),
+/// sun_index = max(0, (1 - a/A)/(1 + a)) * (mu_s_w-1). The lower half of y
+/// runs from the ground tangent to nadir, the upper half from zenith to the
+/// sky tangent, each linear in distance to the corresponding boundary.
+/// RGB = phase-free single Rayleigh + multiple radiance / Rayleigh phase;
+/// A = phase-free single Mie red. Apply the phase functions at render time.
+pub fn compute_scattering_lut_f16(
+    p: &AtmosphereParams, trans_rgba16: &[u16], trans_w: usize, trans_h: usize,
+    r_slices: usize, mu_h: usize, mu_s_w: usize, nu_slices: usize,
+) -> Vec<u16> {
+    if !valid(p) || !fits(trans_w, trans_h, 1) || trans_rgba16.len() < trans_w * trans_h * 4
+        || !fits(mu_s_w, nu_slices, 1) || !fits(mu_s_w * nu_slices, mu_h, r_slices) { return Vec::new(); }
+    let trans = Table::decode(trans_rgba16, trans_w, trans_h);
+    let field = diffuse_field(p, &trans);
+    let mut suns = Vec::with_capacity(mu_s_w);
+    let mut x = 0;
+    while x < mu_s_w {
+        suns.push(sun_cosine(p, fraction(x, mu_s_w)));
+        x += 1;
+    }
+    let mut out = Vec::with_capacity(r_slices * mu_h * mu_s_w * nu_slices * 4);
+    let mut steps = Vec::with_capacity(24);
+    let mut z = 0;
+    while z < r_slices {
+        let r = altitude_radius(p, fraction(z, r_slices));
+        let mut y = 0;
+        while y < mu_h {
+            let (mu, length) = view_ray(p, r, y, mu_h);
+            view_path(p, r, mu, length, &mut steps);
+            let mut n = 0;
+            while n < nu_slices {
+                let angle = 2.0 * fraction(n, nu_slices) - 1.0;
+                let mut i = 0;
+                while i < mu_s_w {
+                    let sun = suns[i];
+                    let span = sqrt_f32(max_f32(0.0, (1.0 - mu * mu) * (1.0 - sun * sun)));
+                    let nu = clamp_f32(angle, mu * sun - span, mu * sun + span);
+                    let mut ray = Vector3::ZERO;
+                    let mut mie = 0.0;
+                    let mut multi = Vector3::ZERO;
+                    let mut k = 0;
+                    while k < steps.len() {
+                        let s = &steps[k];
+                        let q = r * sun + s.distance * nu;
+                        let light = s.layer.sunlight(&trans, q);
+                        let ambient = field.ambient.sample(diffuse_u(q / s.layer.r), s.layer.v);
+                        ray = ray + product(s.ray, light);
+                        mie += s.mie.x * light.x;
+                        multi = multi + product(s.ray + s.mie, ambient);
+                        k += 1;
+                    }
+                    let c = product(ray + multi * (1.0 / eval_rayleigh_phase(nu)), rgb(p.solar_irradiance));
+                    push_rgba(&mut out, c, mie * p.solar_irradiance[0]);
+                    i += 1;
+                }
+                n += 1;
+            }
+            y += 1;
+        }
+        z += 1;
+    }
+    out
+}

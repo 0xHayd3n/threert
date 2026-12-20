@@ -1,0 +1,375 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Standalone `core`-only runtime parity verification binary for `threers_math`.
+//!
+//! Covers upstream `eugenehp/threers` math invariants and documented edge cases
+//! (NaN min/max/sRGB, 256-byte sRGB monotonicity & round-trip, WebGPU 0..1 clip
+//! depth, pole `look_at`, opposite-vector `from_unit_vectors`, antipodal `slerp`,
+//! negative-scale `decompose`, grazing flat-plane `Box3` slab raycast, far-ray
+//! sphere perpendicular precision, and deterministic PCG32 `Rng`).
+//!
+//! Returns exit code `0` on full pass, or `1..=N` identifying the first failing check.
+
+#![dialect(Rust)]
+
+use threers_math::scalar::{FRAC_PI_2, abs_f32, is_nan_f32, max_f32, min_f32};
+use threers_math::{
+    Box2, Box3, Color, Cylindrical, Euler, EulerOrder, Frustum, Line3, Matrix3, Matrix4, Plane,
+    Quaternion, Ray, Rng, Sphere, Spherical, Triangle, Vector2, Vector3, Vector4,
+    linear_to_srgb_u8, srgb_to_linear_u8,
+};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    !is_nan_f32(a) && !is_nan_f32(b) && abs_f32(a - b) < eps
+}
+
+fn ndc_z(m: &Matrix4, z_view: f32) -> f32 {
+    let e = &m.elements;
+    let zc = e[10] * z_view + e[14];
+    let wc = e[11] * z_view + e[15];
+    zc / wc
+}
+
+fn test_vector2_and_nan_minmax() -> bool {
+    let v = Vector2::new(3.0, 4.0).normalize();
+    if !near(v.length(), 1.0, 1e-5) {
+        return false;
+    }
+    let z = Vector2::ZERO.normalize();
+    if !near(z.x, 0.0, 1e-6) || !near(z.y, 0.0, 1e-6) {
+        return false;
+    }
+    let c = Vector2::new(1.0, 0.0).cross(Vector2::new(0.0, 1.0));
+    if !near(c, 1.0, 1e-5) {
+        return false;
+    }
+    let r = Vector2::new(1.0, 0.0).rotate_around(Vector2::ZERO, FRAC_PI_2);
+    if !near(r.x, 0.0, 1e-5) || !near(r.y, 1.0, 1e-5) {
+        return false;
+    }
+    let nan = 0.0f32 / 0.0f32;
+    near(min_f32(3.0, nan), 3.0, 1e-6)
+        && near(min_f32(nan, 3.0), 3.0, 1e-6)
+        && near(max_f32(3.0, nan), 3.0, 1e-6)
+        && near(max_f32(nan, 3.0), 3.0, 1e-6)
+}
+
+fn test_vector3_and_projection() -> bool {
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = x.cross(y);
+    if !near(z.x, 0.0, 1e-6) || !near(z.y, 0.0, 1e-6) || !near(z.z, 1.0, 1e-6) {
+        return false;
+    }
+    let n = Vector3::new(3.0, 0.0, 4.0).normalize();
+    if !near(n.length(), 1.0, 1e-5) {
+        return false;
+    }
+    let zn = Vector3::ZERO.normalize();
+    if !near(zn.length(), 0.0, 1e-6) {
+        return false;
+    }
+    let view = Matrix4::look_at(Vector3::new(0.0, 0.0, 5.0), Vector3::ZERO, Vector3::UP);
+    let proj = Matrix4::perspective(0.8, 1.5, 0.1, 50.0);
+    let p = Vector3::new(0.4, -0.3, 1.0);
+    let ndc = p.project(&view, &proj);
+    if !(ndc.z > 0.0 && ndc.z < 1.0) {
+        return false;
+    }
+    let back = ndc.unproject(&view, &proj);
+    (back - p).length() < 1e-4
+}
+
+fn test_vector4() -> bool {
+    let v = Vector4::new(1.0, 2.0, 3.0, 4.0).normalize();
+    let p = Vector4::new(1.0, 2.0, 3.0, 99.0).xyz();
+    near(v.length(), 1.0, 1e-5) && near(p.x, 1.0, 1e-6) && near(p.z, 3.0, 1e-6)
+}
+
+fn test_quaternion_and_euler_edge_cases() -> bool {
+    let q = Quaternion::from_axis_angle(Vector3::UP, FRAC_PI_2);
+    let rot = q * Vector3::RIGHT;
+    if !near(rot.x, 0.0, 1e-4) || !near(rot.y, 0.0, 1e-4) || !near(rot.z, -1.0, 1e-4) {
+        return false;
+    }
+    // Right-to-left composition: (a * b) * v == a * (b * v).
+    let qa = Quaternion::from_axis_angle(Vector3::UP, 0.7);
+    let qb = Quaternion::from_axis_angle(Vector3::RIGHT, -0.3);
+    let v = Vector3::new(0.3, -0.6, 0.8);
+    let step = v.apply_quaternion(qb).apply_quaternion(qa);
+    let comb = (qa * qb) * v;
+    if (step - comb).length() > 1e-5 {
+        return false;
+    }
+    // Opposite unit vectors (180-degree half-turn edge case from threers).
+    let q_opp = Quaternion::from_unit_vectors(Vector3::new(1.0, 0.0, 0.0), Vector3::new(-1.0, 0.0, 0.0));
+    let v_opp = Vector3::new(1.0, 0.0, 0.0).apply_quaternion(q_opp);
+    if !near(v_opp.x, -1.0, 1e-4) || !near(v_opp.y, 0.0, 1e-4) || !near(v_opp.z, 0.0, 1e-4) {
+        return false;
+    }
+    // Antipodal slerp (dot < 0 takes shortest arc) and zero-quat normalize.
+    let q_neg = Quaternion::new(-q.x, -q.y, -q.z, -q.w);
+    let s_mid = q.slerp(q_neg, 0.5);
+    if abs_f32(s_mid.dot(q)) < 0.9999 {
+        return false;
+    }
+    let qz = Quaternion::new(0.0, 0.0, 0.0, 0.0).normalize();
+    if !near(qz.w, 1.0, 1e-6) {
+        return false;
+    }
+    // Round-trip all six three.js Euler orders.
+    let mut i: usize = 0;
+    while i < 6 {
+        let order = EulerOrder::ALL[i];
+        let e = Euler::with_order(0.3, -0.5, 0.7, order);
+        let q1 = e.to_quaternion();
+        let e2 = Euler::from_quaternion(q1, order);
+        let q2 = e2.to_quaternion();
+        if abs_f32(q1.dot(q2)) < 0.9999 {
+            return false;
+        }
+        i += 1;
+    }
+    let parse_ok = match EulerOrder::parse("ZXY") {
+        Some(EulerOrder::ZXY) => true,
+        _ => false,
+    };
+    let reject_ok = match EulerOrder::parse("BAD") {
+        None => true,
+        Some(_) => false,
+    };
+    parse_ok && reject_ok
+}
+
+fn test_matrix_clip_space_and_pole_look_at() -> bool {
+    let t = Matrix4::translation(Vector3::new(2.0, 3.0, 4.0));
+    let inv = t.invert();
+    if !near(inv.elements[12], -2.0, 1e-5)
+        || !near(inv.elements[13], -3.0, 1e-5)
+        || !near(inv.elements[14], -4.0, 1e-5)
+    {
+        return false;
+    }
+    // Singular matrix invert returns identity.
+    let zero_m = Matrix4 { elements: [0.0f32; 16] };
+    let zi = zero_m.invert();
+    if !near(zi.elements[0], 1.0, 1e-6) || !near(zi.elements[15], 1.0, 1e-6) {
+        return false;
+    }
+    // Pole singularity in look_at (eye directly above target along +Y up).
+    let pole = Matrix4::look_at(Vector3::new(0.0, 5.0, 0.0), Vector3::ZERO, Vector3::UP);
+    let det_pole = pole.determinant();
+    if !near(abs_f32(det_pole), 1.0, 1e-4) {
+        return false;
+    }
+    // Normal matrix of pure translation is identity.
+    let nm = Matrix3::normal_matrix(&t);
+    if !near(nm.elements[0], 1.0, 1e-5) || !near(nm.elements[4], 1.0, 1e-5) || !near(nm.elements[8], 1.0, 1e-5) {
+        return false;
+    }
+    // WebGPU clip-space depth convention: near -> 0.0, far -> 1.0.
+    let p = Matrix4::perspective(1.0, 1.0, 0.5, 100.0);
+    if !near(ndc_z(&p, -0.5), 0.0, 1e-5) || !near(ndc_z(&p, -100.0), 1.0, 1e-5) {
+        return false;
+    }
+    // Upstream threers regression: near=324, far=952 (no clipping at harmonic mean 483).
+    let p2 = Matrix4::perspective(0.6, 1.78, 324.0, 952.0);
+    let depths = [324.0f32, 340.0, 483.0, 700.0, 952.0];
+    let mut prev = -1.0f32;
+    let mut k: usize = 0;
+    while k < 5 {
+        let z = ndc_z(&p2, -depths[k]);
+        if !(z >= -1e-4 && z <= 1.0 + 1e-4 && z > prev) {
+            return false;
+        }
+        prev = z;
+        k += 1;
+    }
+    // Orthographic 0..1 depth convention matches perspective.
+    let o = Matrix4::orthographic(-1.0, 1.0, 1.0, -1.0, 0.5, 100.0);
+    let z_near = o.elements[10] * -0.5 + o.elements[14];
+    let z_far = o.elements[10] * -100.0 + o.elements[14];
+    near(z_near, 0.0, 1e-5) && near(z_far, 1.0, 1e-5)
+}
+
+fn test_compose_decompose_including_reflection() -> bool {
+    let pos = Vector3::new(3.0, -4.0, 5.0);
+    let q = Quaternion::from_euler_xyz(0.25, -0.4, 0.6).normalize();
+    let scl = Vector3::new(2.0, 3.0, 0.5);
+    let m = Matrix4::compose(pos, q, scl);
+    let (p2, q2, s2) = m.decompose();
+    if (p2 - pos).length() > 1e-4 || (s2 - scl).length() > 1e-4 || abs_f32(q.dot(q2)) < 0.9999 {
+        return false;
+    }
+    // Negative-determinant reflection scale: recomposed matrix must match original.
+    let neg_s = Vector3::new(-2.0, 3.0, 1.0);
+    let mr = Matrix4::compose(pos, q, neg_s);
+    let (pr, qr, sr) = mr.decompose();
+    let mr2 = Matrix4::compose(pr, qr, sr);
+    let mut i: usize = 0;
+    while i < 16 {
+        if !near(mr.elements[i], mr2.elements[i], 1e-4) {
+            return false;
+        }
+        i += 1;
+    }
+    sr.x < 0.0
+}
+
+fn test_bounds_coords_line_frustum() -> bool {
+    if !Box3::empty().is_empty() || !Box2::empty().is_empty() {
+        return false;
+    }
+    let pts2 = [Vector2::new(-1.0, 2.0), Vector2::new(3.0, -2.0)];
+    let b2 = Box2::from_points(&pts2);
+    if !near(b2.min.x, -1.0, 1e-6) || !near(b2.max.y, 2.0, 1e-6) {
+        return false;
+    }
+    let l = Line3::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+    let cl = l.closest_point_to_point(Vector3::new(2.0, 1.0, 0.0), true);
+    if !near(cl.x, 1.0, 1e-6) || !near(cl.y, 0.0, 1e-6) {
+        return false;
+    }
+    let v = Vector3::new(1.0, 2.0, 3.0);
+    let sb = Spherical::from_vector3(v).to_vector3();
+    let cb = Cylindrical::from_vector3(v).to_vector3();
+    if (sb - v).length() > 1e-4 || (cb - v).length() > 1e-4 {
+        return false;
+    }
+    let proj = Matrix4::perspective(FRAC_PI_2, 1.0, 0.1, 100.0);
+    let f = Frustum::from_projection_matrix(&proj);
+    f.contains_point(Vector3::new(0.0, 0.0, -5.0))
+        && !f.contains_point(Vector3::new(0.0, 0.0, 5.0))
+        && !f.contains_point(Vector3::new(0.0, 0.0, -0.05))
+}
+
+fn test_ray_edge_cases() -> bool {
+    let pl = Plane::new(Vector3::new(0.0, 0.0, 1.0), 0.0);
+    let proj_p = pl.project_point(Vector3::new(2.0, 3.0, 7.0));
+    if !near(proj_p.z, 0.0, 1e-6) {
+        return false;
+    }
+    let tri = Triangle::new(
+        Vector3::ZERO,
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+    );
+    if !near(tri.area(), 0.5, 1e-5) || !near(tri.normal().z, 1.0, 1e-5) || !tri.contains_point(tri.midpoint()) {
+        return false;
+    }
+    // Front hit + backface culling rejection vs double-sided hit.
+    let ray_front = Ray::new(Vector3::new(0.25, 0.25, 2.0), Vector3::new(0.0, 0.0, -1.0));
+    let ray_back = Ray::new(Vector3::new(0.25, 0.25, -2.0), Vector3::new(0.0, 0.0, 1.0));
+    let front_ok = match ray_front.intersect_triangle(&tri, true) {
+        Some(t) => near(t, 2.0, 1e-5),
+        None => false,
+    };
+    let cull_ok = match ray_back.intersect_triangle(&tri, true) {
+        None => true,
+        Some(_) => false,
+    };
+    let dbl_ok = match ray_back.intersect_triangle(&tri, false) {
+        Some(t) => near(t, 2.0, 1e-5),
+        None => false,
+    };
+    // Grazing ray on zero-thickness flat Box3 (0 * inf = NaN slab edge case from threers).
+    let flat_box = Box3::new(Vector3::new(-1.0, -1.0, 0.0), Vector3::new(1.0, 1.0, 0.0));
+    let graze = Ray::new(Vector3::new(-3.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0));
+    let graze_ok = match graze.intersect_box(&flat_box) {
+        Some(t) => near(t, 2.0, 1e-5),
+        None => false,
+    };
+    // Ray starting inside sphere returns exit distance `t1`, and far ray avoids f32 cancellation.
+    let inside_ray = Ray::new(Vector3::ZERO, Vector3::new(0.0, 0.0, -1.0));
+    let inside_ok = match inside_ray.intersect_sphere(&Sphere::new(Vector3::ZERO, 2.0)) {
+        Some(t) => near(t, 2.0, 1e-5),
+        None => false,
+    };
+    let far_ray = Ray::new(Vector3::new(0.0, 0.0, 10000.0), Vector3::new(0.0, 0.0, -1.0));
+    let far_ok = match far_ray.intersect_sphere(&Sphere::new(Vector3::ZERO, 0.5)) {
+        Some(t) => near(t, 9999.5, 1e-2),
+        None => false,
+    };
+    front_ok && cull_ok && dbl_ok && graze_ok && inside_ok && far_ok
+}
+
+fn test_color_srgb_all_256_bytes() -> bool {
+    if !near(srgb_to_linear_u8(0), 0.0, 1e-6) || !near(srgb_to_linear_u8(255), 1.0, 1e-6) {
+        return false;
+    }
+    let mid = srgb_to_linear_u8(128);
+    if !near(mid, 0.2158, 1e-3) {
+        return false;
+    }
+    if linear_to_srgb_u8(0.5) != 188 {
+        return false;
+    }
+    // Out-of-range and NaN edge cases from upstream threers srgb.rs.
+    let nan = 0.0f32 / 0.0f32;
+    if linear_to_srgb_u8(-1.0) != 0 || linear_to_srgb_u8(2.0) != 255 || linear_to_srgb_u8(nan) != 0 {
+        return false;
+    }
+    // Exact round-trip and strict monotonicity for every sRGB byte 0..=255.
+    let mut prev = -1.0f32;
+    let mut b: u32 = 0;
+    while b <= 255 {
+        let byte = b as u8;
+        let lin = srgb_to_linear_u8(byte);
+        if !(lin > prev) {
+            return false;
+        }
+        prev = lin;
+        if linear_to_srgb_u8(lin) != byte {
+            return false;
+        }
+        b += 1;
+    }
+    let c = Color::from_hex(0xff8844);
+    c.to_hex() == 0xff8844
+}
+
+fn test_rng_pcg32() -> bool {
+    let mut r1 = Rng::new(42);
+    let mut r2 = Rng::new(42);
+    let mut i: u32 = 0;
+    while i < 8 {
+        if r1.next_u32() != r2.next_u32() {
+            return false;
+        }
+        let f = r1.f32();
+        let f2 = r2.f32();
+        if f != f2 || !(f >= 0.0 && f < 1.0) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut forked = r1.fork(1);
+    let a = r1.next_u32();
+    let b = forked.next_u32();
+    a != b && r1.below(0) == 0 && r1.below(10) < 10
+}
+
+fn main() -> u8 {
+    let checks = [
+        test_vector2_and_nan_minmax(),
+        test_vector3_and_projection(),
+        test_vector4(),
+        test_quaternion_and_euler_edge_cases(),
+        test_matrix_clip_space_and_pole_look_at(),
+        test_compose_decompose_including_reflection(),
+        test_bounds_coords_line_frustum(),
+        test_ray_edge_cases(),
+        test_color_srgb_all_256_bytes(),
+        test_rng_pcg32(),
+    ];
+    let mut i: usize = 0;
+    while i < checks.len() {
+        if !checks[i] {
+            return (i as u8) + 1;
+        }
+        i += 1;
+    }
+    0
+}

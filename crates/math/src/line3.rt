@@ -1,0 +1,76 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::matrix4::Matrix4;
+use crate::scalar::clamp_f32;
+use crate::vector3::Vector3;
+
+/// Line segment in 3D. Mirrors three.js's `Line3`.
+#[derive(Clone, Copy)]
+pub struct Line3 {
+    pub start: Vector3,
+    pub end: Vector3,
+}
+
+impl Default for Line3 {
+    fn default() -> Self {
+        Self {
+            start: Vector3::ZERO,
+            end: Vector3::ZERO,
+        }
+    }
+}
+
+impl Line3 {
+    pub const fn new(start: Vector3, end: Vector3) -> Self {
+        Self { start, end }
+    }
+
+    pub fn center(&self) -> Vector3 {
+        (self.start + self.end) * 0.5
+    }
+
+    pub fn delta(&self) -> Vector3 {
+        self.end - self.start
+    }
+
+    pub fn distance(&self) -> f32 {
+        self.delta().length()
+    }
+
+    pub fn distance_sq(&self) -> f32 {
+        self.delta().length_sq()
+    }
+
+    pub fn at(&self, t: f32) -> Vector3 {
+        self.start + self.delta() * t
+    }
+
+    pub fn closest_point_to_point_parameter(&self, p: Vector3, clamp_to_line: bool) -> f32 {
+        let d = self.delta();
+        let denom = d.dot(d);
+        if denom == 0.0 {
+            return 0.0;
+        }
+        let t = (p - self.start).dot(d) / denom;
+        if clamp_to_line {
+            clamp_f32(t, 0.0, 1.0)
+        } else {
+            t
+        }
+    }
+
+    pub fn closest_point_to_point(&self, p: Vector3, clamp_to_line: bool) -> Vector3 {
+        self.at(self.closest_point_to_point_parameter(p, clamp_to_line))
+    }
+
+    pub fn apply_matrix4(&self, m: &Matrix4) -> Self {
+        Self {
+            start: self.start.apply_matrix4(m),
+            end: self.end.apply_matrix4(m),
+        }
+    }
+}

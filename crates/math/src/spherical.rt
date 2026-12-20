@@ -1,0 +1,71 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::scalar::{PI, acos_f32, atan2_f32, clamp_f32, cos_f32, sin_f32, sqrt_f32};
+use crate::vector3::Vector3;
+
+/// Spherical coordinates with `phi` from +Y (polar) and `theta` around Y (azimuth).
+/// Matches three.js's `Spherical`.
+#[derive(Clone, Copy)]
+pub struct Spherical {
+    pub radius: f32,
+    pub phi: f32,
+    pub theta: f32,
+}
+
+impl Default for Spherical {
+    fn default() -> Self {
+        Self {
+            radius: 1.0,
+            phi: 0.0,
+            theta: 0.0,
+        }
+    }
+}
+
+impl Spherical {
+    pub const fn new(radius: f32, phi: f32, theta: f32) -> Self {
+        Self { radius, phi, theta }
+    }
+
+    pub fn from_vector3(v: Vector3) -> Self {
+        Self::from_cartesian_coords(v.x, v.y, v.z)
+    }
+
+    pub fn from_cartesian_coords(x: f32, y: f32, z: f32) -> Self {
+        let radius = sqrt_f32(x * x + y * y + z * z);
+        if radius == 0.0 {
+            return Self {
+                radius: 0.0,
+                phi: 0.0,
+                theta: 0.0,
+            };
+        }
+        Self {
+            radius,
+            phi: acos_f32(clamp_f32(y / radius, -1.0, 1.0)),
+            theta: atan2_f32(x, z),
+        }
+    }
+
+    pub fn make_safe(&self) -> Self {
+        const EPS: f32 = 1e-6;
+        Self {
+            radius: self.radius,
+            phi: clamp_f32(self.phi, EPS, PI - EPS),
+            theta: self.theta,
+        }
+    }
+
+    pub fn to_vector3(&self) -> Vector3 {
+        let sin_phi_r = sin_f32(self.phi) * self.radius;
+        Vector3::new(
+            sin_phi_r * sin_f32(self.theta),
+            cos_f32(self.phi) * self.radius,
+            sin_phi_r * cos_f32(self.theta),
+        )
+    }
+}

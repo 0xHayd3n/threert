@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use crate::vector3::Vector3;
+
+/// Real spherical harmonics through band two, one RGB vector per coefficient.
+#[derive(Clone, Copy)]
+pub struct SphericalHarmonics3 {
+    pub coefficients: [Vector3; 9],
+}
+
+impl Default for SphericalHarmonics3 {
+    fn default() -> Self { Self::zero() }
+}
+
+// The second set includes the cosine-kernel convolution (pi, 2pi/3, pi/4).
+const RADIANCE: [f32; 5] = [0.282095, 0.488603, 1.092548, 0.315392, 0.546274];
+const IRRADIANCE: [f32; 5] = [0.886227, 1.023328, 0.858086, 0.247708, 0.429043];
+
+fn basis(n: Vector3, k: &[f32; 5]) -> [f32; 9] {
+    [k[0], k[1] * n.y, k[1] * n.z, k[1] * n.x,
+        k[2] * n.x * n.y, k[2] * n.y * n.z, k[3] * (3.0 * n.z * n.z - 1.0),
+        k[2] * n.x * n.z, k[4] * (n.x * n.x - n.y * n.y)]
+}
+
+impl SphericalHarmonics3 {
+    pub const fn zero() -> Self {
+        Self { coefficients: [Vector3::ZERO; 9] }
+    }
+
+    pub fn set(&mut self, coefficients: &[Vector3; 9]) -> &mut Self {
+        self.coefficients = *coefficients;
+        self
+    }
+
+    pub fn add(&mut self, other: &Self) -> &mut Self {
+        self.add_scaled_sh(other, 1.0)
+    }
+
+    pub fn add_scaled_sh(&mut self, other: &Self, weight: f32) -> &mut Self {
+        let mut i = 0;
+        while i < 9 {
+            self.coefficients[i] = self.coefficients[i] + other.coefficients[i] * weight;
+            i += 1;
+        }
+        self
+    }
+
+    pub fn scale(&mut self, s: f32) -> &mut Self {
+        let mut i = 0;
+        while i < 9 {
+            self.coefficients[i] = self.coefficients[i] * s;
+            i += 1;
+        }
+        self
+    }
+
+    pub fn lerp(&mut self, other: &Self, alpha: f32) -> &mut Self {
+        let mut i = 0;
+        while i < 9 {
+            self.coefficients[i] = self.coefficients[i].lerp(other.coefficients[i], alpha);
+            i += 1;
+        }
+        self
+    }
+
+    fn evaluate(&self, weights: &[f32; 9]) -> Vector3 {
+        let mut result = Vector3::ZERO;
+        let mut i = 0;
+        while i < 9 {
+            result = result + self.coefficients[i] * weights[i];
+            i += 1;
+        }
+        result
+    }
+
+    /// As in Three.js, evaluation takes a unit direction.
+    pub fn get_at(&self, direction: Vector3) -> Vector3 {
+        self.evaluate(&basis(direction, &RADIANCE))
+    }
+
+    pub fn get_irradiance_at(&self, normal: Vector3) -> Vector3 {
+        self.evaluate(&basis(normal, &IRRADIANCE))
+    }
+
+    /// Project a directional impulse of the given integrated intensity.
+    pub fn add_directional_light(&mut self, dir: Vector3, color: Vector3, intensity: f32) -> &mut Self {
+        if dir.length_sq() == 0.0 { return self; }
+        let weights = basis(dir.normalize(), &RADIANCE);
+        let mut i = 0;
+        while i < 9 {
+            self.coefficients[i] = self.coefficients[i] + color * (weights[i] * intensity);
+            i += 1;
+        }
+        self
+    }
+
+    pub fn from_array(src: &[f32], offset: usize) -> Self {
+        let mut sh = Self::zero();
+        if offset > src.len() || src.len() - offset < 27 { return sh; }
+        let mut i = 0;
+        while i < 9 {
+            let k = offset + 3 * i;
+            sh.coefficients[i] = Vector3::new(src[k], src[k + 1], src[k + 2]);
+            i += 1;
+        }
+        sh
+    }
+
+    pub fn to_array(&self, dst: &mut [f32], offset: usize) {
+        if offset > dst.len() || dst.len() - offset < 27 { return; }
+        let mut i = 0;
+        while i < 9 {
+            let k = offset + 3 * i;
+            let c = self.coefficients[i];
+            dst[k] = c.x;
+            dst[k + 1] = c.y;
+            dst[k + 2] = c.z;
+            i += 1;
+        }
+    }
+}

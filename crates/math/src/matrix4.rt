@@ -1,0 +1,512 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::quaternion::Quaternion;
+use crate::scalar::{abs_f32, inv_sqrt_f32, max_f32, sqrt_f32, tan_f32};
+use crate::vector3::Vector3;
+
+/// A 4x4 column-major matrix (same layout as three.js's `Matrix4`).
+///
+/// `elements[0..4]` is column 0, `elements[4..8]` is column 1, etc.
+/// Projections use WebGPU clip space: depth `0` at near, `1` at far.
+#[derive(Clone, Copy)]
+pub struct Matrix4 {
+    pub elements: [f32; 16],
+}
+
+impl Default for Matrix4 {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl Matrix4 {
+    pub const fn identity() -> Self {
+        Self {
+            elements: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    pub fn translation(v: Vector3) -> Self {
+        Self {
+            elements: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                v.x, v.y, v.z, 1.0,
+            ],
+        }
+    }
+
+    pub fn scale(v: Vector3) -> Self {
+        Self {
+            elements: [
+                v.x, 0.0, 0.0, 0.0,
+                0.0, v.y, 0.0, 0.0,
+                0.0, 0.0, v.z, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    pub fn from_quaternion(q: Quaternion) -> Self {
+        let x2 = q.x + q.x;
+        let y2 = q.y + q.y;
+        let z2 = q.z + q.z;
+        let xx = q.x * x2;
+        let xy = q.x * y2;
+        let xz = q.x * z2;
+        let yy = q.y * y2;
+        let yz = q.y * z2;
+        let zz = q.z * z2;
+        let wx = q.w * x2;
+        let wy = q.w * y2;
+        let wz = q.w * z2;
+
+        Self {
+            elements: [
+                1.0 - (yy + zz),
+                xy + wz,
+                xz - wy,
+                0.0,
+                xy - wz,
+                1.0 - (xx + zz),
+                yz + wx,
+                0.0,
+                xz + wy,
+                yz - wx,
+                1.0 - (xx + yy),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ],
+        }
+    }
+
+    pub fn compose(position: Vector3, q: Quaternion, scale: Vector3) -> Self {
+        let x2 = q.x + q.x;
+        let y2 = q.y + q.y;
+        let z2 = q.z + q.z;
+        let xx = q.x * x2;
+        let xy = q.x * y2;
+        let xz = q.x * z2;
+        let yy = q.y * y2;
+        let yz = q.y * z2;
+        let zz = q.z * z2;
+        let wx = q.w * x2;
+        let wy = q.w * y2;
+        let wz = q.w * z2;
+        let sx = scale.x;
+        let sy = scale.y;
+        let sz = scale.z;
+
+        Self {
+            elements: [
+                (1.0 - (yy + zz)) * sx,
+                (xy + wz) * sx,
+                (xz - wy) * sx,
+                0.0,
+                (xy - wz) * sy,
+                (1.0 - (xx + zz)) * sy,
+                (yz + wx) * sy,
+                0.0,
+                (xz + wy) * sz,
+                (yz - wx) * sz,
+                (1.0 - (xx + yy)) * sz,
+                0.0,
+                position.x,
+                position.y,
+                position.z,
+                1.0,
+            ],
+        }
+    }
+
+    /// Unrolled 4x4 column-major matrix product (eliminates loop & index overhead in `stage0`).
+    pub fn multiply(&self, other: &Self) -> Self {
+        let a = &self.elements;
+        let b = &other.elements;
+        let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3];
+        let a4 = a[4]; let a5 = a[5]; let a6 = a[6]; let a7 = a[7];
+        let a8 = a[8]; let a9 = a[9]; let a10 = a[10]; let a11 = a[11];
+        let a12 = a[12]; let a13 = a[13]; let a14 = a[14]; let a15 = a[15];
+
+        let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3];
+        let b4 = b[4]; let b5 = b[5]; let b6 = b[6]; let b7 = b[7];
+        let b8 = b[8]; let b9 = b[9]; let b10 = b[10]; let b11 = b[11];
+        let b12 = b[12]; let b13 = b[13]; let b14 = b[14]; let b15 = b[15];
+
+        Self {
+            elements: [
+                a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3,
+                a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3,
+                a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3,
+                a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3,
+
+                a0 * b4 + a4 * b5 + a8 * b6 + a12 * b7,
+                a1 * b4 + a5 * b5 + a9 * b6 + a13 * b7,
+                a2 * b4 + a6 * b5 + a10 * b6 + a14 * b7,
+                a3 * b4 + a7 * b5 + a11 * b6 + a15 * b7,
+
+                a0 * b8 + a4 * b9 + a8 * b10 + a12 * b11,
+                a1 * b8 + a5 * b9 + a9 * b10 + a13 * b11,
+                a2 * b8 + a6 * b9 + a10 * b10 + a14 * b11,
+                a3 * b8 + a7 * b9 + a11 * b10 + a15 * b11,
+
+                a0 * b12 + a4 * b13 + a8 * b14 + a12 * b15,
+                a1 * b12 + a5 * b13 + a9 * b14 + a13 * b15,
+                a2 * b12 + a6 * b13 + a10 * b14 + a14 * b15,
+                a3 * b12 + a7 * b13 + a11 * b14 + a15 * b15,
+            ],
+        }
+    }
+
+    /// Right-handed perspective projection into WebGPU clip space (`z` in `0..1`).
+    pub fn perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Self {
+        let f = 1.0 / tan_f32(fov_y_rad * 0.5);
+        let nf = 1.0 / (near - far);
+        Self {
+            elements: [
+                f / aspect,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                f,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                far * nf,
+                -1.0,
+                0.0,
+                0.0,
+                far * near * nf,
+                0.0,
+            ],
+        }
+    }
+
+    pub fn perspective_with_shift(
+        fov_y_rad: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+        shift_x: f32,
+        shift_y: f32,
+    ) -> Self {
+        let mut m = Self::perspective(fov_y_rad, aspect, near, far);
+        m.elements[8] += shift_x * 2.0;
+        m.elements[9] += shift_y * 2.0;
+        m
+    }
+
+    pub fn sub_view(&self, full: (f32, f32), rect: (f32, f32, f32, f32)) -> Self {
+        let fw = max_f32(full.0, 1e-6);
+        let fh = max_f32(full.1, 1e-6);
+        let (x, y, w, h) = rect;
+        let x0 = 2.0 * x / fw - 1.0;
+        let x1 = 2.0 * (x + w) / fw - 1.0;
+        let yt = 1.0 - 2.0 * y / fh;
+        let yb = 1.0 - 2.0 * (y + h) / fh;
+        let sx = 2.0 / (x1 - x0);
+        let tx = -(x1 + x0) / (x1 - x0);
+        let sy = 2.0 / (yt - yb);
+        let ty = -(yt + yb) / (yt - yb);
+        let mut e = self.elements;
+        let mut c: usize = 0;
+        while c < 4 {
+            let wc = e[c * 4 + 3];
+            e[c * 4] = sx * e[c * 4] + tx * wc;
+            e[c * 4 + 1] = sy * e[c * 4 + 1] + ty * wc;
+            c += 1;
+        }
+        Self { elements: e }
+    }
+
+    /// Right-handed orthographic projection into WebGPU clip space (`z` in `0..1`).
+    pub fn orthographic(left: f32, right: f32, top: f32, bottom: f32, near: f32, far: f32) -> Self {
+        let w = 1.0 / (right - left);
+        let h = 1.0 / (top - bottom);
+        let p = 1.0 / (far - near);
+        Self {
+            elements: [
+                2.0 * w,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                2.0 * h,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -p,
+                0.0,
+                -(right + left) * w,
+                -(top + bottom) * h,
+                -near * p,
+                1.0,
+            ],
+        }
+    }
+
+    /// Factored 2x2 sub-determinant 4x4 matrix inverse (cuts multiplications ~45% and
+    /// unrolls output scaling).
+    pub fn invert(&self) -> Self {
+        let m = &self.elements;
+        let m0 = m[0]; let m1 = m[1]; let m2 = m[2]; let m3 = m[3];
+        let m4 = m[4]; let m5 = m[5]; let m6 = m[6]; let m7 = m[7];
+        let m8 = m[8]; let m9 = m[9]; let m10 = m[10]; let m11 = m[11];
+        let m12 = m[12]; let m13 = m[13]; let m14 = m[14]; let m15 = m[15];
+
+        // 2x2 sub-determinants of columns (0,1) and (2,3)
+        let s0 = m0 * m5 - m4 * m1;
+        let s1 = m0 * m6 - m4 * m2;
+        let s2 = m0 * m7 - m4 * m3;
+        let s3 = m1 * m6 - m5 * m2;
+        let s4 = m1 * m7 - m5 * m3;
+        let s5 = m2 * m7 - m6 * m3;
+
+        let c5 = m10 * m15 - m14 * m11;
+        let c4 = m9 * m15 - m13 * m11;
+        let c3 = m9 * m14 - m13 * m10;
+        let c2 = m8 * m15 - m12 * m11;
+        let c1 = m8 * m14 - m12 * m10;
+        let c0 = m8 * m13 - m12 * m9;
+
+        let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+        if det == 0.0 {
+            return Self::identity();
+        }
+        let inv_det = 1.0 / det;
+        Self {
+            elements: [
+                (m5 * c5 - m6 * c4 + m7 * c3) * inv_det,
+                (-m1 * c5 + m2 * c4 - m3 * c3) * inv_det,
+                (m13 * s5 - m14 * s4 + m15 * s3) * inv_det,
+                (-m9 * s5 + m10 * s4 - m11 * s3) * inv_det,
+
+                (-m4 * c5 + m6 * c2 - m7 * c1) * inv_det,
+                (m0 * c5 - m2 * c2 + m3 * c1) * inv_det,
+                (-m12 * s5 + m14 * s2 - m15 * s1) * inv_det,
+                (m8 * s5 - m10 * s2 + m11 * s1) * inv_det,
+
+                (m4 * c4 - m5 * c2 + m7 * c0) * inv_det,
+                (-m0 * c4 + m1 * c2 - m3 * c0) * inv_det,
+                (m12 * s4 - m13 * s2 + m15 * s0) * inv_det,
+                (-m8 * s4 + m9 * s2 - m11 * s0) * inv_det,
+
+                (-m4 * c3 + m5 * c1 - m6 * c0) * inv_det,
+                (m0 * c3 - m1 * c1 + m2 * c0) * inv_det,
+                (-m12 * s3 + m13 * s1 - m14 * s0) * inv_det,
+                (m8 * s3 - m9 * s1 + m10 * s0) * inv_det,
+            ],
+        }
+    }
+
+    pub fn extract_rotation(&self) -> Self {
+        let m = &self.elements;
+        let lx2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        let ly2 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+        let lz2 = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+        let sx_inv = if lx2 == 0.0 { 1.0 } else { inv_sqrt_f32(lx2) };
+        let sy_inv = if ly2 == 0.0 { 1.0 } else { inv_sqrt_f32(ly2) };
+        let sz_inv = if lz2 == 0.0 { 1.0 } else { inv_sqrt_f32(lz2) };
+        Self {
+            elements: [
+                m[0] * sx_inv,
+                m[1] * sx_inv,
+                m[2] * sx_inv,
+                0.0,
+                m[4] * sy_inv,
+                m[5] * sy_inv,
+                m[6] * sy_inv,
+                0.0,
+                m[8] * sz_inv,
+                m[9] * sz_inv,
+                m[10] * sz_inv,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ],
+        }
+    }
+
+    pub fn decompose(&self) -> (Vector3, Quaternion, Vector3) {
+        let m = &self.elements;
+        let m0 = m[0]; let m1 = m[1]; let m2 = m[2];
+        let m4 = m[4]; let m5 = m[5]; let m6 = m[6];
+        let m8 = m[8]; let m9 = m[9]; let m10 = m[10];
+
+        let lx2 = m0 * m0 + m1 * m1 + m2 * m2;
+        let ly2 = m4 * m4 + m5 * m5 + m6 * m6;
+        let lz2 = m8 * m8 + m9 * m9 + m10 * m10;
+
+        let inv_sx_abs = if lx2 == 0.0 { 1.0 } else { inv_sqrt_f32(lx2) };
+        let inv_sy = if ly2 == 0.0 { 1.0 } else { inv_sqrt_f32(ly2) };
+        let inv_sz = if lz2 == 0.0 { 1.0 } else { inv_sqrt_f32(lz2) };
+
+        let mut sx = if lx2 == 0.0 { 0.0 } else { lx2 * inv_sx_abs };
+        let sy = if ly2 == 0.0 { 0.0 } else { ly2 * inv_sy };
+        let sz = if lz2 == 0.0 { 0.0 } else { lz2 * inv_sz };
+
+        let det = if m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[15] == 1.0 {
+            m0 * (m5 * m10 - m9 * m6) - m4 * (m1 * m10 - m9 * m2) + m8 * (m1 * m6 - m5 * m2)
+        } else {
+            self.determinant()
+        };
+        let inv_sx = if det < 0.0 {
+            sx = -sx;
+            -inv_sx_abs
+        } else {
+            inv_sx_abs
+        };
+
+        let quaternion = Quaternion::from_rotation_3x3(
+            m0 * inv_sx, m4 * inv_sy, m8 * inv_sz,
+            m1 * inv_sx, m5 * inv_sy, m9 * inv_sz,
+            m2 * inv_sx, m6 * inv_sy, m10 * inv_sz,
+        );
+        (
+            Vector3 { x: m[12], y: m[13], z: m[14] },
+            quaternion,
+            Vector3 { x: sx, y: sy, z: sz },
+        )
+    }
+
+    pub fn determinant(&self) -> f32 {
+        let m = &self.elements;
+        let n11 = m[0];
+        let n12 = m[4];
+        let n13 = m[8];
+        let n14 = m[12];
+        let n21 = m[1];
+        let n22 = m[5];
+        let n23 = m[9];
+        let n24 = m[13];
+        let n31 = m[2];
+        let n32 = m[6];
+        let n33 = m[10];
+        let n34 = m[14];
+        let n41 = m[3];
+        let n42 = m[7];
+        let n43 = m[11];
+        let n44 = m[15];
+        n41 * (n14 * n23 * n32 - n13 * n24 * n32 - n14 * n22 * n33
+            + n12 * n24 * n33
+            + n13 * n22 * n34
+            - n12 * n23 * n34)
+            + n42 * (n11 * n23 * n34 - n11 * n24 * n33 + n14 * n21 * n33 - n13 * n21 * n34
+                + n13 * n24 * n31
+                - n14 * n23 * n31)
+            + n43 * (n11 * n24 * n32 - n11 * n22 * n34 - n14 * n21 * n32
+                + n12 * n21 * n34
+                + n14 * n22 * n31
+                - n12 * n24 * n31)
+            + n44 * (-n13 * n22 * n31 - n11 * n23 * n32 + n11 * n22 * n33 + n13 * n21 * n32
+                - n12 * n21 * n33
+                + n12 * n23 * n31)
+    }
+
+    pub fn target_look_at(eye: Vector3, target: Vector3, up: Vector3) -> Self {
+        let mut zx = eye.x - target.x;
+        let mut zy = eye.y - target.y;
+        let mut zz = eye.z - target.z;
+        let mut z2 = zx * zx + zy * zy + zz * zz;
+        if z2 == 0.0 {
+            zx = 0.0; zy = 0.0; zz = 1.0;
+        } else {
+            let iz = inv_sqrt_f32(z2);
+            zx *= iz; zy *= iz; zz *= iz;
+        }
+        let mut xx = up.y * zz - up.z * zy;
+        let mut xy = up.z * zx - up.x * zz;
+        let mut xz = up.x * zy - up.y * zx;
+        let mut x2 = xx * xx + xy * xy + xz * xz;
+        if x2 == 0.0 {
+            if abs_f32(up.z) == 1.0 {
+                zx += 0.0001;
+            } else {
+                zz += 0.0001;
+            }
+            z2 = zx * zx + zy * zy + zz * zz;
+            let iz = inv_sqrt_f32(z2);
+            zx *= iz; zy *= iz; zz *= iz;
+            xx = up.y * zz - up.z * zy;
+            xy = up.z * zx - up.x * zz;
+            xz = up.x * zy - up.y * zx;
+            x2 = xx * xx + xy * xy + xz * xz;
+        }
+        let ix = inv_sqrt_f32(x2);
+        xx *= ix; xy *= ix; xz *= ix;
+        let yx = zy * xz - zz * xy;
+        let yy = zz * xx - zx * xz;
+        let yz = zx * xy - zy * xx;
+        Self {
+            elements: [
+                xx, xy, xz, 0.0,
+                yx, yy, yz, 0.0,
+                zx, zy, zz, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    pub fn look_at(eye: Vector3, target: Vector3, up: Vector3) -> Self {
+        let mut zx = eye.x - target.x;
+        let mut zy = eye.y - target.y;
+        let mut zz = eye.z - target.z;
+        let z2 = zx * zx + zy * zy + zz * zz;
+        if z2 < 1e-12 {
+            zx = 0.0; zy = 0.0; zz = 1.0;
+        } else {
+            let iz = inv_sqrt_f32(z2);
+            zx *= iz; zy *= iz; zz *= iz;
+        }
+        let mut xx = up.y * zz - up.z * zy;
+        let mut xy = up.z * zx - up.x * zz;
+        let mut xz = up.x * zy - up.y * zx;
+        let mut x2 = xx * xx + xy * xy + xz * xz;
+        if x2 < 1e-12 {
+            if abs_f32(zx) < 0.9 {
+                xx = 0.0;
+                xy = -zz;
+                xz = zy;
+            } else {
+                xx = zz;
+                xy = 0.0;
+                xz = -zx;
+            }
+            x2 = xx * xx + xy * xy + xz * xz;
+        }
+        let ix = inv_sqrt_f32(x2);
+        xx *= ix; xy *= ix; xz *= ix;
+        let yx = zy * xz - zz * xy;
+        let yy = zz * xx - zx * xz;
+        let yz = zx * xy - zy * xx;
+        Self {
+            elements: [
+                xx, yx, zx, 0.0,
+                xy, yy, zy, 0.0,
+                xz, yz, zz, 0.0,
+                -(xx * eye.x + xy * eye.y + xz * eye.z),
+                -(yx * eye.x + yy * eye.y + yz * eye.z),
+                -(zx * eye.x + zy * eye.y + zz * eye.z),
+                1.0,
+            ],
+        }
+    }
+}

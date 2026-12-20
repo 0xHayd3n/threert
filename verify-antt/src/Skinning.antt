@@ -1,0 +1,44 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract `SkinnedMesh` / `Skeleton` proofs. Weights and coordinates are
+-- discrete naturals; the bounds do not model floating-point rounding.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ap, ◌≡◌
+from threers_specs.Animation use clamp_index, clamp_index_in_bounds
+from threers_specs.GeometryBounds use mul_le_right
+
+abbrev pub clamp_bone : ℕ → ℕ → ℕ
+clamp_bone idx n = clamp_index idx n
+
+pub clamp_bone_in_bounds : (idx n : ℕ) → 0 < n → clamp_bone idx n < n
+clamp_bone_in_bounds idx n hpos = clamp_index_in_bounds idx n hpos
+
+-- The forward pass starts bone i after i updates and finishes it after i + 1.
+abbrev pub matrix_done_at : ℕ → ℕ
+matrix_done_at i = suc i
+
+-- For each non-root, the parent's result is available when the child starts.
+pub parent_before_child :
+    (parent : ℕ → ℕ) (i : ℕ) → parent i < i
+  → (matrix_done_at (parent i) ≤ i) × (matrix_done_at (parent i) < matrix_done_at i)
+parent_before_child parent i h = (omega h, omega h)
+
+abbrev pub blend4 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+blend4 w0 w1 w2 w3 v0 v1 v2 v3 = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3
+
+-- Keep the common scale S on both bounds, so no division or rounding is needed.
+pub blend4_in_bounds :
+    (w0 w1 w2 w3 S lo hi v0 v1 v2 v3 : ℕ)
+  → w0 + w1 + w2 + w3 ≡ S
+  → (lo ≤ v0) × (v0 ≤ hi) → (lo ≤ v1) × (v1 ≤ hi)
+  → (lo ≤ v2) × (v2 ≤ hi) → (lo ≤ v3) × (v3 ≤ hi)
+  → (S * lo ≤ blend4 w0 w1 w2 w3 v0 v1 v2 v3)
+    × (blend4 w0 w1 w2 w3 v0 v1 v2 v3 ≤ S * hi)
+blend4_in_bounds w0 w1 w2 w3 S lo hi v0 v1 v2 v3 hsum h0 h1 h2 h3 =
+  (omega (ap (λ (s : ℕ). s * lo) hsum,
+          mul_le_right w0 lo v0 h0.0, mul_le_right w1 lo v1 h1.0,
+          mul_le_right w2 lo v2 h2.0, mul_le_right w3 lo v3 h3.0),
+   omega (ap (λ (s : ℕ). s * hi) hsum,
+          mul_le_right w0 v0 hi h0.1, mul_le_right w1 v1 hi h1.1,
+          mul_le_right w2 v2 hi h2.1, mul_le_right w3 v3 hi h3.1))

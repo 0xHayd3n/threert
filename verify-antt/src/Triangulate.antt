@@ -1,0 +1,23 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract ear-clipping counts for a simple polygon without holes.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+
+-- Natural subtraction gives zero for fewer than three vertices.
+abbrev pub earcut_tris : ℕ → ℕ
+earcut_tris n = n - 2
+
+abbrev pub earcut_indices : ℕ → ℕ
+earcut_indices n = 3 * earcut_tris n
+
+-- Clipping one ear leaves an n-gon and one emitted triangle.
+pub earcut_step : (n : ℕ) → 3 ≤ n → earcut_tris (n + 1) ≡ earcut_tris n + 1
+earcut_step n h = omega h
+
+pub earcut_triangle_base : (earcut_tris 3 ≡ 1) × (earcut_indices 3 ≡ 3)
+earcut_triangle_base = (refl, refl)
+
+pub earcut_indices_fit : (n cap : ℕ) → 3 * (n - 2) ≤ cap → earcut_indices n ≤ cap
+earcut_indices_fit _ _ h = h

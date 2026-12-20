@@ -1,0 +1,25 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract `Texture2D` mip chain: apply this step independently to each axis.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub mip_next : ℕ → ℕ
+mip_next zero = 1
+mip_next (suc zero) = 1
+mip_next (suc (suc d)) = suc (suc d) / 2
+
+pub mip_next_positive : (d : ℕ) → 1 ≤ mip_next d
+mip_next_positive zero = omega
+mip_next_positive (suc zero) = omega
+mip_next_positive (suc (suc d)) = omega
+
+-- Each unfinished axis strictly decreases; an axis already at 1 stays there.
+pub mip_next_decreases : (d : ℕ) → 1 < d → mip_next d < d
+mip_next_decreases zero h = omega h
+mip_next_decreases (suc zero) h = omega h
+mip_next_decreases (suc (suc d)) h = omega h
+
+pub mip_next_one : mip_next 1 ≡ 1
+mip_next_one = refl

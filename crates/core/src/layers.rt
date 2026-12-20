@@ -1,0 +1,88 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Channel visibility bitmask mirroring three.js's `Layers`.
+//!
+//! Written in plain Rattle (`#[total]`, overflow-free, with explicit AnTT contracts)
+//! to demonstrate verified discrete scene-graph invariants.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Layers {
+    pub mask: u32,
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Layers {
+    #[total]
+    pub const fn new() -> Self
+        ensures { result.mask ≡ 1 }
+    {
+        Self { mask: 1 }
+    }
+
+    #[total]
+    pub const fn with_mask(mask: u32) -> Self
+        ensures { result.mask ≡ mask }
+    {
+        Self { mask }
+    }
+
+    #[total]
+    pub fn set(&mut self, channel: u8) -> &mut Self {
+        let bit = (channel & 31) as u32;
+        self.mask = 1u32 << bit;
+        self
+    }
+
+    #[total]
+    pub fn enable(&mut self, channel: u8) -> &mut Self {
+        let bit = (channel & 31) as u32;
+        self.mask = self.mask | (1u32 << bit);
+        self
+    }
+
+    #[total]
+    pub fn enable_all(&mut self) -> &mut Self {
+        self.mask = u32::MAX;
+        self
+    }
+
+    #[total]
+    pub fn disable(&mut self, channel: u8) -> &mut Self {
+        let bit = (channel & 31) as u32;
+        self.mask = self.mask & !(1u32 << bit);
+        self
+    }
+
+    #[total]
+    pub fn disable_all(&mut self) -> &mut Self {
+        self.mask = 0;
+        self
+    }
+
+    #[total]
+    pub fn toggle(&mut self, channel: u8) -> &mut Self {
+        let bit = (channel & 31) as u32;
+        self.mask = self.mask ^ (1u32 << bit);
+        self
+    }
+
+    #[total]
+    pub fn test(&self, other: &Self) -> bool
+        ensures { (result ≡ true) ↔ (bit_and self.now.mask other.now.mask ≢ 0) }
+    {
+        (self.mask & other.mask) != 0
+    }
+
+    #[total]
+    pub fn is_enabled(&self, channel: u8) -> bool {
+        let bit = (channel & 31) as u32;
+        (self.mask & (1u32 << bit)) != 0
+    }
+}

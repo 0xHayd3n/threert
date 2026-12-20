@@ -1,0 +1,516 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Pure-Rattle visual feasibility demo & CPU benchmark binary using official
+//! Rattle `std` (`std::os::linux::{read, write}` + default `heap::Heap` allocator).
+//!
+//! Stdin protocol (1-byte mode selector):
+//! - `'r'` (or EOF): render a 320x200 multi-object PBR/Lambert/InstancedMesh
+//!   scene via `SoftwareRenderer`, encode as PPM P6, write to stdout, exit 0.
+//! - `'t'`: persistent CPU-prototype scene timing loop (`0`, `f`, `p`, `c`, `b`, `q`).
+//! - `'m'`: persistent apples-to-apples `threers_math` benchmark loop matching
+//!   `port/demo/upstream_bench_math.rs` (`0`, `1`, `2`, `3`, `4`, `q`).
+//! - `'0'`..`'4'` (or `'u'`): persistent 10,000-unit RTS benchmark loop matching
+//!   `port/demo/rts_bench/SPEC.md` (`0`, `1`, `2`, `3`, `4`, `q`).
+
+#![dialect(Rust)]
+
+use std::os::linux::{read as linux_read, write as linux_write};
+use threers_core::{
+    BoxGeometry, ConeGeometry, DirectionalLight, FramePacketBuilder, HemisphereLight, InstancedMesh,
+    LambertMaterial, Light, Material, PerspectiveCamera, PlaneGeometry, PointLight, Raycaster,
+    Scene, SoftwareRenderer, SphereGeometry, SpotLight, StandardMaterial, TorusGeometry,
+    build_frame_packet, encode_ppm_rgb,
+};
+use threers_math::scalar::{
+    FRAC_PI_2, TAU, clamp_f32, f32_to_u8_clamped, u24_to_f32, usize_to_f32,
+};
+use threers_math::{
+    Box3, Color, Euler, EulerOrder, Frustum, Matrix4, Quaternion, Ray, Sphere, Vector3,
+};
+
+fn write_all(fd: u32, data: &[u8]) {
+    let mut off: usize = 0;
+    while off < data.len() {
+        let n = linux_write(fd, &data[off..]);
+        if n <= 0 {
+            return;
+        }
+        off += n as usize;
+    }
+}
+
+fn read_cmd_byte(default_byte: u8) -> u8 {
+    let mut b = [0u8; 1];
+    let n = linux_read(0, &mut b);
+    if n <= 0 {
+        default_byte
+    } else {
+        b[0]
+    }
+}
+
+fn append_u64(buf: &mut [u8], mut pos: usize, val: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut n = val;
+    let mut count: usize = 0;
+    if n == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while n > 0 {
+            digits[count] = b'0' + ((n % 10) as u8);
+            n /= 10;
+            count += 1;
+        }
+    }
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        buf[pos] = digits[i];
+        pos += 1;
+    }
+    pos
+}
+
+fn write_ok_u64(val: u64) {
+    let mut buf = [0u8; 64];
+    buf[0] = b'O';
+    buf[1] = b'K';
+    buf[2] = b' ';
+    let mut pos = append_u64(&mut buf, 3, val);
+    buf[pos] = b'\n';
+    pos += 1;
+    write_all(1, &buf[..pos]);
+}
+
+fn write_ok_pair(a: u64, b: u64) {
+    let mut buf = [0u8; 64];
+    buf[0] = b'O';
+    buf[1] = b'K';
+    buf[2] = b' ';
+    let mut pos = append_u64(&mut buf, 3, a);
+    buf[pos] = b' ';
+    pos += 1;
+    pos = append_u64(&mut buf, pos, b);
+    buf[pos] = b'\n';
+    pos += 1;
+    write_all(1, &buf[..pos]);
+}
+
+fn write_ok_triple(a: u64, b: u64, c: u64) {
+    let mut buf = [0u8; 96];
+    buf[0] = b'O';
+    buf[1] = b'K';
+    buf[2] = b' ';
+    let mut pos = append_u64(&mut buf, 3, a);
+    buf[pos] = b' ';
+    pos += 1;
+    pos = append_u64(&mut buf, pos, b);
+    buf[pos] = b' ';
+    pos += 1;
+    pos = append_u64(&mut buf, pos, c);
+    buf[pos] = b'\n';
+    pos += 1;
+    write_all(1, &buf[..pos]);
+}
+
+fn build_demo_scene() -> (Scene, PerspectiveCamera) {
+    let mut scene = Scene::new();
+    scene.background = Color::from_hex(0x131b2e);
+
+    let mut ground = PlaneGeometry::new(14.0, 14.0);
+    ground.compute_bounding_box();
+    ground.compute_bounding_sphere();
+    ground.compute_bvh();
+    let gid = scene.add_mesh(
+        ground,
+        Material::Lambert(LambertMaterial::new(Color::from_hex(0x3a4358))),
+    );
+    if let Some(o) = scene.get_mut(gid) {
+        o.position = Vector3::new(0.0, -0.8, 0.0);
+        o.set_rotation(Euler::new(-FRAC_PI_2, 0.0, 0.0));
+    }
+
+    let mut sph = SphereGeometry::new(0.76, 18, 12);
+    sph.compute_bounding_box();
+    sph.compute_bounding_sphere();
+    sph.compute_bvh();
+    let mut smat = StandardMaterial::new(Color::from_hex(0xf09238));
+    smat.roughness = 0.25;
+    smat.metalness = 0.45;
+    let sid = scene.add_mesh(sph, Material::Standard(smat));
+    if let Some(o) = scene.get_mut(sid) {
+        o.position = Vector3::new(0.0, 0.02, 0.35);
+    }
+
+    let mut tor = TorusGeometry::new(1.26, 0.16, 10, 20, TAU);
+    tor.compute_bounding_box();
+    tor.compute_bounding_sphere();
+    tor.compute_bvh();
+    let mut tmat = StandardMaterial::new(Color::from_hex(0x38c6e8));
+    tmat.roughness = 0.22;
+    tmat.metalness = 0.65;
+    let tid = scene.add_mesh(tor, Material::Standard(tmat));
+    if let Some(o) = scene.get_mut(tid) {
+        o.position = Vector3::new(0.0, 0.08, 0.35);
+        o.set_rotation(Euler::new(1.12, 0.32, 0.15));
+    }
+
+    let mut cone = ConeGeometry::new(0.54, 1.35, 14, 1, false, 0.0, TAU);
+    cone.compute_bounding_box();
+    cone.compute_bounding_sphere();
+    cone.compute_bvh();
+    let mut cmat = StandardMaterial::new(Color::from_hex(0x2ecc71));
+    cmat.roughness = 0.35;
+    cmat.metalness = 0.15;
+    let cid = scene.add_mesh(cone, Material::Standard(cmat));
+    if let Some(o) = scene.get_mut(cid) {
+        o.position = Vector3::new(-2.25, -0.125, 0.30);
+    }
+
+    let mut bx = BoxGeometry::new(0.85, 0.85, 0.85);
+    bx.compute_bounding_box();
+    bx.compute_bounding_sphere();
+    bx.compute_bvh();
+    let mut bmat = StandardMaterial::new(Color::from_hex(0xe84c3d));
+    bmat.roughness = 0.30;
+    bmat.metalness = 0.12;
+    let bid = scene.add_mesh(bx, Material::Standard(bmat));
+    if let Some(o) = scene.get_mut(bid) {
+        o.position = Vector3::new(2.10, -0.375, 0.45);
+        o.set_rotation(Euler::new(0.0, 0.58, 0.0));
+    }
+
+    let mut pillar = BoxGeometry::new(1.0, 1.0, 1.0);
+    pillar.compute_bounding_box();
+    pillar.compute_bounding_sphere();
+    pillar.compute_bvh();
+    let mut pmat = StandardMaterial::new(Color::WHITE);
+    pmat.roughness = 0.40;
+    pmat.metalness = 0.20;
+    let mut im = InstancedMesh::new(pillar, Material::Standard(pmat), 5);
+    let tints = [
+        Color::from_hex(0xf4d03f),
+        Color::from_hex(0xeb6b56),
+        Color::from_hex(0x9b59b6),
+        Color::from_hex(0x1abc9c),
+        Color::from_hex(0x5dade2),
+    ];
+    let mut i: usize = 0;
+    while i < 5 {
+        let fi = usize_to_f32(i);
+        let h = 0.90 + fi * 0.28;
+        let x = -2.8 + fi * 1.4;
+        im.set_matrix_at(
+            i,
+            Matrix4::compose(
+                Vector3::new(x, -0.8 + h * 0.5, -2.40),
+                Quaternion::IDENTITY,
+                Vector3::new(0.42, h, 0.42),
+            ),
+        );
+        im.set_color_at(i, tints[i]);
+        i += 1;
+    }
+    scene.add_instanced_mesh(im);
+
+    scene.add_light(Light::Hemisphere(HemisphereLight::new(
+        Color::from_hex(0x88b4ff),
+        Color::from_hex(0x262030),
+        0.55,
+    )));
+    let key = DirectionalLight::new(Color::from_hex(0xfff1dc), 2.3)
+        .with_direction(Vector3::new(-1.1, -1.9, -1.2));
+    scene.add_light(Light::Directional(key));
+
+    let fill_id = scene.add_light(Light::Point(PointLight::new(Color::from_hex(0x66aaff), 3.0)));
+    if let Some(o) = scene.get_mut(fill_id) {
+        o.position = Vector3::new(-2.6, 1.6, 2.2);
+    }
+
+    let spot = SpotLight::new(Color::from_hex(0xffd28a), 4.0)
+        .with_direction(Vector3::new(-0.55, -0.65, -0.52))
+        .with_angle(0.60)
+        .with_penumbra(0.35);
+    let spot_id = scene.add_light(Light::Spot(spot));
+    if let Some(o) = scene.get_mut(spot_id) {
+        o.position = Vector3::new(2.8, 3.2, 2.5);
+    }
+
+    scene.update_world();
+
+    let mut camera = PerspectiveCamera::new(44.0, 320.0 / 200.0, 0.1, 100.0);
+    camera.position = Vector3::new(1.85, 2.60, 5.85);
+    camera.look_at(Vector3::new(0.0, 0.05, -0.50));
+
+    (scene, camera)
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(1099511628211);
+        i += 1;
+    }
+    h
+}
+
+fn run_scene_timing_loop(scene: &mut Scene, camera: &PerspectiveCamera) {
+    let renderer = SoftwareRenderer::new(160, 100);
+    let mut fp_builder = FramePacketBuilder::new();
+    loop {
+        let cmd = read_cmd_byte(b'q');
+        if cmd == b'q' {
+            return;
+        }
+        if cmd == b'\n' || cmd == b'\r' {
+            continue;
+        }
+        if cmd == b'0' {
+            write_ok_u64(0);
+        } else if cmd == b'f' {
+            let rgba = renderer.render_to_rgba(scene, camera);
+            write_ok_u64(fnv1a_bytes(&rgba));
+        } else if cmd == b'p' {
+            let mut acc: u64 = 0;
+            let mut k: usize = 0;
+            while k < 200 {
+                scene.update_world();
+                let pkt = build_frame_packet(scene, camera);
+                acc = acc.wrapping_add(pkt.draws.len() as u64);
+                let mut di: usize = 0;
+                while di < pkt.draws.len() {
+                    acc = acc.wrapping_add(pkt.draws[di].indices.len() as u64);
+                    di += 1;
+                }
+                k += 1;
+            }
+            write_ok_u64(acc);
+        } else if cmd == b'b' {
+            let mut acc: u64 = 0;
+            let mut k: usize = 0;
+            while k < 200 {
+                scene.update_world();
+                fp_builder.build_commands(scene, camera);
+                acc = acc.wrapping_add(fp_builder.commands.len() as u64);
+                let mut di: usize = 0;
+                while di < fp_builder.commands.len() {
+                    acc = acc.wrapping_add(fp_builder.commands[di].index_count as u64);
+                    di += 1;
+                }
+                k += 1;
+            }
+            write_ok_u64(acc);
+        } else if cmd == b'c' {
+            let mut hit_count: u64 = 0;
+            let mut py: usize = 0;
+            while py < 20 {
+                let ndc_y = 1.0 - 2.0 * ((usize_to_f32(py) + 0.5) / 20.0);
+                let mut px: usize = 0;
+                while px < 20 {
+                    let ndc_x = 2.0 * ((usize_to_f32(px) + 0.5) / 20.0) - 1.0;
+                    let mut rc = Raycaster::new(Vector3::ZERO, Vector3::new(0.0, 0.0, -1.0));
+                    rc.first_hit_only = true;
+                    rc.set_from_camera(ndc_x, ndc_y, camera);
+                    let hits = rc.intersect_scene(scene);
+                    if hits.len() > 0 {
+                        let d_byte = f32_to_u8_clamped(hits[0].distance * 20.0);
+                        hit_count = hit_count.wrapping_add(1 + (d_byte as u64));
+                    }
+                    px += 1;
+                }
+                py += 1;
+            }
+            write_ok_u64(hit_count);
+        }
+    }
+}
+
+#[inline]
+fn next_u32(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    *state
+}
+
+#[inline]
+fn next_unit_f32(state: &mut u32) -> f32 {
+    let u = next_u32(state) >> 8;
+    u24_to_f32(u) * (1.0 / 16777216.0)
+}
+
+#[inline]
+fn quant_u64(v: f32) -> u64 {
+    f32_to_u8_clamped(clamp_f32(v * 20.0 + 128.0, 0.0, 255.0)) as u64
+}
+
+fn bench_w1_matrix_frustum(seed: u32) -> (u64, u64) {
+    let mut st = seed;
+    let proj = Matrix4::perspective(0.9, 1.6, 0.1, 200.0);
+    let mut hits: u64 = 0;
+    let mut qsum: u64 = 0;
+    let mut i: usize = 0;
+    while i < 80000 {
+        let ex = next_unit_f32(&mut st) * 6.0 - 3.0;
+        let ey = next_unit_f32(&mut st) * 4.0 + 1.0;
+        let ez = next_unit_f32(&mut st) * 6.0 + 4.0;
+        let view = Matrix4::look_at(Vector3::new(ex, ey, ez), Vector3::ZERO, Vector3::UP);
+        let vp = proj.multiply(&view);
+        let inv = view.invert();
+        let frustum = Frustum::from_projection_matrix(&vp);
+        let sx = next_unit_f32(&mut st) * 10.0 - 5.0;
+        let sy = next_unit_f32(&mut st) * 6.0 - 3.0;
+        let sz = next_unit_f32(&mut st) * 8.0 - 4.0;
+        let s = Sphere::new(Vector3::new(sx, sy, sz), 0.75);
+        if frustum.intersects_sphere(&s) {
+            hits += 1;
+        }
+        let p = Vector3::new(sx, sy, sz).apply_matrix4(&vp);
+        qsum = qsum.wrapping_add(quant_u64(p.x + p.y + inv.elements[12] * 0.1));
+        i += 1;
+    }
+    (hits, qsum)
+}
+
+fn bench_w2_ray_intersections(seed: u32) -> (u64, u64) {
+    let mut st = seed;
+    let a = Vector3::new(-1.2, -0.9, 0.0);
+    let b = Vector3::new(1.3, -0.7, 0.2);
+    let c = Vector3::new(0.1, 1.4, -0.3);
+    let bb = Box3::new(Vector3::new(-1.0, -1.0, -1.0), Vector3::new(1.0, 1.0, 1.0));
+    let sph = Sphere::new(Vector3::new(0.15, -0.1, 0.0), 1.05);
+    let mut hits: u64 = 0;
+    let mut qsum: u64 = 0;
+    let mut i: usize = 0;
+    while i < 120000 {
+        let ox = next_unit_f32(&mut st) * 3.0 - 1.5;
+        let oy = next_unit_f32(&mut st) * 3.0 - 1.5;
+        let dx = next_unit_f32(&mut st) * 0.4 - 0.2;
+        let dy = next_unit_f32(&mut st) * 0.4 - 0.2;
+        let ray = Ray::new(Vector3::new(ox, oy, 5.0), Vector3::new(dx, dy, -1.0).normalize());
+        if let Some((t, wb, wc)) = ray.intersect_triangle_weights(a, b, c, true) {
+            hits += 1;
+            qsum = qsum.wrapping_add(quant_u64(t + wb + wc));
+        }
+        if let Some(tb) = ray.intersect_box(&bb) {
+            hits += 1000000;
+            qsum = qsum.wrapping_add(quant_u64(tb));
+        }
+        if let Some(ts) = ray.intersect_sphere(&sph) {
+            hits += 1000000000000;
+            qsum = qsum.wrapping_add(quant_u64(ts));
+        }
+        i += 1;
+    }
+    (hits, qsum)
+}
+
+fn bench_w3_quat_euler_compose(seed: u32) -> (u64, u64) {
+    let mut st = seed;
+    let axis1 = Vector3::new(0.3, 0.8, 0.5).normalize();
+    let axis2 = Vector3::new(-0.6, 0.4, 0.7).normalize();
+    let mut qsum1: u64 = 0;
+    let mut qsum2: u64 = 0;
+    let mut i: usize = 0;
+    while i < 25000 {
+        let ang1 = next_unit_f32(&mut st) * 3.0 - 1.5;
+        let ang2 = next_unit_f32(&mut st) * 3.0 - 1.5;
+        let t = next_unit_f32(&mut st);
+        let q1 = Quaternion::from_axis_angle(axis1, ang1);
+        let q2 = Quaternion::from_axis_angle(axis2, ang2);
+        let qm = q1.slerp(q2, t);
+        let e = Euler::from_quaternion(qm, EulerOrder::XYZ);
+        let qr = e.to_quaternion();
+        let pos = Vector3::new(ang1, ang2, t);
+        let scl = Vector3::new(1.0 + t, 2.0 - t * 0.5, 0.75 + t * 0.25);
+        let m = Matrix4::compose(pos, qr, scl);
+        let (dp, dq, ds) = m.decompose();
+        qsum1 = qsum1.wrapping_add(quant_u64(dp.x + dp.y + ds.x + ds.y));
+        qsum2 = qsum2.wrapping_add(quant_u64(dq.x + dq.y + dq.z + dq.w));
+        i += 1;
+    }
+    (qsum1, qsum2)
+}
+
+fn bench_w4_color_srgb(seed: u32) -> (u64, u64) {
+    let mut st = seed;
+    let mut hex_sum: u64 = 0;
+    let mut lum_sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < 60000 {
+        let h1 = next_u32(&mut st) & 0x00ff_ffff;
+        let h2 = next_u32(&mut st) & 0x00ff_ffff;
+        let t = next_unit_f32(&mut st);
+        let c1 = Color::from_hex(h1);
+        let c2 = Color::from_hex(h2);
+        let mixed = c1.lerp(c2, t);
+        let out_hex = mixed.to_hex();
+        hex_sum = hex_sum.wrapping_add(out_hex as u64);
+        lum_sum = lum_sum.wrapping_add(quant_u64(mixed.r + mixed.g + mixed.b));
+        i += 1;
+    }
+    (hex_sum, lum_sum)
+}
+
+fn run_math_bench_loop() {
+    let mut call_idx: u32 = 1;
+    loop {
+        let cmd = read_cmd_byte(b'q');
+        if cmd == b'q' {
+            return;
+        }
+        if cmd == b'\n' || cmd == b'\r' {
+            continue;
+        }
+        let seed = 0x1234_5678u32.wrapping_add(call_idx.wrapping_mul(2654435761));
+        if cmd == b'0' {
+            write_ok_pair(0, 0);
+        } else if cmd == b'1' {
+            let (a, c) = bench_w1_matrix_frustum(seed);
+            write_ok_pair(a, c);
+        } else if cmd == b'2' {
+            let (a, c) = bench_w2_ray_intersections(seed);
+            write_ok_pair(a, c);
+        } else if cmd == b'3' {
+            let (a, c) = bench_w3_quat_euler_compose(seed);
+            write_ok_pair(a, c);
+        } else if cmd == b'4' {
+            let (a, c) = bench_w4_color_srgb(seed);
+            write_ok_pair(a, c);
+        }
+        call_idx = call_idx.wrapping_add(1);
+    }
+}
+
+fn main() -> u8 {
+    let mode = read_cmd_byte(b'r');
+    if mode == b'm' {
+        run_math_bench_loop();
+        return 0;
+    }
+    if (mode >= b'0' && mode <= b'4') || mode == b'u' {
+        let mut bench = threers_core::RtsBenchState::new();
+        let mut cmd = if mode == b'u' { read_cmd_byte(b'q') } else { mode };
+        while cmd != b'q' {
+            if cmd >= b'0' && cmd <= b'4' {
+                let (a, b, c) = bench.run_command(cmd);
+                write_ok_triple(a, b, c);
+            }
+            cmd = read_cmd_byte(b'q');
+        }
+        return 0;
+    }
+    let (mut scene, camera) = build_demo_scene();
+    if mode == b't' {
+        run_scene_timing_loop(&mut scene, &camera);
+        return 0;
+    }
+    let renderer = SoftwareRenderer::new(320, 200);
+    let rgba = renderer.render_to_rgba(&mut scene, &camera);
+    let ppm = encode_ppm_rgb(320, 200, &rgba);
+    write_all(1, &ppm);
+    0
+}

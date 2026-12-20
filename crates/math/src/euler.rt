@@ -1,0 +1,239 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::matrix4::Matrix4;
+use crate::quaternion::Quaternion;
+use crate::scalar::{abs_f32, asin_f32, atan2_f32, clamp_f32};
+
+/// Intrinsic rotation order matching three.js `Euler.order`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EulerOrder {
+    XYZ,
+    YXZ,
+    ZXY,
+    ZYX,
+    YZX,
+    XZY,
+}
+
+impl Default for EulerOrder {
+    fn default() -> Self {
+        Self::XYZ
+    }
+}
+
+impl EulerOrder {
+    pub const ALL: [Self; 6] = [
+        Self::XYZ,
+        Self::YXZ,
+        Self::ZXY,
+        Self::ZYX,
+        Self::YZX,
+        Self::XZY,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.len() != 3 {
+            return None;
+        }
+        match (b[0], b[1], b[2]) {
+            (b'X', b'Y', b'Z') => Some(Self::XYZ),
+            (b'Y', b'X', b'Z') => Some(Self::YXZ),
+            (b'Z', b'X', b'Y') => Some(Self::ZXY),
+            (b'Z', b'Y', b'X') => Some(Self::ZYX),
+            (b'Y', b'Z', b'X') => Some(Self::YZX),
+            (b'X', b'Z', b'Y') => Some(Self::XZY),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XYZ => "XYZ",
+            Self::YXZ => "YXZ",
+            Self::ZXY => "ZXY",
+            Self::ZYX => "ZYX",
+            Self::YZX => "YZX",
+            Self::XZY => "XZY",
+        }
+    }
+}
+
+/// Euler angles in radians plus their axis order — three.js's `Euler`.
+#[derive(Clone, Copy)]
+pub struct Euler {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub order: EulerOrder,
+}
+
+impl Default for Euler {
+    fn default() -> Self {
+        Self::new(0.0, 0.0, 0.0)
+    }
+}
+
+impl Euler {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            order: EulerOrder::XYZ,
+        }
+    }
+
+    pub const fn with_order(x: f32, y: f32, z: f32, order: EulerOrder) -> Self {
+        Self { x, y, z, order }
+    }
+
+    pub fn to_quaternion(self) -> Quaternion {
+        Quaternion::from_euler(self)
+    }
+
+    /// three.js `Euler.setFromRotationMatrix(m, order)`: upper-left 3x3 of `m`
+    /// must be a pure rotation.
+    pub fn from_rotation_matrix(m: &Matrix4, order: EulerOrder) -> Self {
+        let te = &m.elements;
+        let (m11, m12, m13) = (te[0], te[4], te[8]);
+        let (m21, m22, m23) = (te[1], te[5], te[9]);
+        let (m31, m32, m33) = (te[2], te[6], te[10]);
+        const EDGE: f32 = 0.999_999_9;
+        let (x, y, z) = match order {
+            EulerOrder::XYZ => {
+                let y = asin_f32(clamp_f32(m13, -1.0, 1.0));
+                if abs_f32(m13) < EDGE {
+                    (atan2_f32(-m23, m33), y, atan2_f32(-m12, m11))
+                } else {
+                    (atan2_f32(m32, m22), y, 0.0)
+                }
+            }
+            EulerOrder::YXZ => {
+                let x = asin_f32(-clamp_f32(m23, -1.0, 1.0));
+                if abs_f32(m23) < EDGE {
+                    (x, atan2_f32(m13, m33), atan2_f32(m21, m22))
+                } else {
+                    (x, atan2_f32(-m31, m11), 0.0)
+                }
+            }
+            EulerOrder::ZXY => {
+                let x = asin_f32(clamp_f32(m32, -1.0, 1.0));
+                if abs_f32(m32) < EDGE {
+                    (x, atan2_f32(-m31, m33), atan2_f32(-m12, m22))
+                } else {
+                    (x, 0.0, atan2_f32(m21, m11))
+                }
+            }
+            EulerOrder::ZYX => {
+                let y = asin_f32(-clamp_f32(m31, -1.0, 1.0));
+                if abs_f32(m31) < EDGE {
+                    (atan2_f32(m32, m33), y, atan2_f32(m21, m11))
+                } else {
+                    (0.0, y, atan2_f32(-m12, m22))
+                }
+            }
+            EulerOrder::YZX => {
+                let z = asin_f32(clamp_f32(m21, -1.0, 1.0));
+                if abs_f32(m21) < EDGE {
+                    (atan2_f32(-m23, m22), atan2_f32(-m31, m11), z)
+                } else {
+                    (0.0, atan2_f32(m13, m33), z)
+                }
+            }
+            EulerOrder::XZY => {
+                let z = asin_f32(-clamp_f32(m12, -1.0, 1.0));
+                if abs_f32(m12) < EDGE {
+                    (atan2_f32(m32, m22), atan2_f32(m13, m11), z)
+                } else {
+                    (atan2_f32(-m23, m33), 0.0, z)
+                }
+            }
+        };
+        Self { x, y, z, order }
+    }
+
+    pub fn from_quaternion(q: Quaternion, order: EulerOrder) -> Self {
+        let x2 = q.x + q.x;
+        let y2 = q.y + q.y;
+        let z2 = q.z + q.z;
+        let xx = q.x * x2;
+        let xy = q.x * y2;
+        let xz = q.x * z2;
+        let yy = q.y * y2;
+        let yz = q.y * z2;
+        let zz = q.z * z2;
+        let wx = q.w * x2;
+        let wy = q.w * y2;
+        let wz = q.w * z2;
+        let m11 = 1.0 - (yy + zz);
+        let m12 = xy - wz;
+        let m13 = xz + wy;
+        let m21 = xy + wz;
+        let m22 = 1.0 - (xx + zz);
+        let m23 = yz - wx;
+        let m31 = xz - wy;
+        let m32 = yz + wx;
+        let m33 = 1.0 - (xx + yy);
+        const EDGE: f32 = 0.999_999_9;
+        let (x, y, z) = match order {
+            EulerOrder::XYZ => {
+                let y = asin_f32(clamp_f32(m13, -1.0, 1.0));
+                if abs_f32(m13) < EDGE {
+                    (atan2_f32(-m23, m33), y, atan2_f32(-m12, m11))
+                } else {
+                    (atan2_f32(m32, m22), y, 0.0)
+                }
+            }
+            EulerOrder::YXZ => {
+                let x = asin_f32(-clamp_f32(m23, -1.0, 1.0));
+                if abs_f32(m23) < EDGE {
+                    (x, atan2_f32(m13, m33), atan2_f32(m21, m22))
+                } else {
+                    (x, atan2_f32(-m31, m11), 0.0)
+                }
+            }
+            EulerOrder::ZXY => {
+                let x = asin_f32(clamp_f32(m32, -1.0, 1.0));
+                if abs_f32(m32) < EDGE {
+                    (x, atan2_f32(-m31, m33), atan2_f32(-m12, m22))
+                } else {
+                    (x, 0.0, atan2_f32(m21, m11))
+                }
+            }
+            EulerOrder::ZYX => {
+                let y = asin_f32(-clamp_f32(m31, -1.0, 1.0));
+                if abs_f32(m31) < EDGE {
+                    (atan2_f32(m32, m33), y, atan2_f32(m21, m11))
+                } else {
+                    (0.0, y, atan2_f32(-m12, m22))
+                }
+            }
+            EulerOrder::YZX => {
+                let z = asin_f32(clamp_f32(m21, -1.0, 1.0));
+                if abs_f32(m21) < EDGE {
+                    (atan2_f32(-m23, m22), atan2_f32(-m31, m11), z)
+                } else {
+                    (0.0, atan2_f32(m13, m33), z)
+                }
+            }
+            EulerOrder::XZY => {
+                let z = asin_f32(-clamp_f32(m12, -1.0, 1.0));
+                if abs_f32(m12) < EDGE {
+                    (atan2_f32(m32, m22), atan2_f32(m13, m11), z)
+                } else {
+                    (atan2_f32(-m23, m33), 0.0, z)
+                }
+            }
+        };
+        Self { x, y, z, order }
+    }
+
+    pub fn reorder(self, order: EulerOrder) -> Self {
+        Self::from_quaternion(self.to_quaternion(), order)
+    }
+}

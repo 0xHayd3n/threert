@@ -1,0 +1,199 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Scene lights mirroring `threers::lights`.
+
+#![dialect(Rust)]
+
+use threers_math::scalar::FRAC_PI_4;
+use threers_math::{Color, Vector3};
+
+#[derive(Clone, Copy)]
+pub struct AmbientLight {
+    pub color: Color,
+    pub intensity: f32,
+}
+
+impl AmbientLight {
+    pub const fn new(color: Color, intensity: f32) -> Self {
+        Self { color, intensity }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DirectionalLight {
+    pub color: Color,
+    pub intensity: f32,
+    pub direction: Vector3,
+    pub cast_shadow: bool,
+}
+
+impl DirectionalLight {
+    pub const fn new(color: Color, intensity: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            direction: Vector3::new(0.0, -1.0, 0.0),
+            cast_shadow: false,
+        }
+    }
+
+    pub fn with_direction(mut self, direction: Vector3) -> Self {
+        self.direction = direction.normalize();
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PointLight {
+    pub color: Color,
+    pub intensity: f32,
+    pub distance: f32,
+    pub decay: f32,
+    pub cast_shadow: bool,
+}
+
+impl PointLight {
+    pub const fn new(color: Color, intensity: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            distance: 0.0,
+            decay: 2.0,
+            cast_shadow: false,
+        }
+    }
+
+    pub fn with_distance(mut self, distance: f32) -> Self {
+        self.distance = distance;
+        self
+    }
+
+    pub fn with_decay(mut self, decay: f32) -> Self {
+        self.decay = decay;
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct HemisphereLight {
+    pub sky_color: Color,
+    pub ground_color: Color,
+    pub intensity: f32,
+}
+
+impl HemisphereLight {
+    pub const fn new(sky_color: Color, ground_color: Color, intensity: f32) -> Self {
+        Self {
+            sky_color,
+            ground_color,
+            intensity,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SpotLight {
+    pub color: Color,
+    pub intensity: f32,
+    pub direction: Vector3,
+    pub distance: f32,
+    pub decay: f32,
+    /// Outer half-angle of the cone in radians (default PI/4, matching threers).
+    pub angle: f32,
+    /// Soft edge as a fraction of the angle in `[0, 1]`. 0 = hard, 1 = entire cone.
+    pub penumbra: f32,
+    pub cast_shadow: bool,
+}
+
+impl SpotLight {
+    pub const fn new(color: Color, intensity: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            direction: Vector3::new(0.0, -1.0, 0.0),
+            distance: 0.0,
+            decay: 2.0,
+            angle: FRAC_PI_4,
+            penumbra: 0.0,
+            cast_shadow: false,
+        }
+    }
+
+    pub fn with_direction(mut self, direction: Vector3) -> Self {
+        self.direction = direction.normalize();
+        self
+    }
+
+    pub fn with_distance(mut self, distance: f32) -> Self {
+        self.distance = distance;
+        self
+    }
+
+    pub fn with_decay(mut self, decay: f32) -> Self {
+        self.decay = decay;
+        self
+    }
+
+    pub fn with_angle(mut self, angle: f32) -> Self {
+        self.angle = angle;
+        self
+    }
+
+    pub fn with_penumbra(mut self, penumbra: f32) -> Self {
+        self.penumbra = penumbra;
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Light {
+    Ambient(AmbientLight),
+    Directional(DirectionalLight),
+    Point(PointLight),
+    Hemisphere(HemisphereLight),
+    Spot(SpotLight),
+}
+
+impl Light {
+    pub fn color(&self) -> Color {
+        match self {
+            Self::Ambient(l) => l.color,
+            Self::Directional(l) => l.color,
+            Self::Point(l) => l.color,
+            Self::Hemisphere(l) => l.sky_color,
+            Self::Spot(l) => l.color,
+        }
+    }
+
+    pub fn intensity(&self) -> f32 {
+        match self {
+            Self::Ambient(l) => l.intensity,
+            Self::Directional(l) => l.intensity,
+            Self::Point(l) => l.intensity,
+            Self::Hemisphere(l) => l.intensity,
+            Self::Spot(l) => l.intensity,
+        }
+    }
+
+    pub fn set_color(&mut self, color: Color) {
+        match self {
+            Self::Ambient(l) => l.color = color,
+            Self::Directional(l) => l.color = color,
+            Self::Point(l) => l.color = color,
+            Self::Hemisphere(l) => l.sky_color = color,
+            Self::Spot(l) => l.color = color,
+        }
+    }
+
+    pub fn set_intensity(&mut self, intensity: f32) {
+        match self {
+            Self::Ambient(l) => l.intensity = intensity,
+            Self::Directional(l) => l.intensity = intensity,
+            Self::Point(l) => l.intensity = intensity,
+            Self::Hemisphere(l) => l.intensity = intensity,
+            Self::Spot(l) => l.intensity = intensity,
+        }
+    }
+}

@@ -1,0 +1,22 @@
+-- Abstract indices for alo_rig.rt. The hierarchy can be larger than the
+-- submesh palette. Atlas addresses and spans count RGBA texels, not floats.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from threers_specs.Animation use clamp_index, clamp_index_in_bounds
+
+abbrev pub clamp_palette : ℕ → ℕ → ℕ
+clamp_palette idx cap = clamp_index idx cap
+
+pub clamp_palette_in_bounds : (idx cap : ℕ) → 0 < cap → clamp_palette idx cap < cap
+clamp_palette_in_bounds idx cap hcap = clamp_index_in_bounds idx cap hcap
+
+-- One instance row holds 24 column-major matrices, four texels apiece.
+pub atlas_texel_in_bounds :
+    (r rows b c : ℕ) → r < rows → b < 24 → c < 4
+  → r * 96 + b * 4 + c < rows * 96
+atlas_texel_in_bounds r rows b c hr hb hc = omega (hr, hb, hc)
+
+pub dirty_span_in_bounds :
+    (start count rows : ℕ) → start + count ≤ rows
+  → start * 96 + count * 96 ≤ rows * 96
+dirty_span_in_bounds start count rows h = omega h

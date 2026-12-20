@@ -1,0 +1,31 @@
+-- Abstract natural-number texel addresses (before packing into four halves).
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from threers_specs.DrawSort use custom_row_in_bounds
+
+-- Transmittance (distance, radius) and irradiance (solar cosine, radius)
+-- share this row-major layout, independently of their nonlinear UV maps.
+pub lut_index_in_bounds :
+    (w h x y : ℕ) → x < w → y < h → y * w + x < h * w
+lut_index_in_bounds w h x y hx hy = omega (hx, custom_row_in_bounds h y w hy)
+
+abbrev pub packed_width : ℕ → ℕ → ℕ
+packed_width suns angles = angles * suns
+
+-- The sun coordinate varies fastest, followed by nu, mu and finally r.
+pub scattering_index_in_bounds :
+    (radii rows suns angles r mu sun nu : ℕ)
+  → r < radii → mu < rows → sun < suns → nu < angles
+  → r * rows * packed_width suns angles + mu * packed_width suns angles + nu * suns + sun
+    < radii * rows * packed_width suns angles
+scattering_index_in_bounds radii rows suns angles r mu sun nu hr hm hs hn =
+  let w = packed_width suns angles in
+  let column = lut_index_in_bounds suns angles sun nu hs hn in
+  let slice = lut_index_in_bounds w rows (nu * suns + sun) mu column hm in
+  omega (slice, custom_row_in_bounds radii r (rows * w) hr)
+
+-- A nonnegative path length times each extinction term can only add depth.
+abbrev pub tau_step : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+tau_step tau ds ray mie ozone = tau + ds * (ray + mie + ozone)
+
+pub tau_step_monotone : (tau ds ray mie ozone : ℕ) → tau ≤ tau_step tau ds ray mie ozone
+tau_step_monotone tau ds ray mie ozone = omega

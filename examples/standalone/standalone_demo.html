@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay 07 · three.rt</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:dark;--ice:#79f3ec;--mist:#acbdce;--border:#c7eaff30;--margin:clamp(16px,3vw,46px);font:14px/1.4 system-ui,sans-serif;color:#f2f9ff;background:#050913}
+*{box-sizing:border-box}body{margin:0;overflow:hidden}canvas{display:block;width:100vw;height:100dvh;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+[hidden]{display:none!important}#hud{position:fixed;inset:0;pointer-events:none;user-select:none;background:linear-gradient(180deg,#0205125e,transparent 22%,transparent 72%,#020512ad)}
+header,aside,footer,#hide{position:absolute}header{top:var(--margin);left:var(--margin);text-shadow:0 2px 12px #030b16}
+small,.mono,dt,#status{font:600 11px/1.4 ui-monospace,Consolas,monospace;letter-spacing:.12em;text-transform:uppercase}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:19px;letter-spacing:-.045em}.brand small{color:var(--mist);margin:3px 0 0 3px}
+h1{font-size:clamp(28px,3.3vw,50px);line-height:1;letter-spacing:-.049em;font-weight:550;margin:24px 0 10px}header .mono{color:var(--ice)}
+aside,dl,button,#status{border:1px solid var(--border);background:#07111ecf;backdrop-filter:blur(16px);box-shadow:0 12px 36px #03071036;border-radius:12px}
+aside{pointer-events:auto;top:var(--margin);right:var(--margin);width:242px;padding:18px 18px 12px;max-height:calc(100dvh - 2*var(--margin));overflow:auto}
+.panel{display:flex;align-items:center;gap:9px;cursor:pointer}details[open] .panel{margin-bottom:14px}.panel:after{content:'+';margin-left:auto}details[open] .panel:after{content:'−'}.panel:before{content:'';height:7px;width:7px;border-radius:50%;background:var(--ice);box-shadow:0 0 12px #79f3ecaf}
+label{display:flex;align-items:center;justify-content:space-between;min-height:37px;font-size:13px;color:#dce5ef;cursor:pointer}hr{border:none;border-top:1px solid var(--border);margin:10px 0}
+select,button,input{cursor:pointer;color:inherit;font:inherit;border:1px solid var(--border)}select{width:110px;border-radius:6px;padding:5px 6px;background:#152435}
+input{appearance:none;width:32px;height:18px;margin:0;border-radius:99px;background:#38475b;position:relative}input:checked{background:var(--ice)}input:before{content:'';display:block;width:12px;height:12px;border-radius:50%;background:white;margin:2px;transition:transform .15s}input:checked:before{transform:translateX(14px);background:#07222c}
+footer{bottom:var(--margin);left:var(--margin)}dl{display:flex;margin:0 0 12px;padding:13px 0}dl div{padding:0 18px;min-width:89px}dl div+div{border-left:1px solid var(--border)}dt{color:var(--mist);font-size:10px}dd{margin:2px 0 0;font:500 19px/1.2 ui-monospace,Consolas,monospace}dl div:first-child dd{color:var(--ice)}
+#help{color:#d7e5f3;font-size:12px;text-shadow:0 1px 4px #000}button{pointer-events:auto;right:var(--margin);bottom:var(--margin);padding:8px 12px;border-radius:8px;font-size:12px}button:hover{color:var(--ice)}kbd{margin-left:8px;border:1px solid var(--border);padding:0 4px;border-radius:4px}
+#status{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);color:var(--ice);padding:18px;max-width:80vw;overflow-wrap:anywhere}
+@media(max-width:740px),(max-height:520px){aside{width:192px;padding:12px;max-height:calc(100dvh - 135px)}label{min-height:31px;font-size:12px}select{width:90px;padding:3px}dl div{padding:0 8px;min-width:60px}dd{font-size:14px}dt{font-size:9px}#help{display:none}dl{margin:0}#hide{bottom:88px}.brand small,header .mono{display:none}h1{margin-top:12px;font-size:23px}}
+@media(max-width:480px){#hide{left:var(--margin);right:auto}aside{max-height:calc(100dvh - 115px)}}
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="Interactive orbital outpost"></canvas>
+<div id="hud">
+  <header>
+    <div class="brand"><svg width="27" height="25" viewBox="0 0 30 27" fill="none" stroke="#79f3ec" stroke-width="2.2" aria-hidden="true"><path d="M2 3h25L15 24zM9 14h12L15 3z"/></svg>three.rt <small>v1.0.0</small></div>
+    <h1>Relay 07</h1><span class="mono">Orbital outpost</span>
+  </header>
+  <aside aria-label="Render controls">
+    <details id="settings" open><summary class="mono panel">Render settings</summary>
+    <label>Backend<select id="backend"><option value="webgpu">WebGPU</option><option value="webgl2">WebGL2</option></select></label>
+    <label>Tone map<select id="toneMapping"><option value="aces">ACES</option><option value="agx">AgX</option><option value="reinhard">Reinhard</option></select></label>
+    <label>Camera<select id="camera"><option>Orbit</option><option>Fly</option><option>Trackball</option></select></label>
+    <hr>
+    <label>SSAO<input type="checkbox" id="ssao"></label><label>Bloom<input type="checkbox" id="bloom"></label>
+    <label>Shadows<input type="checkbox" id="shadows"></label><label>FXAA<input type="checkbox" id="fxaa"></label>
+    </details>
+  </aside>
+  <footer>
+    <dl><div><dt>FPS</dt><dd id="fps">—</dd></div><div><dt>GPU ms</dt><dd id="gpu">—</dd></div><div><dt>CPU ms</dt><dd id="cpu">—</dd></div><div><dt>Draws</dt><dd id="draws">—</dd></div><div><dt>Tris</dt><dd id="tris">—</dd></div></dl>
+    <span id="help"></span>
+  </footer>
+  <button id="hide" title="Press H or double-click the canvas to show the HUD again">Hide HUD <kbd>H</kbd></button>
+</div>
+<div id="status" role="status">Starting renderer…</div>
+<script type="module" src="./standalone_demo.mjs"></script>
+</body>
+</html>

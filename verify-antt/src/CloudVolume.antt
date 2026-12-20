@@ -1,0 +1,30 @@
+-- Periodic 3D noise, x-fastest texel layout and exclusive byte extents.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Nat use mod-lt, add-mod_left
+from std.Path use ◌≡◌
+from threers_specs.DrawSort use custom_row_in_bounds
+
+abbrev pub wrap : ℕ → ℕ → ℕ
+wrap x period = x % period
+
+-- Apply independently along each axis of the feature lattice.
+pub wrap_in_bounds : (x period : ℕ) → 0 < period → wrap x period < period
+wrap_in_bounds x period hp = mod-lt x hp
+
+pub wrap_periodic : (x period : ℕ) → wrap (period + x) period ≡ wrap x period
+wrap_periodic x period = add-mod_left period x
+
+abbrev pub voxel_index : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+voxel_index w h x y z = z * h * w + y * w + x
+
+pub voxel_index_in_bounds :
+    (w h d x y z : ℕ) → x < w → y < h → z < d → voxel_index w h x y z < d * h * w
+voxel_index_in_bounds w h d x y z hx hy hz =
+  omega (hx, custom_row_in_bounds h y w hy, custom_row_in_bounds d z (h * w) hz)
+
+-- The whole four-byte write fits, including alpha at offset 3.
+pub rgba8_bytes_in_bounds :
+    (w h d x y z : ℕ) → x < w → y < h → z < d
+  → 4 * voxel_index w h x y z + 4 ≤ 4 * (d * h * w)
+rgba8_bytes_in_bounds w h d x y z hx hy hz =
+  omega (voxel_index_in_bounds w h d x y z hx hy hz)

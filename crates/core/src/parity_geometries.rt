@@ -1,0 +1,758 @@
+#![dialect(Rust)]
+
+//! Projected polyhedra, wireframes, planar solids and in-memory Radiance HDR.
+
+use alloc::vec::Vec;
+use crate::buffer_attribute::BufferAttribute;
+use crate::buffer_geometry::BufferGeometry;
+use crate::mesh_formats::{finite, same, space, triangles, unsigned};
+use threers_math::curves::{
+    compute_arc_lengths_3d, eval_catmull_rom_3d, eval_cubic_bezier_2d, eval_cubic_bezier_3d,
+    eval_ellipse_2d, eval_quadratic_bezier_2d, eval_quadratic_bezier_3d, eval_spline_2d,
+    map_u_to_t, triangulate_shape_with_holes,
+};
+use threers_math::matrix2::Matrix2;
+use threers_math::scalar::{
+    FRAC_PI_2, PI, TAU, abs_f32, atan2_f32, cos_f32, max_f32, min_f32, sin_f32,
+    sqrt_f32, u8_to_f32, usize_to_f32,
+};
+use threers_math::sh3::SphericalHarmonics3;
+use threers_math::{Vector2, Vector3, signed_area_2d};
+
+// Bound the products of caller-controlled tessellation counts before any
+// allocation. Even on wasm32, each resulting attribute fits in a Vec.
+const MAX_TRIANGLES: usize = 4194304;
+
+struct Surface {
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    uvs: Vec<f32>,
+    indices: Vec<u32>,
+}
+
+impl Surface {
+    fn new() -> Self {
+        Self { positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), indices: Vec::new() }
+    }
+
+    fn vertex(&mut self, p: Vector3, n: Vector3, u: f32, v: f32) {
+        self.positions.extend_from_slice(&p.to_array());
+        self.normals.extend_from_slice(&n.to_array());
+        self.uvs.push(u);
+        self.uvs.push(v);
+    }
+
+    fn finish(self) -> BufferGeometry {
+        let index = if self.indices.len() == 0 { None } else { Some(self.indices) };
+        match triangles(self.positions, self.normals, self.uvs, Vec::new(), index) {
+            Some(g) => g,
+            None => BufferGeometry::new(),
+        }
+    }
+}
+
+fn point(data: &[f32], base: usize) -> Vector3 {
+    Vector3::new(data[base], data[base + 1], data[base + 2])
+}
+
+// Integer barycentric weights make shared edge samples independent of which
+// incident triangle produced them. Project only after subdivision.
+fn lattice(a: Vector3, b: Vector3, c: Vector3, n: usize, i: usize, j: usize) -> Vector3 {
+    (a * usize_to_f32(n - i - j) + b * usize_to_f32(i) + c * usize_to_f32(j)).normalize()
+}
+
+fn sphere_face(mesh: &mut Surface, a: Vector3, b: Vector3, c: Vector3, radius: f32, flat: bool) {
+    let center = a + b + c;
+    let center_u = 0.5 + atan2_f32(center.z, -center.x) / TAU;
+    let normal = (b - a).cross(c - a).normalize();
+    let corners = [a, b, c];
+    let mut i = 0;
+    while i < 3 {
+        let p = corners[i];
+        let radial = sqrt_f32(p.x * p.x + p.z * p.z);
+        let mut u = if radial == 0.0 { center_u } else { 0.5 + atan2_f32(p.z, -p.x) / TAU };
+        // Choose the copy of the longitude nearest this triangle, not a UV
+        // interpolating through the whole texture across the zero seam.
+        if u - center_u > 0.5 { u -= 1.0; }
+        if center_u - u > 0.5 { u += 1.0; }
+        let v = 0.5 + atan2_f32(p.y, radial) / PI;
+        mesh.vertex(p * radius, if flat { normal } else { p }, u, v);
+        i += 1;
+    }
+}
+
+pub struct PolyhedronGeometry;
+
+impl PolyhedronGeometry {
+    /// Like Three.js this produces non-indexed corners, with flat normals at
+    /// detail zero and (detail + 1)^2 smooth triangles per face otherwise.
+    pub fn build(vertices: &[f32], indices: &[u32], radius: f32, detail: u32) -> BufferGeometry {
+        let faces = indices.len() / 3;
+        if faces == 0 || indices.len() % 3 != 0 || vertices.len() % 3 != 0
+            || !finite(radius) || detail as usize >= MAX_TRIANGLES { return BufferGeometry::new(); }
+        let n = detail as usize + 1;
+        if faces > MAX_TRIANGLES / n / n { return BufferGeometry::new(); }
+        let mut mesh = Surface::new();
+        let r = abs_f32(radius);
+        let mut f = 0;
+        while f < indices.len() {
+            let ia = indices[f] as usize;
+            let ib = indices[f + 1] as usize;
+            let ic = indices[f + 2] as usize;
+            let count = vertices.len() / 3;
+            if ia >= count || ib >= count || ic >= count { return BufferGeometry::new(); }
+            let a = point(vertices, 3 * ia);
+            let b = point(vertices, 3 * ib);
+            let c = point(vertices, 3 * ic);
+            let mut i = 0;
+            while i < n {
+                let mut j = 0;
+                while j < n - i {
+                    let p = lattice(a, b, c, n, i, j);
+                    let q = lattice(a, b, c, n, i + 1, j);
+                    let s = lattice(a, b, c, n, i, j + 1);
+                    sphere_face(&mut mesh, p, q, s, r, detail == 0);
+                    if i + j + 1 < n {
+                        let t = lattice(a, b, c, n, i + 1, j + 1);
+                        sphere_face(&mut mesh, q, t, s, r, false);
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            f += 3;
+        }
+        mesh.finish()
+    }
+}
+
+pub struct DodecahedronGeometry;
+
+impl DodecahedronGeometry {
+    pub fn build(radius: f32, detail: u32) -> BufferGeometry {
+        let t = (1.0 + sqrt_f32(5.0)) * 0.5;
+        let r = 1.0 / t;
+        let vertices = [
+            -1.0,-1.0,-1.0, -1.0,-1.0,1.0, -1.0,1.0,-1.0, -1.0,1.0,1.0,
+             1.0,-1.0,-1.0,  1.0,-1.0,1.0,  1.0,1.0,-1.0,  1.0,1.0,1.0,
+            0.0,-r,-t, 0.0,-r,t, 0.0,r,-t, 0.0,r,t,
+            -r,-t,0.0, -r,t,0.0, r,-t,0.0, r,t,0.0,
+            -t,0.0,-r, t,0.0,-r, -t,0.0,r, t,0.0,r,
+        ];
+        // Twelve outward-facing pentagons, each a fan of three triangles.
+        let indices = [
+            3,11,7, 3,7,15, 3,15,13,       7,19,17, 7,17,6, 7,6,15,
+            17,4,8, 17,8,10, 17,10,6,      8,0,16, 8,16,2, 8,2,10,
+            0,12,1, 0,1,18, 0,18,16,       6,10,2, 6,2,13, 6,13,15,
+            2,16,18, 2,18,3, 2,3,13,       18,1,9, 18,9,11, 18,11,3,
+            4,14,12, 4,12,0, 4,0,8,        11,9,5, 11,5,19, 11,19,7,
+            19,5,14, 19,14,4, 19,4,17,     1,12,14, 1,14,5, 1,5,9,
+        ];
+        PolyhedronGeometry::build(&vertices, &indices, radius, detail)
+    }
+}
+
+fn same_point(a: Vector3, b: Vector3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+fn coordinate_key(x: f32) -> u32 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+fn point_hash(p: Vector3) -> u32 {
+    let h = coordinate_key(p.x).wrapping_mul(73856093) ^ coordinate_key(p.y).wrapping_mul(19349663)
+        ^ coordinate_key(p.z).wrapping_mul(83492791);
+    h ^ (h >> 16)
+}
+
+pub struct WireframeGeometry;
+
+impl WireframeGeometry {
+    /// Match undirected positions so non-indexed triangles, split normals and
+    /// UV seams produce one line per edge. Coplanar diagonals are included.
+    pub fn from_geometry(src: &BufferGeometry) -> BufferGeometry {
+        let mut g = BufferGeometry::new();
+        let pos = match &src.position {
+            Some(p) if p.item_size >= 3 => p,
+            _ => return g,
+        };
+        let mut lines = Vec::new();
+        let mut buckets = Vec::new();
+        let mut links = Vec::new();
+        buckets.resize(src.triangle_count(), 0usize);
+        let mut i = 0;
+        while i < src.triangle_count() {
+            let face = src.triangle_vertex_indices(i);
+            i += 1;
+            if let Some((a, b, c)) = face {
+                let corners = [point(&pos.array, a * pos.item_size), point(&pos.array, b * pos.item_size),
+                    point(&pos.array, c * pos.item_size)];
+                let mut k = 0;
+                while k < 3 {
+                    let p = corners[k];
+                    let q = corners[(k + 1) % 3];
+                    k += 1;
+                    if same_point(p, q) { continue; }
+                    let hash = point_hash(p).wrapping_add(point_hash(q)) as usize % buckets.len();
+                    let mut entry = buckets[hash];
+                    while entry != 0 {
+                        let base = (entry - 1) * 6;
+                        let x = point(&lines, base);
+                        let y = point(&lines, base + 3);
+                        if (same_point(p, x) && same_point(q, y)) || (same_point(p, y) && same_point(q, x)) { break; }
+                        entry = links[entry - 1];
+                    }
+                    if entry == 0 {
+                        lines.extend_from_slice(&p.to_array());
+                        lines.extend_from_slice(&q.to_array());
+                        links.push(buckets[hash]);
+                        buckets[hash] = links.len();
+                    }
+                }
+            }
+        }
+        g.set_attribute("position", BufferAttribute::new(lines, 3));
+        g.compute_bounding_sphere();
+        g
+    }
+}
+
+fn cap_vertices(mesh: &mut Surface, contour: &[Vector2], holes: &[Vec<Vector2>], z: f32, normal: Vector3) {
+    let mut i = 0;
+    while i <= holes.len() {
+        let ring = if i == 0 { contour } else { &holes[i - 1] };
+        let mut j = 0;
+        while j < ring.len() {
+            let p = ring[j];
+            mesh.vertex(Vector3::new(p.x, p.y, z), normal, p.x, p.y);
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+pub struct ShapeGeometry;
+
+impl ShapeGeometry {
+    pub fn build(contour: &[Vector2], holes: &[Vec<Vector2>]) -> BufferGeometry {
+        let mut mesh = Surface::new();
+        mesh.indices = triangulate_shape_with_holes(contour, holes);
+        if mesh.indices.len() == 0 { return BufferGeometry::new(); }
+        cap_vertices(&mut mesh, contour, holes, 0.0, Vector3::FORWARD);
+        mesh.finish()
+    }
+}
+
+struct Profile {
+    lo: f32,
+    hi: f32,
+    steps: usize,
+    thickness: f32,
+    size: f32,
+    bevel: usize,
+}
+
+impl Profile {
+    // (height, outward offset) on the lower quarter ellipse, straight wall,
+    // or reflected upper quarter ellipse. Caps use the unshifted contour.
+    fn layer(&self, i: usize) -> (f32, f32) {
+        if i < self.bevel || i > self.bevel + self.steps {
+            let bottom = i < self.bevel;
+            let k = if bottom { i } else { self.steps + self.bevel * 2 - i };
+            let angle = FRAC_PI_2 * usize_to_f32(k) / usize_to_f32(self.bevel);
+            let dz = self.thickness * cos_f32(angle);
+            let z = if bottom { self.lo - dz } else { self.hi + dz };
+            (z, self.size * sin_f32(angle))
+        } else {
+            let t = usize_to_f32(i - self.bevel) / usize_to_f32(self.steps);
+            (self.lo + (self.hi - self.lo) * t, self.size)
+        }
+    }
+}
+
+fn bevel_direction(a: Vector2, p: Vector2, b: Vector2) -> Vector2 {
+    let before = (p - a).normalize();
+    let after = (b - p).normalize();
+    let sum = before + after;
+    // Intersection of the two offset lines, limiting spikes at acute joins.
+    let denom = 1.0 + before.dot(after);
+    if denom <= 0.0 { return Vector2::new(before.y, -before.x); }
+    let offset = Vector2::new(sum.y, -sum.x) * (1.0 / denom);
+    if offset.length_sq() > 2.0 { offset.normalize() * sqrt_f32(2.0) } else { offset }
+}
+
+fn layer_point(p: Vector2, direction: Vector2, layer: (f32, f32)) -> Vector3 {
+    let q = p + direction * layer.1;
+    Vector3::new(q.x, q.y, layer.0)
+}
+
+fn wall_quad(mesh: &mut Surface, a: Vector3, b: Vector3, c: Vector3, d: Vector3) {
+    let n = (b - a).cross(d - a).normalize();
+    if n.length_sq() == 0.0 { return; }
+    let base = (mesh.positions.len() / 3) as u32;
+    let use_x = abs_f32(b.x - a.x) > abs_f32(b.y - a.y);
+    let points = [a, b, c, d];
+    let mut i = 0;
+    while i < 4 {
+        let p = points[i];
+        mesh.vertex(p, n, if use_x { p.x } else { p.y }, 1.0 - p.z);
+        i += 1;
+    }
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 3, base + 1, base + 2, base + 3]);
+}
+
+fn side_walls(mesh: &mut Surface, ring: &[Vector2], outer: bool, profile: &Profile) {
+    let area = signed_area_2d(ring);
+    if area == 0.0 { return; }
+    // Traverse with material on the left, so the right normal faces out even
+    // for a hole supplied with the same winding as the outer boundary.
+    let mut points: Vec<Vector2> = Vec::new();
+    let mut i = 0;
+    while i < ring.len() {
+        let j = if (area > 0.0) == outer { i } else { ring.len() - i - 1 };
+        if points.len() == 0 || points[points.len() - 1].distance_to_sq(ring[j]) > 0.0 {
+            points.push(ring[j]);
+        }
+        i += 1;
+    }
+    if points.len() > 1 && points[0].distance_to_sq(points[points.len() - 1]) == 0.0 { points.pop(); }
+    let n = points.len();
+    if n < 3 { return; }
+    let mut offsets = Vec::with_capacity(n);
+    i = 0;
+    while i < n {
+        offsets.push(bevel_direction(points[(i + n - 1) % n], points[i], points[(i + 1) % n]));
+        i += 1;
+    }
+    let mut lower = profile.layer(0);
+    let mut layer = 1;
+    while layer <= profile.steps + 2 * profile.bevel {
+        let upper = profile.layer(layer);
+        i = 0;
+        while i < n {
+            let j = (i + 1) % n;
+            wall_quad(mesh, layer_point(points[i], offsets[i], lower), layer_point(points[j], offsets[j], lower),
+                layer_point(points[j], offsets[j], upper), layer_point(points[i], offsets[i], upper));
+            i += 1;
+        }
+        lower = upper;
+        layer += 1;
+    }
+}
+
+pub struct ExtrudeGeometryFull;
+
+impl ExtrudeGeometryFull {
+    pub fn build(contour: &[Vector2], holes: &[Vec<Vector2>], depth: f32, steps: u32,
+        bevel_enabled: bool, bevel_thickness: f32, bevel_size: f32, bevel_segments: u32) -> BufferGeometry {
+        let faces = triangulate_shape_with_holes(contour, holes);
+        if faces.len() == 0 || !finite(depth) { return BufferGeometry::new(); }
+        let steps = if steps == 0 { 1 } else { steps as usize };
+        let bevel = if bevel_enabled && bevel_thickness > 0.0 && bevel_size != 0.0 {
+            bevel_segments as usize
+        } else { 0 };
+        if steps > MAX_TRIANGLES || bevel > MAX_TRIANGLES { return BufferGeometry::new(); }
+        let profile = Profile {
+            lo: min_f32(0.0, depth), hi: max_f32(0.0, depth), steps, bevel,
+            thickness: if bevel > 0 { bevel_thickness } else { 0.0 },
+            size: if bevel > 0 { bevel_size } else { 0.0 },
+        };
+        let mut mesh = Surface::new();
+        cap_vertices(&mut mesh, contour, holes, profile.lo - profile.thickness, -Vector3::FORWARD);
+        let n = mesh.positions.len() / 3;
+        if n > MAX_TRIANGLES / 2 / (steps + 2 * bevel) { return BufferGeometry::new(); }
+        cap_vertices(&mut mesh, contour, holes, profile.hi + profile.thickness, Vector3::FORWARD);
+        let mut k = 0;
+        while k < faces.len() {
+            mesh.indices.extend_from_slice(&[faces[k + 2], faces[k + 1], faces[k]]);
+            k += 3;
+        }
+        k = 0;
+        while k < faces.len() {
+            mesh.indices.push(n as u32 + faces[k]);
+            k += 1;
+        }
+        let caps = mesh.indices.len() as u32;
+        side_walls(&mut mesh, contour, true, &profile);
+        k = 0;
+        while k < holes.len() {
+            side_walls(&mut mesh, &holes[k], false, &profile);
+            k += 1;
+        }
+        let sides = mesh.indices.len() as u32 - caps;
+        let mut geometry = mesh.finish();
+        if geometry.vertex_count() != 0 {
+            geometry.add_group(0, caps, 0);
+            geometry.add_group(caps, sides, 1);
+        }
+        geometry
+    }
+}
+
+pub struct RgbeImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
+}
+
+fn header_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    let start = *cursor;
+    while *cursor < bytes.len() && bytes[*cursor] != b'\n' {
+        if *cursor >= 65536 { return None; }
+        *cursor += 1;
+    }
+    if *cursor == bytes.len() { return None; }
+    let mut end = *cursor;
+    *cursor += 1;
+    while end > start && space(bytes[end - 1]) { end -= 1; }
+    Some(&bytes[start..end])
+}
+
+fn token<'a>(line: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+    while *i < line.len() && space(line[*i]) { *i += 1; }
+    let start = *i;
+    while *i < line.len() && !space(line[*i]) { *i += 1; }
+    if start == *i { None } else { Some(&line[start..*i]) }
+}
+
+fn axis(line: &[u8], i: &mut usize) -> Option<(bool, bool, usize)> {
+    let label = token(line, i)?;
+    if label.len() != 2 || (label[0] != b'+' && label[0] != b'-')
+        || (label[1] != b'X' && label[1] != b'Y') { return None; }
+    let count = unsigned(token(line, i)?)? as usize;
+    if count == 0 { return None; }
+    let x_axis = label[1] == b'X';
+    let reversed = (label[0] == b'-') == x_axis;
+    Some((x_axis, reversed, count))
+}
+
+fn adaptive_row(bytes: &[u8], cursor: &mut usize, width: usize, pixels: &mut Vec<[u8; 4]>) -> Option<()> {
+    let start = pixels.len();
+    pixels.resize(start + width, [0u8; 4]);
+    let mut channel = 0;
+    while channel < 4 {
+        let mut x = 0;
+        while x < width {
+            if *cursor == bytes.len() { return None; }
+            let code = bytes[*cursor] as usize;
+            *cursor += 1;
+            let repeat = code > 128;
+            let count = if repeat { code - 128 } else { code };
+            let consume = if repeat { 1 } else { count };
+            if count == 0 || count > width - x || consume > bytes.len() - *cursor { return None; }
+            let mut k = 0;
+            while k < count {
+                pixels[start + x + k][channel] = bytes[*cursor + if repeat { 0 } else { k }];
+                k += 1;
+            }
+            x += count;
+            *cursor += consume;
+        }
+        channel += 1;
+    }
+    Some(())
+}
+
+// Legacy RGBE uses a 1,1,1,N packet to repeat the preceding pixel. Consecutive
+// packets encode successively higher bytes of a little-endian repeat count.
+fn legacy_row(bytes: &[u8], cursor: &mut usize, width: usize, pixels: &mut Vec<[u8; 4]>) -> Option<()> {
+    let start = pixels.len();
+    let mut shift = 0;
+    while pixels.len() - start < width {
+        let i = *cursor;
+        if bytes.len() - i < 4 { return None; }
+        *cursor += 4;
+        let p = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+        if p[0] == 1 && p[1] == 1 && p[2] == 1 {
+            if pixels.len() == start || shift >= 32 { return None; }
+            let count = (p[3] as usize) << shift;
+            if count > width - (pixels.len() - start) { return None; }
+            let previous = pixels[pixels.len() - 1];
+            pixels.resize(pixels.len() + count, previous);
+            shift += 8;
+        } else {
+            pixels.push(p);
+            shift = 0;
+        }
+    }
+    Some(())
+}
+
+// Radiance stores the high eight bits of each significand with a common
+// biased exponent. 2^(e-136) is exactly representable, even for e = 1..9.
+fn rgbe_scale(e: u8) -> f32 {
+    if e == 0 { 0.0 }
+    else if e <= 9 { f32::from_bits(1u32 << (13 + e as u32)) }
+    else { f32::from_bits((e as u32 - 9) << 23) }
+}
+
+/// Decode Radiance RGBE into top-to-bottom, left-to-right linear RGBA. The
+/// resolution axes may be reversed or exchanged. Limit expansion to 64M pixels.
+pub fn parse_rgbe_hdr(bytes: &[u8]) -> Option<RgbeImage> {
+    let mut cursor = 0;
+    let magic = header_line(bytes, &mut cursor)?;
+    if !same(magic, b"#?RADIANCE") && !same(magic, b"#?RGBE") { return None; }
+    let mut format = false;
+    loop {
+        let line = header_line(bytes, &mut cursor)?;
+        if line.len() == 0 { break; }
+        if line.len() >= 7 && same(&line[..7], b"FORMAT=") {
+            if !same(&line[7..], b"32-bit_rle_rgbe") { return None; }
+            format = true;
+        }
+    }
+    if !format { return None; }
+    let line = header_line(bytes, &mut cursor)?;
+    let mut i = 0;
+    let (columns, reverse_major, rows) = axis(line, &mut i)?;
+    let (minor_x, reverse_minor, span) = axis(line, &mut i)?;
+    if columns == minor_x || token(line, &mut i).is_some() || rows > 67108864 / span
+        || rows > (bytes.len() - cursor) / 4 { return None; }
+    let (width, height) = if columns { (rows, span) } else { (span, rows) };
+    // Accumulate only decoded pixels: a truncated header cannot cause an
+    // allocation proportional to its advertised image dimensions.
+    let mut pixels = Vec::new();
+    let mut row = 0;
+    while row < rows {
+        if bytes.len() - cursor < 4 { return None; }
+        let marker = bytes[cursor] == 2 && bytes[cursor + 1] == 2 && bytes[cursor + 2] < 128;
+        let length = (bytes[cursor + 2] as usize) * 256 + bytes[cursor + 3] as usize;
+        if marker && span <= 32767 && (span >= 8 || length == span) {
+            if length != span { return None; }
+            cursor += 4;
+            adaptive_row(bytes, &mut cursor, span, &mut pixels)?;
+        } else {
+            legacy_row(bytes, &mut cursor, span, &mut pixels)?;
+        }
+        row += 1;
+    }
+    let mut data = Vec::with_capacity(width * height * 4);
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let (mut major, mut minor) = if columns { (x, y) } else { (y, x) };
+            if reverse_major { major = rows - 1 - major; }
+            if reverse_minor { minor = span - 1 - minor; }
+            let p = pixels[major * span + minor];
+            let scale = rgbe_scale(p[3]);
+            data.extend_from_slice(&[u8_to_f32(p[0]) * scale, u8_to_f32(p[1]) * scale,
+                u8_to_f32(p[2]) * scale, 1.0]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Some(RgbeImage { width: width as u32, height: height as u32, data })
+}
+
+fn near(a: f32, b: f32) -> bool { abs_f32(a - b) < 0.00002 }
+
+fn test_matrix_sh() -> bool {
+    let mut m = Matrix2::identity();
+    m.set(1.0, 2.0, 3.0, 4.0);
+    let mut storage = [-1.0; 29];
+    m.to_array(&mut storage, 2);
+    let copy = Matrix2::from_array(&storage, 2);
+    let x = Vector2::new(1.0, 2.0);
+    if storage[1] != -1.0 || storage[3] != 3.0 || storage[4] != 2.0 || storage[6] != -1.0
+        || copy.determinant() != -2.0 || copy.transform_vec2(x).distance_to(Vector2::new(5.0, 11.0)) != 0.0
+        || copy.multiply(&m.invert()).transform_vec2(x).distance_to(x) > 0.00001
+        || m.transpose().multiply_scalar(2.0).transform_vec2(x).x != 14.0 { return false; }
+    m.set(1.0, 1.0, 1.0, 1.0);
+    if m.invert().transform_vec2(x).length_sq() != 0.0 { return false; }
+
+    // Unit radiance integrates to pi over the cosine-weighted hemisphere.
+    let mut coeffs = [Vector3::ZERO; 9];
+    coeffs[0] = Vector3::ONE * (1.0 / 0.282095);
+    let mut sky = SphericalHarmonics3::zero();
+    sky.set(&coeffs);
+    if !near(sky.get_at(Vector3::UP).x, 1.0) || !near(sky.get_irradiance_at(Vector3::RIGHT).y, PI) { return false; }
+    let mut lamp = SphericalHarmonics3::zero();
+    lamp.add_directional_light(Vector3::FORWARD * 2.0, Vector3::new(1.0, 0.5, 0.0), 2.0);
+    let lit = lamp.get_irradiance_at(Vector3::FORWARD);
+    if !near(lit.x, 2.125) || !near(lit.y, 1.0625) || lit.z != 0.0
+        || !near(lamp.coefficients[2].x, 0.977206) || !near(lamp.coefficients[6].y, 0.630784)
+        || lamp.get_irradiance_at(-Vector3::FORWARD).x >= lit.x { return false; }
+    lamp.add_directional_light(Vector3::RIGHT, Vector3::UP, 3.0);
+    lamp.to_array(&mut storage, 1);
+    let mut blend = SphericalHarmonics3::from_array(&storage, 1);
+    blend.add(&sky).add_scaled_sh(&sky, -1.0).scale(0.5).lerp(&lamp, 0.5);
+    let mut i = 0;
+    while i < 9 {
+        if !near(blend.coefficients[i].distance_to(lamp.coefficients[i] * 0.75), 0.0) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn test_curves() -> bool {
+    let a = Vector2::ZERO;
+    let b = Vector2::new(0.0, 2.0);
+    let c = Vector2::new(2.0, 2.0);
+    let d = Vector2::new(2.0, 0.0);
+    let o = Vector3::ZERO;
+    let x = Vector3::RIGHT;
+    let y = Vector3::UP;
+    let z = Vector3::FORWARD;
+    if !near(eval_quadratic_bezier_2d(a, b, c, 0.5).distance_to(Vector2::new(0.5, 1.5)), 0.0)
+        || !near(eval_cubic_bezier_2d(a, b, c, d, 0.5).distance_to(Vector2::new(1.0, 1.5)), 0.0)
+        || !near(eval_quadratic_bezier_3d(x, y, z, 0.5).distance_to(Vector3::new(0.25, 0.5, 0.25)), 0.0)
+        || !near(eval_cubic_bezier_3d(o, x, y, z, 0.5).distance_to(Vector3::new(0.375, 0.375, 0.125)), 0.0)
+        || !near(eval_spline_2d(&[a, b, c, d], 0.5).distance_to(Vector2::new(1.0, 2.25)), 0.0) { return false; }
+    let ellipse = eval_ellipse_2d(1.0, 2.0, 3.0, 4.0, 0.0, TAU, true, FRAC_PI_2, 0.25);
+    if !near(ellipse.distance_to(Vector2::new(5.0, 2.0)), 0.0)
+        || !near(eval_ellipse_2d(0.0, 0.0, 1.0, 2.0, 0.0, -PI, false, 0.0, 0.5).y, 2.0)
+        || !near(eval_ellipse_2d(0.0, 0.0, 1.0, 2.0, 0.0, 0.0, true, 0.0, 0.5).x, 1.0) { return false; }
+    let path = [o, x, Vector3::new(1.0, 4.0, 0.0), Vector3::new(10.0, 4.0, 0.0)];
+    let mid = [Vector3::new(0.8666667, 1.8666667, 0.0), Vector3::new(1.2461538, 1.7538462, 0.0),
+        Vector3::new(0.5, 2.0, 0.0)];
+    let mut kind = 0;
+    while kind < 3 {
+        if !near(eval_catmull_rom_3d(&path, false, kind, 0.5, 0.5).distance_to(mid[kind as usize]), 0.0)
+            || !same_point(eval_catmull_rom_3d(&path, false, kind, 0.5, 1.0), path[3])
+            || !same_point(eval_catmull_rom_3d(&path, true, kind, 0.5, 1.0), o)
+            || !same_point(eval_catmull_rom_3d(&path, true, kind, 0.5, 0.75), path[3])
+            || !same_point(eval_catmull_rom_3d(&path, true, kind, 0.5, -0.25), path[3])
+            || !finite(eval_catmull_rom_3d(&[o, x, x, z], false, kind, 0.5, 0.5).x) { return false; }
+        kind += 1;
+    }
+    let lengths = compute_arc_lengths_3d(&path);
+    let mut i = 1;
+    while i < lengths.len() {
+        if lengths[i] < lengths[i - 1] { return false; }
+        i += 1;
+    }
+    lengths.len() == 4 && lengths[0] == 0.0 && near(lengths[3], 14.0)
+        && near(map_u_to_t(&lengths, 3.0 / 14.0), 0.5) && near(map_u_to_t(&lengths, 5.0 / 14.0), 2.0 / 3.0)
+        && map_u_to_t(&lengths, -1.0) == 0.0 && map_u_to_t(&lengths, 1.5) == 1.0
+        && near(map_u_to_t(&[0.0, 1.0, 2.0, 3.0, 3.0, 4.0], 0.75), 0.8)
+        && map_u_to_t(&[0.0, 0.0], 0.5) == 0.0 && map_u_to_t(&[], 1.0) == 0.0
+}
+
+fn test_polyhedra() -> Option<bool> {
+    let vertices = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let patch = PolyhedronGeometry::build(&vertices, &[0, 1, 2], 3.0, 2);
+    if patch.triangle_count() != 9 || PolyhedronGeometry::build(&vertices, &[0, 1, 3], 1.0, 0).vertex_count() != 0 {
+        return Some(false);
+    }
+    let dodeca = DodecahedronGeometry::build(2.0, 0);
+    let smooth = DodecahedronGeometry::build(2.0, 1);
+    if dodeca.triangle_count() != 36 || smooth.triangle_count() != 144
+        || WireframeGeometry::from_geometry(&dodeca).vertex_count() != 108 { return Some(false); }
+    let mut pass = 0;
+    while pass < 2 {
+        let g = if pass == 0 { &dodeca } else { &smooth };
+        let pos = g.position.as_ref()?;
+        let uv = g.uv.as_ref()?;
+        let normals = g.normal.as_ref()?;
+        let mut i = 0;
+        while i < g.vertex_count() {
+            let p = pos.get_vec3(i)?;
+            let n = normals.get_vec3(i)?;
+            let t = uv.get_vec2(i)?;
+            let next = uv.get_vec2(i - i % 3 + (i + 1) % 3)?;
+            if !near(p.length(), 2.0) || !near(n.length(), 1.0) || p.dot(n) <= 0.0
+                || (pass == 1 && !near(p.dot(n), 2.0)) || abs_f32(next.x - t.x) > 0.50001
+                || !finite(t.x) || !(t.y >= 0.0 && t.y <= 1.0) { return Some(false); }
+            i += 1;
+        }
+        pass += 1;
+    }
+    Some(true)
+}
+
+fn cap_area(g: &BufferGeometry, first: usize, end: usize) -> Option<f32> {
+    let pos = g.position.as_ref()?;
+    let mut area = 0.0;
+    let mut i = first;
+    while i < end {
+        let (ia, ib, ic) = g.triangle_vertex_indices(i)?;
+        let a = pos.get_vec3(ia)?;
+        let b = pos.get_vec3(ib)?;
+        let c = pos.get_vec3(ic)?;
+        area += (b - a).cross(c - a).z * 0.5;
+        i += 1;
+    }
+    Some(area)
+}
+
+fn square(x: f32, y: f32, size: f32) -> Vec<Vector2> {
+    let mut ring = Vec::new();
+    ring.extend_from_slice(&[Vector2::new(x, y), Vector2::new(x + size, y),
+        Vector2::new(x + size, y + size), Vector2::new(x, y + size)]);
+    ring
+}
+
+fn test_shapes() -> Option<bool> {
+    let outer = square(0.0, 0.0, 6.0);
+    let holes = [square(2.0, 2.0, 2.0)];
+    let shape = ShapeGeometry::build(&outer, &holes);
+    if shape.vertex_count() != 8 || shape.triangle_count() != 8 || cap_area(&shape, 0, 8)? != 32.0
+        || shape.normal.as_ref()?.get_vec3(4)?.z != 1.0 || shape.uv.as_ref()?.get_vec2(4)?.x != 2.0
+        || WireframeGeometry::from_geometry(&shape).vertex_count() != 32 { return Some(false); }
+    let l = [Vector2::ZERO, Vector2::new(0.0, 6.0), Vector2::new(3.0, 6.0), Vector2::new(3.0, 3.0),
+        Vector2::new(6.0, 3.0), Vector2::new(6.0, 0.0), Vector2::ZERO];
+    let cutouts = [square(4.0, 1.0, 1.0), square(1.0, 4.0, 1.0)];
+    let notch = ShapeGeometry::build(&l, &[]);
+    let perforated = ShapeGeometry::build(&l, &cutouts);
+    if cap_area(&notch, 0, notch.triangle_count())? != 27.0 || perforated.triangle_count() != 16
+        || cap_area(&perforated, 0, 16)? != 25.0 || triangulate_shape_with_holes(&[Vector2::ZERO; 3], &holes).len() != 0 {
+        return Some(false);
+    }
+    let solid = ExtrudeGeometryFull::build(&outer, &holes, 2.0, 3, false, 1.0, 1.0, 4);
+    if solid.triangle_count() != 64 || cap_area(&solid, 0, 8)? != -32.0 || cap_area(&solid, 8, 16)? != 32.0
+        || solid.groups.len() != 2 || solid.groups[1].count != 144 { return Some(false); }
+    let beveled = ExtrudeGeometryFull::build(&l, &cutouts, 2.0, 2, true, 0.25, 0.1, 2);
+    let bounds = beveled.bounding_box_or_compute();
+    if beveled.triangle_count() != 200 || !near(bounds.min.z, -0.25) || !near(bounds.max.z, 2.25)
+        || !near(bounds.min.x, -0.1) || !near(bounds.max.y, 6.1) { return Some(false); }
+    let normals = beveled.normal.as_ref()?;
+    let mut shoulder = false;
+    let mut i = 0;
+    while i < normals.count() {
+        let n = normals.get_vec3(i)?;
+        if !near(n.length(), 1.0) { return Some(false); }
+        if abs_f32(n.z) > 0.0 && abs_f32(n.z) < 1.0 { shoulder = true; }
+        i += 1;
+    }
+    Some(shoulder)
+}
+
+fn test_rgbe() -> Option<bool> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"#?RADIANCE\r\n# raw\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n+Y 2 -X 2\r\n");
+    raw.extend_from_slice(&[0, 0, 0, 0, 255, 0, 0, 255, 0, 128, 0, 1, 128, 64, 32, 129]);
+    let image = parse_rgbe_hdr(&raw)?;
+    if image.width != 2 || image.height != 2 || image.data.len() != 16 || image.data[0] != 1.0
+        || image.data[1] != 0.5 || image.data[2] != 0.25 || image.data[3] != 1.0 || image.data[5] <= 0.0
+        || !finite(image.data[8]) || image.data[8] < 1.0e37 || image.data[12] != 0.0 { return Some(false); }
+    let mut rle = Vec::new();
+    rle.extend_from_slice(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n");
+    let start = rle.len();
+    rle.extend_from_slice(&[2, 2, 0, 8, 136, 128, 2, 64, 32, 134, 16, 136, 0, 136, 129]);
+    let scan = parse_rgbe_hdr(&rle)?;
+    if scan.data.len() != 32 || scan.data[0] != 1.0 || scan.data[1] != 0.5
+        || scan.data[5] != 0.25 || scan.data[29] != 0.125 || scan.data[31] != 1.0 { return Some(false); }
+    let mut cut = 0;
+    while cut < rle.len() {
+        if parse_rgbe_hdr(&rle[..cut]).is_some() { return Some(false); }
+        cut += 1;
+    }
+    rle[start + 4] = 137;
+    if parse_rgbe_hdr(&rle).is_some() { return Some(false); }
+    rle[start + 4] = 0;
+    if parse_rgbe_hdr(&rle).is_some() { return Some(false); }
+    let mut old = Vec::new();
+    old.extend_from_slice(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 258\n");
+    old.extend_from_slice(&[64, 32, 16, 130, 1, 1, 1, 1, 1, 1, 1, 1]);
+    let decoded = parse_rgbe_hdr(&old)?;
+    if decoded.data.len() != 1032 || decoded.data[1028] != 1.0 || decoded.data[1029] != 0.5 { return Some(false); }
+    old.pop();
+    old.push(2);
+    Some(parse_rgbe_hdr(&old).is_none()
+        && parse_rgbe_hdr(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 0 +X 8\n").is_none()
+        && parse_rgbe_hdr(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 99999999999 +X 1\n").is_none()
+        && parse_rgbe_hdr(b"#?RGBE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n1234").is_none())
+}
+
+pub fn run_v04_parity_tests() -> bool {
+    test_matrix_sh() && test_curves() && test_polyhedra().unwrap_or(false)
+        && test_shapes().unwrap_or(false) && test_rgbe().unwrap_or(false)
+}

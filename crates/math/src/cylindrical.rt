@@ -1,0 +1,53 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+#![dialect(Rust)]
+
+use crate::scalar::{atan2_f32, cos_f32, sin_f32, sqrt_f32};
+use crate::vector3::Vector3;
+
+/// Cylindrical coordinates (radius around Y, theta around Y, height y).
+/// Matches three.js's `Cylindrical`.
+#[derive(Clone, Copy)]
+pub struct Cylindrical {
+    pub radius: f32,
+    pub theta: f32,
+    pub y: f32,
+}
+
+impl Default for Cylindrical {
+    fn default() -> Self {
+        Self {
+            radius: 1.0,
+            theta: 0.0,
+            y: 0.0,
+        }
+    }
+}
+
+impl Cylindrical {
+    pub const fn new(radius: f32, theta: f32, y: f32) -> Self {
+        Self { radius, theta, y }
+    }
+
+    pub fn from_vector3(v: Vector3) -> Self {
+        Self::from_cartesian_coords(v.x, v.y, v.z)
+    }
+
+    pub fn from_cartesian_coords(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            radius: sqrt_f32(x * x + z * z),
+            theta: atan2_f32(x, z),
+            y,
+        }
+    }
+
+    pub fn to_vector3(&self) -> Vector3 {
+        Vector3::new(
+            self.radius * sin_f32(self.theta),
+            self.y,
+            self.radius * cos_f32(self.theta),
+        )
+    }
+}

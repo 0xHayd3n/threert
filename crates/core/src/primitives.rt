@@ -1,0 +1,200 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! `LineSegments` (including open `Line` / closed `LineLoop` strip expansion)
+//! and `Points`, mirroring `threers::core::line_segments` and `points`.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::buffer_attribute::BufferAttribute;
+use crate::buffer_geometry::{BufferGeometry, NamedAttribute};
+use crate::materials::Material;
+use threers_math::Vector2;
+
+/// An open (`Line`) or closed (`LineLoop`) vertex strip kept alongside its
+/// line-list expansion so raycasting reports original strip vertex indices.
+pub struct LineStrip {
+    pub geometry: BufferGeometry,
+    pub closed: bool,
+}
+
+/// Line-list primitive (`LineSegments`), or expanded `Line` / `LineLoop` strip.
+pub struct LineSegments {
+    pub geometry: BufferGeometry,
+    pub material: Material,
+    pub strip: Option<LineStrip>,
+}
+
+impl LineSegments {
+    pub fn new(geometry: BufferGeometry, material: Material) -> Self {
+        Self {
+            geometry,
+            material,
+            strip: None,
+        }
+    }
+
+    /// Construct a `Line` (`closed = false`) or `LineLoop` (`closed = true`) over
+    /// a vertex strip, expanding consecutive vertices (honouring `index` and
+    /// `draw_range`) into a line list while preserving the original strip for
+    /// raycasting — mirrors `threers::core::LineSegments::strip`.
+    pub fn strip(strip_geom: BufferGeometry, material: Material, closed: bool) -> Self {
+        let expanded = strip_to_list(&strip_geom, closed);
+        Self {
+            geometry: expanded,
+            material,
+            strip: Some(LineStrip {
+                geometry: strip_geom,
+                closed,
+            }),
+        }
+    }
+}
+
+fn expand_attribute(attr: &BufferAttribute, pairs: &[(usize, usize)]) -> BufferAttribute {
+    let n = if attr.item_size < 1 { 1 } else { attr.item_size };
+    let mut array = Vec::with_capacity(pairs.len() * 2 * n);
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let (a, b) = pairs[i];
+        let verts = [a, b];
+        let mut vi: usize = 0;
+        while vi < 2 {
+            let v = verts[vi];
+            let base = v * n;
+            if base + n <= attr.array.len() {
+                let mut k: usize = 0;
+                while k < n {
+                    array.push(attr.array[base + k]);
+                    k += 1;
+                }
+            } else {
+                let mut k: usize = 0;
+                while k < n {
+                    array.push(0.0);
+                    k += 1;
+                }
+            }
+            vi += 1;
+        }
+        i += 1;
+    }
+    BufferAttribute::new(array, n)
+}
+
+fn strip_to_list(strip: &BufferGeometry, closed: bool) -> BufferGeometry {
+    let vertices = strip.vertex_count();
+    let count = strip.index_or_vertex_count();
+    let mut start = strip.draw_range.start as usize;
+    if start > count {
+        start = count;
+    }
+    let mut end = strip.draw_range.end() as usize;
+    if end > count {
+        end = count;
+    }
+
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    if end > start + 1 {
+        let mut i = start;
+        while i + 1 < end {
+            let a = match &strip.index {
+                Some(idx) => idx[i] as usize,
+                None => i,
+            };
+            let b = match &strip.index {
+                Some(idx) => idx[i + 1] as usize,
+                None => i + 1,
+            };
+            pairs.push((a, b));
+            i += 1;
+        }
+    }
+    if closed && end > start {
+        let a = match &strip.index {
+            Some(idx) => idx[end - 1] as usize,
+            None => end - 1,
+        };
+        let b = match &strip.index {
+            Some(idx) => idx[start] as usize,
+            None => start,
+        };
+        pairs.push((a, b));
+    }
+
+    let mut out = BufferGeometry::new();
+    if let Some(a) = &strip.position {
+        if a.count() == vertices {
+            out.position = Some(expand_attribute(a, &pairs));
+        }
+    }
+    if let Some(a) = &strip.normal {
+        if a.count() == vertices {
+            out.normal = Some(expand_attribute(a, &pairs));
+        }
+    }
+    if let Some(a) = &strip.uv {
+        if a.count() == vertices {
+            out.uv = Some(expand_attribute(a, &pairs));
+        }
+    }
+    if let Some(a) = &strip.color {
+        if a.count() == vertices {
+            out.color = Some(expand_attribute(a, &pairs));
+        }
+    }
+    let mut ei: usize = 0;
+    while ei < strip.extra_attributes.len() {
+        let entry = &strip.extra_attributes[ei];
+        if entry.attribute.count() == vertices {
+            let mut name_copy = Vec::with_capacity(entry.name.len());
+            let mut ni: usize = 0;
+            while ni < entry.name.len() {
+                name_copy.push(entry.name[ni]);
+                ni += 1;
+            }
+            out.extra_attributes.push(NamedAttribute {
+                name: name_copy,
+                attribute: expand_attribute(&entry.attribute, &pairs),
+            });
+        }
+        ei += 1;
+    }
+    out
+}
+
+/// Point-list primitive mirroring `threers::core::Points`.
+pub struct Points {
+    pub geometry: BufferGeometry,
+    pub material: Material,
+}
+
+impl Points {
+    pub fn new(geometry: BufferGeometry, material: Material) -> Self {
+        Self { geometry, material }
+    }
+}
+
+/// Camera-facing billboard mirroring `threers::core::Sprite` / three.js `Sprite`.
+#[derive(Clone, Copy)]
+pub struct Sprite {
+    pub material: Material,
+    /// Anchor point in `[0, 1]^2` (default `(0.5, 0.5)`).
+    pub center: Vector2,
+}
+
+impl Sprite {
+    pub const fn new(material: Material) -> Self {
+        Self {
+            material,
+            center: Vector2::new(0.5, 0.5),
+        }
+    }
+
+    pub const fn with_center(mut self, center: Vector2) -> Self {
+        self.center = center;
+        self
+    }
+}

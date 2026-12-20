@@ -1,0 +1,258 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! `MeshDraw` (single- vs. multi-material draw expansion) and `InstancedMesh`,
+//! mirroring `threers::core::mesh::mesh_draws` and `threers::core::InstancedMesh`.
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+use crate::buffer_geometry::BufferGeometry;
+use crate::materials::{BasicMaterial, Material};
+use threers_math::{Box3, Color, Matrix4, Sphere};
+
+/// One draw span of a `Mesh` or `InstancedMesh` — mirrors `threers::core::MeshDraw`.
+#[derive(Clone, Copy)]
+pub struct MeshDraw {
+    pub start: u32,
+    pub end: u32,
+    pub material: Material,
+    pub material_index: u32,
+}
+
+impl MeshDraw {
+    pub const fn count(&self) -> u32 {
+        self.end - self.start
+    }
+}
+
+/// Build the exact draw list for a mesh (mirrors `threers::core::mesh_draws`):
+/// - When `materials` is empty (single-material): one draw over `draw_range`,
+///   ignoring `geometry.groups`, with `material_index = 0`.
+/// - When `materials` is non-empty (material array): one draw per `GeometryGroup`
+///   whose `material_index` indexes into `materials`, intersected with `draw_range`.
+///   Groups with out-of-range `material_index` are skipped; empty `groups` yields
+///   zero draws.
+pub fn mesh_draws(
+    geometry: &BufferGeometry,
+    material: Material,
+    materials: &[Material],
+) -> Vec<MeshDraw> {
+    let mut out = Vec::new();
+    if materials.len() == 0 {
+        if let Some((start, end)) = geometry.draw_span(None) {
+            out.push(MeshDraw {
+                start,
+                end,
+                material,
+                material_index: 0,
+            });
+        }
+        return out;
+    }
+    let mut i: usize = 0;
+    while i < geometry.groups.len() {
+        let g = geometry.groups[i];
+        let mi = g.material_index as usize;
+        if mi < materials.len() {
+            if let Some((start, end)) = geometry.draw_span(Some(g)) {
+                out.push(MeshDraw {
+                    start,
+                    end,
+                    material: materials[mi],
+                    material_index: g.material_index,
+                });
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Mesh drawn many times with per-instance transforms, optional per-instance
+/// colour tints, multi-material support, and two custom per-instance columns.
+/// Mirrors `threers::core::InstancedMesh`.
+pub struct InstancedMesh {
+    pub geometry: BufferGeometry,
+    pub material: Material,
+    pub transforms: Vec<Matrix4>,
+    /// Per-instance tint multiplied into material colour. Shorter than
+    /// `transforms` is valid: instances past `colors.len()` default to white.
+    pub colors: Vec<Color>,
+    /// Optional three.js material array; empty uses `material` over `draw_range`.
+    pub materials: Vec<Material>,
+    /// Two custom per-instance float columns (1..=4 floats per instance).
+    pub custom: [Vec<f32>; 2],
+    pub custom_components: [u32; 2],
+    /// Optional change token (`None` = re-read every frame).
+    pub instance_version: Option<u64>,
+}
+
+impl InstancedMesh {
+    pub fn new(geometry: BufferGeometry, material: Material, count: usize) -> Self {
+        let mut transforms = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count {
+            transforms.push(Matrix4::identity());
+            i += 1;
+        }
+        Self {
+            geometry,
+            material,
+            transforms,
+            colors: Vec::new(),
+            materials: Vec::new(),
+            custom: [Vec::new(), Vec::new()],
+            custom_components: [4, 4],
+            instance_version: None,
+        }
+    }
+
+    pub fn with_materials(
+        geometry: BufferGeometry,
+        materials: Vec<Material>,
+        count: usize,
+    ) -> Self {
+        let first = if materials.len() > 0 {
+            materials[0]
+        } else {
+            Material::Basic(BasicMaterial::default())
+        };
+        let mut im = Self::new(geometry, first, count);
+        im.materials = materials;
+        im
+    }
+
+    pub fn count(&self) -> usize {
+        self.transforms.len()
+    }
+
+    pub fn set_matrix_at(&mut self, index: usize, matrix: Matrix4) {
+        if index < self.transforms.len() {
+            self.transforms[index] = matrix;
+        }
+    }
+
+    pub fn get_matrix_at(&self, index: usize) -> Option<Matrix4> {
+        if index < self.transforms.len() {
+            Some(self.transforms[index])
+        } else {
+            None
+        }
+    }
+
+    /// Set per-instance colour tint. If `colors` is shorter than `index + 1`
+    /// (and `index < count()`), intermediate unset slots are filled with white.
+    pub fn set_color_at(&mut self, index: usize, color: Color) {
+        if index >= self.transforms.len() {
+            return;
+        }
+        while self.colors.len() <= index {
+            self.colors.push(Color::WHITE);
+        }
+        self.colors[index] = color;
+    }
+
+    /// Per-instance tint; instances past `colors.len()` are white (upstream parity).
+    pub fn color_at(&self, index: usize) -> Color {
+        if index < self.colors.len() {
+            self.colors[index]
+        } else {
+            Color::WHITE
+        }
+    }
+
+    /// Replace custom column `slot` (`0` or `1`) with `components` (`1..=4`) floats
+    /// per instance. Returns `false` if arguments are invalid (no panic).
+    pub fn set_custom(&mut self, slot: usize, components: u32, values: &[f32]) -> bool {
+        if slot >= 2 || components < 1 || components > 4 {
+            return false;
+        }
+        let c = components as usize;
+        if values.len() % c != 0 {
+            return false;
+        }
+        let mut buf = Vec::with_capacity(values.len());
+        let mut i: usize = 0;
+        while i < values.len() {
+            buf.push(values[i]);
+            i += 1;
+        }
+        self.custom[slot] = buf;
+        self.custom_components[slot] = components;
+        true
+    }
+
+    /// Instance `index`'s custom column `slot` value, zero-padded to 4 floats.
+    /// Out-of-range slot or instance returns `[0.0; 4]`.
+    pub fn custom_row(&self, slot: usize, index: usize) -> [f32; 4] {
+        if slot >= 2 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let mut comp = self.custom_components[slot];
+        if comp < 1 {
+            comp = 1;
+        }
+        if comp > 4 {
+            comp = 4;
+        }
+        let n = comp as usize;
+        let mut out = [0.0f32; 4];
+        let base = index * n;
+        let col = &self.custom[slot];
+        if base + n <= col.len() {
+            let mut k: usize = 0;
+            while k < n {
+                out[k] = col[base + k];
+                k += 1;
+            }
+        }
+        out
+    }
+
+    pub fn has_custom(&self) -> bool {
+        self.custom[0].len() > 0 || self.custom[1].len() > 0
+    }
+
+    pub fn draws(&self) -> Vec<MeshDraw> {
+        mesh_draws(&self.geometry, self.material, &self.materials)
+    }
+
+    /// Union bounding box over all active instances in the `InstancedMesh`'s local space.
+    pub fn compute_bounding_box(&self) -> Box3 {
+        let local_bb = self.geometry.bounding_box_or_compute();
+        if local_bb.is_empty() || self.transforms.len() == 0 {
+            return Box3::empty();
+        }
+        let mut out = Box3::empty();
+        let mut i: usize = 0;
+        while i < self.transforms.len() {
+            let inst_bb = local_bb.apply_matrix4(&self.transforms[i]);
+            out = out.union(&inst_bb);
+            i += 1;
+        }
+        out
+    }
+
+    /// Bounding sphere over all active instances in the `InstancedMesh`'s local space.
+    pub fn compute_bounding_sphere(&self) -> Sphere {
+        let bb = self.compute_bounding_box();
+        if bb.is_empty() {
+            return Sphere::empty();
+        }
+        let center = bb.center();
+        let local_bs = self.geometry.bounding_sphere_or_compute();
+        let mut max_r = 0.0f32;
+        let mut i: usize = 0;
+        while i < self.transforms.len() {
+            let inst_bs = local_bs.apply_matrix4(&self.transforms[i]);
+            let d = (inst_bs.center - center).length() + inst_bs.radius;
+            if d > max_r {
+                max_r = d;
+            }
+            i += 1;
+        }
+        Sphere::new(center, max_r)
+    }
+}

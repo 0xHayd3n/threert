@@ -1,0 +1,102 @@
+-- Derived from threers (https://github.com/eugenehp/threers)
+-- Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../LICENSE)
+-- Abstract AnTT model and formal proofs for `Layers` channel visibility masks.
+--
+-- Note: This is an abstract channel-predicate specification (`ℕ → Bool`), NOT
+-- mechanically linked to the u32 bitmask implementation in `crates/core/src/layers.rt`
+-- (that linkage requires the full self-hosted `rattle` prover).
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub Mask : Type 0
+Mask = ℕ → Bool
+
+abbrev pub is_enabled : Mask → ℕ → Bool
+is_enabled m ch = m ch
+
+abbrev pub disable_all : Mask
+disable_all _ = false
+
+abbrev pub enable_all : Mask
+enable_all _ = true
+
+abbrev pub default_layers : Mask
+default_layers ch = eqb ch 0
+
+abbrev pub set_channel : ℕ → Mask
+set_channel target ch = eqb ch target
+
+abbrev pub enable : Mask → ℕ → Mask
+enable m target ch = m ch || eqb ch target
+
+abbrev pub disable : Mask → ℕ → Mask
+disable m target ch = m ch && not (eqb ch target)
+
+abbrev pub toggle : Mask → ℕ → Mask
+toggle m target ch = cond (eqb ch target) (not (m ch)) (m ch)
+
+abbrev pub overlap_at : Mask → Mask → ℕ → Bool
+overlap_at a b ch = a ch && b ch
+
+pub default_enables_zero : is_enabled default_layers 0 ≡ true
+default_enables_zero = refl
+
+pub default_disables_one : is_enabled default_layers 1 ≡ false
+default_disables_one = refl
+
+pub eqb_self : (n : ℕ) → eqb n n ≡ true
+eqb_self n = grind
+
+pub or_true_right : (b : Bool) → (b || true) ≡ true
+or_true_right false = refl
+or_true_right true = refl
+
+pub and_false_right : (b : Bool) → (b && false) ≡ false
+and_false_right false = refl
+and_false_right true = refl
+
+pub toggle_bool_involution :
+    (hit cur : Bool) → cond hit (not (cond hit (not cur) cur)) (cond hit (not cur) cur) ≡ cur
+toggle_bool_involution false false = refl
+toggle_bool_involution false true = refl
+toggle_bool_involution true false = refl
+toggle_bool_involution true true = refl
+
+pub bool_and_comm : (a b : Bool) → (a && b) ≡ (b && a)
+bool_and_comm false false = refl
+bool_and_comm false true = refl
+bool_and_comm true false = refl
+bool_and_comm true true = refl
+
+pub enable_sets_channel : (m : Mask) (ch : ℕ) → is_enabled (enable m ch) ch ≡ true
+enable_sets_channel m ch =
+  let heq : eqb ch ch ≡ true = eqb_self ch in
+  let hor : (m ch || true) ≡ true = or_true_right (m ch) in
+  grind (heq, hor)
+
+pub disable_clears_channel : (m : Mask) (ch : ℕ) → is_enabled (disable m ch) ch ≡ false
+disable_clears_channel m ch =
+  let heq : eqb ch ch ≡ true = eqb_self ch in
+  let hand : (m ch && false) ≡ false = and_false_right (m ch) in
+  grind (heq, hand)
+
+pub toggle_involution : (m : Mask) (ch q : ℕ) → is_enabled (toggle (toggle m ch) ch) q ≡ is_enabled m q
+toggle_involution m ch q = toggle_bool_involution (eqb q ch) (m q)
+
+pub set_enables_target : (ch : ℕ) → is_enabled (set_channel ch) ch ≡ true
+set_enables_target ch = eqb_self ch
+
+pub set_clears_other : (ch q : ℕ) → eqb q ch ≡ false → is_enabled (set_channel ch) q ≡ false
+set_clears_other _ _ h = h
+
+pub overlap_at_sym : (a b : Mask) (ch : ℕ) → overlap_at a b ch ≡ overlap_at b a ch
+overlap_at_sym a b ch = bool_and_comm (a ch) (b ch)
+
+pub disable_all_disjoint : (m : Mask) (ch : ℕ) → overlap_at disable_all m ch ≡ false
+disable_all_disjoint _ _ = refl
+
+pub enable_all_matches_enabled : (m : Mask) (ch : ℕ) → is_enabled m ch ≡ true → overlap_at enable_all m ch ≡ true
+enable_all_matches_enabled _ _ h = h

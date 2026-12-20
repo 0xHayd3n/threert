@@ -1,0 +1,55 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Pure-Rattle binary PPM (P6) image encoder for `SoftwareRenderer` output
+//! (zero `std`, zero compression dependencies).
+
+#![dialect(Rust)]
+
+use alloc::vec::Vec;
+
+fn push_usize_decimal(out: &mut Vec<u8>, mut n: usize) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 24];
+    let mut count: usize = 0;
+    while n > 0 {
+        digits[count] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// Encode an `RGBA8` framebuffer (`width * height * 4` bytes) into a binary
+/// PPM (`P6`) byte vector (`P6\n<w> <h>\n255\n` + RGB bytes).
+pub fn encode_ppm_rgb(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let pixel_count = width * height;
+    let mut out = Vec::with_capacity(32 + pixel_count * 3);
+    out.push(b'P');
+    out.push(b'6');
+    out.push(b'\n');
+    push_usize_decimal(&mut out, width);
+    out.push(b' ');
+    push_usize_decimal(&mut out, height);
+    out.push(b'\n');
+    out.push(b'2');
+    out.push(b'5');
+    out.push(b'5');
+    out.push(b'\n');
+
+    let mut i: usize = 0;
+    while i < pixel_count && i * 4 + 2 < rgba.len() {
+        out.push(rgba[i * 4]);
+        out.push(rgba[i * 4 + 1]);
+        out.push(rgba[i * 4 + 2]);
+        i += 1;
+    }
+    out
+}

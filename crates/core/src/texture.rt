@@ -1,0 +1,349 @@
+#![dialect(Rust)]
+
+//! CPU texture storage. The base level is kept separately from the reduced mip levels.
+
+use alloc::vec::Vec;
+use threers_math::{Color, Vector3};
+use threers_math::scalar::{
+    abs_f32, clamp_f32, f32_to_u8_clamped, f32_to_usize_clamped, lerp_f32,
+    max_f32, min_f32, u8_to_f32, usize_to_f32,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8UnormSrgb, Rgba8Unorm, Bc1Unorm, Bc3Unorm, Bc7Unorm, Rgba16Float,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WrapMode { Repeat, ClampToEdge, MirroredRepeat }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FilterMode { Nearest, Linear, LinearMipmapLinear }
+
+#[derive(Clone, Copy)]
+pub struct SamplerDesc {
+    pub wrap_s: WrapMode,
+    pub wrap_t: WrapMode,
+    pub min_filter: FilterMode,
+    pub mag_filter: FilterMode,
+    pub anisotropy: u8,
+}
+
+impl Default for SamplerDesc {
+    fn default() -> Self {
+        Self {
+            wrap_s: WrapMode::Repeat, wrap_t: WrapMode::Repeat,
+            min_filter: FilterMode::Linear, mag_filter: FilterMode::Linear, anisotropy: 1,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MipLevel {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct Texture2D {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub sampler: SamplerDesc,
+    pub data: Vec<u8>,
+    pub mips: Vec<MipLevel>,
+}
+
+#[derive(Clone)]
+pub struct DataTexture {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub data: Vec<u8>,
+}
+
+/// Linear RGBA8 faces in +X, -X, +Y, -Y, +Z, -Z order.
+#[derive(Clone)]
+pub struct CubeTexture {
+    pub size: u32,
+    pub faces: [Vec<u8>; 6],
+}
+
+fn reduce_rgba8(src: &[u8], width: usize, height: usize) -> MipLevel {
+    let w = if width > 1 { width / 2 } else { 1 };
+    let h = if height > 1 { height / 2 } else { 1 };
+    let dx = if width > 1 { 4 } else { 0 };
+    let dy = if height > 1 { width * 4 } else { 0 };
+    let mut data = Vec::with_capacity(w * h * 4);
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let base = (y * width + x) * 8;
+            let mut i = base;
+            while i < base + 4 {
+                let sum = src[i] as u32 + src[i + dx] as u32
+                    + src[i + dy] as u32 + src[i + dx + dy] as u32;
+                data.push(((sum + 2) / 4) as u8);
+                i += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    MipLevel { width: w as u32, height: h as u32, data }
+}
+
+fn wrap_uv(value: f32, wrap: WrapMode) -> f32 {
+    if wrap == WrapMode::ClampToEdge { return min_f32(max_f32(value, 0.0), 1.0); }
+    let a = abs_f32(value);
+    if !(a < 8388608.0) {
+        // Above 2^23 every representable coordinate is integral; above 2^24 it is even.
+        if wrap == WrapMode::MirroredRepeat && a < 16777216.0 && a.to_bits() & 1 != 0 {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    let tile = f32_to_usize_clamped(a, 8388607);
+    let t = a - usize_to_f32(tile);
+    let flip = if wrap == WrapMode::Repeat { value < 0.0 } else { tile & 1 != 0 };
+    if flip { 1.0 - t } else { t }
+}
+
+// The scalar floor helper expects a bound below 2^23. Split exceptionally long
+// one-dimensional textures into high and low 16-bit coordinates first.
+fn texel_index(x: f32, last: usize) -> usize {
+    if last < 8388608 { return f32_to_usize_clamped(x, last); }
+    let base = f32_to_usize_clamped(x / 65536.0, 65535) * 65536;
+    let index = base + f32_to_usize_clamped(x - usize_to_f32(base), 65535);
+    if index > last { last } else { index }
+}
+
+// Address both taps, not just the UV, so linear filtering crosses repeat seams.
+fn taps(value: f32, n: usize, wrap: WrapMode, nearest: bool) -> (usize, usize, f32) {
+    let x = wrap_uv(value, wrap) * usize_to_f32(n);
+    if nearest {
+        let i = if x >= usize_to_f32(n) && wrap == WrapMode::Repeat { 0 }
+            else { texel_index(x, n - 1) };
+        return (i, i, 0.0);
+    }
+    if x < 0.5 {
+        let left = if wrap == WrapMode::Repeat { n - 1 } else { 0 };
+        return (left, 0, x + 0.5);
+    }
+    let i = texel_index(x - 0.5, n - 1);
+    let j = if i + 1 < n { i + 1 } else if wrap == WrapMode::Repeat { 0 } else { i };
+    (i, j, clamp_f32(x - 0.5 - usize_to_f32(i), 0.0, 1.0))
+}
+
+fn sample(data: &[u8], w: usize, h: usize, sampler: SamplerDesc, u: f32, v: f32) -> [f32; 4] {
+    if w == 0 || h == 0 || w > data.len() / 4 / h { return [0.0; 4]; }
+    let nearest = sampler.mag_filter == FilterMode::Nearest;
+    let (x0, x1, fx) = taps(u, w, sampler.wrap_s, nearest);
+    let (y0, y1, fy) = taps(v, h, sampler.wrap_t, nearest);
+    let mut rgba = [0.0; 4];
+    let mut c = 0;
+    while c < 4 {
+        let a = u8_to_f32(data[(y0 * w + x0) * 4 + c]);
+        let b = u8_to_f32(data[(y0 * w + x1) * 4 + c]);
+        let d = u8_to_f32(data[(y1 * w + x0) * 4 + c]);
+        let e = u8_to_f32(data[(y1 * w + x1) * 4 + c]);
+        rgba[c] = lerp_f32(lerp_f32(a, b, fx), lerp_f32(d, e, fx), fy) / 255.0;
+        c += 1;
+    }
+    rgba
+}
+
+fn push_pixel(data: &mut Vec<u8>, r: u8, g: u8, b: u8) {
+    data.push(r);
+    data.push(g);
+    data.push(b);
+    data.push(255);
+}
+
+fn unorm(x: f32) -> u8 { f32_to_u8_clamped(x * 255.0 + 0.5) }
+
+impl Texture2D {
+    pub fn new_rgba8(width: u32, height: u32, data: Vec<u8>, srgb: bool) -> Self {
+        let format = if srgb { PixelFormat::Rgba8UnormSrgb } else { PixelFormat::Rgba8Unorm };
+        Self { width, height, data, format, sampler: SamplerDesc::default(), mips: Vec::new() }
+    }
+
+    fn is_rgba8(&self) -> bool {
+        self.format == PixelFormat::Rgba8Unorm || self.format == PixelFormat::Rgba8UnormSrgb
+    }
+
+    /// Average four encoded texels (nearest integer), duplicating a singleton axis.
+    pub fn generate_mipmaps(&mut self) {
+        self.mips.clear();
+        let mut w = self.width as usize;
+        let mut h = self.height as usize;
+        if !self.is_rgba8() || w == 0 || h == 0 || w > self.data.len() / 4 / h { return; }
+        while w > 1 || h > 1 {
+            let n = self.mips.len();
+            let src = if n == 0 { &self.data[..] } else { &self.mips[n - 1].data[..] };
+            let next = reduce_rgba8(src, w, h);
+            w = next.width as usize;
+            h = next.height as usize;
+            self.mips.push(next);
+        }
+        self.sampler.min_filter = FilterMode::LinearMipmapLinear;
+    }
+
+    /// Sample normalized, encoded RGBA at level zero; texel centers are (i + 0.5) / n.
+    pub fn sample_rgba(&self, u: f32, v: f32) -> [f32; 4] {
+        if !self.is_rgba8() { return [0.0; 4]; }
+        sample(&self.data, self.width as usize, self.height as usize, self.sampler, u, v)
+    }
+
+    pub fn procedural_checker(size: u32, cell: u32) -> Self {
+        let step = if cell == 0 { 1 } else { cell };
+        let mut data = Vec::new();
+        let mut y = 0;
+        while y < size {
+            let mut x = 0;
+            while x < size {
+                let c = if ((x / step) ^ (y / step)) & 1 == 0 { 255 } else { 0 };
+                push_pixel(&mut data, c, c, c);
+                x += 1;
+            }
+            y += 1;
+        }
+        Self::new_rgba8(size, size, data, true)
+    }
+
+    /// Staggered alloy plates, recessed joints, painted markings and domed fasteners.
+    /// All three maps use the same analytic bevels; only the albedo is sRGB.
+    pub fn procedural_hull_pbr_set(size: u32) -> (Self, Self, Self) {
+        let mut albedo = Vec::new();
+        let mut normals = Vec::new();
+        let mut orm = Vec::new();
+        let columns = if size >= 128 { 4 } else if size >= 48 { 2 } else { 1 };
+        let rows = if size >= 24 { columns * 2 } else { 1 };
+        let w = usize_to_f32(size as usize) / usize_to_f32(columns);
+        let h = usize_to_f32(size as usize) / usize_to_f32(rows);
+        let bevel = max_f32(h * 0.055, 1.5);
+        let radius = max_f32(h * 0.047, 0.85);
+        let mut y = 0;
+        while y < size {
+            let py = usize_to_f32(y as usize) + 0.5;
+            let row = f32_to_usize_clamped(py / h, rows - 1);
+            let v = py - usize_to_f32(row) * h - h * 0.5;
+            let mut x = 0;
+            while x < size {
+                let mut px = usize_to_f32(x as usize) + 0.5;
+                if row & 1 != 0 { px += 0.5 * w; }
+                let col = f32_to_usize_clamped(px / w, columns);
+                let u = px - usize_to_f32(col) * w - w * 0.5;
+                let plate = (row * 13 + (col % columns) * 7) % 11;
+                let dx = 0.5 * w - abs_f32(u);
+                let dy = 0.5 * h - abs_f32(v);
+                let edge = min_f32(dx, dy);
+                let sx = if u < 0.0 { -1.0 } else { 1.0 };
+                let sy = if v < 0.0 { -1.0 } else { 1.0 };
+                let mut nx = sx * max_f32(0.0, 1.0 - dx / bevel);
+                let mut ny = sy * max_f32(0.0, 1.0 - dy / bevel);
+                let mut shade = 0.52 + 0.029 * usize_to_f32(plate);
+                let mut rough = 0.32 + 0.017 * usize_to_f32(plate);
+                let mut metal = 0.83;
+                let mut ao = 1.0;
+                let rx = (3.7 * radius - dx) / radius;
+                let ry = (3.7 * radius - dy) / radius;
+                let r2 = rx * rx + ry * ry;
+                let stripe = plate == 3 && abs_f32(u + 0.18 * w) < 0.055 * w;
+                let mut red = 1.0;
+                let mut blue = 1.07;
+                if edge < bevel {
+                    let t = edge / bevel;
+                    ao = 0.23 + 0.77 * t;
+                    shade *= if t < 0.42 { 0.22 } else { 1.15 };
+                    rough = 0.77 - t * 0.48;
+                } else if r2 < 1.7 {
+                    nx = sx * rx;
+                    ny = sy * ry;
+                    shade = if r2 < 1.0 { 0.79 } else { 0.25 };
+                    rough = 0.24;
+                    ao = if r2 < 1.0 { 1.0 } else { 0.45 };
+                } else if stripe {
+                    shade = 0.19;
+                    red = 2.9;
+                    blue = 0.8;
+                    rough = 0.58;
+                    metal = 0.18;
+                }
+                let n = Vector3::new(nx, ny, 1.0).normalize();
+                push_pixel(&mut albedo, unorm(shade * red), unorm(shade), unorm(shade * blue));
+                push_pixel(&mut normals, unorm(n.x * 0.5 + 0.5), unorm(n.y * 0.5 + 0.5), unorm(n.z * 0.5 + 0.5));
+                push_pixel(&mut orm, unorm(ao), unorm(rough), unorm(metal));
+                x += 1;
+            }
+            y += 1;
+        }
+        (Self::new_rgba8(size, size, albedo, true), Self::new_rgba8(size, size, normals, false),
+            Self::new_rgba8(size, size, orm, false))
+    }
+}
+
+fn face_direction(face: usize, s: f32, t: f32) -> Vector3 {
+    match face {
+        0 => Vector3::new(1.0, -t, -s),
+        1 => Vector3::new(-1.0, -t, s),
+        2 => Vector3::new(s, 1.0, t),
+        3 => Vector3::new(s, -1.0, -t),
+        4 => Vector3::new(s, -t, 1.0),
+        _ => Vector3::new(-s, -t, -1.0),
+    }
+}
+
+impl CubeTexture {
+    pub fn procedural_space_ibl(size: u32) -> Self {
+        let mut faces = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let sun = Vector3::new(0.64, 0.47, 0.61).normalize();
+        let scale = 2.0 / max_f32(1.0, usize_to_f32(size as usize));
+        let mut seed = 7321u32;
+        let mut face = 0;
+        while face < 6 {
+            let mut y = 0;
+            while y < size {
+                let t = (usize_to_f32(y as usize) + 0.5) * scale - 1.0;
+                let mut x = 0;
+                while x < size {
+                    let s = (usize_to_f32(x as usize) + 0.5) * scale - 1.0;
+                    let d = face_direction(face, s, t).normalize();
+                    let haze = max_f32(0.0, 1.0 - 5.0 * abs_f32(d.y + 0.31 * d.x));
+                    let sky = 0.035 + 0.08 * (d.y + 1.0) + haze * haze * 0.17;
+                    let key = clamp_f32((d.dot(sun) - 0.86) / 0.14, 0.0, 1.0);
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let star = if seed >> 24 == 0 { 0.55 } else { 0.0 };
+                    let glow = key * key * key + star;
+                    push_pixel(&mut faces[face], unorm(sky * 0.57 + glow),
+                        unorm(sky * 0.72 + glow * 0.93), unorm(sky + glow * 0.78));
+                    x += 1;
+                }
+                y += 1;
+            }
+            face += 1;
+        }
+        Self { size, faces }
+    }
+
+    pub fn sample_direction(&self, dir: Vector3) -> Color {
+        let x = abs_f32(dir.x);
+        let y = abs_f32(dir.y);
+        let z = abs_f32(dir.z);
+        let major = max_f32(x, max_f32(y, z));
+        if !(major > 0.0 && major < f32::INFINITY) { return Color::BLACK; }
+        let (face, s, t) = if x >= y && x >= z {
+            if dir.x > 0.0 { (0, -dir.z, -dir.y) } else { (1, dir.z, -dir.y) }
+        } else if y >= z {
+            if dir.y > 0.0 { (2, dir.x, dir.z) } else { (3, dir.x, -dir.z) }
+        } else if dir.z > 0.0 { (4, dir.x, -dir.y) } else { (5, -dir.x, -dir.y) };
+        let mut sampler = SamplerDesc::default();
+        sampler.wrap_s = WrapMode::ClampToEdge;
+        sampler.wrap_t = WrapMode::ClampToEdge;
+        let n = self.size as usize;
+        let rgb = sample(&self.faces[face], n, n, sampler, 0.5 + 0.5 * (s / major), 0.5 + 0.5 * (t / major));
+        Color::new(rgb[0], rgb[1], rgb[2])
+    }
+}

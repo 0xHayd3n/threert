@@ -1,0 +1,877 @@
+#![dialect(Rust)]
+
+//! Indexed procedural surfaces, polyhedra, polygon extrusion and feature edges.
+
+use alloc::vec::Vec;
+use crate::buffer_attribute::BufferAttribute;
+use crate::buffer_geometry::BufferGeometry;
+use crate::geometries::BoxGeometry;
+use crate::materials::{BasicMaterial, Material};
+use crate::skinning::{Bone, MorphTarget, Skeleton, SkinnedMesh};
+use threers_math::scalar::{
+    FRAC_PI_2, PI, TAU, abs_f32, asin_f32, atan2_f32, clamp_f32, cos_f32,
+    f32_to_usize_clamped, max_f32, min_f32, sin_f32, to_radians_f32, usize_to_f32,
+};
+use threers_math::{Color, Quaternion, Vector2, Vector3};
+
+fn at_least(n: usize, minimum: usize) -> usize {
+    if n < minimum { minimum } else { n }
+}
+
+fn fraction(i: usize, count: usize) -> f32 {
+    usize_to_f32(i) / usize_to_f32(count)
+}
+
+fn unit(v: Vector3, fallback: Vector3) -> Vector3 {
+    if v.length_sq() > 0.0 { v.normalize() } else { fallback }
+}
+
+fn push_point(out: &mut Vec<f32>, p: Vector3) {
+    out.push(p.x);
+    out.push(p.y);
+    out.push(p.z);
+}
+
+fn point(data: &[f32], base: usize) -> Vector3 {
+    Vector3::new(data[base], data[base + 1], data[base + 2])
+}
+
+struct Surface {
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    uvs: Vec<f32>,
+    indices: Vec<u32>,
+}
+
+impl Surface {
+    fn new(vertices: usize, triangles: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(vertices * 3),
+            normals: Vec::with_capacity(vertices * 3),
+            uvs: Vec::with_capacity(vertices * 2),
+            indices: Vec::with_capacity(triangles * 3),
+        }
+    }
+
+    fn vertex(&mut self, p: Vector3, normal: Vector3, u: f32, v: f32) {
+        push_point(&mut self.positions, p);
+        push_point(&mut self.normals, normal);
+        self.uvs.push(u);
+        self.uvs.push(v);
+    }
+
+    fn triangle(&mut self, a: usize, b: usize, c: usize) {
+        self.indices.push(a as u32);
+        self.indices.push(b as u32);
+        self.indices.push(c as u32);
+    }
+
+    fn quad(&mut self, a: usize, b: usize, c: usize, d: usize) {
+        self.triangle(a, b, d);
+        self.triangle(b, c, d);
+    }
+
+    fn finish(self) -> BufferGeometry {
+        let mut geometry = BufferGeometry::new();
+        geometry.set_attribute("position", BufferAttribute::new(self.positions, 3));
+        geometry.set_attribute("normal", BufferAttribute::new(self.normals, 3));
+        geometry.set_attribute("uv", BufferAttribute::new(self.uvs, 2));
+        geometry.set_index(self.indices);
+        // Also caches the box used to center the sphere.
+        geometry.compute_bounding_sphere();
+        geometry
+    }
+}
+
+pub struct CircleGeometry;
+
+impl CircleGeometry {
+    pub fn new(radius: f32, segments: usize, theta_start: f32, theta_length: f32) -> BufferGeometry {
+        let n = at_least(segments, 3);
+        let mut mesh = Surface::new(n + 2, n);
+        mesh.vertex(Vector3::ZERO, Vector3::FORWARD, 0.5, 0.5);
+        let mut i = 0;
+        while i <= n {
+            let theta = if i == n && abs_f32(theta_length) == TAU {
+                theta_start
+            } else {
+                theta_start + fraction(i, n) * theta_length
+            };
+            let x = cos_f32(theta);
+            let y = sin_f32(theta);
+            mesh.vertex(Vector3::new(radius * x, radius * y, 0.0), Vector3::FORWARD,
+                0.5 + 0.5 * x, 0.5 + 0.5 * y);
+            if i > 0 {
+                if theta_length < 0.0 { mesh.triangle(i + 1, i, 0); }
+                else { mesh.triangle(i, i + 1, 0); }
+            }
+            i += 1;
+        }
+        mesh.finish()
+    }
+}
+
+pub struct RingGeometry;
+
+impl RingGeometry {
+    pub fn new(inner_radius: f32, outer_radius: f32, theta_segments: usize, phi_segments: usize) -> BufferGeometry {
+        let angles = at_least(theta_segments, 3);
+        let rings = at_least(phi_segments, 1);
+        let inner = min_f32(abs_f32(inner_radius), abs_f32(outer_radius));
+        let outer = max_f32(abs_f32(inner_radius), abs_f32(outer_radius));
+        let scale = if outer > 0.0 { 0.5 / outer } else { 0.0 };
+        let stride = angles + 1;
+        let mut mesh = Surface::new(stride * (rings + 1), rings * angles * 2);
+        let mut j = 0;
+        while j <= rings {
+            let r = inner + fraction(j, rings) * (outer - inner);
+            let mut i = 0;
+            while i <= angles {
+                let theta = if i == angles { 0.0 } else { TAU * fraction(i, angles) };
+                let x = r * cos_f32(theta);
+                let y = r * sin_f32(theta);
+                mesh.vertex(Vector3::new(x, y, 0.0), Vector3::FORWARD, 0.5 + x * scale, 0.5 + y * scale);
+                if j < rings && i < angles {
+                    let a = j * stride + i;
+                    let b = a + stride;
+                    if r > 0.0 { mesh.triangle(a, b, a + 1); }
+                    mesh.triangle(b, b + 1, a + 1);
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        mesh.finish()
+    }
+}
+
+// Sweep a radius/height profile about +Y. Duplicate the UV seam exactly and
+// omit the collapsed half of each quad at a pole.
+fn revolve(profile: &[Vector2], normals: &[Vector2], steps: usize, start: f32, length: f32) -> BufferGeometry {
+    let stride = profile.len();
+    if stride < 2 { return Surface::new(0, 0).finish(); }
+    let mut mesh = Surface::new((steps + 1) * stride, steps * (stride - 1) * 2);
+    let mut i = 0;
+    while i <= steps {
+        let u = fraction(i, steps);
+        let phi = if i == steps && length == TAU { start } else { start + u * length };
+        let s = sin_f32(phi);
+        let c = cos_f32(phi);
+        let mut j = 0;
+        while j < stride {
+            let p = profile[j];
+            let n = normals[j];
+            mesh.vertex(Vector3::new(p.x * s, p.y, p.x * c), Vector3::new(n.x * s, n.y, n.x * c),
+                u, fraction(j, stride - 1));
+            if i < steps && j + 1 < stride {
+                let a = i * stride + j;
+                let b = a + stride;
+                if p.x != 0.0 { mesh.triangle(a, b, a + 1); }
+                if profile[j + 1].x != 0.0 { mesh.triangle(b, b + 1, a + 1); }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    mesh.finish()
+}
+
+pub struct CapsuleGeometry;
+
+impl CapsuleGeometry {
+    pub fn new(radius: f32, length: f32, cap_segments: usize, radial_segments: usize) -> BufferGeometry {
+        let caps = at_least(cap_segments, 1);
+        let half = abs_f32(length) * 0.5;
+        let r = abs_f32(radius);
+        let mut profile = Vec::with_capacity(2 * caps + 2);
+        let mut normals = Vec::with_capacity(2 * caps + 2);
+        let mut end = 0;
+        while end < 2 {
+            let sign = if end == 0 { -1.0 } else { 1.0 };
+            let mut j = if end == 1 && half == 0.0 { 1 } else { 0 };
+            while j <= caps {
+                let step = if end == 0 { caps - j } else { j };
+                let angle = FRAC_PI_2 * fraction(step, caps);
+                let nx = if step == caps { 0.0 } else { cos_f32(angle) };
+                let ny = sign * sin_f32(angle);
+                profile.push(Vector2::new(r * nx, sign * half + r * ny));
+                normals.push(Vector2::new(nx, ny));
+                j += 1;
+            }
+            end += 1;
+        }
+        revolve(&profile, &normals, at_least(radial_segments, 3), 0.0, TAU)
+    }
+}
+
+pub struct LatheGeometry;
+
+impl LatheGeometry {
+    pub fn new(points: &[Vector2], segments: usize, phi_start: f32, phi_length: f32) -> BufferGeometry {
+        let mut normals = Vec::with_capacity(points.len());
+        let mut previous = Vector2::ZERO;
+        let mut i = 0;
+        while i < points.len() {
+            let mut next = Vector2::ZERO;
+            if i + 1 < points.len() {
+                let d = points[i + 1] - points[i];
+                next = Vector2::new(d.y, -d.x).normalize();
+            }
+            let n = previous + next;
+            normals.push(if n.length_sq() > 0.0 { n.normalize() } else { Vector2::new(1.0, 0.0) });
+            previous = next;
+            i += 1;
+        }
+        revolve(points, &normals, at_least(segments, 3), phi_start, clamp_f32(phi_length, 0.0, TAU))
+    }
+}
+
+// Uniform Catmull-Rom position and analytic tangent. Reflect the end controls
+// for an open path, wrap all four controls for a loop.
+fn catmull(points: &[Vector3], count: usize, u: f32, closed: bool) -> (Vector3, Vector3) {
+    let spans = if closed { count } else { count - 1 };
+    let t = u * usize_to_f32(spans);
+    let i = f32_to_usize_clamped(t, spans - 1);
+    let f = t - usize_to_f32(i);
+    let a = points[i];
+    let b = points[(i + 1) % count];
+    let prev = if i > 0 { points[i - 1] } else if closed { points[count - 1] } else { a * 2.0 - b };
+    let next = if closed || i + 2 < count { points[(i + 2) % count] } else { b * 2.0 - a };
+    let m0 = (b - prev) * 0.5;
+    let m1 = (next - a) * 0.5;
+    let c = (b - a) * 3.0 - m0 * 2.0 - m1;
+    let d = (a - b) * 2.0 + m0 + m1;
+    let p = if f == 1.0 { b } else { a + (m0 + (c + d * f) * f) * f };
+    let tangent = m0 + (c * 2.0 + d * (3.0 * f)) * f;
+    (p, unit(tangent, unit(b - a, Vector3::FORWARD)))
+}
+
+fn perpendicular(t: Vector3) -> Vector3 {
+    let axis = if abs_f32(t.x) < 0.9 { Vector3::RIGHT } else { Vector3::UP };
+    (axis - t * axis.dot(t)).normalize()
+}
+
+// Parallel transport by the shortest rotation between adjacent tangents.
+// A closed space curve can accumulate twist: spread the residual over all
+// rings, then reuse the exact first frame for the closing UV seam.
+fn sweep(centers: &[Vector3], tangents: &[Vector3], radius: f32, radial: usize, closed: bool) -> BufferGeometry {
+    let last = centers.len() - 1;
+    let mut frames = Vec::with_capacity(centers.len());
+    frames.push(perpendicular(tangents[0]));
+    let mut i = 1;
+    while i <= last {
+        let t = tangents[i];
+        let q = Quaternion::from_unit_vectors(tangents[i - 1], t);
+        let transported = frames[i - 1].apply_quaternion(q);
+        let projected = transported - t * transported.dot(t);
+        frames.push(unit(projected, perpendicular(t)));
+        i += 1;
+    }
+    let mut twist = 0.0;
+    if closed {
+        twist = atan2_f32(tangents[0].dot(frames[last].cross(frames[0])), frames[last].dot(frames[0]));
+    }
+    let stride = radial + 1;
+    let mut mesh = Surface::new(centers.len() * stride, last * radial * 2);
+    let mut ring = 0;
+    while ring <= last {
+        let u = fraction(ring, last);
+        let k = if closed && ring == last { 0 } else { ring };
+        let t = tangents[k];
+        let angle = if k == 0 { 0.0 } else { twist * u };
+        let n = frames[k] * cos_f32(angle) + t.cross(frames[k]) * sin_f32(angle);
+        let b = t.cross(n);
+        let mut j = 0;
+        while j <= radial {
+            let v = fraction(j, radial);
+            let phi = if j == radial { 0.0 } else { TAU * v };
+            let normal = (b * sin_f32(phi) - n * cos_f32(phi)).normalize();
+            mesh.vertex(centers[k] + normal * radius, normal, u, v);
+            if ring < last && j < radial {
+                let a = ring * stride + j;
+                mesh.quad(a, a + stride, a + stride + 1, a + 1);
+            }
+            j += 1;
+        }
+        ring += 1;
+    }
+    mesh.finish()
+}
+
+pub struct TubeGeometry;
+
+impl TubeGeometry {
+    pub fn new(path: &[Vector3], tubular_segments: usize, radius: f32, radial_segments: usize, closed: bool) -> BufferGeometry {
+        let mut count = path.len();
+        if closed && count > 1 && path[0].distance_to_sq(path[count - 1]) == 0.0 { count -= 1; }
+        if count < 2 { return Surface::new(0, 0).finish(); }
+        let steps = at_least(tubular_segments, if closed { 3 } else { 1 });
+        let mut centers = Vec::with_capacity(steps + 1);
+        let mut tangents = Vec::with_capacity(steps + 1);
+        let mut i = 0;
+        while i <= steps {
+            let u = if closed && i == steps { 0.0 } else { fraction(i, steps) };
+            let (center, tangent) = catmull(path, count, u, closed);
+            centers.push(center);
+            tangents.push(tangent);
+            i += 1;
+        }
+        sweep(&centers, &tangents, abs_f32(radius), at_least(radial_segments, 3), closed)
+    }
+}
+
+pub struct TorusKnotGeometry;
+
+impl TorusKnotGeometry {
+    pub fn new(radius: f32, tube: f32, tubular_segments: usize, radial_segments: usize, p: usize, q: usize) -> BufferGeometry {
+        let steps = at_least(tubular_segments, 3);
+        let major = usize_to_f32(at_least(p, 1));
+        let minor = usize_to_f32(q);
+        let mut centers = Vec::with_capacity(steps + 1);
+        let mut tangents = Vec::with_capacity(steps + 1);
+        let mut i = 0;
+        while i <= steps {
+            let t = if i == steps { 0.0 } else { TAU * fraction(i, steps) };
+            let c = cos_f32(major * t);
+            let s = sin_f32(major * t);
+            let z = sin_f32(minor * t);
+            let h = cos_f32(minor * t);
+            let r = 2.0 + h;
+            centers.push(Vector3::new(r * c, r * s, z) * (abs_f32(radius) * 0.5));
+            tangents.push(Vector3::new(-minor * z * c - major * r * s,
+                -minor * z * s + major * r * c, minor * h).normalize());
+            i += 1;
+        }
+        sweep(&centers, &tangents, abs_f32(tube), at_least(radial_segments, 3), true)
+    }
+}
+
+// Each base triangle is divided into (detail + 1)^2 triangles before radial
+// projection. Separate corners retain flat normals at detail zero and allow
+// longitude to wrap independently on either side of the texture seam.
+fn sphere_triangle(mesh: &mut Surface, a: Vector3, b: Vector3, c: Vector3, radius: f32, flat: bool) {
+    let face = (b - a).cross(c - a).normalize();
+    let mid = a + b + c;
+    let center_u = 0.5 + atan2_f32(mid.z, -mid.x) / TAU;
+    let base = mesh.positions.len() / 3;
+    let corners = [a, b, c];
+    let mut i = 0;
+    while i < 3 {
+        let p = corners[i];
+        let mut u = if p.x == 0.0 && p.z == 0.0 { center_u } else { 0.5 + atan2_f32(p.z, -p.x) / TAU };
+        if u - center_u > 0.5 { u -= 1.0; }
+        if center_u - u > 0.5 { u += 1.0; }
+        let v = 0.5 + asin_f32(p.y) / PI;
+        mesh.vertex(p * radius, if flat { face } else { p }, u, v);
+        i += 1;
+    }
+    mesh.triangle(base, base + 1, base + 2);
+}
+
+fn lattice(a: Vector3, b: Vector3, c: Vector3, n: usize, i: usize, j: usize) -> Vector3 {
+    (a * usize_to_f32(n - i - j) + b * usize_to_f32(i) + c * usize_to_f32(j)).normalize()
+}
+
+fn polyhedron(vertices: &[Vector3], faces: &[[usize; 3]], radius: f32, detail: usize) -> BufferGeometry {
+    let n = detail + 1;
+    let triangles = faces.len() * n * n;
+    let mut mesh = Surface::new(triangles * 3, triangles);
+    let mut f = 0;
+    while f < faces.len() {
+        let a = vertices[faces[f][0]];
+        let b = vertices[faces[f][1]];
+        let c = vertices[faces[f][2]];
+        let mut i = 0;
+        while i < n {
+            let mut j = 0;
+            while j < n - i {
+                let v0 = lattice(a, b, c, n, i, j);
+                let v1 = lattice(a, b, c, n, i + 1, j);
+                let v2 = lattice(a, b, c, n, i, j + 1);
+                sphere_triangle(&mut mesh, v0, v1, v2, abs_f32(radius), detail == 0);
+                if i + j + 1 < n {
+                    let v3 = lattice(a, b, c, n, i + 1, j + 1);
+                    sphere_triangle(&mut mesh, v1, v3, v2, abs_f32(radius), false);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        f += 1;
+    }
+    mesh.finish()
+}
+
+pub struct TetrahedronGeometry;
+
+impl TetrahedronGeometry {
+    pub fn new(radius: f32, detail: usize) -> BufferGeometry {
+        let vertices = [Vector3::ONE, Vector3::new(-1.0, -1.0, 1.0),
+            Vector3::new(-1.0, 1.0, -1.0), Vector3::new(1.0, -1.0, -1.0)];
+        let faces = [[2, 1, 0], [0, 3, 2], [1, 3, 0], [2, 3, 1]];
+        polyhedron(&vertices, &faces, radius, detail)
+    }
+}
+
+pub struct OctahedronGeometry;
+
+impl OctahedronGeometry {
+    pub fn new(radius: f32, detail: usize) -> BufferGeometry {
+        let vertices = [Vector3::RIGHT, -Vector3::RIGHT, Vector3::UP, -Vector3::UP,
+            Vector3::FORWARD, -Vector3::FORWARD];
+        let faces = [[0, 2, 4], [0, 4, 3], [0, 3, 5], [0, 5, 2],
+            [1, 2, 5], [1, 5, 3], [1, 3, 4], [1, 4, 2]];
+        polyhedron(&vertices, &faces, radius, detail)
+    }
+}
+
+pub struct IcosahedronGeometry;
+
+impl IcosahedronGeometry {
+    pub fn new(radius: f32, detail: usize) -> BufferGeometry {
+        let g = 1.61803398875;
+        let vertices = [
+            Vector3::new(-1.0, g, 0.0), Vector3::new(1.0, g, 0.0),
+            Vector3::new(-1.0, -g, 0.0), Vector3::new(1.0, -g, 0.0),
+            Vector3::new(0.0, -1.0, g), Vector3::new(0.0, 1.0, g),
+            Vector3::new(0.0, -1.0, -g), Vector3::new(0.0, 1.0, -g),
+            Vector3::new(g, 0.0, -1.0), Vector3::new(g, 0.0, 1.0),
+            Vector3::new(-g, 0.0, -1.0), Vector3::new(-g, 0.0, 1.0),
+        ];
+        let faces = [
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ];
+        polyhedron(&vertices, &faces, radius, detail)
+    }
+}
+
+// All ears are tested in counterclockwise order. Points on an ear's diagonal
+// count as inside so that a later cap triangle cannot straddle a notch.
+fn is_ear(points: &[Vector2], ring: &[usize], ia: usize, ib: usize, ic: usize) -> bool {
+    let a = points[ia];
+    let b = points[ib];
+    let c = points[ic];
+    if (b - a).cross(c - a) <= 0.0 { return false; }
+    let mut i = 0;
+    while i < ring.len() {
+        let k = ring[i];
+        if k != ia && k != ib && k != ic {
+            let p = points[k];
+            if (b - a).cross(p - a) >= 0.0 && (c - b).cross(p - b) >= 0.0 && (a - c).cross(p - c) >= 0.0 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn clip_caps(mesh: &mut Surface, points: &[Vector2], ccw: bool) -> bool {
+    let n = points.len();
+    let mut ring = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        ring.push(if ccw { i } else { n - i - 1 });
+        i += 1;
+    }
+    while ring.len() >= 3 {
+        let len = ring.len();
+        let mut j = 0;
+        while j < len {
+            let a = ring[(j + len - 1) % len];
+            let b = ring[j];
+            let c = ring[(j + 1) % len];
+            if is_ear(points, &ring, a, b, c) {
+                mesh.triangle(c, b, a);
+                mesh.triangle(n + a, n + b, n + c);
+                ring.remove(j);
+                break;
+            }
+            j += 1;
+        }
+        if j == len { return false; }
+    }
+    true
+}
+
+pub struct ExtrudeGeometry;
+
+impl ExtrudeGeometry {
+    pub fn new(contour: &[Vector2], depth: f32) -> BufferGeometry {
+        let mut points: Vec<Vector2> = Vec::with_capacity(contour.len());
+        let mut i = 0;
+        while i < contour.len() {
+            let p = contour[i];
+            let n = points.len();
+            if n == 0 || p.distance_to_sq(points[n - 1]) > 0.0 { points.push(p); }
+            i += 1;
+        }
+        let len = points.len();
+        if len > 1 && points[0].distance_to_sq(points[len - 1]) == 0.0 { points.pop(); }
+        let n = points.len();
+        if n < 3 { return Surface::new(0, 0).finish(); }
+        let mut min = points[0];
+        let mut max = points[0];
+        let mut area = 0.0;
+        let mut k = 0;
+        while k < n {
+            let p = points[k];
+            area += (p - points[0]).cross(points[(k + 1) % n] - points[0]);
+            min.x = min_f32(min.x, p.x);
+            min.y = min_f32(min.y, p.y);
+            max.x = max_f32(max.x, p.x);
+            max.y = max_f32(max.y, p.y);
+            k += 1;
+        }
+        if area == 0.0 { return Surface::new(0, 0).finish(); }
+        let lo = min_f32(0.0, depth);
+        let hi = max_f32(0.0, depth);
+        let mut mesh = Surface::new(6 * n, 4 * n - 4);
+        let mut cap = 0;
+        while cap < 2 {
+            let normal = if cap == 0 { -Vector3::FORWARD } else { Vector3::FORWARD };
+            let z = if cap == 0 { lo } else { hi };
+            let mut v = 0;
+            while v < n {
+                let p = points[v];
+                mesh.vertex(Vector3::new(p.x, p.y, z), normal,
+                    (p.x - min.x) / (max.x - min.x), (p.y - min.y) / (max.y - min.y));
+                v += 1;
+            }
+            cap += 1;
+        }
+        if !clip_caps(&mut mesh, &points, area > 0.0) { return Surface::new(0, 0).finish(); }
+        let mut side = 0;
+        while side < n {
+            let next = (side + 1) % n;
+            let a = points[if area > 0.0 { side } else { next }];
+            let b = points[if area > 0.0 { next } else { side }];
+            let normal = Vector3::new(b.y - a.y, a.x - b.x, 0.0).normalize();
+            let start = mesh.positions.len() / 3;
+            mesh.vertex(Vector3::new(a.x, a.y, lo), normal, 0.0, 0.0);
+            mesh.vertex(Vector3::new(b.x, b.y, lo), normal, 1.0, 0.0);
+            mesh.vertex(Vector3::new(b.x, b.y, hi), normal, 1.0, 1.0);
+            mesh.vertex(Vector3::new(a.x, a.y, hi), normal, 0.0, 1.0);
+            mesh.quad(start, start + 1, start + 2, start + 3);
+            side += 1;
+        }
+        mesh.finish()
+    }
+}
+
+// Match edges by rounded position, not index: UV seams and hard normals split
+// the eight physical corners of a box into 24 distinct attribute vertices.
+fn coordinate_key(v: f32) -> u32 {
+    let magnitude = abs_f32(v) * 10000.0;
+    if magnitude >= 8388607.0 { return v.to_bits(); }
+    let grid_index = f32_to_usize_clamped(magnitude + 0.5, 8388607);
+    let rounded = grid_index as u32;
+    if v < 0.0 && rounded != 0 { rounded | 0x8000_0000 } else { rounded }
+}
+
+#[derive(Clone, Copy)]
+struct EdgePoint {
+    p: Vector3,
+    x: u32,
+    y: u32,
+    z: u32,
+    hash: u32,
+}
+
+impl EdgePoint {
+    fn new(p: Vector3) -> Self {
+        let x = coordinate_key(p.x);
+        let y = coordinate_key(p.y);
+        let z = coordinate_key(p.z);
+        let hash = x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791);
+        Self { p, x, y, z, hash }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.x == other.x && self.y == other.y && self.z == other.z
+    }
+}
+
+struct Edge {
+    a: usize,
+    b: usize,
+    normal: Vector3,
+    shared: bool,
+    crease: bool,
+    next: usize,
+}
+
+pub struct EdgesGeometry;
+
+impl EdgesGeometry {
+    pub fn from_geometry(geom: &BufferGeometry, threshold_angle_deg: f32) -> Vec<f32> {
+        let pos = match &geom.position {
+            Some(a) => a,
+            None => return Vec::new(),
+        };
+        let count = geom.index_or_vertex_count();
+        if count < 3 || pos.item_size < 3 { return Vec::new(); }
+        let cutoff = cos_f32(to_radians_f32(clamp_f32(threshold_angle_deg, 0.0, 180.0)));
+        let mut vertices = Vec::with_capacity(pos.count());
+        let mut i = 0;
+        while i < pos.count() {
+            vertices.push(EdgePoint::new(point(&pos.array, i * pos.item_size)));
+            i += 1;
+        }
+        // One-based links let zero represent an empty hash bucket.
+        let mut buckets = Vec::with_capacity(count);
+        let mut edges: Vec<Edge> = Vec::with_capacity(count / 2);
+        let mut k = 0;
+        while k < count {
+            buckets.push(0usize);
+            k += 1;
+        }
+        let mut triangle = 0;
+        while triangle < geom.triangle_count() {
+            let indices = geom.triangle_vertex_indices(triangle);
+            triangle += 1;
+            if let Some((a, b, c)) = indices {
+                let va = &vertices[a];
+                let vb = &vertices[b];
+                let vc = &vertices[c];
+                if va.same(vb) || vb.same(vc) || vc.same(va) { continue; }
+                let normal = (vb.p - va.p).cross(vc.p - va.p).normalize();
+                if normal.length_sq() == 0.0 { continue; }
+                let corners = [a, b, c];
+                let mut side = 0;
+                while side < 3 {
+                    let ia = corners[side];
+                    let ib = corners[(side + 1) % 3];
+                    let x = &vertices[ia];
+                    let y = &vertices[ib];
+                    let bucket = (x.hash.wrapping_add(y.hash) as usize) % count;
+                    let mut link = buckets[bucket];
+                    while link != 0 {
+                        let edge = &mut edges[link - 1];
+                        let v = &vertices[edge.a];
+                        let w = &vertices[edge.b];
+                        if (x.same(v) && y.same(w)) || (x.same(w) && y.same(v)) {
+                            edge.shared = true;
+                            let dot = clamp_f32(edge.normal.dot(normal), -1.0, 1.0);
+                            if dot < cutoff && (dot <= 0.0 || edge.normal.cross(normal).length_sq() > 0.0) {
+                                edge.crease = true;
+                            }
+                            break;
+                        }
+                        link = edge.next;
+                    }
+                    if link == 0 {
+                        edges.push(Edge { a: ia, b: ib, normal, shared: false, crease: false, next: buckets[bucket] });
+                        buckets[bucket] = edges.len();
+                    }
+                    side += 1;
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        let mut j = 0;
+        while j < edges.len() {
+            let edge = &edges[j];
+            if !edge.shared || edge.crease {
+                push_point(&mut lines, vertices[edge.a].p);
+                push_point(&mut lines, vertices[edge.b].p);
+            }
+            j += 1;
+        }
+        lines
+    }
+}
+
+// Runtime checks used by the headless verifier.
+fn finite(x: f32) -> bool {
+    abs_f32(x) < f32::INFINITY
+}
+
+fn close(a: f32, b: f32) -> bool {
+    abs_f32(a - b) < 1.0e-5
+}
+
+fn valid_surface(g: &BufferGeometry, vertices: usize, triangles: usize) -> bool {
+    let pos = match &g.position { Some(a) => a, None => return false };
+    let normals = match &g.normal { Some(a) => a, None => return false };
+    let uv = match &g.uv { Some(a) => a, None => return false };
+    let indices = match &g.index { Some(a) => a, None => return false };
+    let bounds = match g.bounding_box { Some(b) => b, None => return false };
+    let sphere = match g.bounding_sphere { Some(s) => s, None => return false };
+    if pos.item_size != 3 || normals.item_size != 3 || uv.item_size != 2
+        || pos.array.len() != vertices * 3 || normals.array.len() != vertices * 3
+        || uv.array.len() != vertices * 2 || indices.len() != triangles * 3
+        || bounds.is_empty() || !finite(sphere.radius) || sphere.radius <= 0.0 { return false; }
+    let mut i = 0;
+    while i < vertices {
+        let p = point(&pos.array, 3 * i);
+        let n = point(&normals.array, 3 * i);
+        if !finite(p.length_sq()) || !close(n.length_sq(), 1.0) || !bounds.contains_point(p)
+            || !finite(uv.array[2 * i]) || !finite(uv.array[2 * i + 1])
+            || !(p.distance_to(sphere.center) <= sphere.radius + 1.0e-5) { return false; }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < triangles {
+        let (a, b, c) = match g.triangle_vertex_indices(t) { Some(ids) => ids, None => return false };
+        let p = point(&pos.array, 3 * a);
+        let cross = (point(&pos.array, 3 * b) - p).cross(point(&pos.array, 3 * c) - p);
+        let n = point(&normals.array, 3 * a) + point(&normals.array, 3 * b) + point(&normals.array, 3 * c);
+        if !(cross.dot(n) > 0.0) { return false; }
+        t += 1;
+    }
+    true
+}
+
+fn test_skinning() -> bool {
+    // The parent deliberately follows its child. Rotate about x=1, not the origin.
+    let mut bones = Vec::new();
+    bones.push(Bone::new("child", Some(1), Vector3::ZERO));
+    bones.push(Bone::new("root", None, Vector3::RIGHT));
+    let mut rig = Skeleton::new(bones);
+    rig.compute_inverse_bind_matrices();
+    if !close(rig.bones[0].inverse_bind_matrix.elements[12], -1.0) { return false; }
+    let mut p = Vec::new();
+    let mut n = Vec::new();
+    push_point(&mut p, Vector3::new(2.0, 0.0, 0.0));
+    push_point(&mut n, Vector3::RIGHT);
+    let mut geometry = BufferGeometry::new();
+    geometry.set_attribute("position", BufferAttribute::new(p, 3));
+    geometry.set_attribute("normal", BufferAttribute::new(n, 3));
+    let mut skin_indices = Vec::new();
+    let mut skin_weights = Vec::new();
+    skin_indices.push([0, 1, 0, 1]);
+    skin_weights.push([1.0, 0.0, 0.0, 0.0]);
+    let mut mesh = SkinnedMesh {
+        geometry, material: Material::Basic(BasicMaterial::new(Color::WHITE)), skeleton: rig,
+        skin_indices, skin_weights, morph_targets: Vec::new(), morph_weights: Vec::new(),
+    };
+    let (bound, _) = mesh.evaluate_cpu_skinned();
+    if !close(bound[0], 2.0) { return false; }
+    mesh.skeleton.bones[0].rotation = Quaternion::from_axis_angle(Vector3::FORWARD, FRAC_PI_2);
+    mesh.skeleton.update();
+    let (rotated, normals) = mesh.evaluate_cpu_skinned();
+    if !close(rotated[0], 1.0) || !close(rotated[1], 1.0) || !close(normals[0], 0.0) || !close(normals[1], 1.0) { return false; }
+    mesh.skin_weights[0] = [0.125, 0.25, 0.125, 0.5];
+    let (blended, blended_n) = mesh.evaluate_cpu_skinned();
+    if !close(blended[0], 1.75) || !close(blended[1], 0.25)
+        || !close(point(&blended_n, 0).length(), 1.0) || !close(blended_n[0], 3.0 * blended_n[1]) { return false; }
+    let mut dp = Vec::new();
+    let mut dn = Vec::new();
+    push_point(&mut dp, Vector3::new(0.0, 2.0, 0.0));
+    push_point(&mut dn, Vector3::new(-2.0, 2.0, 0.0));
+    mesh.morph_targets.push(MorphTarget { name: Vec::new(), position_deltas: dp, normal_deltas: dn });
+    mesh.morph_weights.push(0.5);
+    mesh.skin_weights[0] = [1.0, 0.0, 0.0, 0.0];
+    let (morphed, morphed_n) = mesh.evaluate_cpu_skinned();
+    close(morphed[0], 0.0) && close(morphed[1], 1.0) && close(morphed_n[0], -1.0) && close(morphed_n[1], 0.0)
+}
+
+fn test_walker() -> bool {
+    let mut walker = SkinnedMesh::build_skinned_walker(Material::Basic(BasicMaterial::new(Color::WHITE)));
+    let count = walker.geometry.vertex_count();
+    if !valid_surface(&walker.geometry, 480, 240) || walker.skeleton.bones.len() != 6
+        || walker.skin_weights.len() != count || walker.skin_indices.len() != count { return false; }
+    let (bind_p, bind_n) = walker.evaluate_cpu_skinned();
+    let pos = match &walker.geometry.position { Some(a) => a, None => return false };
+    let normals = match &walker.geometry.normal { Some(a) => a, None => return false };
+    let mut i = 0;
+    while i < count {
+        let w = walker.skin_weights[i];
+        if !close(w[0] + w[1] + w[2] + w[3], 1.0) { return false; }
+        let mut j = 0;
+        while j < 4 {
+            if walker.skin_indices[i][j] >= 6 || w[j] < 0.0 { return false; }
+            j += 1;
+        }
+        let mut k = i * 3;
+        while k < i * 3 + 3 {
+            if !close(bind_p[k], pos.array[k]) || !close(bind_n[k], normals.array[k]) { return false; }
+            k += 1;
+        }
+        i += 1;
+    }
+    walker.skeleton.animate_walker_rig(0.65);
+    let mut bone = 0;
+    while bone < 6 {
+        let mut j = 0;
+        while j < 16 {
+            if !finite(walker.skeleton.bone_palette[bone][j]) { return false; }
+            j += 1;
+        }
+        bone += 1;
+    }
+    let (animated, animated_n) = walker.evaluate_cpu_skinned();
+    let bounds = walker.compute_skinned_bounding_box();
+    let mut moved = false;
+    let mut v = 0;
+    while v < count {
+        let p = point(&animated, 3 * v);
+        if !bounds.contains_point(p) || !close(point(&animated_n, 3 * v).length_sq(), 1.0) { return false; }
+        if p.distance_to(point(&bind_p, 3 * v)) > 0.1 { moved = true; }
+        v += 1;
+    }
+    moved
+}
+
+fn test_extrusion() -> bool {
+    // Clockwise L with an explicit closing point. Its notch must stay empty.
+    let contour = [Vector2::ZERO, Vector2::new(0.0, 2.0), Vector2::new(1.0, 2.0),
+        Vector2::ONE, Vector2::new(2.0, 1.0), Vector2::new(2.0, 0.0), Vector2::ZERO];
+    let g = ExtrudeGeometry::new(&contour, 0.5);
+    if !valid_surface(&g, 36, 20) { return false; }
+    let pos = match &g.position { Some(a) => a, None => return false };
+    let mut area = 0.0;
+    let mut i = 0;
+    while i < g.triangle_count() {
+        if let Some((a, b, c)) = g.triangle_vertex_indices(i) {
+            let p = point(&pos.array, a * 3);
+            let q = point(&pos.array, b * 3);
+            let r = point(&pos.array, c * 3);
+            if p.z == 0.5 && q.z == 0.5 && r.z == 0.5 {
+                area += (q - p).cross(r - p).z * 0.5;
+            }
+        }
+        i += 1;
+    }
+    close(area, 3.0) && EdgesGeometry::from_geometry(&g, 1.0).len() == 18 * 6
+}
+
+fn test_sweeps() -> bool {
+    let path = [Vector3::new(-1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.5),
+        Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, -1.0, 0.0)];
+    let open = TubeGeometry::new(&path, 24, 0.1, 8, false);
+    if !valid_surface(&open, 25 * 9, 24 * 16) || EdgesGeometry::from_geometry(&open, 180.0).len() != 16 * 6 { return false; }
+    let closed = TubeGeometry::new(&path, 32, 0.1, 8, true);
+    if !valid_surface(&closed, 33 * 9, 32 * 16) || EdgesGeometry::from_geometry(&closed, 180.0).len() != 0 { return false; }
+    let normal = match &closed.normal { Some(a) => a, None => return false };
+    let mut i = 0;
+    while i < 9 * 3 {
+        if !close(normal.array[i], normal.array[32 * 9 * 3 + i]) { return false; }
+        i += 1;
+    }
+    valid_surface(&TorusKnotGeometry::new(1.0, 0.12, 96, 8, 2, 3), 97 * 9, 96 * 16)
+}
+
+pub fn run_skinning_and_extra_geometry_tests() -> bool {
+    if !test_skinning() || !test_walker() || !test_extrusion() || !test_sweeps() { return false; }
+    let capsule = CapsuleGeometry::new(0.5, 2.0, 4, 12);
+    let bounds = capsule.bounding_box_or_compute();
+    if !valid_surface(&capsule, 13 * 10, 12 * 16) || !close(bounds.min.y, -1.5) || !close(bounds.max.y, 1.5) { return false; }
+    let disk = CircleGeometry::new(2.0, 12, 0.0, TAU);
+    if !valid_surface(&disk, 14, 12) || EdgesGeometry::from_geometry(&disk, 1.0).len() != 12 * 6 { return false; }
+    let arc = CircleGeometry::new(1.0, 4, 0.0, FRAC_PI_2);
+    if !valid_surface(&arc, 6, 4) || !close(arc.bounding_box_or_compute().min.x, 0.0) { return false; }
+    if !valid_surface(&RingGeometry::new(0.4, 1.0, 12, 2), 39, 48) { return false; }
+    let profile = [Vector2::new(0.6, -1.0), Vector2::new(0.8, 0.0), Vector2::new(0.4, 1.0)];
+    if !valid_surface(&LatheGeometry::new(&profile, 12, 0.0, TAU), 39, 48) { return false; }
+    if !valid_surface(&TetrahedronGeometry::new(1.0, 0), 12, 4)
+        || !valid_surface(&OctahedronGeometry::new(1.0, 1), 96, 32) { return false; }
+    let ico = IcosahedronGeometry::new(2.0, 2);
+    if !valid_surface(&ico, 540, 180) || !close(ico.bounding_sphere_or_compute().radius, 2.0) { return false; }
+    let cube = BoxGeometry::new(1.0, 1.0, 1.0);
+    EdgesGeometry::from_geometry(&cube, 1.0).len() == 72 && EdgesGeometry::from_geometry(&cube, 91.0).len() == 0
+}

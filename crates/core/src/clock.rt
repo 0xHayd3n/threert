@@ -1,0 +1,59 @@
+// Derived from threers (https://github.com/eugenehp/threers)
+// Copyright (c) 2026 Eugene Hauptmann — MIT License (see ../../LICENSE)
+// three.rt — standalone Rattle engine.
+
+//! Deterministic simulation clock mirroring `threers::core::Clock` without
+//! requiring OS wall-clock syscalls or `web-time`.
+
+#![dialect(Rust)]
+
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub elapsed_time: f64,
+    pub last_delta: f64,
+    pub running: bool,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl Clock {
+    pub const fn new(auto_start: bool) -> Self {
+        Self {
+            elapsed_time: 0.0,
+            last_delta: 0.0,
+            running: auto_start,
+        }
+    }
+
+    pub fn start(&mut self) {
+        self.running = true;
+    }
+
+    pub fn stop(&mut self) {
+        self.running = false;
+    }
+
+    /// Advance the clock by `dt_seconds` (clamping negative or NaN values to 0).
+    pub fn tick(&mut self, dt_seconds: f64) -> f64 {
+        if !self.running {
+            self.last_delta = 0.0;
+            return 0.0;
+        }
+        let dt = if dt_seconds > 0.0 { dt_seconds } else { 0.0 };
+        self.last_delta = dt;
+        self.elapsed_time += dt;
+        dt
+    }
+
+    pub fn elapsed_f32(&self) -> f32 {
+        self.elapsed_time as f32
+    }
+
+    pub fn delta_f32(&self) -> f32 {
+        self.last_delta as f32
+    }
+}

@@ -1,0 +1,35 @@
+-- X-fastest lattice of nx by ny by nz cells. Either parity of the five-tet
+-- stencil uses only corners with offsets in {0,1} on each axis.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
+from threers_specs.CloudVolume use voxel_index, voxel_index_in_bounds
+
+abbrev pub vertices : ℕ → ℕ → ℕ → ℕ
+vertices nx ny nz = (nz + 1) * (ny + 1) * (nx + 1)
+
+pub vertex_count : (nx ny nz : ℕ) → vertices nx ny nz ≡ (nx + 1) * (ny + 1) * (nz + 1)
+vertex_count nx ny nz = omega
+
+abbrev pub tets : ℕ → ℕ → ℕ → ℕ
+tets nx ny nz = (nz * ny * nx) * 5
+
+pub tet_count : (nx ny nz : ℕ) → tets nx ny nz ≡ 5 * nx * ny * nz
+tet_count nx ny nz = omega
+
+-- Each cell writes five consecutive records, including slot 4.
+pub tet_slot_in_bounds : (nx ny nz x y z slot : ℕ) → x < nx → y < ny → z < nz → slot < 5
+  → voxel_index nx ny x y z * 5 + slot < tets nx ny nz
+tet_slot_in_bounds nx ny nz x y z slot hx hy hz hs =
+  omega (voxel_index_in_bounds nx ny nz x y z hx hy hz, hs)
+
+abbrev pub corner : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+corner nx ny x y z dx dy dz = voxel_index (nx + 1) (ny + 1) (x + dx) (y + dy) (z + dz)
+
+-- Quantifying over all eight corners covers every local vertex of every
+-- tetrahedron, including on the final cell's positive boundary planes.
+pub tet_vertex_in_bounds : (nx ny nz x y z dx dy dz : ℕ)
+  → x < nx → y < ny → z < nz → dx ≤ 1 → dy ≤ 1 → dz ≤ 1
+  → corner nx ny x y z dx dy dz < vertices nx ny nz
+tet_vertex_in_bounds nx ny nz x y z dx dy dz hx hy hz bx by bz =
+  voxel_index_in_bounds (nx + 1) (ny + 1) (nz + 1) (x + dx) (y + dy) (z + dz)
+    (omega (hx, bx)) (omega (hy, by)) (omega (hz, bz))
