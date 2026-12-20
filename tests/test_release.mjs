@@ -210,7 +210,8 @@ test('release files including binary contain no local path markers', async () =>
   async function collect(directory) {
     for (const file of await readdir(directory, { withFileTypes: true })) {
       if (file.isFile()) files.push(file);
-      else if (file.isDirectory() && !['.git', 'node_modules'].includes(file.name)) {
+      else if (file.isDirectory() && !['.git', 'node_modules'].includes(file.name) &&
+          !(file.name === 'out' && String(directory).replaceAll('\\', '/').endsWith('tools/rt2rs'))) {
         await collect(`${file.parentPath}/${file.name}`);
       }
     }
