@@ -1,6 +1,8 @@
-import {BC1Format,BC3Format,BC4Format,BC5Format,BC7Format,NearestFilter,LinearFilter,RepeatWrapping,MirroredRepeatWrapping} from './scene.impl.mjs';
+import {BC1Format,BC3Format,BC4Format,BC5Format,BC7Format,NearestFilter,LinearFilter,LinearMipmapLinearFilter,RepeatWrapping,MirroredRepeatWrapping} from './scene.impl.mjs';
+import {NearestMipmapNearestFilter,NearestMipmapLinearFilter,LinearMipmapNearestFilter} from './three_constants.mjs';
 import {createCapabilities} from './renderer_common.mjs';
-import {emptyVolume,textureLevels,cubeFaces,checkRead,track,releaseCaches,attributesFor,unwrap,components,standardUniforms,programmableDraws} from './programmable_common.mjs';
+import {emptyVolume,textureLevels,cubeFaces,checkRead,track,releaseCaches,attributesFor,unwrap,components,
+  shaderFamily,standardNames,standardUniforms,uniformScratch,programmableDraws} from './programmable_common.mjs';
 
 export const effectsGLSL = `
 float fogVisibility(vec3 world) {
@@ -35,19 +37,7 @@ function source(code,vertex,material) {
   }
   return [...header,code].join('\n');
 }
-function state(gl,m) {
-  function toggle(flag,on) { if (on) gl.enable(flag); else gl.disable(flag); }
-  toggle(gl.CULL_FACE,m.side!==2); gl.cullFace(m.side===1 ? gl.FRONT : gl.BACK);
-  toggle(gl.DEPTH_TEST,m.depthTest!==false); gl.depthMask(m.depthWrite ?? !m.transparent);
-  gl.depthFunc([gl.NEVER,gl.ALWAYS,gl.LESS,gl.LEQUAL,gl.EQUAL,gl.GEQUAL,gl.GREATER,gl.NOTEQUAL][m.depthFunc] ?? gl.LEQUAL);
-  toggle(gl.POLYGON_OFFSET_FILL,m.polygonOffset); if (m.polygonOffset) gl.polygonOffset(m.polygonOffsetFactor,m.polygonOffsetUnits);
-  toggle(gl.STENCIL_TEST,m.stencilWrite);
-  if (m.stencilWrite) {
-    gl.stencilMask(m.stencilWriteMask ?? m.stencilMask); gl.stencilFunc(m.stencilFunc,m.stencilRef,m.stencilFuncMask ?? m.stencilMask);
-    gl.stencilOp(m.stencilFail,m.stencilZFail,m.stencilZPass);
-  }
-  const b = m.blending ?? 1;
-  toggle(gl.BLEND,b>1 || (b===1 && m.transparent));
+function blend(gl,m,b) {
   if (b===5) {
     const factor = n => [gl.ZERO,gl.ONE,gl.SRC_COLOR,gl.ONE_MINUS_SRC_COLOR,gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,
       gl.DST_ALPHA,gl.ONE_MINUS_DST_ALPHA,gl.DST_COLOR,gl.ONE_MINUS_DST_COLOR,gl.SRC_ALPHA_SATURATE][n-200] ?? n;
@@ -61,7 +51,49 @@ function state(gl,m) {
     else if (b===4) gl.blendFunc(gl.ZERO,gl.SRC_COLOR);
     else gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
   }
-  const write = m.colorWrite!==false; gl.colorMask(write,write,write,write);
+}
+function toggle(gl,flag,on) { if (on) gl.enable(flag); else gl.disable(flag); }
+// Snapshot values, not the material: render hooks can mutate it between draws.
+function state(gl,m,last) {
+  const cull = m.side!==2, face = m.side===1 ? gl.FRONT : gl.BACK;
+  if (last.cull!==cull) toggle(gl,gl.CULL_FACE,last.cull=cull);
+  if (last.face!==face) gl.cullFace(last.face=face);
+  const depth = m.depthTest!==false, mask = m.depthWrite ?? !m.transparent, func = m.depthFunc ?? 3;
+  if (last.depth!==depth) toggle(gl,gl.DEPTH_TEST,last.depth=depth);
+  if (last.mask!==mask) gl.depthMask(last.mask=mask);
+  if (last.func!==func) {
+    gl.depthFunc([gl.NEVER,gl.ALWAYS,gl.LESS,gl.LEQUAL,gl.EQUAL,gl.GEQUAL,gl.GREATER,gl.NOTEQUAL][func] ?? gl.LEQUAL);
+    last.func = func;
+  }
+  const offset = !!m.polygonOffset;
+  if (last.offset!==offset) toggle(gl,gl.POLYGON_OFFSET_FILL,last.offset=offset);
+  if (offset && (last.factor!==m.polygonOffsetFactor || last.units!==m.polygonOffsetUnits)) {
+    gl.polygonOffset(last.factor=m.polygonOffsetFactor,last.units=m.polygonOffsetUnits);
+  }
+  const stencil = !!m.stencilWrite;
+  if (last.stencil!==stencil) toggle(gl,gl.STENCIL_TEST,last.stencil=stencil);
+  if (stencil) {
+    const write = m.stencilWriteMask ?? m.stencilMask, read = m.stencilFuncMask ?? m.stencilMask;
+    if (last.write!==write) gl.stencilMask(last.write=write);
+    if (last.compare!==m.stencilFunc || last.ref!==m.stencilRef || last.read!==read) {
+      gl.stencilFunc(last.compare=m.stencilFunc,last.ref=m.stencilRef,last.read=read);
+    }
+    if (last.fail!==m.stencilFail || last.zFail!==m.stencilZFail || last.zPass!==m.stencilZPass) {
+      gl.stencilOp(last.fail=m.stencilFail,last.zFail=m.stencilZFail,last.zPass=m.stencilZPass);
+    }
+  }
+  const b = m.blending ?? 1, blending = b>1 || (b===1 && !!m.transparent);
+  if (last.blending!==blending) toggle(gl,gl.BLEND,last.blending=blending);
+  if (b!==last.blend || (b===5 && (last.src!==m.blendSrc || last.dst!==m.blendDst || last.eq!==m.blendEquation ||
+      last.srcA!==m.blendSrcAlpha || last.dstA!==m.blendDstAlpha || last.eqA!==m.blendEquationAlpha))) {
+    blend(gl,m,b); last.blend = b;
+    if (b===5) {
+      last.src = m.blendSrc; last.dst = m.blendDst; last.eq = m.blendEquation;
+      last.srcA = m.blendSrcAlpha; last.dstA = m.blendDstAlpha; last.eqA = m.blendEquationAlpha;
+    }
+  }
+  const color = m.colorWrite!==false;
+  if (last.color!==color) { gl.colorMask(color,color,color,color); last.color = color; }
 }
 
 export function webglProgrammable(renderer,link,aniso,timer) {
@@ -85,17 +117,31 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     const nearest = !floatLinear && format.endsWith('32float');
     gl.texParameteri(type,gl.TEXTURE_WRAP_S,wrap(t.wrapS)); gl.texParameteri(type,gl.TEXTURE_WRAP_T,wrap(t.wrapT));
     if (type===gl.TEXTURE_3D) gl.texParameteri(type,gl.TEXTURE_WRAP_R,wrap(t.wrapR));
-    gl.texParameteri(type,gl.TEXTURE_MIN_FILTER,nearest || t.minFilter===NearestFilter ? gl.NEAREST : mips && t.minFilter!==LinearFilter ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
-    gl.texParameteri(type,gl.TEXTURE_MAG_FILTER,nearest || t.magFilter===NearestFilter ? gl.NEAREST : gl.LINEAR);
+    let minF;
+    if (nearest || t.minFilter===NearestFilter) minF = gl.NEAREST;
+    else if (!mips) minF = (t.minFilter===NearestMipmapNearestFilter || t.minFilter===NearestMipmapLinearFilter) ? gl.NEAREST : gl.LINEAR;
+    else if (t.minFilter===NearestMipmapNearestFilter) minF = gl.NEAREST_MIPMAP_NEAREST;
+    else if (t.minFilter===NearestMipmapLinearFilter) minF = gl.NEAREST_MIPMAP_LINEAR;
+    else if (t.minFilter===LinearMipmapNearestFilter) minF = gl.LINEAR_MIPMAP_NEAREST;
+    else if (t.minFilter===LinearFilter) minF = gl.LINEAR;
+    else minF = gl.LINEAR_MIPMAP_LINEAR;
+    const magF = nearest || t.magFilter===NearestFilter ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(type,gl.TEXTURE_MIN_FILTER,minF);
+    gl.texParameteri(type,gl.TEXTURE_MAG_FILTER,magF);
+    if (aniso && type!==gl.TEXTURE_3D) {
+      const want = (!nearest && minF!==gl.NEAREST && magF!==gl.NEAREST && t.anisotropy>1) ?
+        Math.min(caps.maxAnisotropy, t.anisotropy) : 1;
+      gl.texParameterf(type,aniso.TEXTURE_MAX_ANISOTROPY_EXT,Math.max(1,want));
+    }
   }
   function textureType(t) {
     return t.isCubeTexture ? gl.TEXTURE_CUBE_MAP : t.isData3DTexture ? gl.TEXTURE_3D :
-      t.isDataArrayTexture || t.isCompressedArrayTexture ? gl.TEXTURE_2D_ARRAY : tex;
+      t.isDataArrayTexture || t.isCompressedArrayTexture || (t.isDepthTexture && t.depth>1) ? gl.TEXTURE_2D_ARRAY : tex;
   }
   function attachment(t,internal,{width,height,depth} = t) {
     const texture = gl.createTexture(), type = textureType(t); gl.bindTexture(type,texture);
     const levels = t.isDepthTexture ? 1 : 1+Math.floor(Math.log2(Math.max(width,height,t.isData3DTexture ? depth : 1)));
-    if (t.isData3DTexture || t.isDataArrayTexture) gl.texStorage3D(type,levels,internal,width,height,depth);
+    if (type===gl.TEXTURE_3D || type===gl.TEXTURE_2D_ARRAY) gl.texStorage3D(type,levels,internal,width,height,depth);
     else gl.texStorage2D(type,levels,internal,width,height);
     parameters(t,type,t.generateMipmaps);
     if (levels>1 && !t.generateMipmaps) {
@@ -110,14 +156,14 @@ export function webglProgrammable(renderer,link,aniso,timer) {
   function target(rt,face = renderer.getActiveCubeFace(),level = renderer.getActiveMipmapLevel()) {
     if (!rt) return {draw:null,resolve:null,width:canvas.width,height:canvas.height};
     const {depthTexture:dt,stencilBuffer:stencil,samples,textures} = rt;
-    const colorFormat = formats[rt.format]?.[0];
-    if (!colorFormat || rt.isDisposed) throw new Error('Invalid GL target');
+    const colorFormats = textures.map(t => formats[t.format || rt.format]?.[0]);
+    if ((textures.length && colorFormats.some(f => !f)) || rt.isDisposed) throw new Error('Invalid GL target');
     const depthFormat = stencil ? gl.DEPTH24_STENCIL8 : dt?.format==='depth32float' ? gl.DEPTH_COMPONENT32F : gl.DEPTH_COMPONENT24;
     const point = stencil ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT;
     let item = targets.get(rt);
     if (!item || item.version!==rt.version || item.dt!==dt || (dt && depths.get(dt)!==item.depth)) {
       item?.dispose();
-      const colors = textures.map(t => attachment(t,colorFormat,rt)), views = new Map();
+      const colors = textures.map((t,i) => attachment(t,colorFormats[i],rt)), views = new Map();
       item = track(renderer,targets,rt,{colors,views,version:rt.version,dt},r => {
         for (const {draw,resolve,depthResolve,renderbuffers} of views.values()) {
           gl.deleteFramebuffer(resolve); if (draw!==resolve) gl.deleteFramebuffer(draw);
@@ -162,17 +208,21 @@ export function webglProgrammable(renderer,link,aniso,timer) {
       if (rt.isWebGLArrayRenderTarget || rt.isWebGL3DRenderTarget) gl.framebufferTextureLayer(fb,buffers[i],texture,level,face);
       else gl.framebufferTexture2D(fb,buffers[i],rt.isWebGLCubeRenderTarget ? gl.TEXTURE_CUBE_MAP_POSITIVE_X+face : tex,texture,level);
     }
-    gl.drawBuffers(buffers);
+    gl.drawBuffers(buffers.length ? buffers : [gl.NONE]);
     // ANGLE/D3D11 cannot pair a 3D slice and a depth buffer in the same
     // framebuffer. Keep the slice attached for resolve/readback and blit to it.
     const depth = rt.depthBuffer || stencil || dt, separate = rt.isWebGL3DRenderTarget && depth;
-    if (dt && !level && !separate) gl.framebufferTexture2D(fb,point,tex,item.depth.texture,0);
+    const attachDepth = () => {
+      if (rt.isWebGLArrayRenderTarget && rt.depth>1) gl.framebufferTextureLayer(fb,point,item.depth.texture,0,face);
+      else gl.framebufferTexture2D(fb,point,tex,item.depth.texture,0);
+    };
+    if (dt && !level && !separate) attachDepth();
     if (samples>1 || separate) {
       check(); sub.draw = gl.createFramebuffer(); gl.bindFramebuffer(fb,sub.draw);
-      for (const b of buffers) renderbuffer(colorFormat,b);
-      gl.drawBuffers(buffers);
+      for (const [i,b] of buffers.entries()) renderbuffer(colorFormats[i],b);
+      gl.drawBuffers(buffers.length ? buffers : [gl.NONE]);
     }
-    if (dt && !level && separate && samples===1) gl.framebufferTexture2D(fb,point,tex,item.depth.texture,0);
+    if (dt && !level && separate && samples===1) attachDepth();
     if (depth && (!dt || level || samples>1)) renderbuffer(depthFormat,point);
     check();
     if (dt && !level && separate && samples>1) {
@@ -243,7 +293,15 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     }
     if (!item) item = track(renderer,images,t,{texture:gl.createTexture()},r => gl.deleteTexture(r.texture),'textures');
     gl.bindTexture(type,item.texture);
-    if (item.version!==undefined && item.version===t.version && !t.layerUpdates?.size) return;
+    if (item.version!==undefined && item.version===t.version && !t.layerUpdates?.size) {
+      if (item.wrapS!==t.wrapS || item.wrapT!==t.wrapT || item.wrapR!==t.wrapR ||
+          item.minFilter!==t.minFilter || item.magFilter!==t.magFilter || item.anisotropy!==t.anisotropy) {
+        parameters(t,type,item.mips,item.format);
+        item.wrapS = t.wrapS; item.wrapT = t.wrapT; item.wrapR = t.wrapR;
+        item.minFilter = t.minFilter; item.magFilter = t.magFilter; item.anisotropy = t.anisotropy;
+      }
+      return;
+    }
     let storageFormat = t.format;
     if (t.isCubeTexture) {
       const faces = cubeFaces(t); storageFormat = faces[0].format;
@@ -280,14 +338,18 @@ export function webglProgrammable(renderer,link,aniso,timer) {
       else gl.texParameteri(type,gl.TEXTURE_MAX_LEVEL,levels.length-1);
       t.clearLayerUpdates?.();
     }
-    parameters(t,type,t.generateMipmaps || t.mipmaps?.length>1,storageFormat); item.version = t.version;
+    const hasMips = !!(t.generateMipmaps || t.mipmaps?.length>1);
+    parameters(t,type,hasMips,storageFormat); item.version = t.version; item.mips = hasMips; item.format = storageFormat;
+    item.wrapS = t.wrapS; item.wrapT = t.wrapT; item.wrapR = t.wrapR;
+    item.minFilter = t.minFilter; item.magFilter = t.magFilter; item.anisotropy = t.anisotropy;
   }
 
   function program(material,g) {
     const colored = !!(material.vertexColors && g.attributes.color), dashed = !!material.isLineDashedMaterial;
-    const spec = material.isShaderMaterial ? renderer.shaderFamilies.match(material) : null;
-    let item = programs.get(material);
-    if (item && item.version===material.version && item.spec===spec && item.map===!!material.map && item.colored===colored && item.dashed===dashed) return item;
+    const item = programs.get(material), match = shaderFamily(renderer.shaderFamilies,material,item?.match), spec = match?.family ?? null;
+    if (item && item.version===material.version && item.spec===spec && item.map===!!material.map && item.colored===colored && item.dashed===dashed) {
+      item.match = match; return item;
+    }
     item?.dispose();
     const shader = material.isShaderMaterial ? {
       vertexShader:material.vertexShader || spec?.vertexShader || spec?.vert || spec?.glsl?.vertex || spec?.glsl?.[0],
@@ -312,17 +374,23 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     const attrs = [], uniforms = [];
     for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);i++) {
       const {name,type} = gl.getActiveAttrib(p,i), location = gl.getAttribLocation(p,name);
-      if (location>=0) attrs.push({name,type,location});
+      if (location>=0) attrs.push({name,location,integer:vectors.get(type)?.endsWith('iv'),
+        cols:type===gl.FLOAT_MAT4 ? 4 : type===gl.FLOAT_MAT3 ? 3 : 1});
     }
     for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++) {
       const {name,type} = gl.getActiveUniform(p,i), loc = gl.getUniformLocation(p,name);
-      if (loc!==null) uniforms.push({name:name.replace(/\[0\]$/,''),type,loc});
+      if (loc!==null) {
+        const key = name.replace(/\[0\]$/,'');
+        uniforms.push({name:key,type,loc,standard:standardNames.has(key),
+          sampler:[gl.SAMPLER_2D,gl.SAMPLER_CUBE,gl.SAMPLER_2D_ARRAY,gl.SAMPLER_2D_SHADOW,gl.SAMPLER_3D].includes(type)});
+      }
     }
     renderer.info.programs.push(p);
     const outputs = new Set();
     for (const [,i] of shader.fragmentShader.matchAll(/layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*out\b/g)) outputs.add(+i);
     if (!outputs.size) outputs.add(0);
-    return track(renderer,programs,material,{p,attrs,uniforms,spec,outputs,colored,dashed,version:material.version,map:!!material.map},() => {
+    return track(renderer,programs,material,{p,attrs,uniforms,match,spec,outputs,colored,dashed,vaos:new Set(),version:material.version,map:!!material.map},r => {
+      for (const geo of r.vaos) releaseVAO(geo,r);
       gl.deleteProgram(p); renderer.info.programs.splice(renderer.info.programs.indexOf(p),1);
     });
   }
@@ -332,15 +400,26 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     [[gl.UNSIGNED_INT,gl.UNSIGNED_INT_VEC2,gl.UNSIGNED_INT_VEC3,gl.UNSIGNED_INT_VEC4],'uiv']]) {
     types.forEach((type,i) => vectors.set(type,`uniform${i+1}${suffix}`));
   }
-  function uniforms(program,draw,camera,settings,scene) {
-    const {material,object} = draw, standard = standardUniforms(object,camera,material,true,settings,scene);
-    let unit = 0;
-    for (const {name,type,loc} of program.uniforms) {
-      const value = unwrap(draw.uniforms?.[name] ?? material.uniforms?.[name] ?? standard[name]) ?? (type===gl.SAMPLER_3D ? emptyVolume : null);
+  function uniforms(program,draw,camera,settings,scene,last) {
+    const {material,object} = draw, supplied = material.uniforms;
+    let unit = 0, standard;
+    for (const u of program.uniforms) {
+      const {name,type,loc} = u;
+      let raw = draw.uniforms?.[name] ?? supplied?.[name];
+      if (raw==null && u.standard) {
+        if (!standard) {
+          const scratch = material.isShaderMaterial ? (last.shaderScratch ??= uniformScratch()) : (last.builtinScratch ??= uniformScratch());
+          standard = standardUniforms(object,camera,material,true,settings,scene,scratch);
+        }
+        raw = standard[name];
+      }
+      const value = unwrap(raw) ?? (type===gl.SAMPLER_3D ? emptyVolume : null);
       if (value==null) continue;
-      if ([gl.SAMPLER_2D,gl.SAMPLER_CUBE,gl.SAMPLER_2D_ARRAY,gl.SAMPLER_2D_SHADOW,gl.SAMPLER_3D].includes(type)) {
-        const indices = (Array.isArray(value) ? value : [value]).map(t => { image(t,unit); return unit++; });
-        gl.uniform1iv(loc,indices);
+      if (u.sampler) {
+        if (Array.isArray(value)) {
+          const indices = value.map(t => { image(t,unit); return unit++; });
+          gl.uniform1iv(loc,indices);
+        } else { image(value,unit); gl.uniform1i(loc,unit++); }
       } else if (type===gl.FLOAT_MAT4) gl.uniformMatrix4fv(loc,false,components(value));
       else if (type===gl.FLOAT_MAT3) gl.uniformMatrix3fv(loc,false,components(value));
       else if (vectors.has(type)) gl[vectors.get(type)](loc,components(value));
@@ -349,60 +428,93 @@ export function webglProgrammable(renderer,link,aniso,timer) {
   }
   const types = new Map([[Float32Array,gl.FLOAT],[Uint8Array,gl.UNSIGNED_BYTE],[Int8Array,gl.BYTE],[Uint16Array,gl.UNSIGNED_SHORT],
     [Int16Array,gl.SHORT],[Uint32Array,gl.UNSIGNED_INT],[Int32Array,gl.INT]]);
-  function vertices(p,draw) {
+  function releaseVAO(geo,p) {
+    gl.deleteVertexArray(geo.vaos.get(p).vao);
+    geo.vaos.delete(p); p.vaos.delete(geo);
+  }
+  function upload(geo,key,a,target,bound) {
+    let r = geo.buffers.get(key);
+    if (!r) { geo.buffers.set(key,r = {buffer:gl.createBuffer()}); renderer.info.memory.buffers++; }
+    if (r.attr!==a || r.version!==a.version || r.array!==a.array) {
+      gl.bindBuffer(target,r.buffer);
+      if (r.attr===a && r.bytes===a.array.byteLength) {
+        const ranges = r.version+1===a.version && a.updateRanges;
+        let partial = ranges?.length;
+        for (let i=0;i<partial;i++) {
+          const {start,count} = ranges[i];
+          if (!(start>=0 && count>0 && start+count<=a.array.length)) { partial = 0; break; }
+        }
+        if (partial) {
+          for (const {start,count} of ranges) gl.bufferSubData(target,start*a.array.BYTES_PER_ELEMENT,a.array,start,count);
+        } else gl.bufferSubData(target,0,a.array);
+      } else gl.bufferData(target,a.array,gl.STATIC_DRAW);
+      r.version = a.version; r.attr = a; r.array = a.array; r.bytes = a.array.byteLength;
+    } else if (target===gl.ELEMENT_ARRAY_BUFFER && bound!==r.buffer) gl.bindBuffer(target,r.buffer);
+    return r.buffer;
+  }
+  function vertices(p,draw,last) {
     const {geometry:g,material} = draw, attrs = attributesFor(draw);
     let geo = geometries.get(g);
-    if (!geo) geo = track(renderer,geometries,g,{vao:gl.createVertexArray(),buffers:new Map(),enabled:[]},r => {
-      gl.deleteVertexArray(r.vao); for (const b of r.buffers.values()) gl.deleteBuffer(b.buffer);
+    if (!geo) geo = track(renderer,geometries,g,{vaos:new Map(),buffers:new Map()},r => {
+      for (const program of r.vaos.keys()) releaseVAO(r,program);
+      for (const b of r.buffers.values()) gl.deleteBuffer(b.buffer);
       renderer.info.memory.buffers -= r.buffers.size;
     },'geometries');
-    gl.bindVertexArray(geo.vao);
-    for (const i of geo.enabled) gl.disableVertexAttribArray(i);
-    geo.enabled.length = 0;
-    function upload(key,a,target) {
-      let r = geo.buffers.get(key);
-      if (!r) { geo.buffers.set(key,r = {buffer:gl.createBuffer()}); renderer.info.memory.buffers++; }
-      gl.bindBuffer(target,r.buffer);
-      if (r.attr!==a || r.version!==a.version) {
-        if (r.attr===a && r.bytes===a.array.byteLength) {
-          const ranges = r.version+1===a.version && a.updateRanges;
-          if (ranges?.length && ranges.every(({start,count}) => start>=0 && count>0 && start+count<=a.array.length)) {
-            for (const {start,count} of ranges) gl.bufferSubData(target,start*a.array.BYTES_PER_ELEMENT,a.array,start,count);
-          } else gl.bufferSubData(target,0,a.array);
-        } else gl.bufferData(target,a.array,gl.STATIC_DRAW);
-        r.version = a.version; r.attr = a; r.bytes = a.array.byteLength;
-      }
+    let config = geo.vaos.get(p);
+    if (!config) {
+      geo.vaos.set(p,config = {vao:gl.createVertexArray(),slots:[]});
+      p.vaos.add(geo);
     }
-    const layout = material.vertexLayout ?? p.spec?.vertexLayout;
-    for (const {name,type,location} of p.attrs) {
-      const spec = layout?.find(l => l.name===name || l.location===location);
-      const key = spec?.name ?? name, a = attrs[key]; if (!a) continue;
-      upload(key,a,gl.ARRAY_BUFFER);
-      const cols = type===gl.FLOAT_MAT4 ? 4 : type===gl.FLOAT_MAT3 ? 3 : 1, n = a.itemSize/cols;
-      const bytes = a.array.BYTES_PER_ELEMENT, scalar = types.get(a.array.constructor);
-      const integer = vectors.get(type)?.endsWith('iv');
+    if (last.vao!==config.vao) gl.bindVertexArray(last.vao=config.vao);
+    let layout = material.vertexLayout ?? p.spec?.vertexLayout;
+    if (typeof layout==='function') layout = layout(material,g);
+    for (const {name,integer,location,cols} of p.attrs) {
+      let spec;
+      if (layout) for (let i=0;i<layout.length;i++) {
+        const l = layout[i];
+        if (l.name===name || l.location===location) { spec = l; break; }
+      }
+      const key = spec?.name ?? name, a = attrs[key], old = config.slots[location];
+      if (!a) {
+        if (old) for (let j=0;j<cols;j++) gl.disableVertexAttribArray(location+j);
+        config.slots[location] = null; continue;
+      }
+      const buffer = upload(geo,key,a,gl.ARRAY_BUFFER);
+      const n = a.itemSize/cols, bytes = a.array.BYTES_PER_ELEMENT, scalar = types.get(a.array.constructor);
+      const stride = spec?.arrayStride ?? a.itemSize*bytes, base = spec?.offset ?? 0;
+      const divisor = a.meshPerAttribute ?? +(spec?.stepMode==='instance' || key==='instanceMatrix' || key==='instanceColor');
+      // Versions affect contents, not pointers. Shared geometry can still change
+      // instance streams or acquire a different attribute layout between draws.
+      if (old && old.buffer===buffer && old.n===n && old.scalar===scalar && old.stride===stride && old.base===base &&
+          old.normalized===a.normalized && old.divisor===divisor) continue;
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
       for (let j=0;j<cols;j++) {
-        const i = location+j, stride = spec?.arrayStride ?? a.itemSize*bytes, offset = (spec?.offset ?? 0)+j*n*bytes;
-        gl.enableVertexAttribArray(i); geo.enabled.push(i);
+        const i = location+j, offset = base+j*n*bytes;
+        if (!old) gl.enableVertexAttribArray(i);
         if (integer) gl.vertexAttribIPointer(i,n,scalar,stride,offset);
         else gl.vertexAttribPointer(i,n,scalar,a.normalized,stride,offset);
-        gl.vertexAttribDivisor(i,a.meshPerAttribute ?? +(spec?.stepMode==='instance' || key==='instanceMatrix' || key==='instanceColor'));
+        if (!old || old.divisor!==divisor) gl.vertexAttribDivisor(i,divisor);
       }
+      config.slots[location] = {buffer,n,scalar,stride,base,normalized:a.normalized,divisor};
     }
-    if (g.index) upload(null,g.index,gl.ELEMENT_ARRAY_BUFFER);
+    if (g.index) config.index = upload(geo,null,g.index,gl.ELEMENT_ARRAY_BUFFER,config.index);
   }
   function draw(f,settings,scene,camera) {
     const rt = renderer.getRenderTarget(), buffers = rt?.count>1 && target(rt).buffers;
+    const last = {}, modes = {'point-list':gl.POINTS,'line-list':gl.LINES,'line-strip':gl.LINE_STRIP,'triangle-list':gl.TRIANGLES};
     try {
       programmableDraws(f,settings,scene,camera,d => {
         const p = program(d.material,d.geometry);
-        if (buffers) gl.drawBuffers(buffers.map((b,i) => p.outputs.has(i) ? b : gl.NONE));
-        gl.useProgram(p.p); state(gl,d.material); vertices(p,d); uniforms(p,d,camera,settings,scene);
-        const mode = {'point-list':gl.POINTS,'line-list':gl.LINES,'line-strip':gl.LINE_STRIP,'triangle-list':gl.TRIANGLES}[d.topology];
+        if (last.program!==p) {
+          if (buffers) gl.drawBuffers(buffers.map((b,i) => p.outputs.has(i) ? b : gl.NONE));
+          gl.useProgram(p.p); last.program = p;
+        }
+        state(gl,d.material,last); vertices(p,d,last); uniforms(p,d,camera,settings,scene,last);
+        const mode = modes[d.topology];
         const index = d.geometry.index?.array;
         if (index) gl.drawElementsInstanced(mode,d.count,types.get(index.constructor),d.start*index.BYTES_PER_ELEMENT,d.instanceCount);
         else gl.drawArraysInstanced(mode,d.start,d.count,d.instanceCount);
-      });
+      },{});
     } finally {
       if (buffers) gl.drawBuffers(buffers);
       gl.bindVertexArray(null); gl.disable(gl.STENCIL_TEST); gl.disable(gl.POLYGON_OFFSET_FILL); gl.disable(gl.BLEND);

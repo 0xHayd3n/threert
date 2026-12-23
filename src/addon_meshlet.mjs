@@ -1,4 +1,5 @@
 import {BufferAttribute, BufferGeometry, FrontSide, Group, Matrix4, Mesh, MeshBasicMaterial, Object3D, Vector3} from './scene.impl.mjs';
+import {engine as attachedEngine} from './engine_abi.mjs';
 
 // As in meshlet.rt, adjacent groups of meshlets form independent patches. A
 // parent level replaces all meshlets from its child level in one operation.
@@ -123,12 +124,109 @@ export class MeshletHierarchy {
   constructor(geometry) { this.geometry=geometry; }
 }
 
+function buildWasmMeshlets(w, geometry, attr, indices, maxVertices, maxTriangles) {
+  const vertCount = attr.count;
+  const idxLen = indices?.length ?? vertCount;
+  if (indices) {
+    for (let i = 0; i + 2 < idxLen; i += 3) {
+      const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+      if (!(a >= 0 && a < vertCount && b >= 0 && b < vertCount && c >= 0 && c < vertCount)) {
+        throw new RangeError('Invalid meshlet vertex index');
+      }
+    }
+  }
+  const h = new MeshletHierarchy(geometry);
+  if (vertCount === 0 || idxLen < 3) {
+    h.indexCount = 0;
+    h.meshletVertices = new Uint32Array(0);
+    h.meshletTriangles = new Uint8Array(0);
+    return h;
+  }
+  const posFloats = vertCount * 3;
+  const posBytes = posFloats * 4;
+  const idxCount = indices ? indices.length : 0;
+  const idxBytes = idxCount * 4;
+  const total = posBytes + idxBytes;
+  const base = w.rattle_alloc(total);
+  if (!base) throw new Error(`Cannot allocate ${total} WASM bytes for meshlets`);
+  try {
+    const posDst = new Float32Array(w.memory.buffer, base, posFloats);
+    if (attr.array instanceof Float32Array && attr.array.length >= posFloats) {
+      posDst.set(attr.array.length === posFloats ? attr.array : attr.array.subarray(0, posFloats));
+    } else {
+      for (let i = 0; i < posFloats; i++) posDst[i] = attr.array[i];
+    }
+    let idxPtr = 0;
+    if (idxCount) {
+      idxPtr = base + posBytes;
+      const idxDst = new Uint32Array(w.memory.buffer, idxPtr, idxCount);
+      idxDst.set(indices);
+    }
+    const count = w.rattle_meshlet_build(base, posFloats, idxPtr, idxCount, maxVertices, maxTriangles);
+    if (count < 0) throw new Error('WASM meshlet build failed');
+    const vLen = w.rattle_meshlet_vertices_len();
+    const tLen = w.rattle_meshlet_triangles_len();
+    h.meshletVertices = vLen ? new Uint32Array(w.memory.buffer, w.rattle_meshlet_vertices_ptr(), vLen).slice() : new Uint32Array(0);
+    h.meshletTriangles = tLen ? new Uint8Array(w.memory.buffer, w.rattle_meshlet_triangles_ptr(), tLen).slice() : new Uint8Array(0);
+    h.lodCount = w.rattle_meshlet_lod_count();
+    let lod0Tris = 0;
+    if (count > 0) {
+      const hPtr = w.rattle_meshlet_headers_ptr();
+      const hu = new Uint32Array(w.memory.buffer, hPtr, count * 15);
+      const hf = new Float32Array(w.memory.buffer, hPtr, count * 15);
+      let currentPatch = null, currentGroup = null, groupTris = 0;
+      for (let i = 0; i < count; i++) {
+        const o = i * 15;
+        const triangleCount = hu[o + 3];
+        const lodLevel = hu[o + 12];
+        const parentError = hf[o + 13];
+        const clusterError = hf[o + 14];
+        if (lodLevel === 0) lod0Tris += triangleCount;
+        h.meshlets.push({
+          vertexOffset: hu[o], vertexCount: hu[o + 1],
+          triangleOffset: hu[o + 2], triangleCount,
+          boundCenter: new Vector3(hf[o + 4], hf[o + 5], hf[o + 6]),
+          boundRadius: hf[o + 7],
+          coneAxis: new Vector3(hf[o + 8], hf[o + 9], hf[o + 10]),
+          coneCutoff: hf[o + 11],
+          lodLevel, parentError, clusterError,
+        });
+        const newGroup = !currentGroup ||
+          currentGroup.lodLevel !== lodLevel ||
+          currentGroup.parentError !== parentError ||
+          (lodLevel === 0 && !Number.isFinite(parentError) && groupTris >= PATCH);
+        if (newGroup) {
+          if (lodLevel === 0) {
+            currentPatch = [];
+            h.patches.push(currentPatch);
+          }
+          currentGroup = { lodLevel, parentError };
+          currentPatch.push({ first: i, end: i + 1, error: clusterError });
+          groupTris = triangleCount;
+        } else {
+          currentPatch[currentPatch.length - 1].end = i + 1;
+          groupTris += triangleCount;
+        }
+      }
+    }
+    h.indexCount = 3 * lod0Tris;
+    return h;
+  } finally {
+    w.rattle_free(base, total);
+    w.rattle_meshlet_clear?.();
+  }
+}
+
 export class MeshletBuilder {
-  static build(geometry,{maxVertices=64,maxTriangles=124}={}) {
+  static build(geometry,{maxVertices=64,maxTriangles=124,engine:customEngine}={}) {
     const attr=geometry.attributes.position, indices=geometry.index?.array;
     if (!attr || attr.itemSize!==3 || !Number.isInteger(maxVertices) || maxVertices<3 ||
         !Number.isInteger(maxTriangles) || maxTriangles<1) throw new RangeError('Invalid meshlet geometry or limits');
     maxVertices=Math.min(64,maxVertices); maxTriangles=Math.min(124,maxTriangles);
+    const w = customEngine === null ? null : (customEngine ?? attachedEngine);
+    if (w && typeof w.rattle_meshlet_build === 'function') {
+      return buildWasmMeshlets(w, geometry, attr, indices, maxVertices, maxTriangles);
+    }
     const h=new MeshletHierarchy(geometry), all=[];
     const p=Array.from({length:attr.count},(_,i)=>new Vector3().fromArray(attr.array,i*3));
     for (let i=0;i+2<(indices?.length ?? p.length);i+=3) {

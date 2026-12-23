@@ -2,7 +2,7 @@ import {BufferAttribute, BufferGeometry, Matrix3, Matrix4, Vector3, ShaderMateri
 import {RGBAFormat, RedFormat, RGBA16FFormat, R16FFormat, RGBA32FFormat, HalfFloatType, FloatType,
   Data3DTexture, float32ToFloat16Array} from './render_targets.mjs';
 import {decodeCompressedBlock, asBytes} from './engine_abi.mjs';
-import {instanceCount,checkLayer,effectData,geometryVersion} from './renderer_common.mjs';
+import {instanceCount,checkLayer,effectData,geometryVersion,orderedDraws} from './renderer_common.mjs';
 
 export const bcFormats = [BC1Format,BC3Format,BC4Format,BC5Format,BC7Format];
 export const pixelBytes = {rgba8unorm:4,rgba16float:8,rg16float:4,r16float:2,r8unorm:1,rgba32float:16,r32float:4};
@@ -13,8 +13,10 @@ export const emptyVolume = new Data3DTexture(new Uint8Array(4));
 // Concrete float formats specify storage even when the source is Float32Array.
 // Three-style RGBA/Red plus an explicit type is equivalent to the sized format.
 export function textureFormat(t) {
-  const {format = RGBAFormat,type} = t;
+  const {format = RGBAFormat} = t;
   if (format===RGBAFormat || format===RedFormat) {
+    // Sized formats already fix storage; avoid the inferred type/image getter.
+    const type = t.type;
     if (type===HalfFloatType) return format===RedFormat ? R16FFormat : RGBA16FFormat;
     if (type===FloatType) return format===RedFormat ? 'r32float' : RGBA32FFormat;
   }
@@ -25,8 +27,9 @@ export function checkRead(target,x,y,w,h,out,face = 0,attachment = 0) {
       x<0 || y<0 || w<1 || h<1 || x+w>target.width || y+h>target.height) throw new RangeError('Invalid readback rectangle');
   checkLayer(target,face);
   if (!Number.isInteger(attachment) || attachment<0 || attachment>=(target.count ?? 1)) throw new RangeError('Invalid color attachment');
-  const size = w*h*pixelBytes[target.format];
-  const half = target.format.endsWith('16float'), float = target.format.endsWith('32float');
+  const format = target.textures?.[attachment]?.format || target.format;
+  const size = w*h*pixelBytes[format];
+  const half = format.endsWith('16float'), float = format.endsWith('32float');
   out ??= half ? new Uint16Array(size/2) : float ? new Float32Array(size/4) : new Uint8Array(size);
   if (float && !(out instanceof Float32Array)) throw new TypeError('Expected Float32Array for float32 readback');
   if (!ArrayBuffer.isView(out) || out.byteLength<(half && out instanceof Float32Array ? size*2 : size)) throw new RangeError('Readback destination too small');
@@ -71,12 +74,16 @@ export function textureLevels(t,hardware) {
     if (bytes.byteLength !== size*depth) throw new RangeError(`Wrong BC byte length at mip ${i}`);
     if (native) return {width:w,height:h,data:bytes,block};
     const data = new Uint8Array(4*w*h*depth);
+    const layerRGBA = format===BC1Format || format===BC3Format;
     for (let z=0;z<depth;z++) {
-      const raw = decodeCompressedBlock(format,bytes.subarray(z*size,(z+1)*size),w,h), channels = raw.length/(w*h);
       const start = z*w*h*4;
-      if (channels === 4) data.set(raw,start);
-      else for (let j=0,k=start;j<raw.length;j+=channels,k+=4) {
-        data[k] = raw[j]; if (channels===2) data[k+1] = raw[j+1]; data[k+3] = 255;
+      if (layerRGBA) {
+        decodeCompressedBlock(format,bytes.subarray(z*size,(z+1)*size),w,h,data.subarray(start,start+w*h*4));
+      } else {
+        const raw = decodeCompressedBlock(format,bytes.subarray(z*size,(z+1)*size),w,h), channels = raw.length/(w*h);
+        for (let j=0,k=start;j<raw.length;j+=channels,k+=4) {
+          data[k] = raw[j]; if (channels===2) data[k+1] = raw[j+1]; data[k+3] = 255;
+        }
       }
     }
     return {width:w,height:h,data};
@@ -89,15 +96,34 @@ export function components(value) {
   const v = unwrap(value);
   if (v?.elements) return v.elements;
   if (v?.toArray) return v.toArray();
-  if (Array.isArray(v)) return v.flatMap(item => Array.from(components(item)));
+  if (Array.isArray(v)) {
+    for (let i=0;i<v.length;i++) if (typeof v[i]!=='number') return v.flatMap(item => Array.from(components(item)));
+    return v;
+  }
   return ArrayBuffer.isView(v) ? v : [v];
 }
-export function standardUniforms(object,camera,material,gl,renderer,scene) {
+// Recheck source selectors as well as the material version: named families can
+// change without recompiling an otherwise unchanged material.
+export function shaderFamily(registry,m,previous) {
+  if (!m.isShaderMaterial) return null;
+  const tag = m.userData?.shaderFamily;
+  if (previous && previous.registry===registry && previous.revision===registry._version && previous.version===m.version &&
+      previous.tag===tag && previous.wgsl===m.wgsl && previous.vertex===m.vertexShader && previous.fragment===m.fragmentShader) return previous;
+  return {registry,revision:registry._version,version:m.version,tag,wgsl:m.wgsl,vertex:m.vertexShader,fragment:m.fragmentShader,
+    family:registry.match(m)};
+}
+export const standardNames = new Set(['modelMatrix','viewMatrix','projectionMatrix','modelViewMatrix','normalMatrix',
+  'cameraPosition','mvp','color','opacity','size','map','tint','worldMatrix','fx','dash']);
+export function uniformScratch() {
+  return {modelView:new Matrix4(),projection:new Matrix4(),world:new Matrix4(),fx:new Float32Array(40),dash:[0,0,0,0],
+    values:{normalMatrix:new Matrix3(),cameraPosition:new Vector3(),mvp:new Matrix4(),tint:[0,0,0,0]}};
+}
+export function standardUniforms(object,camera,material,gl,renderer,scene,scratch = uniformScratch()) {
   const modelMatrix = object.matrixWorld, viewMatrix = camera.matrixWorldInverse;
-  const modelViewMatrix = new Matrix4().multiplyMatrices(viewMatrix,modelMatrix);
+  const modelViewMatrix = scratch.modelView.multiplyMatrices(viewMatrix,modelMatrix);
   let projectionMatrix = camera.projectionMatrix;
   if (gl === (camera.depthClip === 'zero-to-one')) {
-    projectionMatrix = projectionMatrix.clone();
+    projectionMatrix = scratch.projection.copy(projectionMatrix);
     const e = projectionMatrix.elements;
     for (let i=2;i<16;i+=4) e[i] = gl ? 2*e[i]-e[i+1] : .5*(e[i]+e[i+1]);
   }
@@ -107,20 +133,24 @@ export function standardUniforms(object,camera,material,gl,renderer,scene) {
     const d = camera.isPerspectiveCamera && material.sizeAttenuation === false ? -e[14] : 1;
     const w = d*Math.hypot(m[0],m[1],m[2]), h = d*Math.hypot(m[4],m[5],m[6]);
     const r = material.rotation || 0, c = Math.cos(r), s = Math.sin(r);
-    e.set([c*w,s*w,0,0,-s*h,c*h,0,0,0,0,1,0]);
+    e.fill(0,0,12); e[0]=c*w; e[1]=s*w; e[4]=-s*h; e[5]=c*h; e[10]=1;
     e[12] -= e[0]*object.center.x+e[4]*object.center.y;
     e[13] -= e[1]*object.center.x+e[5]*object.center.y;
   }
-  const builtins = material.isShaderMaterial ? null : {
-    worldMatrix:object.isSprite ? new Matrix4().multiplyMatrices(camera.matrixWorld,modelViewMatrix) : modelMatrix,
-    fx:effectData(material,renderer,scene,camera),
-    dash:[material.dashSize ?? 3,material.gapSize ?? 1,material.scale ?? 1,+(!!material.isLineDashedMaterial)]
-  };
-  return {...builtins,modelMatrix,viewMatrix,projectionMatrix,modelViewMatrix,normalMatrix:new Matrix3().getNormalMatrix(modelViewMatrix),
-    cameraPosition:new Vector3().setFromMatrixPosition(camera.matrixWorld),
-    mvp:new Matrix4().multiplyMatrices(projectionMatrix,modelViewMatrix),
-    color:material.color,opacity:material.opacity,size:material.size ?? 1,map:material.map,
-    tint:[material.color?.r ?? 1,material.color?.g ?? 1,material.color?.b ?? 1,material.opacity ?? 1]};
+  const v = scratch.values, {tint} = v, {color,opacity} = material;
+  if (!material.isShaderMaterial) {
+    v.worldMatrix = object.isSprite ? scratch.world.multiplyMatrices(camera.matrixWorld,modelViewMatrix) : modelMatrix;
+    v.fx = effectData(material,renderer,scene,camera,scratch.fx.fill(0));
+    const dash = v.dash = scratch.dash;
+    dash[0] = material.dashSize ?? 3; dash[1] = material.gapSize ?? 1;
+    dash[2] = material.scale ?? 1; dash[3] = +!!material.isLineDashedMaterial;
+  }
+  v.modelMatrix = modelMatrix; v.viewMatrix = viewMatrix; v.projectionMatrix = projectionMatrix; v.modelViewMatrix = modelViewMatrix;
+  v.normalMatrix.getNormalMatrix(modelViewMatrix); v.cameraPosition.setFromMatrixPosition(camera.matrixWorld);
+  v.mvp.multiplyMatrices(projectionMatrix,modelViewMatrix);
+  v.color = color; v.opacity = opacity; v.size = material.size ?? 1; v.map = material.map;
+  tint[0] = color?.r ?? 1; tint[1] = color?.g ?? 1; tint[2] = color?.b ?? 1; tint[3] = opacity ?? 1;
+  return v;
 }
 const quad = new BufferGeometry().setAttribute('position',new BufferAttribute(new Float32Array([0,0,0,1,0,0,1,1,0,0,1,0]),3))
   .setAttribute('uv',new BufferAttribute(new Float32Array([0,0,1,0,1,1,0,1]),2)).setIndex([0,1,2,0,2,3]);
@@ -164,7 +194,7 @@ export function backgroundFrame(f,camera) {
 // Expand only the active range. A repeated index may have different distances
 // on successive visits; the closing vertex also needs its own distance.
 const lineRanges = new WeakMap();
-function lineDraw(draw) {
+export function lineDraw(draw) {
   const {geometry:g,object,material,start,count,group} = draw;
   const loop = !!object.isLineLoop, dashed = material.isLineDashedMaterial && !g.attributes.lineDistance;
   if (!loop && !dashed) return draw;
@@ -202,26 +232,46 @@ function lineDraw(draw) {
   return {...draw,geometry,start:0,count:n};
 }
 
+export function collectProgrammableDraws(f) {
+  let list = f.shaderDraws;
+  if (f.preSorted && !f.points.length && !f.lines.length && !f.sprites.length) return list;
+  if (f.points.length || f.lines.length || f.sprites.length) {
+    list = list.slice();
+    for (const objects of [f.points,f.lines,f.sprites]) for (const object of objects) {
+      const geometry = object.geometry ?? quad;
+      for (const group of geometry.drawGroups(object.material)) list.push({object,geometry,...group,instanceCount:instanceCount(object)});
+    }
+  }
+  return orderedDraws(list,list===f.shaderDraws);
+}
+
 // A group can reuse a material with different per-draw uniforms. Run hooks immediately
 // around the actual draw, not while traversing the scene or building the pipeline cache.
-export function programmableDraws(f,renderer,scene,camera,draw) {
-  const list = [...f.shaderDraws];
-  for (const object of [...f.points,...f.lines,...f.sprites]) {
-    const geometry = object.geometry ?? quad;
-    for (const group of geometry.drawGroups(object.material)) list.push({object,geometry,...group,instanceCount:instanceCount(object)});
-  }
-  list.sort((a,b) => a.object.renderOrder-b.object.renderOrder);
-  for (const item of list) {
+export function programmableDraws(f,renderer,scene,camera,draw,drawArg=null) {
+  const list = collectProgrammableDraws(f);
+  for (let j=0;j<list.length;j++) {
+    const item = list[j];
     const {object,geometry,group,count,instanceCount:n} = item;
     const line = object.isLine || object.isLineLoop;
     const topology = object.isPoints ? 'point-list' : object.isLineSegments ? 'line-list' : line ? 'line-strip' : 'triangle-list';
-    for (const material of [item.material,...item.material.extraPasses ?? []]) {
+    // Snapshot extra passes before hooks can mutate them, but don't allocate
+    // pass/argument arrays for the common single-material draw.
+    const base = item.material, extras = base.extraPasses;
+    const passes = extras==null || (Array.isArray(extras) && !extras.length) ? null : [base,...extras];
+    for (let i=0,passCount=passes?.length ?? 1;i<passCount;i++) {
+      const material = passes ? passes[i] : base;
       if (!material || material.visible === false || material.isDisposed) continue;
-      const args = [renderer,scene,camera,geometry,material,group];
-      if (!item.reflectionPrepared) object.onBeforeRender?.(...args);
-      const d = {...item,material,topology};
+      if (!item.reflectionPrepared) object.onBeforeRender?.(renderer,scene,camera,geometry,material,group);
+      // Both encoders consume this scratch argument synchronously, including
+      // nested renders (which have their own scratch). Retaining callers omit it.
+      let d = drawArg;
+      if (d) {
+        d.item = item; d.object = object; d.geometry = geometry; d.group = group;
+        d.material = material; d.topology = topology; d.start = item.start; d.count = count;
+        d.instanceCount = n; d.uniforms = item.uniforms; d.indirect = item.indirect;
+      } else d = {...item,material,topology};
       draw(line ? lineDraw(d) : d);
-      object.onAfterRender?.(...args);
+      object.onAfterRender?.(renderer,scene,camera,geometry,material,group);
       f.info.drawCalls++;
       if (object.isPoints) f.info.points = (f.info.points || 0)+count*n;
       else if (line) f.info.lines = (f.info.lines || 0)+(object.isLineSegments ? Math.floor(count/2) : object.isLineLoop ? count : count-1)*n;

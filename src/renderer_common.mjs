@@ -1,4 +1,4 @@
-import { DataTexture, Vector2, Vector3, Vector4, Matrix4, Color, ShaderFamilyRegistry, CubeCamera, Object3D, PerspectiveCamera, Scene, CubeTexture } from './scene.impl.mjs';
+import { BufferGeometry, DataTexture, Vector2, Vector3, Vector4, Matrix4, Color, ShaderFamilyRegistry, CubeCamera, Object3D, PerspectiveCamera, Scene, CubeTexture } from './scene.impl.mjs';
 import { WebXRManager } from './three_xr.mjs';
 
 CubeCamera.register({Object3D,PerspectiveCamera,Scene,CubeTexture});
@@ -14,6 +14,7 @@ export function createCapabilities(backend,overrides = {}) {
   // Conservative baseline; the device/context supplies its limits and enabled extensions.
   return {backend,isWebGPU,isWebGL2,compressedTextures:[],floatTextures:isWebGPU || isWebGL2,
     maxTextureSize:isWebGPU ? 8192 : 2048,maxArrayLayers:256,maxAnisotropy:1,timestampQuery:false,
+    indirectFirstInstance:false,shaderF16:false,rg11b10ufloatRenderable:false,depth32FloatStencil8:false,subgroups:false,
     offscreenCanvas:typeof OffscreenCanvas !== 'undefined',...overrides};
 }
 export function normalizeCanvasOptions(opts = {}) {
@@ -33,11 +34,13 @@ const live = texture => texture && !texture.isDisposed;
 const auxiliary = m => m.isMeshToonMaterial ? m.gradientMap : m.isMeshMatcapMaterial ? m.matcap : m.specularMap;
 const white = new DataTexture(new Uint8Array([255,255,255,255]),1,1);
 const flat = new DataTexture(new Uint8Array([128,128,255,255]),1,1);
-export function mapsFor(m) {
-  return mapNames.map((key,i) => {
+export function mapsFor(m, out = new Array(mapNames.length)) {
+  for (let i = 0; i < mapNames.length; i++) {
+    const key = mapNames[i];
     const texture = key==='aux' ? auxiliary(m) : m[key];
-    return live(texture) && !texture.isCubeTexture ? texture : i===1 ? flat : white;
-  });
+    out[i] = live(texture) && !texture.isCubeTexture ? texture : i===1 ? flat : white;
+  }
+  return out;
 }
 export function toneIndex(tone) { return { linear: 0, aces: 1, agx: 2, reinhard: 3, cineon: 4, none: 5 }[tone] ?? 1; }
 
@@ -85,7 +88,7 @@ export class RendererSettings {
     this.bloomStrength = options.bloomStrength ?? .45; this.bloomThreshold = options.bloomThreshold ?? 1;
     this.toneMapping = options.toneMapping ?? query.get('tonemap') ?? 'aces';
     this.toneMappingExposure = options.exposure ?? 1;
-    this.stats = { gpuTimingSupported:false, gpuMs:null };
+    this.stats = { gpuTimingSupported:false, gpuMs:null, gpuPasses:null };
     this.info = createRendererInfo();
     this.composer = {};
     for (const key of composerKeys) Object.defineProperty(this.composer,key,{
@@ -302,65 +305,91 @@ function collectBatch(mesh) {
 export function instancesFor(mesh) {
   if (mesh.isBatchedMesh) return mesh.batchData;
   if (mesh.indirect) return mesh.indirect.instances;
-  const a = mesh.instanceMatrix.array, rgb = mesh.instanceColor.array;
-  if (mesh.count > a.length/16) throw new Error('InstancedMesh exceeds capacity');
-  if (!mesh._packed || mesh._packed.length < mesh.count*24) mesh._packed = new Float32Array(24*(a.length/16));
-  const data = mesh._packed;
-  for (let i = 0; i < mesh.count; i++) {
-    data.set(a.subarray(i*16,i*16+16),i*24);
-    data.set(rgb.subarray(i*3,i*3+3),i*24+16); data[i*24+19] = 1;
+  const matAttr = mesh.instanceMatrix, colAttr = mesh.instanceColor;
+  const a = matAttr.array, rgb = colAttr.array, n = mesh.count;
+  if (n > a.length/16) throw new Error('InstancedMesh exceeds capacity');
+  const matVer = matAttr.version, colVer = colAttr.version;
+  if (mesh._packed && (matVer > 0 || colVer > 0) && mesh._packedMat === a && mesh._packedCol === rgb &&
+      mesh._packedMatVer === matVer && mesh._packedColVer === colVer && mesh._packedCount === n) {
+    return mesh._packedView;
   }
-  return data.subarray(0,mesh.count*24);
+  if (!mesh._packed || mesh._packed.length < n*24) mesh._packed = new Float32Array(24*(a.length/16));
+  const data = mesh._packed;
+  for (let i = 0, s = 0, c = 0, d = 0; i < n; i++, s += 16, c += 3, d += 24) {
+    data[d]=a[s]; data[d+1]=a[s+1]; data[d+2]=a[s+2]; data[d+3]=a[s+3];
+    data[d+4]=a[s+4]; data[d+5]=a[s+5]; data[d+6]=a[s+6]; data[d+7]=a[s+7];
+    data[d+8]=a[s+8]; data[d+9]=a[s+9]; data[d+10]=a[s+10]; data[d+11]=a[s+11];
+    data[d+12]=a[s+12]; data[d+13]=a[s+13]; data[d+14]=a[s+14]; data[d+15]=a[s+15];
+    data[d+16]=rgb[c]; data[d+17]=rgb[c+1]; data[d+18]=rgb[c+2]; data[d+19]=1;
+  }
+  mesh._packedMat = a; mesh._packedCol = rgb;
+  mesh._packedMatVer = matVer; mesh._packedColVer = colVer; mesh._packedCount = n;
+  return mesh._packedView = data.subarray(0,n*24);
 }
 // Common std140 / WGSL tail for fixed meshes and the built-in primitive shaders.
 // The negative view Z row gives eye depth for both perspective and orthographic cameras.
 export function effectData(m,renderer,scene,camera,data = new Float32Array(40),offset = 0) {
   const fog = m.fog!==false && scene?.fog, color = fog?.color;
   const e = camera?.matrixWorldInverse.elements;
-  data.set([color?.r ?? 0,color?.g ?? 0,color?.b ?? 0,fog?.isFogExp2 ? 2 : fog?.isFog ? 1 : 0,
-    fog?.near ?? 1,fog?.far ?? 1000,fog?.density ?? .00025,+(m.vertexColors===true)],offset);
-  if (e) data.set([-e[2],-e[6],-e[10],-e[14]],offset+8);
+  data[offset] = color?.r ?? 0; data[offset+1] = color?.g ?? 0; data[offset+2] = color?.b ?? 0;
+  data[offset+3] = fog?.isFogExp2 ? 2 : fog?.isFog ? 1 : 0;
+  data[offset+4] = fog?.near ?? 1; data[offset+5] = fog?.far ?? 1000;
+  data[offset+6] = fog?.density ?? .00025; data[offset+7] = +(m.vertexColors===true);
+  if (e) { data[offset+8] = -e[2]; data[offset+9] = -e[6]; data[offset+10] = -e[10]; data[offset+11] = -e[14]; }
   let count = 0;
-  function append(planes) {
-    if (!planes) return;
-    for (const {normal,constant} of planes) {
-      if (count===6) break;
-      data.set([normal.x,normal.y,normal.z,constant],offset+16+4*count++);
-    }
+  const globalPlanes = renderer?.clippingPlanes;
+  if (globalPlanes) for (let i = 0; i < globalPlanes.length && count < 6; i++) {
+    const {normal,constant} = globalPlanes[i], p = offset+16+4*count++;
+    data[p] = normal.x; data[p+1] = normal.y; data[p+2] = normal.z; data[p+3] = constant;
   }
-  append(renderer?.clippingPlanes);
-  if (renderer?.localClippingEnabled) append(m.clippingPlanes);
-  data.set([count,+(m.clipIntersection===true),0,0],offset+12);
+  const localPlanes = renderer?.localClippingEnabled && m.clippingPlanes;
+  if (localPlanes) for (let i = 0; i < localPlanes.length && count < 6; i++) {
+    const {normal,constant} = localPlanes[i], p = offset+16+4*count++;
+    data[p] = normal.x; data[p+1] = normal.y; data[p+2] = normal.z; data[p+3] = constant;
+  }
+  data[offset+12] = count; data[offset+13] = +(m.clipIntersection===true); data[offset+14] = 0; data[offset+15] = 0;
   return data;
 }
+const tempColor = new Color();
 export function objectData(mesh, data = new Float32Array(OBJECT_FLOATS), renderer, scene, camera) {
   const m = mesh.material;
   mesh.matrixWorld.toArray(data); m.color.toArray(data,16); data[19] = m.opacity;
-  m.emissive.toArray(data,20); for (let i = 20; i < 23; i++) data[i] *= m.emissiveIntensity;
-  data[23] = m.roughness;
-  data.set([m.metalness,m.clearcoat,m.clearcoatRoughness,m.sheen],24);
+  const em = m.emissive, ei = m.emissiveIntensity;
+  data[20] = em.r*ei; data[21] = em.g*ei; data[22] = em.b*ei; data[23] = m.roughness;
+  data[24] = m.metalness; data[25] = m.clearcoat; data[26] = m.clearcoatRoughness; data[27] = m.sheen;
   const kind = m.isMeshBasicMaterial ? 1 : m.isMeshLambertMaterial ? 2 : m.isMeshPhongMaterial ? 3 :
     m.isMeshToonMaterial ? 4 : m.isMeshNormalMaterial ? 5 : m.isMeshDepthMaterial ? 6 :
     m.isMeshDistanceMaterial ? 7 : m.isMeshMatcapMaterial ? 8 : m.isShadowMaterial ? 9 : 0;
-  data.set([m.transmission,m.rim,+mesh.receiveShadow,kind],28);
-  data.set([m.map?.repeat.x ?? 1,m.map?.repeat.y ?? 1,live(m.normalMap) ? m.normalScale.x : 0,live(m.normalMap) ? m.normalScale.y : 0],32);
+  data[28] = m.transmission; data[29] = m.rim; data[30] = +mesh.receiveShadow; data[31] = kind;
+  const hasNorm = live(m.normalMap);
+  data[32] = m.map?.repeat.x ?? 1; data[33] = m.map?.repeat.y ?? 1;
+  data[34] = hasNorm ? m.normalScale.x : 0; data[35] = hasNorm ? m.normalScale.y : 0;
   effectData(m,renderer,scene,camera,data,36);
   // Each row is one vec4, in ObjectData order on both backends.
   function rgb(value,w,offset) {
-    if (value==null) data.fill(1,offset,offset+3);
-    else (value instanceof Color ? value : new Color(value)).toArray(data,offset);
+    if (value==null) { data[offset] = 1; data[offset+1] = 1; data[offset+2] = 1; }
+    else {
+      const c = value instanceof Color ? value : tempColor.set(value);
+      data[offset] = c.r; data[offset+1] = c.g; data[offset+2] = c.b;
+    }
     data[offset+3] = w;
   }
   const disp = live(m.displacementMap), env = live(m.envMap) && m.envMap;
   rgb(kind===3 ? m.specular : m.specularColor,kind===3 ? m.shininess : m.specularIntensity ?? 1,76);
-  data.set([m.aoMapIntensity ?? 1,live(m.lightMap) ? m.lightMapIntensity ?? 1 : 0,live(m.bumpMap) ? m.bumpScale ?? 1 : 0,m.alphaTest ?? 0],80);
-  data.set([+!!m.flatShading,disp ? m.displacementScale ?? 1 : 0,disp ? m.displacementBias ?? 0 : 0,+!!live(auxiliary(m))],84);
-  data.set([m.referencePosition?.x ?? 0,m.referencePosition?.y ?? 0,m.referencePosition?.z ?? 0,m.nearDistance ?? 1],88);
-  data.set([m.farDistance ?? 1000,m.depthPacking ?? 3200,env ? env.isCubeTexture ? 2 : 1 : 0,m.envMapIntensity ?? m.reflectivity ?? 1],92);
-  data.set([m.ior ?? 1.5,m.thickness ?? 0,m.dispersion ?? 0,Number.isFinite(m.attenuationDistance) ? m.attenuationDistance : 0],96);
+  data[80] = m.aoMapIntensity ?? 1; data[81] = live(m.lightMap) ? m.lightMapIntensity ?? 1 : 0;
+  data[82] = live(m.bumpMap) ? m.bumpScale ?? 1 : 0; data[83] = m.alphaTest ?? 0;
+  data[84] = +!!m.flatShading; data[85] = disp ? m.displacementScale ?? 1 : 0;
+  data[86] = disp ? m.displacementBias ?? 0 : 0; data[87] = +!!live(auxiliary(m));
+  data[88] = m.referencePosition?.x ?? 0; data[89] = m.referencePosition?.y ?? 0;
+  data[90] = m.referencePosition?.z ?? 0; data[91] = m.nearDistance ?? 1;
+  data[92] = m.farDistance ?? 1000; data[93] = m.depthPacking ?? 3200;
+  data[94] = env ? env.isCubeTexture ? 2 : 1 : 0; data[95] = m.envMapIntensity ?? m.reflectivity ?? 1;
+  data[96] = m.ior ?? 1.5; data[97] = m.thickness ?? 0; data[98] = m.dispersion ?? 0;
+  data[99] = Number.isFinite(m.attenuationDistance) ? m.attenuationDistance : 0;
   rgb(m.attenuationColor,m.sheenRoughness ?? 1,100); rgb(m.sheenColor ?? m.color,m.anisotropy ?? 0,104);
-  data.set([m.iridescence ?? 0,m.iridescenceIOR ?? 1.3,m.iridescenceThicknessRange?.[0] ?? 100,m.iridescenceThicknessRange?.[1] ?? 400],108);
-  data.set([m.anisotropyRotation ?? 0,0,0,0],112);
+  data[108] = m.iridescence ?? 0; data[109] = m.iridescenceIOR ?? 1.3;
+  data[110] = m.iridescenceThicknessRange?.[0] ?? 100; data[111] = m.iridescenceThicknessRange?.[1] ?? 400;
+  data[112] = m.anisotropyRotation ?? 0; data[113] = 0; data[114] = 0; data[115] = 0;
   const influences = mesh.morphTargetInfluences, targets = mesh.geometry?.morphAttributes?.position;
   if (targets?.length && influences) {
     const active = targets.map((_,i) => i).filter(i => influences[i]).sort((a,b) => Math.abs(influences[b])-Math.abs(influences[a])).slice(0,8);
@@ -437,15 +466,31 @@ export function finishFrame(f,settings) {
     }
   }
 }
-export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, deferHooks = false) {
-  scene.updateMatrixWorld();
+const byOrder = (a,b) => a.renderOrder-b.renderOrder;
+const byDrawOrder = (a,b) => a.object.renderOrder-b.object.renderOrder;
+const byDepth = (a,b) => byOrder(a,b) || b._depth-a._depth;
+const defaultDrawGroups = BufferGeometry.prototype.drawGroups;
+// Already ordered in most scenes. A render hook may have changed the order
+// since traversal, so consumers can request a private copy only on inversion.
+export function orderedDraws(list,copy=false) {
+  for (let i=1;i<list.length;i++) {
+    if (!(byDrawOrder(list[i-1],list[i])<=0)) return (copy ? list.slice() : list).sort(byDrawOrder);
+  }
+  return list;
+}
+const vpScratch = new Matrix4(), posScratch = new Vector3();
+export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, deferHooks = false, programmableOnly = false) {
+  if (scene.matrixWorldAutoUpdate !== false) scene.updateMatrixWorld();
   if (!camera.parent) camera.updateMatrixWorld();
   else if (camera.parent !== scene) camera.updateWorldMatrix(true,false);
-  const data = new Float32Array(FRAME_FLOATS), direct = [], opaque = [], transparent = [];
+  const data = programmableOnly ? null : new Float32Array(FRAME_FLOATS), direct = [], opaque = [], transparent = [];
   const shaderDraws = [], groupedDraws = [], points = [], lines = [], sprites = [];
-  data[43] = maxMip; // ground.w: negative disables specular IBL in both backends.
-  new Matrix4().multiplyMatrices(projectionZeroToOne(camera), camera.matrixWorldInverse).toArray(data);
-  camera.matrixWorldInverse.toArray(data,16); positionOf(camera).toArray(data,32);
+  if (data) {
+    data[43] = maxMip; // ground.w: negative disables specular IBL in both backends.
+    vpScratch.multiplyMatrices(projectionZeroToOne(camera), camera.matrixWorldInverse).toArray(data);
+    camera.matrixWorldInverse.toArray(data,16);
+    posScratch.setFromMatrixPosition(camera.matrixWorld).toArray(data,32);
+  }
   scene.traverseVisible(o => {
     if (o.isLOD && o.autoUpdate!==false && typeof o.update==='function') o.update(camera);
     if (o.layers && !o.layers.test(camera.layers)) return;
@@ -454,12 +499,24 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
       if (!material || material.isDisposed || material.visible === false || geometry?.isDisposed) return;
       const instances = o.isBatchedMesh ? collectBatch(o) : instanceCount(o);
       if (instances <= 0 || geometry?.drawRange?.count === 0) return;
-      o.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse,o.matrixWorld);
-      o.normalMatrix.getNormalMatrix(o.modelViewMatrix);
+      if (!programmableOnly) {
+        o.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse,o.matrixWorld);
+        o.normalMatrix.getNormalMatrix(o.modelViewMatrix);
+      }
       if (o.isMesh && (material.isShaderMaterial || Array.isArray(material) ||
           geometry.drawRange.start || geometry.drawRange.count !== Infinity)) {
-        // Keep these out of the fixed PBR lists: objectData cannot pack arbitrary uniforms
-        // or an array of materials. Both programmable and mixed groups retain exact ranges.
+        // Avoid the generator, its [null] group list and a second draw record
+        // for the default ungrouped path. Custom ranges and vertex-ID-only
+        // geometry still use drawGroups, as do overrides of the generator.
+        if (deferHooks && material.isShaderMaterial && geometry.drawGroups===defaultDrawGroups &&
+            !geometry.groups.length && geometry.drawRange.start===0 && geometry.drawRange.count===Infinity) {
+          const count = geometry.index?.count ?? geometry.attributes.position?.count;
+          if (count!==undefined) {
+            if (count>0 && Number.isFinite(count)) shaderDraws.push({object:o,mesh:o,geometry,group:null,material,
+              materialIndex:0,start:0,count,instanceCount:instances});
+            return;
+          }
+        }
         for (const draw of geometry.drawGroups(material)) {
           if (!deferHooks) o.onBeforeRender?.(renderer,scene,camera,geometry,draw.material,draw.group);
           const list = draw.material.isShaderMaterial ? shaderDraws : groupedDraws;
@@ -471,12 +528,12 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
         else if (o.isLine || o.isLineLoop) lines.push(o);
         else if (o.isSprite) sprites.push(o);
         else if (material.transparent) {
-          o._depth = -positionOf(o).applyMatrix4(camera.matrixWorldInverse).z; transparent.push(o);
+          o._depth = -posScratch.setFromMatrixPosition(o.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z; transparent.push(o);
         } else opaque.push(o);
       }
       return;
     }
-    if (!o.isLight) return;
+    if (!data || !o.isLight) return;
     if (o.isLightProbe) {
       o.sh.coefficients.forEach(({x,y,z},i) => {
         const j = PROBE+4*i; data[j] += x*o.intensity; data[j+1] += y*o.intensity; data[j+2] += z*o.intensity;
@@ -485,31 +542,35 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
       addColor(data,36,o.color,o.intensity); addColor(data,40,o.groundColor || o.color,o.intensity);
     } else direct.push(o);
   });
-  transparent.sort((a,b) => a.renderOrder-b.renderOrder || b._depth-a._depth);
-  const byOrder = (a,b) => a.renderOrder-b.renderOrder;
-  for (const list of [opaque,points,lines,sprites]) list.sort(byOrder);
-  for (const list of [shaderDraws,groupedDraws]) list.sort((a,b) => byOrder(a.object,b.object));
+  if (transparent.length>1) transparent.sort(byDepth);
+  if (opaque.length>1) opaque.sort(byOrder);
+  if (points.length>1) points.sort(byOrder);
+  if (lines.length>1) lines.sort(byOrder);
+  if (sprites.length>1) sprites.sort(byOrder);
+  orderedDraws(shaderDraws); orderedDraws(groupedDraws);
   const faces = [];
-  data[39] = Math.min(MAX_LIGHTS,direct.length);
-  for (let i = 0; i < data[39]; i++) {
-    const l = direct[i], p = positionOf(l), offset = 44+i*LIGHT_FLOATS;
-    const kind = l.isDirectionalLight ? 0 : l.isSpotLight ? 2 : l.isRectAreaLight ? 3 : 1;
-    const axis = l.target ? p.clone().sub(targetOf(l)).normalize() : new Vector3().fromArray(l.matrixWorld.elements,8).normalize();
-    (kind === 0 ? axis : p).toArray(data,offset); data[offset+3] = kind;
-    addColor(data,offset+4,l.color,l.intensity); data[offset+7] = l.distance || 0;
-    axis.toArray(data,offset+8); data[offset+11] = Math.cos(l.angle ?? 0);
-    data[offset+12] = l.isSpotLight ? Math.cos(l.angle*(1-l.penumbra)) : 0;
-    data[offset+13] = l.decay ?? 2;
-    if (kind===3) {
-      for (const [j,size] of [l.width,l.height].entries()) {
-        new Vector3().fromArray(l.matrixWorld.elements,4*j).normalize().multiplyScalar(size*.5).toArray(data,offset+16+4*j);
-      }
-    } else if (shadows && l.castShadow) shadowFaces(l,kind,p,i,faces,data,offset);
-  }
-  const grid = Math.ceil(Math.sqrt(faces.length)) || 1, tile = Math.floor(SHADOW_SIZE/grid);
-  data.set([renderer?.shadowMapType ?? renderer?.shadowMap?.type ?? 1,grid,tile,+!!camera.isOrthographicCamera],ATLAS);
-  for (const face of faces) {
-    face.x = face.index%grid*tile; face.y = Math.floor(face.index/grid)*tile; face.size = tile;
+  if (data) {
+    data[39] = Math.min(MAX_LIGHTS,direct.length);
+    for (let i = 0; i < data[39]; i++) {
+      const l = direct[i], p = positionOf(l), offset = 44+i*LIGHT_FLOATS;
+      const kind = l.isDirectionalLight ? 0 : l.isSpotLight ? 2 : l.isRectAreaLight ? 3 : 1;
+      const axis = l.target ? p.clone().sub(targetOf(l)).normalize() : new Vector3().fromArray(l.matrixWorld.elements,8).normalize();
+      (kind === 0 ? axis : p).toArray(data,offset); data[offset+3] = kind;
+      addColor(data,offset+4,l.color,l.intensity); data[offset+7] = l.distance || 0;
+      axis.toArray(data,offset+8); data[offset+11] = Math.cos(l.angle ?? 0);
+      data[offset+12] = l.isSpotLight ? Math.cos(l.angle*(1-l.penumbra)) : 0;
+      data[offset+13] = l.decay ?? 2;
+      if (kind===3) {
+        for (const [j,size] of [l.width,l.height].entries()) {
+          new Vector3().fromArray(l.matrixWorld.elements,4*j).normalize().multiplyScalar(size*.5).toArray(data,offset+16+4*j);
+        }
+      } else if (shadows && l.castShadow) shadowFaces(l,kind,p,i,faces,data,offset);
+    }
+    const grid = Math.ceil(Math.sqrt(faces.length)) || 1, tile = Math.floor(SHADOW_SIZE/grid);
+    data.set([renderer?.shadowMapType ?? renderer?.shadowMap?.type ?? 1,grid,tile,+!!camera.isOrthographicCamera],ATLAS);
+    for (const face of faces) {
+      face.x = face.index%grid*tile; face.y = Math.floor(face.index/grid)*tile; face.size = tile;
+    }
   }
   const all = opaque.concat(transparent), casters = faces.length ? all.filter(o => o.castShadow) : [];
   const info = { drawCalls: 0, triangles: 0, shadowDraws: 0, indirectDraws: 0, skinnedDraws: 0,
@@ -529,9 +590,86 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
       info.drawCalls++;
     }
   }
-  data[35] = +!!casters.length;
+  if (data) data[35] = +!!casters.length;
   const bg = scene.background, backdrop = bg?.isTexture || bg?.isCubeTexture ? bg : null;
   const background = bg?.r!==undefined ? [bg.r,bg.g,bg.b] : bg?.toArray?.() ?? null;
   return { data, opaque, transparent, all, casters, faces, info, background, backdrop,
     shaderDraws, groupedDraws, points, lines, sprites };
+}
+
+const emptyList = Object.freeze([]);
+// Zero-allocation fast path for flat pre-culled, pre-sorted programmable scenes
+// (such as ThreeRtScene's adapter output). Produces the exact frame shape expected
+// by webgpuProgrammable without scene.traverseVisible closures or draw-object churn.
+export function flatProgrammableFrame(scene, camera, pool) {
+  if (scene.matrixWorldAutoUpdate !== false) scene.updateMatrixWorld();
+  if (!camera.parent) camera.updateMatrixWorld();
+  else if (camera.parent !== scene) camera.updateWorldMatrix(true, false);
+  const shaderDraws = pool.shaderDraws, groupedDraws = pool.groupedDraws;
+  const points = pool.points, lines = pool.lines, sprites = pool.sprites;
+  const drawPool = pool.drawPool;
+  shaderDraws.length = groupedDraws.length = points.length = lines.length = sprites.length = 0;
+  let drawIdx = 0;
+  const camMask = camera.layers.mask;
+  const children = scene.children;
+  for (let i = 0, n = children.length; i < n; i++) {
+    const o = children[i];
+    if (!o.visible) continue;
+    if (o.layers && (o.layers.mask & camMask) === 0) continue;
+    const material = o.material, geometry = o.geometry;
+    if (!material || material.isDisposed || material.visible === false || geometry?.isDisposed) continue;
+    const instances = o.isInstancedMesh ? o.count : (o.isBatchedMesh ? collectBatch(o) :
+      (geometry?.isInstancedBufferGeometry ? instanceCount(o) : 1));
+    if (instances <= 0 || geometry?.drawRange?.count === 0) continue;
+    if (o.isMesh) {
+      if (material.isShaderMaterial && geometry.drawGroups === defaultDrawGroups && !geometry.groups.length) {
+        const limit = geometry.index?.count ?? geometry.attributes.position?.count;
+        if (limit !== undefined) {
+          const dr = geometry.drawRange;
+          const start = dr.start > 0 ? dr.start : 0;
+          const end = dr.count === Infinity ? limit : Math.min(limit, dr.start + dr.count);
+          const count = end - start;
+          if (count > 0 && Number.isFinite(count)) {
+            let item = drawPool[drawIdx];
+            if (!item) {
+              item = drawPool[drawIdx] = { object: o, mesh: o, geometry, group: null, material,
+                materialIndex: 0, start, count, instanceCount: instances, uniforms: undefined, indirect: undefined, reflectionPrepared: false };
+            } else {
+              item.object = item.mesh = o; item.geometry = geometry; item.group = null;
+              item.material = material; item.materialIndex = 0; item.start = start; item.count = count;
+              item.instanceCount = instances; item.uniforms = undefined; item.indirect = undefined; item.reflectionPrepared = false;
+            }
+            drawIdx++;
+            shaderDraws.push(item);
+          }
+          continue;
+        }
+      }
+      if (material.isShaderMaterial || Array.isArray(material) ||
+          geometry.drawRange.start || geometry.drawRange.count !== Infinity) {
+        for (const draw of geometry.drawGroups(material)) {
+          const dst = draw.material.isShaderMaterial ? shaderDraws : groupedDraws;
+          dst.push({ object: o, mesh: o, geometry, ...draw, instanceCount: instances });
+        }
+      } else {
+        o.onBeforeRender?.(null, scene, camera, geometry, material, null);
+      }
+    } else if (o.isPoints) points.push(o);
+    else if (o.isLine || o.isLineLoop) lines.push(o);
+    else if (o.isSprite) sprites.push(o);
+  }
+  const f = pool.frame;
+  f.info = { drawCalls: 0, triangles: 0, shadowDraws: 0, indirectDraws: 0, skinnedDraws: 0,
+    transparency: false, skinning: false, shadows: false, bloom: false };
+  f.preSorted = !groupedDraws.length && !points.length && !lines.length && !sprites.length;
+  return f;
+}
+export function createFlatFramePool() {
+  const shaderDraws = [], groupedDraws = [], points = [], lines = [], sprites = [];
+  return {
+    shaderDraws, groupedDraws, points, lines, sprites, drawPool: [],
+    frame: { data: null, opaque: emptyList, transparent: emptyList, all: emptyList, casters: emptyList,
+      faces: emptyList, info: null, background: null, backdrop: null,
+      shaderDraws, groupedDraws, points, lines, sprites, preSorted: true }
+  };
 }

@@ -2,7 +2,7 @@ import * as T from './scene.impl.mjs';
 import * as G from './three_geometry_ext.mjs';
 import { MathUtils, DataUtils } from './three_core_utils.mjs';
 import { LineLoop } from './three_helpers.mjs';
-import { engine, scratch, asBytes } from './engine_abi.mjs';
+import { engine, bloodEngine, scratch, asBytes } from './engine_abi.mjs';
 import { Loader, LoaderUtils, DataTextureLoader, ObjectLoader, ImageLoader } from './three_loaders.mjs';
 import { Interpolant, VectorKeyframeTrack, QuaternionKeyframeTrack, NumberKeyframeTrack, PropertyBinding } from './three_animation.mjs';
 
@@ -24,6 +24,30 @@ class HDRTextureLoader extends DataTextureLoader {
   }
 }
 
+function bloodRGBE(bytes, p, rows, span, major, minor, width, height) {
+  const bw = bloodEngine;
+  if (!bw?.blood_parse_rgbe_hdr) return;
+  const inLen = bytes.length, rowLen = span * 4, outLen = width * height * 4;
+  const rowOff = (inLen + 15) & ~15;
+  const outOff = (rowOff + rowLen + 15) & ~15;
+  const total = outOff + outLen * 4;
+  const ptr = bw.blood_alloc(total, 16) >>> 0;
+  if (!ptr) return;
+  try {
+    new Uint8Array(bw.memory.buffer, ptr, inLen).set(bytes);
+    const revMaj = (major === '+Y' || major === '-X') ? 1 : 0;
+    const revMin = (minor === '+Y' || minor === '-X') ? 1 : 0;
+    const majX = major[1] === 'X' ? 1 : 0;
+    const rc = bw.blood_parse_rgbe_hdr(
+      ptr, inLen, p, rows, span, revMaj, revMin, majX, width, height,
+      ptr + rowOff, rowLen, ptr + outOff, outLen
+    );
+    if (rc !== outLen) return;
+    return new Float32Array(bw.memory.buffer, ptr + outOff, outLen).slice();
+  } finally {
+    bw.blood_free(ptr, total);
+  }
+}
 function wasmRGBE(bytes,width,height) {
   if (!engine?.rattle_parse_rgbe_hdr) return;
   const ptr = engine.rattle_rgbe_data_ptr ?? engine.rattle_rgbe_ptr;
@@ -100,7 +124,7 @@ export class RGBELoader extends HDRTextureLoader {
     const [width,height] = match[1][1] === 'Y' ? [span,rows] : [rows,span];
     validSize(width,height);
     requireData(bytes.length-p >= 4*rows,'Truncated RGBE image');
-    const pixels = wasmRGBE(bytes,width,height) ?? readRGBE(bytes,p,rows,span,match[1],match[3],width,height);
+    const pixels = bloodRGBE(bytes,p,rows,span,match[1],match[3],width,height) ?? wasmRGBE(bytes,width,height) ?? readRGBE(bytes,p,rows,span,match[1],match[3],width,height);
     const data = this.type === T.FloatType ? pixels : Uint16Array.from(pixels,v => DataUtils.toHalfFloat(Math.min(v,65504)));
     return {...this._result(utf8.decode(bytes.subarray(0,p)),width,height,data),gamma,exposure,mapping:T.EquirectangularReflectionMapping};
   }

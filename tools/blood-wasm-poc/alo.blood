@@ -1,0 +1,340 @@
+namespace threert_blood_poc;
+
+/// Checks whether ASCII slice `bytes[start..end]` contains the 4-byte ASCII token `(a, b, c, d)`
+/// (used to detect `RSkin` or `B4I4` inside `.ALO` vertex format strings without allocation).
+@inline
+@overflow(wrap)
+priv fn slice_has_4bytes(bytes: [u8], start: u64, end: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if end < start + 4u64 {
+        return false
+    }
+    let lim: u64 = end - 3u64
+    loop (i: u64 = start) {
+        if i >= lim { break }
+        if bytes[i] == a
+            && bytes[i + 1u64] == b
+            && bytes[i + 2u64] == c
+            && bytes[i + 3u64] == d
+        {
+            return true
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+/// Zero-`unsafe`, zero-allocation Petroglyph `.ALO` structural chunk inspector & validator.
+/// Walks chunks using exact `ChunkReader` rules (`type: u32 LE`, `size = raw & 0x7FFFFFFF`).
+///
+/// Writes 8 `u32` summary fields into `out_stats[0..8]`:
+///   0: bone_count
+///   1: mesh_count
+///   2: submesh_count
+///   3: proxy_count
+///   4: total_verts
+///   5: total_prims
+///   6: is_particle (0 or 1)
+///   7: skinned_submeshes
+///
+/// Returns `1` on valid `.ALO` chunk structure, or `0` if truncated/malformed/out-of-bounds.
+@overflow(wrap)
+pub fn alo_inspect_impl(bytes: [u8], mut out_stats: [u32]) -> u32 {
+    if out_stats.len() < 8u64 || bytes.len() < 8u64 {
+        return 0u32
+    }
+    let bones: u32 = 0u32
+    let meshes: u32 = 0u32
+    let submeshes: u32 = 0u32
+    let proxies: u32 = 0u32
+    let total_verts: u32 = 0u32
+    let total_prims: u32 = 0u32
+    let is_particle: u32 = 0u32
+    let skinned_subs: u32 = 0u32
+
+    let end: u64 = bytes.len()
+    let p: u64 = 0u64
+    loop {
+        if p + 8u64 > end { break }
+        let ctype: u32 = le32_at(bytes, p)
+        let raw_sz: u32 = le32_at(bytes, p + 4u64)
+        let sz: u64 = (raw_sz & 0x7FFF_FFFFu32).to_u64()
+        let cstart: u64 = p + 8u64
+        if sz > end - cstart {
+            return 0u32
+        }
+        let cend: u64 = cstart + sz
+
+        if ctype == 0x200u32 {
+            // Skeleton container -> 0x202 Bone chunks
+            let q: u64 = cstart
+            loop {
+                if q + 8u64 > cend { break }
+                let kt: u32 = le32_at(bytes, q)
+                let ks: u64 = (le32_at(bytes, q + 4u64) & 0x7FFF_FFFFu32).to_u64()
+                let kstart: u64 = q + 8u64
+                if ks > cend - kstart { return 0u32 }
+                if kt == 0x202u32 {
+                    bones = bones + 1u32
+                }
+                q = kstart + ks
+            }
+        } else if ctype == 0x400u32 {
+            // Mesh container -> 0x10000 Geometry submeshes
+            meshes = meshes + 1u32
+            let q: u64 = cstart
+            loop {
+                if q + 8u64 > cend { break }
+                let kt: u32 = le32_at(bytes, q)
+                let ks: u64 = (le32_at(bytes, q + 4u64) & 0x7FFF_FFFFu32).to_u64()
+                let kstart: u64 = q + 8u64
+                if ks > cend - kstart { return 0u32 }
+                let kend: u64 = kstart + ks
+                if kt == 0x10000u32 {
+                    submeshes = submeshes + 1u32
+                    let sub_verts: u32 = 0u32
+                    let sub_stride: u64 = 0u64
+                    let sub_vbytes: u64 = 0u64
+                    let sub_skinned: bool = false
+                    let g: u64 = kstart
+                    loop {
+                        if g + 8u64 > kend { break }
+                        let gt: u32 = le32_at(bytes, g)
+                        let gs: u64 = (le32_at(bytes, g + 4u64) & 0x7FFF_FFFFu32).to_u64()
+                        let gstart: u64 = g + 8u64
+                        if gs > kend - gstart { return 0u32 }
+                        let gend: u64 = gstart + gs
+                        if gt == 0x10001u32 && gs >= 8u64 {
+                            sub_verts = le32_at(bytes, gstart)
+                            total_verts = total_verts + sub_verts
+                            total_prims = total_prims + le32_at(bytes, gstart + 4u64)
+                        } else if gt == 0x10002u32 {
+                            // Detect RSkin or B4I4 in ASCII format string
+                            if slice_has_4bytes(bytes, gstart, gend, 83u8, 107u8, 105u8, 110u8)
+                                || slice_has_4bytes(bytes, gstart, gend, 66u8, 52u8, 73u8, 52u8)
+                            {
+                                sub_skinned = true
+                            }
+                        } else if gt == 0x10005u32 {
+                            sub_stride = 128u64
+                            sub_vbytes = gs
+                        } else if gt == 0x10007u32 {
+                            sub_stride = 144u64
+                            sub_vbytes = gs
+                        }
+                        g = gend
+                    }
+                    if sub_stride > 0u64 && sub_verts.to_u64() * sub_stride > sub_vbytes {
+                        return 0u32
+                    }
+                    if sub_skinned {
+                        skinned_subs = skinned_subs + 1u32
+                    }
+                }
+                q = kend
+            }
+        } else if ctype == 0x600u32 {
+            // Connections -> 0x603 Proxy chunks
+            let q: u64 = cstart
+            loop {
+                if q + 8u64 > cend { break }
+                let kt: u32 = le32_at(bytes, q)
+                let ks: u64 = (le32_at(bytes, q + 4u64) & 0x7FFF_FFFFu32).to_u64()
+                let kstart: u64 = q + 8u64
+                if ks > cend - kstart { return 0u32 }
+                if kt == 0x603u32 {
+                    proxies = proxies + 1u32
+                }
+                q = kstart + ks
+            }
+        } else if ctype == 0x900u32 {
+            is_particle = 1u32
+        }
+
+        p = cend
+    }
+
+    out_stats[0u64] = bones
+    out_stats[1u64] = meshes
+    out_stats[2u64] = submeshes
+    out_stats[3u64] = proxies
+    out_stats[4u64] = total_verts
+    out_stats[5u64] = total_prims
+    out_stats[6u64] = is_particle
+    out_stats[7u64] = skinned_subs
+    1u32
+}
+
+/// Pure Blood SIMD128 `.ALO` interleaved vertex de-interleaver matching `public/js/alo.js`
+/// (`readPositions` & `readVertices`, 128-byte and 144-byte Petroglyph vertex records).
+///
+/// `flags` bitmask:
+///   bit 0 (1): `pos_only` (only writes `out_pos`)
+///   bit 1 (2): `has_color` (writes 4 floats/vert from offset 80 into `out_col`)
+///   bit 2 (4): `has_skin` (writes 4 floats/vert into `out_skin_idx` and `out_skin_w`)
+///   bit 3 (8): `rigid_skin` (RSkin: splat single u32 joint index + weight `[1, 0, 0, 0]`)
+///
+/// Returns `n_verts` on success or `0` on invalid stride/bounds. Zero heap allocations.
+@overflow(wrap)
+pub fn alo_deinterleave_impl(
+    raw_verts: [u8],
+    n_verts: u32,
+    stride: u32,
+    flags: u32,
+    mut out_pos: [f32],
+    mut out_nrm: [f32],
+    mut out_uv: [f32],
+    mut out_tan: [f32],
+    mut out_bin: [f32],
+    mut out_col: [f32],
+    mut out_skin_idx: [f32],
+    mut out_skin_w: [f32],
+) -> u32 {
+    let n: u64 = n_verts.to_u64()
+    let st: u64 = stride.to_u64()
+    if n == 0u64 {
+        return 0u32
+    }
+    if st != 128u64 && st != 144u64 {
+        return 0u32
+    }
+    if raw_verts.len() < n * st || out_pos.len() < n * 3u64 {
+        return 0u32
+    }
+
+    let pos_only: bool = (flags & 1u32) != 0u32
+    if pos_only {
+        let o: u64 = 0u64
+        let d3: u64 = 0u64
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            let vp: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o)
+            out_pos[d3] = std.simd.f32x4.lane(vp, 0u64)
+            out_pos[d3 + 1u64] = std.simd.f32x4.lane(vp, 1u64)
+            out_pos[d3 + 2u64] = std.simd.f32x4.lane(vp, 2u64)
+            o = o + st
+            d3 = d3 + 3u64
+            continue(i + 1u64)
+        }
+        return n_verts
+    }
+
+    let has_col: bool = (flags & 2u32) != 0u32
+    let has_skin: bool = (flags & 4u32) != 0u32
+    let rigid: bool = (flags & 8u32) != 0u32
+
+    if out_nrm.len() < n * 3u64
+        || out_uv.len() < n * 2u64
+        || out_tan.len() < n * 3u64
+        || out_bin.len() < n * 3u64
+    {
+        return 0u32
+    }
+    if has_col && out_col.len() < n * 4u64 {
+        return 0u32
+    }
+    if has_skin && (out_skin_idx.len() < n * 4u64 || out_skin_w.len() < n * 4u64) {
+        return 0u32
+    }
+
+    let j_off: u64 = if st == 144u64 { 112u64 } else { 96u64 }
+    let w_off: u64 = j_off + 16u64
+    let v_rigid_w: simd<f32, 4> = std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+
+    let o: u64 = 0u64
+    let d3: u64 = 0u64
+    let d2: u64 = 0u64
+    let d4: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        // Load pos (0..12), nrm (12..24), uv (24..32) with two 16-byte SIMD loads!
+        let v0: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o)
+        let v1: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o + 16u64)
+        out_pos[d3] = std.simd.f32x4.lane(v0, 0u64)
+        out_pos[d3 + 1u64] = std.simd.f32x4.lane(v0, 1u64)
+        out_pos[d3 + 2u64] = std.simd.f32x4.lane(v0, 2u64)
+        out_nrm[d3] = std.simd.f32x4.lane(v0, 3u64)
+        out_nrm[d3 + 1u64] = std.simd.f32x4.lane(v1, 0u64)
+        out_nrm[d3 + 2u64] = std.simd.f32x4.lane(v1, 1u64)
+        out_uv[d2] = std.simd.f32x4.lane(v1, 2u64)
+        out_uv[d2 + 1u64] = std.simd.f32x4.lane(v1, 3u64)
+
+        // Load tangent (56..68) and bitangent (68..80) with two 16-byte SIMD loads!
+        let vt0: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o + 56u64)
+        let vt1: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o + 64u64)
+        out_tan[d3] = std.simd.f32x4.lane(vt0, 0u64)
+        out_tan[d3 + 1u64] = std.simd.f32x4.lane(vt0, 1u64)
+        out_tan[d3 + 2u64] = std.simd.f32x4.lane(vt0, 2u64)
+        out_bin[d3] = std.simd.f32x4.lane(vt0, 3u64)
+        out_bin[d3 + 1u64] = std.simd.f32x4.lane(vt1, 2u64)
+        out_bin[d3 + 2u64] = std.simd.f32x4.lane(vt1, 3u64)
+
+        if has_col {
+            let vc: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o + 80u64)
+            std.simd.f32x4.store_slice(vc, mut out_col, d4)
+        }
+
+        if has_skin {
+            if rigid {
+                let j0: f32 = le32_at(raw_verts, o + j_off).to_f32()
+                std.simd.f32x4.store_slice(std.simd.f32x4.splat(j0), mut out_skin_idx, d4)
+                std.simd.f32x4.store_slice(v_rigid_w, mut out_skin_w, d4)
+            } else {
+                let j0: f32 = le32_at(raw_verts, o + j_off).to_f32()
+                let j1: f32 = le32_at(raw_verts, o + j_off + 4u64).to_f32()
+                let j2: f32 = le32_at(raw_verts, o + j_off + 8u64).to_f32()
+                let j3: f32 = le32_at(raw_verts, o + j_off + 12u64).to_f32()
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.from_array([j0, j1, j2, j3]),
+                    mut out_skin_idx,
+                    d4,
+                )
+                let vw: simd<f32, 4> = std.simd.f32x4.load(raw_verts, o + w_off)
+                std.simd.f32x4.store_slice(vw, mut out_skin_w, d4)
+            }
+        }
+
+        o = o + st
+        d3 = d3 + 3u64
+        d2 = d2 + 2u64
+        d4 = d4 + 4u64
+        continue(i + 1u64)
+    }
+
+    n_verts
+}
+
+@export("blood_alo_inspect")
+pub fn blood_alo_inspect(bytes: [u8], mut out_stats: [u32]) -> u32 {
+    alo_inspect_impl(bytes, mut out_stats)
+}
+
+@export("blood_alo_deinterleave")
+pub fn blood_alo_deinterleave(
+    raw_verts: [u8],
+    n_verts: u32,
+    stride: u32,
+    flags: u32,
+    mut out_pos: [f32],
+    mut out_nrm: [f32],
+    mut out_uv: [f32],
+    mut out_tan: [f32],
+    mut out_bin: [f32],
+    mut out_col: [f32],
+    mut out_skin_idx: [f32],
+    mut out_skin_w: [f32],
+) -> u32 {
+    alo_deinterleave_impl(
+        raw_verts,
+        n_verts,
+        stride,
+        flags,
+        mut out_pos,
+        mut out_nrm,
+        mut out_uv,
+        mut out_tan,
+        mut out_bin,
+        mut out_col,
+        mut out_skin_idx,
+        mut out_skin_w,
+    )
+}

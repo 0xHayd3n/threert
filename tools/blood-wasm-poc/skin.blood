@@ -1,0 +1,232 @@
+namespace threert_blood_poc;
+
+/// Checks that all 16 `f32` elements of a matrix at `base` are finite using 4 SIMD128 comparisons.
+@inline(always)
+@overflow(wrap)
+priv fn mat4_is_finite_simd(xs: [f32], base: u64) -> bool {
+    let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let c0: simd<f32, 4> = std.simd.f32x4.load_slice(xs, base)
+    let c1: simd<f32, 4> = std.simd.f32x4.load_slice(xs, base + 4u64)
+    let c2: simd<f32, 4> = std.simd.f32x4.load_slice(xs, base + 8u64)
+    let c3: simd<f32, 4> = std.simd.f32x4.load_slice(xs, base + 12u64)
+    let s: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.sub(c0, c0), std.simd.f32x4.sub(c1, c1)),
+        std.simd.f32x4.add(std.simd.f32x4.sub(c2, c2), std.simd.f32x4.sub(c3, c3)),
+    )
+    std.simd.boolx4.bitmask(s == vzero) == 15u32
+}
+
+/// Computes `out[out_base..out_base+16] = A * B` (column-major 4x4) in SIMD128 registers.
+@inline(always)
+@overflow(wrap)
+priv fn mat4_mul_cols_to_slice(
+    a0: simd<f32, 4>,
+    a1: simd<f32, 4>,
+    a2: simd<f32, 4>,
+    a3: simd<f32, 4>,
+    b: [f32],
+    b_base: u64,
+    mut out: [f32],
+    out_base: u64,
+) {
+    let col0: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 1u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 2u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 3u64])),
+        ),
+    )
+    let col1: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 4u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 5u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 6u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 7u64])),
+        ),
+    )
+    let col2: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 8u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 9u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 10u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 11u64])),
+        ),
+    )
+    let col3: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 12u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 13u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 14u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 15u64])),
+        ),
+    )
+    std.simd.f32x4.store_slice(col0, mut out, out_base)
+    std.simd.f32x4.store_slice(col1, mut out, out_base + 4u64)
+    std.simd.f32x4.store_slice(col2, mut out, out_base + 8u64)
+    std.simd.f32x4.store_slice(col3, mut out, out_base + 12u64)
+}
+
+/// Computes `C = A * B` completely in SIMD128 registers, returning the 4 columns `(c0, c1, c2, c3)`.
+@inline(always)
+@overflow(wrap)
+priv fn mat4_mul_cols_reg(
+    a0: simd<f32, 4>,
+    a1: simd<f32, 4>,
+    a2: simd<f32, 4>,
+    a3: simd<f32, 4>,
+    b: [f32],
+    b_base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let col0: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 1u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 2u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 3u64])),
+        ),
+    )
+    let col1: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 4u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 5u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 6u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 7u64])),
+        ),
+    )
+    let col2: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 8u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 9u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 10u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 11u64])),
+        ),
+    )
+    let col3: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 12u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 13u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 14u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 15u64])),
+        ),
+    )
+    (col0, col1, col2, col3)
+}
+
+/// Pure Blood SIMD128 skeletal skin palette evaluator (zero `unsafe`, zero heap allocations).
+/// Exact mathematical parity with `rattle_skin_eval_batch` in `tools/rt2rs/wasm_engine.rs`:
+/// - `bone_map.len() == 0`: identity palette mapping (`slot -> slot`)
+/// - `bind_pair.len() == 0`: identity bind fast path (`out[s] = world[idx] * inv_bind[idx]`)
+/// - `bind_pair.len() == 32`: `[bind_inv (16), bind (16)]` (`out[s] = bind_inv * world[idx] * inv_bind[idx] * bind`)
+/// - Pre-validates indices & finiteness so invalid inputs return `0` without writing `out`.
+@overflow(wrap)
+pub fn skin_eval_batch_impl(
+    world: [f32],
+    inv_bind: [f32],
+    bone_count: u32,
+    bone_map: [u32],
+    palette_count: u32,
+    bind_pair: [f32],
+    mut out: [f32],
+) -> u32 {
+    let bones: u64 = bone_count.to_u64()
+    let pal: u64 = palette_count.to_u64()
+    if bones == 0u64 || pal == 0u64 {
+        return 0u32
+    }
+    let has_map: bool = bone_map.len() > 0u64
+    if !has_map && pal > bones {
+        return 0u32
+    }
+    if has_map && bone_map.len() < pal {
+        return 0u32
+    }
+    let bone_floats: u64 = bones * 16u64
+    let out_floats: u64 = pal * 16u64
+    if world.len() < bone_floats || inv_bind.len() < bone_floats || out.len() < out_floats {
+        return 0u32
+    }
+    let has_bind: bool = bind_pair.len() > 0u64
+    if has_bind {
+        if bind_pair.len() < 32u64
+            || !mat4_is_finite_simd(bind_pair, 0u64)
+            || !mat4_is_finite_simd(bind_pair, 16u64)
+        {
+            return 0u32
+        }
+    }
+
+    // Pass 1: SIMD finiteness & map bounds pre-validation (no partial writes on error).
+    loop (slot: u64 = 0u64) {
+        if slot >= pal { break }
+        let idx: u64 = if has_map { bone_map[slot].to_u64() } else { slot }
+        if idx >= bones {
+            return 0u32
+        }
+        let base: u64 = idx * 16u64
+        if !mat4_is_finite_simd(world, base) || !mat4_is_finite_simd(inv_bind, base) {
+            return 0u32
+        }
+        continue(slot + 1u64)
+    }
+
+    // Pass 2: SIMD128 skin evaluation directly in registers -> out slice.
+    if !has_bind {
+        loop (slot: u64 = 0u64) {
+            if slot >= pal { break }
+            let idx: u64 = if has_map { bone_map[slot].to_u64() } else { slot }
+            let base: u64 = idx * 16u64
+            let w0: simd<f32, 4> = std.simd.f32x4.load_slice(world, base)
+            let w1: simd<f32, 4> = std.simd.f32x4.load_slice(world, base + 4u64)
+            let w2: simd<f32, 4> = std.simd.f32x4.load_slice(world, base + 8u64)
+            let w3: simd<f32, 4> = std.simd.f32x4.load_slice(world, base + 12u64)
+            mat4_mul_cols_to_slice(w0, w1, w2, w3, inv_bind, base, mut out, slot * 16u64)
+            continue(slot + 1u64)
+        }
+    } else {
+        let bi0: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 0u64)
+        let bi1: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 4u64)
+        let bi2: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 8u64)
+        let bi3: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 12u64)
+        loop (slot: u64 = 0u64) {
+            if slot >= pal { break }
+            let idx: u64 = if has_map { bone_map[slot].to_u64() } else { slot }
+            let base: u64 = idx * 16u64
+            let (t0_0, t0_1, t0_2, t0_3) = mat4_mul_cols_reg(bi0, bi1, bi2, bi3, world, base)
+            let (t1_0, t1_1, t1_2, t1_3) = mat4_mul_cols_reg(t0_0, t0_1, t0_2, t0_3, inv_bind, base)
+            mat4_mul_cols_to_slice(t1_0, t1_1, t1_2, t1_3, bind_pair, 16u64, mut out, slot * 16u64)
+            continue(slot + 1u64)
+        }
+    }
+
+    palette_count
+}
+
+@export("blood_skin_eval_batch")
+pub fn blood_skin_eval_batch(
+    world: [f32],
+    inv_bind: [f32],
+    bone_count: u32,
+    bone_map: [u32],
+    palette_count: u32,
+    bind_pair: [f32],
+    mut out: [f32],
+) -> u32 {
+    skin_eval_batch_impl(world, inv_bind, bone_count, bone_map, palette_count, bind_pair, mut out)
+}

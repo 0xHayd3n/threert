@@ -1,4 +1,12 @@
 import {BufferAttribute, BufferGeometry, LineBasicMaterial, LineSegments, Vector3} from './scene.impl.mjs';
+import {engine as attachedEngine, bloodEngine as attachedBlood} from './engine_abi.mjs';
+
+const navCleanup = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(ref => {
+      if (ref.handle && ref.w) { ref.w.rattle_nav_destroy?.(ref.handle); ref.handle = 0; }
+      ref.w = null;
+    })
+  : null;
 
 const asPoint = point => point?.x === undefined ? new Vector3().fromArray(point) : new Vector3().copy(point);
 const side = (a,b,c) => (b.x-a.x)*(c.z-a.z)-(b.z-a.z)*(c.x-a.x);
@@ -6,13 +14,90 @@ const sameXZ = (a,b) => a.x===b.x && a.z===b.z;
 const clamp = (v,a,b) => Math.max(a,Math.min(b,v));
 const distanceSq = (a,b) => (a.x-b.x)**2+(a.y-b.y)**2+(a.z-b.z)**2;
 
+function buildWasmNavMesh(w, attr, index, maxSlopeAngle) {
+  const vertCount = attr.count;
+  const posFloats = vertCount * 3;
+  for (let i = 0; i < posFloats; i++) {
+    if (!Number.isFinite(attr.array[i])) throw new RangeError('Non-finite navigation vertex');
+  }
+  const idxLen = index?.length ?? vertCount;
+  if (index) {
+    for (let i = 0; i + 2 < idxLen; i += 3) {
+      const a = index[i], b = index[i + 1], c = index[i + 2];
+      if (!(a >= 0 && a < vertCount && b >= 0 && b < vertCount && c >= 0 && c < vertCount)) {
+        throw new RangeError('Invalid navigation triangle');
+      }
+    }
+  }
+  if (vertCount === 0 || idxLen < 3) return new NavMesh([], []);
+  const posBytes = posFloats * 4;
+  const idxCount = index ? index.length : 0;
+  const idxBytes = idxCount * 4;
+  const total = posBytes + idxBytes;
+  const base = w.rattle_alloc(total);
+  if (!base) throw new Error(`Cannot allocate ${total} WASM bytes for navmesh`);
+  let handle = 0;
+  try {
+    const posDst = new Float32Array(w.memory.buffer, base, posFloats);
+    if (attr.array instanceof Float32Array && attr.array.length >= posFloats) {
+      posDst.set(attr.array.length === posFloats ? attr.array : attr.array.subarray(0, posFloats));
+    } else {
+      for (let i = 0; i < posFloats; i++) posDst[i] = attr.array[i];
+    }
+    let idxPtr = 0;
+    if (idxCount) {
+      idxPtr = base + posBytes;
+      new Uint32Array(w.memory.buffer, idxPtr, idxCount).set(index);
+    }
+    handle = w.rattle_nav_build(base, posFloats, idxPtr, idxCount, Math.cos(maxSlopeAngle));
+  } finally {
+    w.rattle_free(base, total);
+  }
+  if (!handle) throw new Error('WASM navmesh build failed');
+  const polyCount = w.rattle_nav_poly_count(handle);
+  const vertices = [], polys = [];
+  if (polyCount > 0) {
+    const pv = new Uint32Array(w.memory.buffer, w.rattle_nav_poly_verts_ptr(handle), polyCount * 3);
+    const pn = new Int32Array(w.memory.buffer, w.rattle_nav_poly_neighbors_ptr(handle), polyCount * 3);
+    const remap = new Int32Array(vertCount).fill(-1);
+    for (let i = 0; i < polyCount * 3; i++) {
+      const rep = pv[i];
+      if (remap[rep] < 0) {
+        remap[rep] = vertices.length;
+        vertices.push(new Vector3().fromArray(attr.array, rep * 3));
+      }
+    }
+    for (let p = 0; p < polyCount; p++) {
+      const o = p * 3;
+      const corners = [remap[pv[o]], remap[pv[o + 1]], remap[pv[o + 2]]];
+      const a = vertices[corners[0]], b = vertices[corners[1]], c = vertices[corners[2]];
+      const normal = new Vector3().subVectors(b, a).cross(new Vector3().subVectors(c, a));
+      const len = normal.length();
+      polys.push({
+        vertices: corners,
+        neighbors: [pn[o], pn[o + 1], pn[o + 2]],
+        center: a.clone().add(b).add(c).multiplyScalar(1 / 3),
+        area: len * 0.5,
+        normal: normal.multiplyScalar(1 / len),
+      });
+    }
+  }
+  const nav = new NavMesh(vertices, polys);
+  nav._attachWasm(w, handle);
+  return nav;
+}
+
 // Walkable polygons wind clockwise in XZ (positive Y normals). Neighbour j
 // lies across vertices j and (j+1)%3. Exact xyz welding joins attribute seams.
 export class NavMeshBuilder {
-  static fromGeometry(geometry,{maxSlopeAngle=Math.PI/4}={}) {
+  static fromGeometry(geometry,{maxSlopeAngle=Math.PI/4,engine:customEngine}={}) {
     const attr=geometry.attributes.position, index=geometry.index?.array;
     if (attr?.itemSize!==3 || !(maxSlopeAngle>=0 && maxSlopeAngle<=Math.PI/2)) {
       throw new RangeError('Expected xyz vertices and a slope angle between 0 and π/2');
+    }
+    const w = customEngine === null ? null : (customEngine ?? attachedEngine);
+    if (w && typeof w.rattle_nav_build === 'function') {
+      return buildWasmNavMesh(w, attr, index, maxSlopeAngle);
     }
     const vertices=[], polys=[], ids=new Uint32Array(attr.count), weld=new Map(), edges=new Map();
     for (let i=0;i<attr.count;i++) {
@@ -140,8 +225,73 @@ function funnel(portals) {
 }
 
 export class NavMesh {
-  constructor(vertices=[],polys=[]) { this.vertices=vertices; this.polys=polys; }
+  constructor(vertices=[],polys=[]) {
+    this.vertices=vertices; this.polys=polys;
+    this._wasmRef = { w: null, handle: 0 };
+    this._bloodPack = null;
+  }
+  _ensureBloodPack(bw) {
+    if (!bw?.blood_nav_find_nearest || !this.polys.length) return null;
+    if (this._bloodPack && this._bloodPack.bw === bw && this._bloodPack.pc === this.polys.length) return this._bloodPack;
+    this._releaseBloodPack();
+    const nv = this.vertices.length, pc = this.polys.length;
+    const vBytes = nv * 12, pvBytes = pc * 12, pnBytes = pc * 12;
+    const pvOff = (vBytes + 15) & ~15;
+    const pnOff = (pvOff + pvBytes + 15) & ~15;
+    const ptOff = (pnOff + pnBytes + 15) & ~15;
+    const total = ptOff + 16;
+    const ptr = bw.blood_alloc(total, 16) >>> 0;
+    if (!ptr) return null;
+    const buf = bw.memory.buffer;
+    const vArr = new Float32Array(buf, ptr, nv * 3);
+    for (let i = 0; i < nv; i++) { const v = this.vertices[i]; vArr[i * 3] = v.x; vArr[i * 3 + 1] = v.y; vArr[i * 3 + 2] = v.z; }
+    const pvArr = new Uint32Array(buf, ptr + pvOff, pc * 3);
+    const pnArr = new Float32Array(buf, ptr + pnOff, pc * 3);
+    for (let i = 0; i < pc; i++) {
+      const p = this.polys[i];
+      pvArr[i * 3] = p.vertices[0]; pvArr[i * 3 + 1] = p.vertices[1]; pvArr[i * 3 + 2] = p.vertices[2];
+      pnArr[i * 3] = p.normal.x; pnArr[i * 3 + 1] = p.normal.y; pnArr[i * 3 + 2] = p.normal.z;
+    }
+    this._bloodPack = { bw, ptr, bytes: total, nv, pc, pvOff, pnOff, ptOff };
+    return this._bloodPack;
+  }
+  _releaseBloodPack() {
+    const bp = this._bloodPack;
+    if (bp && bp.ptr) { try { bp.bw.blood_free(bp.ptr, bp.bytes); } catch {} }
+    this._bloodPack = null;
+  }
+  _attachWasm(w, handle) {
+    this.dispose();
+    this._wasmRef.w = w;
+    this._wasmRef.handle = handle;
+    navCleanup?.register(this, this._wasmRef, this._wasmRef);
+  }
+  dispose() {
+    this._releaseBloodPack();
+    const ref = this._wasmRef;
+    if (!ref || !ref.handle) return;
+    navCleanup?.unregister(ref);
+    ref.w?.rattle_nav_destroy?.(ref.handle);
+    ref.handle = 0;
+    ref.w = null;
+  }
   findNearestPoly(point) {
+    const ref = this._wasmRef;
+    const x = point?.x !== undefined ? point.x : point[0];
+    const y = point?.y !== undefined ? point.y : point[1];
+    const z = point?.z !== undefined ? point.z : point[2];
+    if (attachedBlood?.blood_nav_find_nearest && !ref.handle && Number.isFinite(x + y + z)) {
+      const bp = this._ensureBloodPack(attachedBlood);
+      if (bp) {
+        return bp.bw.blood_nav_find_nearest(
+          bp.ptr, bp.nv * 3, bp.ptr + bp.pvOff, bp.pc * 3, bp.ptr + bp.pnOff, bp.pc * 3,
+          bp.pc, x, y, z, bp.ptr + bp.ptOff, 3
+        );
+      }
+    }
+    if (ref.handle && ref.w?.rattle_nav_find_nearest) {
+      if (Number.isFinite(x + y + z)) return ref.w.rattle_nav_find_nearest(ref.handle, x, y, z);
+    }
     const p=asPoint(point), out=new Vector3();
     let best=Infinity, id=-1;
     for (let i=0;i<this.polys.length;i++) {
@@ -152,6 +302,23 @@ export class NavMesh {
     return id;
   }
   findPath(start,goal) {
+    const ref = this._wasmRef;
+    if (ref.handle && ref.w?.rattle_nav_find_path) {
+      const sx = start?.x !== undefined ? start.x : start[0];
+      const sy = start?.y !== undefined ? start.y : start[1];
+      const sz = start?.z !== undefined ? start.z : start[2];
+      const gx = goal?.x !== undefined ? goal.x : goal[0];
+      const gy = goal?.y !== undefined ? goal.y : goal[1];
+      const gz = goal?.z !== undefined ? goal.z : goal[2];
+      if (Number.isFinite(sx + sy + sz + gx + gy + gz)) {
+        const count = ref.w.rattle_nav_find_path(ref.handle, sx, sy, sz, gx, gy, gz);
+        if (count <= 0) return [];
+        const data = new Float32Array(ref.w.memory.buffer, ref.w.rattle_nav_path_ptr(ref.handle), count * 3);
+        const out = new Array(count);
+        for (let i = 0; i < count; i++) out[i] = new Vector3(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]);
+        return out;
+      }
+    }
     const {vertices,polys}=this, n=polys.length;
     start=asPoint(start); goal=asPoint(goal);
     const source=this.findNearestPoly(start), dest=this.findNearestPoly(goal);
@@ -262,8 +429,96 @@ export class NavCrowd {
   update(dt) {
     if (!(dt>0 && Number.isFinite(dt))) return this;
     const steps=Math.min(128,Math.ceil(dt/.1)), delta=dt/steps;
+    const ref = this.navMesh?._wasmRef;
+    const n = this._active.length;
+    if (n && !ref?.handle && attachedBlood?.blood_nav_step_crowd && this.navMesh?.polys?.length) {
+      const bp = this.navMesh._ensureBloodPack(attachedBlood);
+      if (bp) {
+        const bw = bp.bw, bytes = Math.ceil((n * 44) / 16) * 16 || 16;
+        const ptr = bw.blood_alloc(bytes, 16) >>> 0;
+        if (ptr) {
+          try {
+            for (let step = 0; step < steps; step++) this._advanceBlood(delta, bp, ptr);
+            return this;
+          } finally {
+            bw.blood_free(ptr, bytes);
+          }
+        }
+      }
+    }
+    if (n && ref?.handle && ref.w?.rattle_nav_step_crowd) {
+      const w = ref.w, bytes = n * 44;
+      const ptr = w.rattle_alloc(bytes);
+      if (ptr) {
+        try {
+          for (let step = 0; step < steps; step++) this._advanceWasm(delta, w, ref.handle, ptr);
+          return this;
+        } finally {
+          w.rattle_free(ptr, bytes);
+        }
+      }
+    }
     for (let step=0;step<steps;step++) this._advance(delta);
     return this;
+  }
+  _advanceBlood(dt, bp, ptr) {
+    const bw = bp.bw, agents = this._active, n = agents.length;
+    const buf = new Float32Array(bw.memory.buffer, ptr, n * 11);
+    for (let i = 0; i < n; i++) {
+      const a = agents[i];
+      const desired = a.desiredVelocity.set(0, 0, 0);
+      while (a.waypoint < a.path.length) {
+        const target = a.path[a.waypoint], distance = a.position.distanceTo(target);
+        if (distance < 1e-5) { a.waypoint++; continue; }
+        desired.subVectors(target, a.position).multiplyScalar(Math.min(a.maxSpeed / distance, 1 / dt));
+        break;
+      }
+      a.velocity.copy(desired);
+      const o = i * 11;
+      buf[o] = a.position.x; buf[o + 1] = a.position.y; buf[o + 2] = a.position.z;
+      buf[o + 3] = a.velocity.x; buf[o + 4] = a.velocity.y; buf[o + 5] = a.velocity.z;
+      buf[o + 6] = desired.x; buf[o + 7] = desired.y; buf[o + 8] = desired.z;
+      buf[o + 9] = a.radius; buf[o + 10] = a.maxSpeed;
+    }
+    const ok = bw.blood_nav_step_crowd(
+      bp.ptr, bp.nv * 3, bp.ptr + bp.pvOff, bp.pc * 3, bp.ptr + bp.pnOff, bp.pc * 3,
+      bp.pc, ptr, n * 11, n, dt
+    );
+    if (ok < 0) { this._advance(dt); return; }
+    const out = new Float32Array(bw.memory.buffer, ptr, n * 11);
+    for (let i = 0; i < n; i++) {
+      const a = agents[i], o = i * 11;
+      a.position.set(out[o], out[o + 1], out[o + 2]);
+      a.velocity.set(out[o + 3], out[o + 4], out[o + 5]);
+    }
+  }
+  _advanceWasm(dt, w, navId, ptr) {
+    const agents = this._active, n = agents.length;
+    const buf = new Float32Array(w.memory.buffer, ptr, n * 11);
+    for (let i = 0; i < n; i++) {
+      const a = agents[i];
+      const desired = a.desiredVelocity.set(0, 0, 0);
+      while (a.waypoint < a.path.length) {
+        const target = a.path[a.waypoint], distance = a.position.distanceTo(target);
+        if (distance < 1e-5) { a.waypoint++; continue; }
+        desired.subVectors(target, a.position).multiplyScalar(Math.min(a.maxSpeed / distance, 1 / dt));
+        break;
+      }
+      a.velocity.copy(desired);
+      const o = i * 11;
+      buf[o] = a.position.x; buf[o + 1] = a.position.y; buf[o + 2] = a.position.z;
+      buf[o + 3] = a.velocity.x; buf[o + 4] = a.velocity.y; buf[o + 5] = a.velocity.z;
+      buf[o + 6] = desired.x; buf[o + 7] = desired.y; buf[o + 8] = desired.z;
+      buf[o + 9] = a.radius; buf[o + 10] = a.maxSpeed;
+    }
+    const ok = w.rattle_nav_step_crowd(navId, ptr, n, dt);
+    if (ok < 0) { this._advance(dt); return; }
+    const out = new Float32Array(w.memory.buffer, ptr, n * 11);
+    for (let i = 0; i < n; i++) {
+      const a = agents[i], o = i * 11;
+      a.position.set(out[o], out[o + 1], out[o + 2]);
+      a.velocity.set(out[o + 3], out[o + 4], out[o + 5]);
+    }
   }
   _advance(dt) {
     const agents=this._active, nav=this.navMesh;

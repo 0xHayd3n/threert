@@ -39,7 +39,7 @@ test('TypeScript value exports match all four ES module entry points in both dir
     }
   }
   const expected = [...names].sort();
-  assert.equal(expected.length, 616);
+  assert.equal(expected.length, 626);
   const literals = [...declarations.matchAll(/^export const (\w+): ('[^']*'|-?\d+);$/gm)];
   assert.equal(literals.length, 218);
   for (const [, name, literal] of literals) {
@@ -51,11 +51,12 @@ test('TypeScript value exports match all four ES module entry points in both dir
     BufferGeometryUtils ColorRamp CompactSkinPalette Depth24PlusFormat Depth24PlusStencil8Format Depth32FloatFormat
     Disposable DragControls ETC2Format EXRLoader Easing EffectComposer EqualStencilOp FlyControls FrameGraph GLTFLoader
     GLTFLoaderV2 InstancedSkinAtlas MapControls NotEqualStencilOp OBJLoader OrbitControls PLYLoader PingPongTarget
-    PointerLockControls R16FFormat RG16FFormat RGBA16FFormat RGBA32FFormat RGBELoader Reflector STLLoader ShaderFamilyRegistry
-    TrackballControls TransformControls WebGL2Renderer WebGPURenderer WebXRManager attachAnimationClipHelpers
-    buildCurvedTerrainGrid buildExtrudeGeometry cloneUniforms cloneUniformsGroups computeMorphedAttributes createAutoRenderer
-    createWalker decodeCompressedBlock encodePNG estimateBytesUsed float32ToFloat16Array generateAtmosphereLuts
-    generateCloudVolumes generateStarCatalog geometryToJSON hullTextures initRattleEngine interleaveAttributes mergeAttributes
+    PointerLockControls R16FFormat RG16FFormat RGBA16FFormat RGBA32FFormat RGBELoader RattleFramePrep RattleMatrixBatch RattleRig RattleSkinEvaluator RattleSoaScene
+    RattleSpatialQuery RattleSphereCuller Reflector STLLoader ShaderFamilyRegistry TrackballControls TransformControls WebGL2Renderer
+    WebGPURenderer WebXRManager attachAnimationClipHelpers buildCurvedTerrainGrid buildExtrudeGeometry cloneUniforms
+    cloneUniformsGroups computeMorphedAttributes createAutoRenderer createWalker cullSpheresBatch decodeCompressedBlock
+    encodePNG estimateBytesUsed evalSkinBatch float32ToFloat16Array generateAtmosphereLuts generateCloudVolumes
+    generateStarCatalog geometryToJSON hullTextures initBloodEngine initRattleEngine interleaveAttributes mergeAttributes
     mergeGeometries mergeUniforms mergeVertices releaseSharedResources simple toCreasedNormals toTrianglesDrawMode`.split(/\s+/));
   const jsm = await import('../src/three_jsm_extras.mjs');
   assert.equal(Object.keys(jsm).length, 11);
@@ -86,7 +87,7 @@ test('TypeScript value exports match all four ES module entry points in both dir
   assert.equal(legacy.type, T.UnsignedByteType);
   assert.equal(T.WebGLRenderer, T.WebGL2Renderer);
   assert.ok(new T.WebGLRenderTarget(1, 1) instanceof T.RenderTarget);
-  console.log('419/419 r169 names, 616/616 declared JS values, 4 matching imports');
+  console.log('419/419 r169 names, 624/624 declared JS values, 4 matching imports');
 });
 
 test('default module-relative WASM, exact ABI and real geometry / OBJ / PNG operations', async t => {
@@ -98,7 +99,17 @@ test('default module-relative WASM, exact ABI and real geometry / OBJ / PNG oper
   for (const [, name] of declarations.matchAll(/\b((?:rattle|eaw|atmo|clouds|sky|terrain|test)_\w+)\(/g)) abi.add(name);
   assert.deepEqual(WebAssembly.Module.exports(module).map(e => e.name).sort(), [...abi].sort());
   const contract = await readFile(new URL('../src/ENGINE_WASM_ABI.md', import.meta.url), 'utf8');
-  const [beforeCrates, crates] = contract.split('## 13.');
+  const [beforeRuntime, runtime] = contract.split('## 14.');
+  assert.ok(runtime, 'missing Section 14');
+  const [sec14, after14] = runtime.split('## 15.');
+  assert.ok(after14, 'missing Section 15');
+  const [sec15, after15] = after14.split('## 16.');
+  assert.ok(after15, 'missing Section 16');
+  const [sec16, after16] = after15.split('## 17.');
+  assert.ok(after16, 'missing Section 17');
+  const [sec17, sec18] = after16.split('## 18.');
+  assert.ok(sec18, 'missing Section 18');
+  const [beforeCrates, crates] = beforeRuntime.split('## 13.');
   assert.ok(crates, 'missing Section 13');
   for (const name of ['rattle_sort_splats', 'test_crates_a', 'test_crates_b']) assert.ok(crates.includes(name + '('), name);
   const [beforeHDR, hdr] = beforeCrates.split('## 12.');
@@ -109,15 +120,30 @@ test('default module-relative WASM, exact ABI and real geometry / OBJ / PNG oper
   assert.ok(hdr, 'missing Section 12');
   const added = [...abi].filter(name => /^(?:atmo_|clouds_|sky_|terrain_|test_atmosphere)/.test(name));
   const rgbe = [...abi].filter(name => /^(?:rattle_(?:parse_)?rgbe_|test_v04_)/.test(name));
+  const soa = [...abi].filter(name => /^(?:rattle_soa_|rattle_cull_spheres|rattle_mat4_mul_batch_simd)/.test(name));
+  const rig = [...abi].filter(name => /^(?:rattle_rig_|rattle_skin_eval_batch)/.test(name));
+  const meshlet = [...abi].filter(name => /^rattle_meshlet_/.test(name));
+  const softbody = [...abi].filter(name => /^rattle_softbody_/.test(name));
+  const nav = [...abi].filter(name => /^rattle_nav_/.test(name));
   assert.equal(added.length, 28);
   assert.equal(rgbe.length, 7);
-  assert.equal(WebAssembly.Module.exports(module).filter(e => e.kind === 'function').length, 131);
+  assert.equal(soa.length, 26);
+  assert.equal(rig.length, 11);
+  assert.equal(meshlet.length, 13);
+  assert.equal(softbody.length, 16);
+  assert.equal(nav.length, 10);
+  assert.equal(WebAssembly.Module.exports(module).filter(e => e.kind === 'function').length, 207);
   for (const name of added) assert.ok(orbital.includes(name + '('), name);
   for (const name of rgbe) assert.ok(hdr.includes(name + '('), name);
+  for (const name of soa) assert.ok(sec14.includes(name + '('), name);
+  for (const name of rig) assert.ok(sec15.includes(name + '('), name);
+  for (const name of meshlet) assert.ok(sec16.includes(name + '('), name);
+  for (const name of softbody) assert.ok(sec17.includes(name + '('), name);
+  for (const name of nav) assert.ok(sec18.includes(name + '('), name);
   for (const name of abi) {
     if (/^rattle_(?:alo_|parse_alo|decode_bc|bc_out_)/.test(name)) assert.ok(section.includes(name + '('), name);
   }
-  console.log(`${bytes.length} bytes, 131 WASM function exports + memory, 0 imports`);
+  console.log(`${bytes.length} bytes, 207 WASM function exports + memory, 0 imports`);
   // Node fetch has no file: support. Exercise the actual URL and streaming decoder without a server.
   t.mock.method(globalThis, 'fetch', async input => {
     assert.equal(String(input), url.href);

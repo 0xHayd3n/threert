@@ -81,7 +81,7 @@ export class Color {
 
 // Both fixed and programmable materials share the same version and lifetime contract.
 export class Material extends Disposable {
-  isMaterial = true; name = ''; userData = {}; version = 0; _needsUpdate = false;
+  isMaterial = true; name = ''; userData = {}; version = 0; stateVersion = -1; bindingRevision = -1; _needsUpdate = false;
   visible = true; depthTest = true; depthWrite = true; colorWrite = true; alphaTest = 0;
   polygonOffset = false; polygonOffsetFactor = 0; polygonOffsetUnits = 0;
   vertexColors = false; premultipliedAlpha = false; fog = true; toneMapped = true; forceSinglePass = false;
@@ -133,15 +133,18 @@ export function simple(spec) {
   return {...spec,match:spec.match ?? (material => matchesSource(spec,material))};
 }
 export class ShaderFamilyRegistry {
-  _families = new Map();
+  _families = new Map(); _version = 0;
   static simple = simple;
   simple(spec) { return simple(spec); }
   register(name,spec) {
     if (typeof name === 'object') { spec = name; name = spec.name; }
     if (!name || !spec) throw new TypeError('Expected a named shader family');
-    this._families.set(name,{...spec,name}); return this;
+    this._families.set(name,{...spec,name}); this._version++; return this;
   }
-  unregister(name) { return this._families.delete(name); }
+  unregister(name) {
+    if (!this._families.delete(name)) return false;
+    this._version++; return true;
+  }
   list() { return [...this._families.keys()]; }
   match(material) {
     const named = this._families.get(material.wgsl) ?? this._families.get(material.userData?.shaderFamily);
@@ -185,10 +188,10 @@ export class CompactSkinPalette {
 
 export class InstancedSkinAtlas extends Texture {
   isInstancedSkinAtlas = true; format = 'rgba32float'; _dirty = new Set();
-  generateMipmaps = false; minFilter = NearestFilter; magFilter = NearestFilter;
   constructor(maxInstances) {
     if (!Number.isInteger(maxInstances) || maxInstances < 1) throw new RangeError('Expected a positive instance capacity');
     super({width:24*4,height:maxInstances});
+    this.generateMipmaps = false; this.minFilter = NearestFilter; this.magFilter = NearestFilter;
     this.data = this.image.data = new Float32Array(this.width*4*maxInstances);
     this._rowVersions = new Float64Array(maxInstances);
   }

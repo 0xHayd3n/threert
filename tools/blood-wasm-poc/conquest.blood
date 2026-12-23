@@ -1,0 +1,211 @@
+namespace threert_blood_poc;
+
+/// Formally verified Galactic Conquest Supply Line BFS + Quartermaster Depot reachability kernel.
+/// Matches `public/js/game/conquest-logistics.js` (`suppliedWorlds`) with zero heap allocations:
+/// - `planet_avail[i] == 1` iff planet `i` is available to the active faction and not contested.
+/// - CSR hyperlane adjacency: planet `u`'s neighbors are `adj_targets[adj_offsets[u] .. adj_offsets[u + 1]]`.
+/// - Marks `out_supplied[i] = 1` for every available planet reachable from `home_idx`.
+/// - When `depot_active != 0` and `depot_idx` is valid & available, also marks `depot_idx` and the
+///   first up to 3 available neighbors of `depot_idx` in `adj_targets` order.
+/// Returns the total count of supplied worlds (`>= 0`), or `-1` on invalid slice lengths.
+@overflow(wrap)
+pub fn supplied_worlds_impl(
+    planet_count: u32,
+    home_idx: i32,
+    depot_idx: i32,
+    depot_active: u32,
+    planet_avail: [u8],
+    adj_offsets: [u32],
+    adj_targets: [u32],
+    mut queue_scratch: [u32],
+    mut out_supplied: [u8],
+) -> i32 {
+    let n: u64 = planet_count.to_u64()
+    if n == 0u64 {
+        return 0i32
+    }
+    if planet_avail.len() < n
+        || adj_offsets.len() < n + 1u64
+        || queue_scratch.len() < n
+        || out_supplied.len() < n
+    {
+        return -1i32
+    }
+
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        out_supplied[i] = 0u8
+        continue(i + 1u64)
+    }
+
+    let count: u64 = 0u64
+    let q_tail: u64 = 0u64
+
+    if home_idx >= 0i32 && home_idx.to_u64() < n {
+        let h: u64 = home_idx.to_u64()
+        if planet_avail[h] != 0u8 {
+            out_supplied[h] = 1u8
+            queue_scratch[0u64] = h.to_u32()
+            q_tail = 1u64
+            count = 1u64
+        }
+    }
+
+    let q_head: u64 = 0u64
+    let edges_len: u64 = adj_targets.len()
+    loop {
+        if q_head >= q_tail { break }
+        let u: u64 = queue_scratch[q_head].to_u64()
+        q_head = q_head + 1u64
+        let e_start: u64 = adj_offsets[u].to_u64()
+        let e_end: u64 = adj_offsets[u + 1u64].to_u64()
+        if e_start <= e_end && e_end <= edges_len {
+            loop (e: u64 = e_start) {
+                if e >= e_end { break }
+                let nb: u64 = adj_targets[e].to_u64()
+                if nb < n && out_supplied[nb] == 0u8 && planet_avail[nb] != 0u8 {
+                    out_supplied[nb] = 1u8
+                    if q_tail < n {
+                        queue_scratch[q_tail] = nb.to_u32()
+                        q_tail = q_tail + 1u64
+                    }
+                    count = count + 1u64
+                }
+                continue(e + 1u64)
+            }
+        }
+    }
+
+    // Quartermaster depot rule: opens depot + first 3 available outgoing neighbors.
+    if depot_active != 0u32 && depot_idx >= 0i32 && depot_idx.to_u64() < n {
+        let d: u64 = depot_idx.to_u64()
+        if planet_avail[d] != 0u8 {
+            if out_supplied[d] == 0u8 {
+                out_supplied[d] = 1u8
+                count = count + 1u64
+            }
+            let e_start: u64 = adj_offsets[d].to_u64()
+            let e_end: u64 = adj_offsets[d + 1u64].to_u64()
+            if e_start <= e_end && e_end <= edges_len {
+                let taken: u64 = 0u64
+                loop (e: u64 = e_start) {
+                    if e >= e_end || taken >= 3u64 { break }
+                    let nb: u64 = adj_targets[e].to_u64()
+                    if nb < n && planet_avail[nb] != 0u8 {
+                        taken = taken + 1u64
+                        if out_supplied[nb] == 0u8 {
+                            out_supplied[nb] = 1u8
+                            count = count + 1u64
+                        }
+                    }
+                    continue(e + 1u64)
+                }
+            }
+        }
+    }
+
+    count.to_i32()
+}
+
+/// Action codes for `orbit_step_impl` matching `public/js/game/conquest-logistics.js`:
+/// - `0`: `offerOrbit`  (flags: 1=eligible, 2=not_land, 4=attacker_won, 8=active_attacker, 16=orbit_held)
+/// - `1`: `chooseRecon` (flags: 1=eligible, 16=orbit_held)
+/// - `2`: `pruneOrbit`  (flags: 16=cur_orbit_held)
+/// - `3`: `consumeOrbit`(flags: 1=eligible, 2=is_land, 4=active_attacker, 8=not_raid, 16=orbit_held)
+///
+/// Writes `[next_planet, next_recon]` into `out_state[0..2]` and returns `1` or `0`.
+pub fn orbit_step_impl(
+    cur_planet: i32,
+    cur_recon: u32,
+    action: u32,
+    target_planet: i32,
+    flags: u32,
+    mut out_state: [i32],
+) -> u32 {
+    if out_state.len() < 2u64 {
+        return 0u32
+    }
+    let next_planet: i32 = cur_planet
+    let next_recon: i32 = if cur_recon != 0u32 && cur_planet >= 0i32 { 1i32 } else { 0i32 }
+    let ret: u32 = 0u32
+
+    if action == 0u32 {
+        // offerOrbit
+        let ok: bool = (flags & 31u32) == 31u32 && target_planet >= 0i32
+        if ok && !(cur_planet == target_planet && next_recon != 0i32) {
+            next_planet = target_planet
+            next_recon = 0i32
+            ret = 1u32
+        }
+    } else if action == 1u32 {
+        // chooseRecon
+        let ok: bool = (flags & 17u32) == 17u32
+            && cur_planet >= 0i32
+            && cur_planet == target_planet
+            && next_recon == 0i32
+        if ok {
+            next_recon = 1i32
+            ret = 1u32
+        }
+    } else if action == 2u32 {
+        // pruneOrbit
+        let held: bool = (flags & 16u32) != 0u32
+        if cur_planet >= 0i32 && !held {
+            next_planet = -1i32
+            next_recon = 0i32
+            ret = 1u32
+        }
+    } else if action == 3u32 {
+        // consumeOrbit
+        let matching_land: bool = (flags & 15u32) == 15u32
+            && cur_planet >= 0i32
+            && cur_planet == target_planet
+        if matching_land {
+            let held: bool = (flags & 16u32) != 0u32
+            ret = if next_recon != 0i32 && held { 1u32 } else { 0u32 }
+            next_planet = -1i32
+            next_recon = 0i32
+        }
+    }
+
+    out_state[0u64] = next_planet
+    out_state[1u64] = next_recon
+    ret
+}
+
+@export("blood_supplied_worlds")
+pub fn blood_supplied_worlds(
+    planet_count: u32,
+    home_idx: i32,
+    depot_idx: i32,
+    depot_active: u32,
+    planet_avail: [u8],
+    adj_offsets: [u32],
+    adj_targets: [u32],
+    mut queue_scratch: [u32],
+    mut out_supplied: [u8],
+) -> i32 {
+    supplied_worlds_impl(
+        planet_count,
+        home_idx,
+        depot_idx,
+        depot_active,
+        planet_avail,
+        adj_offsets,
+        adj_targets,
+        mut queue_scratch,
+        mut out_supplied,
+    )
+}
+
+@export("blood_orbit_step")
+pub fn blood_orbit_step(
+    cur_planet: i32,
+    cur_recon: u32,
+    action: u32,
+    target_planet: i32,
+    flags: u32,
+    mut out_state: [i32],
+) -> u32 {
+    orbit_step_impl(cur_planet, cur_recon, action, target_planet, flags, mut out_state)
+}

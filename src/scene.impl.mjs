@@ -1,4 +1,4 @@
-import { engine, scratch } from './engine_abi.mjs';
+import { engine, bloodEngine, scratch, bloodScratch } from './engine_abi.mjs';
 import { Box3, Layers, Matrix3, Quaternion, Sphere, Vector2, Vector3 } from './math_ext.mjs';
 import { Color, Material } from './shader_materials.mjs';
 import { CubeCamera, Disposable, Texture } from './render_targets.mjs';
@@ -13,61 +13,122 @@ const orders = {XYZ:[0,1,2,1],YXZ:[1,0,2,-1],ZXY:[2,0,1,1],ZYX:[2,1,0,-1],YZX:[1
 export class Euler {
   static DEFAULT_ORDER = 'XYZ';
   isEuler = true;
-  constructor(x = 0,y = 0,z = 0,order = Euler.DEFAULT_ORDER) { this.set(x,y,z,order); }
-  get x() { return this._x; } set x(x) { this._x = x; this.changed?.(); }
-  get y() { return this._y; } set y(y) { this._y = y; this.changed?.(); }
-  get z() { return this._z; } set z(z) { this._z = z; this.changed?.(); }
-  get order() { return this._order; } set order(value) { this._order = value; this.changed?.(); }
+  constructor(x = 0,y = 0,z = 0,order = Euler.DEFAULT_ORDER) {
+    this._x = x; this._y = y; this._z = z; this._order = order;
+    this._dirty = false; this._source = null; this.changed = null;
+  }
+  _refresh() {
+    this._dirty = false;
+    if (this._source !== null) this.setFromQuaternion(this._source,this._order,false);
+  }
+  get x() { if (this._dirty) this._refresh(); return this._x; }
+  set x(x) { if (this._dirty) this._refresh(); if (this._x === x && this.changed === null && this._source !== null) return; this._x = x; if (this.changed !== null) this.changed(); else if (this._source !== null) this._source.setFromEuler(this, false); }
+  get y() { if (this._dirty) this._refresh(); return this._y; }
+  set y(y) { if (this._dirty) this._refresh(); if (this._y === y && this.changed === null && this._source !== null) return; this._y = y; if (this.changed !== null) this.changed(); else if (this._source !== null) this._source.setFromEuler(this, false); }
+  get z() { if (this._dirty) this._refresh(); return this._z; }
+  set z(z) { if (this._dirty) this._refresh(); if (this._z === z && this.changed === null && this._source !== null) return; this._z = z; if (this.changed !== null) this.changed(); else if (this._source !== null) this._source.setFromEuler(this, false); }
+  get order() { return this._order; }
+  set order(value) { if (this._dirty) this._refresh(); if (this._order === value && this.changed === null && this._source !== null) return; this._order = value; if (this.changed !== null) this.changed(); else if (this._source !== null) this._source.setFromEuler(this, false); }
   _onChange(fn) { this.changed = fn; return this; }
-  _setNoNotify(x,y,z,order) { this._x = x; this._y = y; this._z = z; this._order = order; return this; }
-  set(x,y,z,order = this._order) { this._setNoNotify(x,y,z,order); this.changed?.(); return this; }
+  _setNoNotify(x,y,z,order) { this._dirty = false; this._x = x; this._y = y; this._z = z; this._order = order; return this; }
+  set(x,y,z,order = this._order) { this._setNoNotify(x,y,z,order); if (this.changed !== null) this.changed(); else if (this._source !== null) this._source.setFromEuler(this, false); return this; }
   copy(v) { return this.set(v.x,v.y,v.z,v.order); }
   clone() { return new Euler().copy(this); }
   fromArray(a) { return this.set(a[0],a[1],a[2],a[3]); }
-  toArray(a = [],i = 0) { a[i] = this.x; a[i+1] = this.y; a[i+2] = this.z; a[i+3] = this.order; return a; }
+  toArray(a = [],i = 0) { if (this._dirty) this._refresh(); a[i] = this._x; a[i+1] = this._y; a[i+2] = this._z; a[i+3] = this._order; return a; }
   setFromRotationMatrix(m,order = this._order,update = true) {
     // Permute the XYZ extraction; odd permutations reverse the handedness.
-    const [i,j,k,sign] = orders[order], e = m.elements, angles = [0,0,0];
+    const [i,j,k,sign] = orders[order], e = m.elements;
     const sine = sign*e[4*k+i];
-    angles[j] = Math.asin(Math.max(-1,Math.min(1,sine)));
+    const aj = Math.asin(Math.max(-1,Math.min(1,sine)));
+    let ai, ak = 0;
     if (Math.abs(sine)<.9999999) {
-      angles[i] = Math.atan2(-sign*e[4*k+j],e[5*k]);
-      angles[k] = Math.atan2(-sign*e[4*j+i],e[5*i]);
-    } else angles[i] = Math.atan2(sign*e[4*j+k],e[5*j]);
-    this._setNoNotify(...angles,order);
-    if (update) this.changed?.(); return this;
+      ai = Math.atan2(-sign*e[4*k+j],e[5*k]);
+      ak = Math.atan2(-sign*e[4*j+i],e[5*i]);
+    } else ai = Math.atan2(sign*e[4*j+k],e[5*j]);
+    this._setNoNotify(
+      i===0 ? ai : j===0 ? aj : ak,
+      i===1 ? ai : j===1 ? aj : ak,
+      i===2 ? ai : j===2 ? aj : ak,
+      order
+    );
+    if (update) { if (this.changed !== null) this.changed(); else if (this._source !== null) this._source.setFromEuler(this, false); }
+    return this;
   }
   setFromQuaternion(q,order = this._order,update = true) {
     return this.setFromRotationMatrix(rotationMatrix.makeRotationFromQuaternion(q),order,update);
   }
 }
-const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
 const origin = new Vector3(), one = new Vector3(1,1,1);
 const xAxis = new Vector3(1,0,0), yAxis = new Vector3(0,1,0), zAxis = new Vector3(0,0,1);
+function multiplyProjective(te, x, y) {
+  const a11=x[0], a12=x[4], a13=x[8], a14=x[12], b11=y[0], b12=y[4], b13=y[8], b14=y[12];
+  const a21=x[1], a22=x[5], a23=x[9], a24=x[13], b21=y[1], b22=y[5], b23=y[9], b24=y[13];
+  const a31=x[2], a32=x[6], a33=x[10], a34=x[14], b31=y[2], b32=y[6], b33=y[10], b34=y[14];
+  const a41=x[3], a42=x[7], a43=x[11], a44=x[15], b41=y[3], b42=y[7], b43=y[11], b44=y[15];
+  te[0]=a11*b11+a12*b21+a13*b31+a14*b41; te[1]=a21*b11+a22*b21+a23*b31+a24*b41;
+  te[2]=a31*b11+a32*b21+a33*b31+a34*b41; te[3]=a41*b11+a42*b21+a43*b31+a44*b41;
+  te[4]=a11*b12+a12*b22+a13*b32+a14*b42; te[5]=a21*b12+a22*b22+a23*b32+a24*b42;
+  te[6]=a31*b12+a32*b22+a33*b32+a34*b42; te[7]=a41*b12+a42*b22+a43*b32+a44*b42;
+  te[8]=a11*b13+a12*b23+a13*b33+a14*b43; te[9]=a21*b13+a22*b23+a23*b33+a24*b43;
+  te[10]=a31*b13+a32*b23+a33*b33+a34*b43; te[11]=a41*b13+a42*b23+a43*b33+a44*b43;
+  te[12]=a11*b14+a12*b24+a13*b34+a14*b44; te[13]=a21*b14+a22*b24+a23*b34+a24*b44;
+  te[14]=a31*b14+a32*b24+a33*b34+a34*b44; te[15]=a41*b14+a42*b24+a43*b34+a44*b44;
+}
 export class Matrix4 {
   isMatrix4 = true;
-  constructor(...args) { this.elements = new Float64Array(identity); if (args.length) this.set(...args); }
-  set(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p) {
-    this.elements.set([a,e,i,m,b,f,j,n,c,g,k,o,d,h,l,p]); return this;
+  constructor(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p) {
+    const t = this.elements = new Float64Array(16);
+    if (arguments.length) this.set(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p);
+    else t[0] = t[5] = t[10] = t[15] = 1;
   }
-  copyPosition(m) { for (let i=12;i<15;i++) this.elements[i] = m.elements[i]; return this; }
-  equals(m) { return this.elements.every((v,i) => v===m.elements[i]); }
+  set(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p) {
+    const t = this.elements;
+    t[0]=a; t[1]=e; t[2]=i; t[3]=m;
+    t[4]=b; t[5]=f; t[6]=j; t[7]=n;
+    t[8]=c; t[9]=g; t[10]=k; t[11]=o;
+    t[12]=d; t[13]=h; t[14]=l; t[15]=p;
+    return this;
+  }
+  copyPosition(m) {
+    const t = this.elements, a = m.elements;
+    t[12]=a[12]; t[13]=a[13]; t[14]=a[14]; return this;
+  }
+  equals(m) {
+    const a = this.elements, b = m.elements;
+    for (let i=0;i<16;i++) if (a[i]!==b[i]) return false;
+    return true;
+  }
   determinant() {
-    const [a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p] = this.elements;
+    const t = this.elements;
+    const a=t[0], b=t[1], c=t[2], d=t[3], e=t[4], f=t[5], g=t[6], h=t[7];
+    const i=t[8], j=t[9], k=t[10], l=t[11], m=t[12], n=t[13], o=t[14], p=t[15];
     return (a*f-b*e)*(k*p-l*o)-(a*g-c*e)*(j*p-l*n)+(a*h-d*e)*(j*o-k*n)
       +(b*g-c*f)*(i*p-l*m)-(b*h-d*f)*(i*o-k*m)+(c*h-d*g)*(i*n-j*m);
   }
   transpose() {
     const e = this.elements;
-    for (let i=0;i<4;i++) for (let j=0;j<i;j++) {
-      const a = 4*i+j, b = 4*j+i; [e[a],e[b]] = [e[b],e[a]];
-    }
+    let t = e[1]; e[1] = e[4]; e[4] = t;
+    t = e[2]; e[2] = e[8]; e[8] = t;
+    t = e[3]; e[3] = e[12]; e[12] = t;
+    t = e[6]; e[6] = e[9]; e[9] = t;
+    t = e[7]; e[7] = e[13]; e[13] = t;
+    t = e[11]; e[11] = e[14]; e[14] = t;
     return this;
   }
-  multiplyScalar(s) { for (let i=0;i<16;i++) this.elements[i]*=s; return this; }
-  scale(s) {
+  multiplyScalar(s) {
     const e = this.elements;
-    for (let i=0;i<4;i++) { e[i]*=s.x; e[i+4]*=s.y; e[i+8]*=s.z; }
+    e[0]*=s; e[1]*=s; e[2]*=s; e[3]*=s;
+    e[4]*=s; e[5]*=s; e[6]*=s; e[7]*=s;
+    e[8]*=s; e[9]*=s; e[10]*=s; e[11]*=s;
+    e[12]*=s; e[13]*=s; e[14]*=s; e[15]*=s;
+    return this;
+  }
+  scale({x,y,z}) {
+    const e = this.elements;
+    e[0]*=x; e[1]*=x; e[2]*=x; e[3]*=x;
+    e[4]*=y; e[5]*=y; e[6]*=y; e[7]*=y;
+    e[8]*=z; e[9]*=z; e[10]*=z; e[11]*=z;
     return this;
   }
   makeScale(x,y,z) { return this.set(x,0,0,0,0,y,0,0,0,0,z,0,0,0,0,1); }
@@ -79,71 +140,146 @@ export class Matrix4 {
     return this.set(c+d*x*x,d*x*y-s*z,d*x*z+s*y,0, d*x*y+s*z,c+d*y*y,d*y*z-s*x,0,
       d*x*z-s*y,d*y*z+s*x,c+d*z*z,0, 0,0,0,1);
   }
-  makeRotationFromEuler(e) { return this.makeRotationFromQuaternion(new Quaternion().setFromEuler(e)); }
+  makeRotationFromEuler(e) {
+    const {q} = transformScratch();
+    try { return this.makeRotationFromQuaternion(q.setFromEuler(e)); }
+    finally { transformDepth--; }
+  }
   makeRotationFromQuaternion(q) { return this.compose(origin,q,one); }
   makeBasis(x,y,z) { return this.set(x.x,y.x,z.x,0,x.y,y.y,z.y,0,x.z,y.z,z.z,0,0,0,0,1); }
   extractBasis(x,y,z) { x.setFromMatrixColumn(this,0); y.setFromMatrixColumn(this,1); z.setFromMatrixColumn(this,2); return this; }
   extractRotation(m) {
-    const x = new Vector3(), y = new Vector3(), z = new Vector3();
-    m.extractBasis(x,y,z); return this.makeBasis(x.normalize(),y.normalize(),z.normalize());
+    const {x,y,z} = transformScratch();
+    try {
+      m.extractBasis(x,y,z); return this.makeBasis(x.normalize(),y.normalize(),z.normalize());
+    } finally { transformDepth--; }
   }
-  getMaxScaleOnAxis() { const {x,y,z} = new Vector3().setFromMatrixScale(this); return Math.max(x,y,z); }
+  getMaxScaleOnAxis() {
+    const e = this.elements;
+    const x = e[0]*e[0]+e[1]*e[1]+e[2]*e[2];
+    const y = e[4]*e[4]+e[5]*e[5]+e[6]*e[6];
+    const z = e[8]*e[8]+e[9]*e[9]+e[10]*e[10];
+    const m = Math.max(x, y, z);
+    return m >= Number.MIN_VALUE / Number.EPSILON && m < Infinity
+      ? Math.sqrt(m)
+      : Math.max(Math.hypot(e[0],e[1],e[2]),Math.hypot(e[4],e[5],e[6]),Math.hypot(e[8],e[9],e[10]));
+  }
   decompose(position,quaternion,scale) {
     position.setFromMatrixPosition(this); scale.setFromMatrixScale(this);
     if (this.determinant()<0) scale.x *= -1;
-    const rotation = this.clone().scale(new Vector3(1/scale.x,1/scale.y,1/scale.z));
-    quaternion.setFromRotationMatrix(rotation); return this;
+    const {m,x} = transformScratch();
+    try {
+      m.copy(this).scale(x.set(1/scale.x,1/scale.y,1/scale.z));
+      quaternion.setFromRotationMatrix(m); return this;
+    } finally { transformDepth--; }
   }
-  identity() { return this.fromArray(identity); }
-  copy(m) { return this.fromArray(m.elements); }
+  identity() { return this.set(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1); }
+  copy(m) {
+    const t = this.elements, a = m.elements;
+    t[0]=a[0]; t[1]=a[1]; t[2]=a[2]; t[3]=a[3];
+    t[4]=a[4]; t[5]=a[5]; t[6]=a[6]; t[7]=a[7];
+    t[8]=a[8]; t[9]=a[9]; t[10]=a[10]; t[11]=a[11];
+    t[12]=a[12]; t[13]=a[13]; t[14]=a[14]; t[15]=a[15];
+    return this;
+  }
   clone() { return new Matrix4().copy(this); }
-  fromArray(a, i = 0) { for (let k = 0; k < 16; k++) this.elements[k] = a[i+k]; return this; }
-  toArray(a = [], i = 0) { for (let k = 0; k < 16; k++) a[i+k] = this.elements[k]; return a; }
+  fromArray(a, i = 0) {
+    const e = this.elements;
+    e[0]=a[i]; e[1]=a[i+1]; e[2]=a[i+2]; e[3]=a[i+3];
+    e[4]=a[i+4]; e[5]=a[i+5]; e[6]=a[i+6]; e[7]=a[i+7];
+    e[8]=a[i+8]; e[9]=a[i+9]; e[10]=a[i+10]; e[11]=a[i+11];
+    e[12]=a[i+12]; e[13]=a[i+13]; e[14]=a[i+14]; e[15]=a[i+15];
+    return this;
+  }
+  toArray(a = [], i = 0) {
+    const e = this.elements;
+    a[i]=e[0]; a[i+1]=e[1]; a[i+2]=e[2]; a[i+3]=e[3];
+    a[i+4]=e[4]; a[i+5]=e[5]; a[i+6]=e[6]; a[i+7]=e[7];
+    a[i+8]=e[8]; a[i+9]=e[9]; a[i+10]=e[10]; a[i+11]=e[11];
+    a[i+12]=e[12]; a[i+13]=e[13]; a[i+14]=e[14]; a[i+15]=e[15];
+    return a;
+  }
   multiply(m) { return this.multiplyMatrices(this, m); }
   premultiply(m) { return this.multiplyMatrices(m, this); }
   multiplyMatrices(a, b) {
-    const x = a === this ? a.elements.slice() : a.elements, y = b.elements, e = this.elements;
-    for (let i = 0; i < 16; i += 4) {
-      const u = y[i], v = y[i+1], w = y[i+2], h = y[i+3];
-      for (let j = 0; j < 4; j++) e[i+j] = x[j]*u + x[4+j]*v + x[8+j]*w + x[12+j]*h;
+    // Read both operands before writing: either (or both) can be this matrix.
+    const x = a.elements, y = b.elements, te = this.elements;
+    if (x[15]!==1 || y[15]!==1 || x[3]!==0 || x[7]!==0 || x[11]!==0 || y[3]!==0 || y[7]!==0 || y[11]!==0) {
+      multiplyProjective(te, x, y);
+      return this;
     }
+    const a11=x[0], a12=x[4], a13=x[8], a14=x[12], b11=y[0], b12=y[4], b13=y[8], b14=y[12];
+    const a21=x[1], a22=x[5], a23=x[9], a24=x[13], b21=y[1], b22=y[5], b23=y[9], b24=y[13];
+    const a31=x[2], a32=x[6], a33=x[10], a34=x[14], b31=y[2], b32=y[6], b33=y[10], b34=y[14];
+    te[0]=a11*b11+a12*b21+a13*b31; te[1]=a21*b11+a22*b21+a23*b31; te[2]=a31*b11+a32*b21+a33*b31; te[3]=0;
+    te[4]=a11*b12+a12*b22+a13*b32; te[5]=a21*b12+a22*b22+a23*b32; te[6]=a31*b12+a32*b22+a33*b32; te[7]=0;
+    te[8]=a11*b13+a12*b23+a13*b33; te[9]=a21*b13+a22*b23+a23*b33; te[10]=a31*b13+a32*b23+a33*b33; te[11]=0;
+    te[12]=a11*b14+a12*b24+a13*b34+a14; te[13]=a21*b14+a22*b24+a23*b34+a24; te[14]=a31*b14+a32*b24+a33*b34+a34; te[15]=1;
     return this;
   }
   makeTranslation(x, y, z) { return this.identity().setPosition(x, y, z); }
   setPosition(x, y, z) {
-    this.elements.set(typeof x === 'object' ? x.toArray() : [x, y, z], 12);
+    if (x?.isVector3) x.toArray(this.elements,12);
+    else if (typeof x === 'object') this.elements.set(x.toArray(),12);
+    else { this.elements[12] = x; this.elements[13] = y; this.elements[14] = z; }
     return this;
   }
   compose(p, q, s) {
-    const { x, y, z, w } = q, e = this.elements;
-    e[0] = (1-2*(y*y+z*z))*s.x; e[1] = 2*(x*y+w*z)*s.x; e[2] = 2*(x*z-w*y)*s.x; e[3] = 0;
-    e[4] = 2*(x*y-w*z)*s.y; e[5] = (1-2*(x*x+z*z))*s.y; e[6] = 2*(y*z+w*x)*s.y; e[7] = 0;
-    e[8] = 2*(x*z+w*y)*s.z; e[9] = 2*(y*z-w*x)*s.z; e[10] = (1-2*(x*x+y*y))*s.z; e[11] = 0;
+    let x, y, z, w;
+    if (q.isQuaternion) { x = q._x; y = q._y; z = q._z; w = q._w; }
+    else { x = q.x; y = q.y; z = q.z; w = q.w; }
+    const e = this.elements, sx = s.x, sy = s.y, sz = s.z;
+    const x2 = x+x, y2 = y+y, z2 = z+z;
+    const xx = x*x2, xy = x*y2, xz = x*z2, yy = y*y2, yz = y*z2, zz = z*z2;
+    const wx = w*x2, wy = w*y2, wz = w*z2;
+    e[0] = (1-(yy+zz))*sx; e[1] = (xy+wz)*sx; e[2] = (xz-wy)*sx; e[3] = 0;
+    e[4] = (xy-wz)*sy; e[5] = (1-(xx+zz))*sy; e[6] = (yz+wx)*sy; e[7] = 0;
+    e[8] = (xz+wy)*sz; e[9] = (yz-wx)*sz; e[10] = (1-(xx+yy))*sz; e[11] = 0;
     e[12] = p.x; e[13] = p.y; e[14] = p.z; e[15] = 1; return this;
   }
   invert() {
-    // Cofactors of a column-major 4x4, including non-affine projections.
-    const a = this.elements.slice(), e = this.elements;
-    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
-      const i = (r+1)%4, j = (r+2)%4, k = (r+3)%4;
-      const u = (c+1)%4*4, v = (c+2)%4*4, w = (c+3)%4*4;
-      const det = a[u+i]*(a[v+j]*a[w+k]-a[v+k]*a[w+j]) - a[v+i]*(a[u+j]*a[w+k]-a[u+k]*a[w+j])
-        + a[w+i]*(a[u+j]*a[v+k]-a[u+k]*a[v+j]);
-      e[4*r+c] = ((r+c)&1) ? -det : det;
-    }
-    const d = a[0]*e[0] + a[1]*e[4] + a[2]*e[8] + a[3]*e[12];
-    if (!d) { e.fill(0); return this; }
-    for (let i = 0; i < 16; i++) e[i] /= d;
+    // Reuse the 2x2 minors of each column pair across the determinant and
+    // adjugate. Read all columns first, including the projective bottom row.
+    const t = this.elements;
+    const a=t[0], b=t[1], c=t[2], d=t[3], e=t[4], f=t[5], g=t[6], h=t[7];
+    const i=t[8], j=t[9], k=t[10], l=t[11], m=t[12], n=t[13], o=t[14], p=t[15];
+    const A=a*f-b*e, B=a*g-c*e, C=a*h-d*e, D=b*g-c*f, E=b*h-d*f, F=c*h-d*g;
+    const G=i*n-j*m, H=i*o-k*m, I=i*p-l*m, J=j*o-k*n, K=j*p-l*n, L=k*p-l*o;
+    const det = A*L-B*K+C*J+D*I-E*H+F*G;
+    if (!det) { t.fill(0); return this; }
+    // For a subnormal determinant the reciprocal can overflow even when
+    // each cofactor divided by the determinant is finite.
+    const reciprocal = 1/det, inv = Number.isFinite(reciprocal) ? reciprocal : 1;
+    t[0]=(f*L-g*K+h*J)*inv;   t[1]=(c*K-b*L-d*J)*inv;
+    t[2]=(n*F-o*E+p*D)*inv;   t[3]=(k*E-j*F-l*D)*inv;
+    t[4]=(g*I-e*L-h*H)*inv;   t[5]=(a*L-c*I+d*H)*inv;
+    t[6]=(o*C-m*F-p*B)*inv;   t[7]=(i*F-k*C+l*B)*inv;
+    t[8]=(e*K-f*I+h*G)*inv;   t[9]=(b*I-a*K-d*G)*inv;
+    t[10]=(m*E-n*C+p*A)*inv;  t[11]=(j*C-i*E-l*A)*inv;
+    t[12]=(f*H-e*J-g*G)*inv;  t[13]=(a*J-b*H+c*G)*inv;
+    t[14]=(n*B-m*D-o*A)*inv;  t[15]=(i*D-j*B+k*A)*inv;
+    if (!Number.isFinite(reciprocal)) for (let r=0;r<16;r++) t[r] /= det;
     return this;
   }
   lookAt(eye, target, up) {
-    const z = new Vector3().subVectors(eye, target).normalize();
-    if (!z.length()) z.z = 1;
-    const x = new Vector3().crossVectors(up, z);
-    if (!x.length()) x.crossVectors(Math.abs(z.y) > .9 ? new Vector3(0,0,1) : new Vector3(0,1,0), z);
-    x.normalize().toArray(this.elements); new Vector3().crossVectors(z, x).toArray(this.elements, 4);
-    z.toArray(this.elements, 8); return this;
+    const {x,y,z} = transformScratch();
+    try {
+      z.subVectors(eye,target).normalize();
+      if (!z.lengthSq()) z.z = 1;
+      x.crossVectors(up,z);
+      if (!x.lengthSq()) x.crossVectors(Math.abs(z.y) > .9 ? zAxis : yAxis,z);
+      x.normalize().toArray(this.elements); y.crossVectors(z,x).toArray(this.elements,4);
+      z.toArray(this.elements,8); return this;
+    } finally { transformDepth--; }
   }
+}
+// Quaternion callbacks and overridden methods may start another transform
+// before the outer call has consumed its temporaries. Reuse one set per depth.
+const transforms = [];
+let transformDepth = 0;
+function transformScratch() {
+  return transforms[transformDepth++] ??= {x:new Vector3(),y:new Vector3(),z:new Vector3(),
+    q:new Quaternion(),m:new Matrix4(),inverse:new Matrix4()};
 }
 // Preserve double precision when deriving Euler angles near the singularities.
 const rotationMatrix = new Matrix4();
@@ -158,7 +294,7 @@ const curves = [
 ];
 function ease(kind,t) {
   t = Math.min(1,Math.max(0,t));
-  return engine?.rattle_eval_easing?.(kind,t) ?? (curves[kind] ?? curves[0])(t);
+  return bloodEngine?.blood_eval_easing?.(kind,t) ?? engine?.rattle_eval_easing?.(kind,t) ?? (curves[kind] ?? curves[0])(t);
 }
 export const Easing = Object.freeze({evaluate:ease,eval:ease,
   linear:t => ease(0,t),quadInOut:t => ease(1,t),cubicInOut:t => ease(2,t),sineInOut:t => ease(3,t),
@@ -186,6 +322,10 @@ export class ColorRamp {
   static lerp(a,b,t,out = new Color()) {
     if (!(a instanceof Color)) a = new Color(a);
     if (!(b instanceof Color)) b = new Color(b);
+    if (bloodEngine?.blood_oklab_lerp_rgb) return bloodScratch(16,(p,w) => {
+      w.blood_oklab_lerp_rgb(a.r,a.g,a.b,b.r,b.g,b.b,t,p,3);
+      return out.setRGB(...new Float32Array(w.memory.buffer,p,3));
+    });
     if (engine?.rattle_oklab_lerp_rgb) return scratch(12,(p,w) => {
       w.rattle_oklab_lerp_rgb(a.r,a.g,a.b,b.r,b.g,b.b,t,p);
       return out.setRGB(...new Float32Array(w.memory.buffer,p,3));
@@ -212,19 +352,23 @@ export class Object3D extends Disposable.EventSource {
   constructor() {
     super(); this.type = new.target.name;
     this.name = ''; this.parent = null; this.children = []; this.visible = true; this.userData = {};
-    this.position = new Vector3(); this.rotation = new Euler(); this.quaternion = new Quaternion();
-    this.rotation.changed = () => this.quaternion.setFromEuler(this.rotation, false);
-    this.quaternion.changed = () => this.rotation.setFromQuaternion(this.quaternion,this.rotation.order,false);
+    this.position = new Vector3();
+    const rot = this.rotation = new Euler(), quat = this.quaternion = new Quaternion();
+    rot._source = quat;
+    quat._euler = rot;
     this.scale = new Vector3(1,1,1); this.up = new Vector3(0,1,0);
     this.matrix = new Matrix4(); this.matrixWorld = new Matrix4(); this.matrixAutoUpdate = Object3D.DEFAULT_MATRIX_AUTO_UPDATE;
     this.castShadow = false; this.receiveShadow = false; this.renderOrder = 0;
     this.layers = new Layers(); this.frustumCulled = true;
+    this._mpx = NaN; this._mpy = 0; this._mpz = 0;
+    this._mqx = 0; this._mqy = 0; this._mqz = 0; this._mqw = 1;
+    this._msx = 1; this._msy = 1; this._msz = 1; this._mParent = null; this._mIdent = false;
   }
   onBeforeRender() {}
   onAfterRender() {}
   applyMatrix4(m) {
     if (this.matrixAutoUpdate) this.updateMatrix();
-    this.matrix.premultiply(m).decompose(this.position,this.quaternion,this.scale); return this;
+    this.matrix.premultiply(m).decompose(this.position,this.quaternion,this.scale); this._mpx = NaN; return this;
   }
   rotateOnAxis(axis,angle) { this.quaternion.multiply(new Quaternion().setFromAxisAngle(axis,angle)); return this; }
   rotateOnWorldAxis(axis,angle) { this.quaternion.premultiply(new Quaternion().setFromAxisAngle(axis,angle)); return this; }
@@ -236,7 +380,12 @@ export class Object3D extends Disposable.EventSource {
   translateY(distance) { return this.translateOnAxis(yAxis,distance); }
   translateZ(distance) { return this.translateOnAxis(zAxis,distance); }
   localToWorld(v) { this.updateWorldMatrix(true,false); return v.applyMatrix4(this.matrixWorld); }
-  worldToLocal(v) { this.updateWorldMatrix(true,false); return v.applyMatrix4(this.matrixWorld.clone().invert()); }
+  worldToLocal(v) {
+    this.updateWorldMatrix(true,false);
+    const {m} = transformScratch();
+    try { return v.applyMatrix4(m.copy(this.matrixWorld).invert()); }
+    finally { transformDepth--; }
+  }
   removeFromParent() { this.parent?.remove(this); return this; }
   clear() { return this.remove(...this.children); }
   getObjectById(id) { return this.getObjectByProperty('id',id); }
@@ -247,10 +396,16 @@ export class Object3D extends Disposable.EventSource {
   }
   getWorldPosition(out = new Vector3()) { this.updateWorldMatrix(true,false); return out.setFromMatrixPosition(this.matrixWorld); }
   getWorldQuaternion(out = new Quaternion()) {
-    this.updateWorldMatrix(true,false); this.matrixWorld.decompose(new Vector3(),out,new Vector3()); return out;
+    this.updateWorldMatrix(true,false);
+    const {x,y} = transformScratch();
+    try { this.matrixWorld.decompose(x,out,y); return out; }
+    finally { transformDepth--; }
   }
   getWorldScale(out = new Vector3()) {
-    this.updateWorldMatrix(true,false); this.matrixWorld.decompose(new Vector3(),new Quaternion(),out); return out;
+    this.updateWorldMatrix(true,false);
+    const {x,q} = transformScratch();
+    try { this.matrixWorld.decompose(x,q,out); return out; }
+    finally { transformDepth--; }
   }
   getWorldDirection(out = new Vector3()) { this.updateWorldMatrix(true,false); return out.setFromMatrixColumn(this.matrixWorld,2).normalize(); }
   clone(recursive = true) {
@@ -278,12 +433,14 @@ export class Object3D extends Disposable.EventSource {
     }
     if (src.bonePalette) this.bonePalette = src.bonePalette.slice();
     if (recursive) for (const child of src.children) this.add(child.clone());
+    this._mpx = NaN;
     return this;
   }
   add(...nodes) {
     for (const node of nodes) {
       for (let p = this; p; p = p.parent) if (node === p) throw new Error('Cyclic scene graph');
       node.parent?.remove(node); node.parent = this; this.children.push(node);
+      node._mpx = NaN;
       node.dispatchEvent?.({type:'added'}); this.dispatchEvent({type:'childadded',child:node});
     }
     return this;
@@ -291,39 +448,135 @@ export class Object3D extends Disposable.EventSource {
   remove(...nodes) {
     for (const node of nodes) if (node.parent === this) {
       this.children.splice(this.children.indexOf(node),1); node.parent = null;
+      node._mpx = NaN;
       node.dispatchEvent?.({type:'removed'}); this.dispatchEvent({type:'childremoved',child:node});
     }
     return this;
   }
-  traverse(fn) { fn(this); for (const child of this.children) child.traverse(fn); }
-  traverseVisible(fn) { if (this.visible) { fn(this); for (const child of this.children) child.traverseVisible(fn); } }
-  updateMatrix() { this.matrix.compose(this.position,this.quaternion,this.scale); this.matrixWorldNeedsUpdate = true; }
+  traverse(fn) {
+    fn(this);
+    const children = this.children;
+    for (let i=0;i<children.length;i++) children[i].traverse(fn);
+  }
+  traverseVisible(fn) {
+    if (!this.visible) return;
+    fn(this);
+    const children = this.children;
+    for (let i=0;i<children.length;i++) {
+      const child = children[i];
+      if (child.visible) child.traverseVisible(fn);
+    }
+  }
+  updateMatrix() {
+    const p = this.position, q = this.quaternion, s = this.scale;
+    this.matrix.compose(p,q,s);
+    this._mpx = p.x; this._mpy = p.y; this._mpz = p.z;
+    this._mqx = q._x; this._mqy = q._y; this._mqz = q._z; this._mqw = q._w;
+    this._msx = s.x; this._msy = s.y; this._msz = s.z;
+    this._mIdent = p.x===0 && p.y===0 && p.z===0 && q._x===0 && q._y===0 && q._z===0 && q._w===1 && s.x===1 && s.y===1 && s.z===1;
+    this.matrixWorldNeedsUpdate = true;
+  }
   updateWorldMatrix(updateParents,updateChildren) {
     if (updateParents) this.parent?.updateWorldMatrix(true,false);
-    if (this.matrixAutoUpdate) this.updateMatrix();
-    if (this.matrixWorldAutoUpdate) {
-      if (this.parent) this.matrixWorld.multiplyMatrices(this.parent.matrixWorld,this.matrix);
-      else this.matrixWorld.copy(this.matrix);
+    updateTransform(this);
+    if (updateChildren) {
+      const children = this.children;
+      for (let i=0;i<children.length;i++) children[i].updateWorldMatrix(false,true);
     }
-    if (updateChildren) for (const child of this.children) child.updateWorldMatrix(false,true);
   }
   updateMatrixWorld(force = false) {
-    if (this.matrixAutoUpdate || this.matrixWorldNeedsUpdate || force) {
-      this.updateWorldMatrix(false,false); this.matrixWorldNeedsUpdate = false; force = true;
+    let need = force || this.matrixWorldNeedsUpdate;
+    if (!need && this.matrixAutoUpdate) {
+      if ((this.updateWorldMatrix===baseUpdateWorld || this.updateWorldMatrix===baseCameraUpdateWorld) && this.updateMatrix===baseUpdateMatrix && this.matrixWorldAutoUpdate) {
+        const p = this.position, q = this.quaternion, s = this.scale;
+        if (p.x!==this._mpx || p.y!==this._mpy || p.z!==this._mpz ||
+            q._x!==this._mqx || q._y!==this._mqy || q._z!==this._mqz || q._w!==this._mqw ||
+            s.x!==this._msx || s.y!==this._msy || s.z!==this._msz || this._mParent!==this.parent) {
+          need = true;
+        }
+      } else {
+        need = true;
+      }
     }
-    for (const child of this.children) child.updateMatrixWorld(force);
+    if (need) {
+      // An unmoved identity root Scene must not force=true every static subtree beneath it.
+      if (!force && !this.parent && this.isScene && this.matrixAutoUpdate && !this.matrixWorldNeedsUpdate &&
+          this.updateWorldMatrix===baseUpdateWorld && isIdentityScene(this)) {
+        // Already identity; leave force=false so matrixAutoUpdate=false subtrees skip work.
+      } else {
+        // Cameras, skinned meshes and user overrides also update derived state.
+        if (this.updateWorldMatrix===baseUpdateWorld) updateTransform(this);
+        else this.updateWorldMatrix(false,false);
+        this.matrixWorldNeedsUpdate = false; force = true;
+      }
+    }
+    const children = this.children;
+    for (let i=0;i<children.length;i++) {
+      const child = children[i];
+      if (child.matrixWorldAutoUpdate===true || force===true) child.updateMatrixWorld(force);
+    }
   }
   lookAt(x, y, z) {
-    const target = typeof x === 'object' ? x : new Vector3(x,y,z);
     this.updateWorldMatrix(true,false);
-    const eye = new Vector3().setFromMatrixPosition(this.matrixWorld), m = new Matrix4();
-    if (this.isCamera || this.isLight) m.lookAt(eye, target, this.up);
-    else m.lookAt(target, eye, this.up);
-    if (this.parent) {
-      m.premultiply(this.parent.matrixWorld.clone().invert());
-      for (const i of [0,4,8]) eye.fromArray(m.elements,i).normalize().toArray(m.elements,i);
-    }
-    this.quaternion.setFromRotationMatrix(m); return this;
+    const {x:eye,y:point,m,inverse} = transformScratch();
+    try {
+      const target = typeof x === 'object' ? x : point.set(x ?? 0,y ?? 0,z ?? 0);
+      eye.setFromMatrixPosition(this.matrixWorld); m.identity();
+      if (this.isCamera || this.isLight) m.lookAt(eye,target,this.up);
+      else m.lookAt(target,eye,this.up);
+      if (this.parent) {
+        m.premultiply(inverse.copy(this.parent.matrixWorld).invert());
+        for (let i=0;i<12;i+=4) eye.fromArray(m.elements,i).normalize().toArray(m.elements,i);
+      }
+      this.quaternion.setFromRotationMatrix(m); return this;
+    } finally { transformDepth--; }
+  }
+}
+const baseUpdateWorld = Object3D.prototype.updateWorldMatrix;
+const baseUpdateMatrix = Object3D.prototype.updateMatrix;
+function isIdentityMatrix(e) {
+  return e[0]===1 && e[5]===1 && e[10]===1 && e[15]===1 &&
+    e[1]===0 && e[2]===0 && e[3]===0 && e[4]===0 && e[6]===0 && e[7]===0 &&
+    e[8]===0 && e[9]===0 && e[11]===0 && e[12]===0 && e[13]===0 && e[14]===0;
+}
+function isIdentityScene(node) {
+  const p = node.position, q = node.quaternion, s = node.scale;
+  return p.x===0 && p.y===0 && p.z===0 &&
+    q._x===0 && q._y===0 && q._z===0 && q._w===1 &&
+    s.x===1 && s.y===1 && s.z===1 &&
+    isIdentityMatrix(node.matrix.elements) && isIdentityMatrix(node.matrixWorld.elements);
+}
+function updateTransform(node) {
+  let isIdent = false;
+  if (node.matrixAutoUpdate) {
+    if (node.updateMatrix===baseUpdateMatrix) {
+      const p = node.position, q = node.quaternion, s = node.scale;
+      if (p.x===node._mpx && p.y===node._mpy && p.z===node._mpz &&
+          q._x===node._mqx && q._y===node._mqy && q._z===node._mqz && q._w===node._mqw &&
+          s.x===node._msx && s.y===node._msy && s.z===node._msz) {
+        isIdent = node._mIdent;
+      } else {
+        if (p.x===0 && p.y===0 && p.z===0 && q._x===0 && q._y===0 && q._z===0 && q._w===1 && s.x===1 && s.y===1 && s.z===1) {
+          isIdent = true;
+          if (!isIdentityMatrix(node.matrix.elements)) node.matrix.identity();
+        } else {
+          node.matrix.compose(p,q,s);
+        }
+        node._mpx = p.x; node._mpy = p.y; node._mpz = p.z;
+        node._mqx = q._x; node._mqy = q._y; node._mqz = q._z; node._mqw = q._w;
+        node._msx = s.x; node._msy = s.y; node._msz = s.z;
+        node._mIdent = isIdent;
+      }
+      node.matrixWorldNeedsUpdate = true;
+    } else node.updateMatrix();
+  }
+  if (node.matrixWorldAutoUpdate) {
+    const parent = node.parent;
+    if (parent && !(parent.isScene && !parent.parent && isIdentityMatrix(parent.matrixWorld.elements))) {
+      if (isIdent) node.matrixWorld.copy(parent.matrixWorld);
+      else node.matrixWorld.multiplyMatrices(parent.matrixWorld,node.matrix);
+    } else node.matrixWorld.copy(node.matrix);
+    node._mParent = parent;
   }
 }
 export class Group extends Object3D { isGroup = true; }
@@ -423,6 +676,7 @@ export class Camera extends Object3D {
     this.projectionMatrixInverse.copy(this.projectionMatrix).invert();
   }
 }
+const baseCameraUpdateWorld = Camera.prototype.updateWorldMatrix;
 export class PerspectiveCamera extends Camera {
   type = 'PerspectiveCamera'; isPerspectiveCamera = true;
   constructor(fov = 50, aspect = 1, near = .1, far = 2000) {
@@ -446,22 +700,37 @@ export class OrthographicCamera extends Camera {
 }
 
 function componentScale(a) {
-  if (a instanceof Float32Array || a instanceof Float64Array) return 0;
-  const signed = a instanceof Int8Array || a instanceof Int16Array || a instanceof Int32Array;
-  return 2**(8*a.BYTES_PER_ELEMENT-Number(signed))-1;
+  if (a instanceof Uint8Array || a instanceof Uint8ClampedArray) return 255;
+  if (a instanceof Int8Array) return 127;
+  if (a instanceof Uint16Array) return 65535;
+  if (a instanceof Int16Array) return 32767;
+  if (a instanceof Uint32Array) return 4294967295;
+  if (a instanceof Int32Array) return 2147483647;
+  return a instanceof Float32Array || a instanceof Float64Array ? 0 : 2**(8*a.BYTES_PER_ELEMENT)-1;
 }
 export class BufferAttribute {
-  name = ''; isBufferAttribute = true; usage = 35044; gpuType = 5126; updateRanges = [];
+  static _staticRev = 1;
+  name = ''; isBufferAttribute = true; usage = 35044; gpuType = 5126; updateRanges = []; _isDynamic = false;
   constructor(array, itemSize, normalized = false) {
     if (array!==undefined && (!ArrayBuffer.isView(array) || !Number.isInteger(itemSize) || itemSize<1 || array.length%itemSize)) {
       throw new Error('Expected a typed array of whole items');
     }
     Object.assign(this,{array,itemSize,normalized,count:array===undefined ? 0 : array.length/itemSize,version:0});
   }
-  set needsUpdate(value) { if (value) this.version++; }
+  set needsUpdate(value) {
+    if (value) {
+      this.version++;
+      if (!this._isDynamic) {
+        if (this.usage === 35048 || this.version >= 3) this._isDynamic = true;
+        BufferAttribute._staticRev++;
+      }
+    }
+  }
   getComponent(i,k) {
-    const v = this.array[i*this.itemSize+k], s = this.normalized && componentScale(this.array);
-    return s ? Math.max(-1,v/s) : v;
+    const a = this.array, v = a[i*this.itemSize+k];
+    if (!this.normalized) return v;
+    const scale = componentScale(a);
+    return scale ? Math.max(-1,v/scale) : v;
   }
   setComponent(i,k,v) {
     const s = this.normalized && componentScale(this.array);
@@ -497,7 +766,11 @@ export class BufferAttribute {
   applyMatrix4(m) { return this._transform(v => v.applyMatrix4(m)); }
   applyNormalMatrix(m) { return this._transform(v => v.applyNormalMatrix(m)); }
   transformDirection(m) { return this._transform(v => v.transformDirection(m)); }
-  setUsage(usage) { this.usage = usage; return this; }
+  setUsage(usage) {
+    this.usage = usage;
+    if (usage === 35048 && !this._isDynamic) { this._isDynamic = true; BufferAttribute._staticRev++; }
+    return this;
+  }
   addUpdateRange(start,count) { this.updateRanges.push({start,count}); }
   clearUpdateRanges() { this.updateRanges.length = 0; }
 }
@@ -760,7 +1033,8 @@ export class InstancedMesh extends Mesh {
     super(geometry, material); this.count = count;
     this.instanceMatrix = new InstancedBufferAttribute(new Float32Array(16*count),16);
     this.instanceColor = new InstancedBufferAttribute(new Float32Array(3*count).fill(1),3);
-    for (let i = 0; i < count; i++) this.instanceMatrix.array.set(identity, 16*i);
+    const a = this.instanceMatrix.array;
+    for (let i=0;i<a.length;i+=16) a[i] = a[i+5] = a[i+10] = a[i+15] = 1;
   }
   setMatrixAt(i, m) { m.toArray(this.instanceMatrix.array, 16*i); this.instanceMatrix.needsUpdate = true; }
   setColorAt(i, c) { c.toArray(this.instanceColor.array, 3*i); this.instanceColor.needsUpdate = true; }
@@ -797,15 +1071,21 @@ export class AnimationClip {
   sample(time) { for (const track of this.tracks) track.sample(time); return this; }
 }
 export class Bone extends Object3D { isBone = true; }
+const identityBind = new Matrix4();
 export class Skeleton {
   constructor(bones = [], inverses) {
     this.bones = bones; this.boneInverses = inverses ?? bones.map(b => b.matrixWorld.clone().invert());
     this.boneMatrices = new Float32Array(16*bones.length);
   }
-  update(bind = new Matrix4(), inverse = new Matrix4()) {
-    const m = new Matrix4();
-    this.bones.forEach((bone, i) => m.multiplyMatrices(inverse, bone.matrixWorld).multiply(this.boneInverses[i])
-      .multiply(bind).toArray(this.boneMatrices, 16*i));
+  update(bind = identityBind, inverse = identityBind) {
+    const {m} = transformScratch(), bones = this.bones;
+    try {
+      for (let i=0,n=bones.length;i<n;i++) {
+        if (!(i in bones)) continue;
+        m.multiplyMatrices(inverse,bones[i].matrixWorld).multiply(this.boneInverses[i])
+          .multiply(bind).toArray(this.boneMatrices,16*i);
+      }
+    } finally { transformDepth--; }
   }
 }
 export class SkinnedMesh extends Mesh {

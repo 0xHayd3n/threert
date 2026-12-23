@@ -1,7 +1,7 @@
 {
   "name": "three-rattle",
   "version": "1.0.0",
-  "description": "three.rt — Three.js-style 3D engine with a Rattle core, import-free WASM SIMD128, WebGPU and WebGL2 renderers, and TypeScript declarations",
+  "description": "three.rt — Three.js-style 3D engine with Blood-native & Rattle WASM SIMD128 compute, WebGPU and WebGL2 renderers, crowd/grid-nav/bpack addons, and strict TypeScript declarations",
   "engines": { "node": ">=22" },
   "license": "MIT",
   "author": "0xHayd3n",
@@ -25,23 +25,40 @@
     "./animgraph": { "types": "./types/index.d.ts", "import": "./src/addon_animgraph.mjs" },
     "./vfx": { "types": "./types/index.d.ts", "import": "./src/addon_vfx.mjs" },
     "./softbody": { "types": "./types/index.d.ts", "import": "./src/addon_softbody.mjs" },
+    "./blood": { "types": "./types/blood.d.ts", "import": "./src/blood_runtime.mjs" },
+    "./grid-nav": { "types": "./types/grid_nav.d.ts", "import": "./src/addon_grid_nav.mjs" },
+    "./crowd2d": { "types": "./types/crowd2d.d.ts", "import": "./src/addon_crowd2d.mjs" },
+    "./bpack": { "types": "./types/bpack.d.ts", "import": "./src/addon_bpack.mjs" },
+    "./color-science": { "types": "./types/index.d.ts", "import": "./src/webgpu_color_science.mjs" },
+    "./ibl": { "types": "./types/index.d.ts", "import": "./src/webgpu_ibl.mjs" },
+    "./lighting": { "types": "./types/index.d.ts", "import": "./src/webgpu_lighting_compute.mjs" },
+    "./volumetrics": { "types": "./types/index.d.ts", "import": "./src/webgpu_volumetrics.mjs" },
+    "./space-sky": { "types": "./types/index.d.ts", "import": "./src/webgpu_space_sky.mjs" },
+    "./anim-rig": { "types": "./types/index.d.ts", "import": "./src/webgpu_anim_rig.mjs" },
+    "./energy-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_energy_fx.mjs" },
+    "./nebula-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_nebula_fx.mjs" },
+    "./weather-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_weather_fx.mjs" },
+    "./water-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_water_fx.mjs" },
     "./wasm": "./wasm/threert_engine.wasm",
+    "./blood-wasm": "./wasm/threert_blood.wasm",
     "./package.json": "./package.json"
   },
   "files": [
-    "src/", "wasm/", "types/", "crates/", "verify-antt/", "tools/rt2rs/", "examples/",
+    "src/", "wasm/", "types/", "crates/", "verify-antt/", "tools/rt2rs/", "tools/blood-wasm-poc/", "examples/",
     "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"
   ],
   "scripts": {
     "demo": "node examples/standalone/serve.mjs --port 8080",
     "build:wasm": "python tools/rt2rs/rt2rs.py --engine",
+    "build:blood": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/blood-wasm-poc/build-wsl.ps1 build",
+    "test:blood": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/blood-wasm-poc/build-wsl.ps1 test",
     "test": "node --test tests/*.mjs",
     "test:abi": "node --test tests/test_engine_abi.mjs tests/test_wasm_engine.mjs",
     "typecheck": "tsc -p types/tsconfig.json --noEmit"
   },
   "keywords": [
-    "three", "three.js", "three-rattle", "threert", "rattle", "webgpu", "webgl2", "webassembly", "wasm", "simd128",
+    "three", "three.js", "three-rattle", "threert", "rattle", "blood", "webgpu", "webgl2", "webassembly", "wasm", "simd128",
     "typescript", "3d", "renderer", "pbr", "gltf", "glb", "hdr", "animation", "webxr", "web-audio",
-    "atmosphere", "clouds", "terrain", "shaders", "wgsl", "glsl"
+    "atmosphere", "clouds", "terrain", "shaders", "wgsl", "glsl", "pathfinding", "jps", "orca", "crowd", "bpack"
   ]
 }

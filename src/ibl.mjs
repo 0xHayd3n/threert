@@ -1,4 +1,4 @@
-import { engine } from './engine_abi.mjs';
+import { engine, bloodEngine } from './engine_abi.mjs';
 import { CubeCamera, WebGLCubeRenderTarget, CubeReflectionMapping } from './scene.impl.mjs';
 import { DataUtils } from './three_core_utils.mjs';
 
@@ -68,6 +68,41 @@ function proceduralLevels(base) {
     levels.push({ size, faces:Array.from({length:6},(_,i) => filterFace(size,i,samples)) });
   }
   return levels;
+}
+function bloodLevels(bw, base) {
+  if (!bw?.blood_gen_pmrem_face) return null;
+  const maxBytes = base * base * 4;
+  const alloc = Math.ceil(maxBytes / 16) * 16 || 16;
+  const ptr = bw.blood_alloc(alloc, 16) >>> 0;
+  if (!ptr) return null;
+  try {
+    const levels = [], maxMip = Math.floor(Math.log2(base));
+    for (let m = 0; m <= maxMip; m++) {
+      const size = base >> m, bytes = size * size * 4, rough = m / (maxMip || 1), isMip0 = m === 0 ? 1 : 0;
+      const faces = [];
+      for (let i = 0; i < 6; i++) {
+        if (bw.blood_gen_pmrem_face(size, i, rough, isMip0, ptr, bytes) !== bytes) return null;
+        faces.push(new Uint8Array(bw.memory.buffer, ptr, bytes).slice());
+      }
+      levels.push({ size, faces });
+    }
+    return levels;
+  } finally {
+    bw.blood_free(ptr, alloc);
+  }
+}
+function bloodLut(bw, size) {
+  if (!bw?.blood_gen_brdf_lut) return null;
+  const bytes = size * size * 4;
+  const alloc = Math.ceil(bytes / 16) * 16 || 16;
+  const ptr = bw.blood_alloc(alloc, 16) >>> 0;
+  if (!ptr) return null;
+  try {
+    if (bw.blood_gen_brdf_lut(size, ptr, bytes) !== bytes) return null;
+    return new Uint8Array(bw.memory.buffer, ptr, bytes).slice();
+  } finally {
+    bw.blood_free(ptr, alloc);
+  }
 }
 function wasmLevels(w, base) {
   if (!w?.rattle_pmrem_face_ptr || !w.rattle_pmrem_mip_size) return null;
@@ -151,18 +186,18 @@ export class PMREMGenerator {
   generate(size = 32) {
     if (!Number.isInteger(size) || size < 1 || size > 1024) throw new RangeError('Expected PMREM size 1..1024');
     // Copy all faces before invoking the LUT generator: WASM allocation may grow memory.
-    const levels = wasmLevels(engine,size) ?? proceduralLevels(size);
-    const lut = wasmLut(engine,size) ?? integrateBRDF(size);
+    const levels = bloodLevels(bloodEngine,size) ?? wasmLevels(engine,size) ?? proceduralLevels(size);
+    const lut = bloodLut(bloodEngine,size) ?? wasmLut(engine,size) ?? integrateBRDF(size);
     return {size,levels,maxMip:levels.length-1,lut};
   }
 }
 
 // Cache the small CPU payload, not GPU resources. A late engine attachment replaces
 // the fallback. Warm this before exposing any zero-copy instance/indirect packets.
-let source, cached;
+let source, bloodSource, cached;
 export function environmentData() {
-  if (source !== engine || !cached) {
-    cached = new PMREMGenerator().generate(32); source = engine;
+  if (source !== engine || bloodSource !== bloodEngine || !cached) {
+    cached = new PMREMGenerator().generate(32); source = engine; bloodSource = bloodEngine;
   }
   return cached;
 }

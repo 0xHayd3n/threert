@@ -1,0 +1,450 @@
+namespace threert_blood_poc;
+
+/// Fused SIMD128 TRS -> column-major 4x4 matrix packer + frustum culler + LOD classifier.
+/// Zero `unsafe`, zero heap allocations (`@budget(max_heap_allocs: 0)`).
+///
+/// Layout per instance in `trs` (12 f32 = 48 bytes):
+///   `[px, py, pz, qx, qy, qz, qw, sx, sy, sz, bound_r, lod_bias]`
+/// - `planes`: length 24 for frustum culling (`6 * [nx, ny, nz, d]`), or length 0 to disable culling.
+/// - `cam_lod`: length >= 6: `[cx, cy, cz, lod0_sq, lod1_sq, lod2_sq]`
+///   - `lod_bias` multiplies distance² when `> 0.0` (pass `1.0` for default).
+///   - `bound_r < 0.0` acts as always-visible sentinel (matching `blood_cull_spheres`).
+/// - Outputs compacted visible instances only:
+///   - `out_mats`: `count * 16` f32 capacity (writes `vis * 16` floats)
+///   - `out_indices`: `count` u32 capacity (writes `vis` original instance indices)
+///   - `out_lods`: `count` u8 capacity (writes `vis` LOD tiers in `0..3`)
+/// Returns `vis_count` (`>= 0`), or `-1` on invalid arguments.
+@overflow(wrap)
+pub fn pack_instances_trs_impl(
+    planes: [f32],
+    cam_lod: [f32],
+    trs: [f32],
+    count: u32,
+    mut out_mats: [f32],
+    mut out_indices: [u32],
+    mut out_lods: [u8],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 {
+        return 0i32
+    }
+    let use_frustum: bool = planes.len() >= 24u64
+    if planes.len() != 0u64 && !use_frustum {
+        return -1i32
+    }
+    if cam_lod.len() < 6u64 || trs.len() < n * 12u64 || out_mats.len() < n * 16u64 || out_indices.len() < n || out_lods.len() < n {
+        return -1i32
+    }
+
+    let p0x: f32 = if use_frustum { planes[0u64] } else { 0.0f32 }
+    let p0y: f32 = if use_frustum { planes[1u64] } else { 0.0f32 }
+    let p0z: f32 = if use_frustum { planes[2u64] } else { 0.0f32 }
+    let p0d: f32 = if use_frustum { planes[3u64] } else { 0.0f32 }
+    let p1x: f32 = if use_frustum { planes[4u64] } else { 0.0f32 }
+    let p1y: f32 = if use_frustum { planes[5u64] } else { 0.0f32 }
+    let p1z: f32 = if use_frustum { planes[6u64] } else { 0.0f32 }
+    let p1d: f32 = if use_frustum { planes[7u64] } else { 0.0f32 }
+    let p2x: f32 = if use_frustum { planes[8u64] } else { 0.0f32 }
+    let p2y: f32 = if use_frustum { planes[9u64] } else { 0.0f32 }
+    let p2z: f32 = if use_frustum { planes[10u64] } else { 0.0f32 }
+    let p2d: f32 = if use_frustum { planes[11u64] } else { 0.0f32 }
+    let p3x: f32 = if use_frustum { planes[12u64] } else { 0.0f32 }
+    let p3y: f32 = if use_frustum { planes[13u64] } else { 0.0f32 }
+    let p3z: f32 = if use_frustum { planes[14u64] } else { 0.0f32 }
+    let p3d: f32 = if use_frustum { planes[15u64] } else { 0.0f32 }
+    let p4x: f32 = if use_frustum { planes[16u64] } else { 0.0f32 }
+    let p4y: f32 = if use_frustum { planes[17u64] } else { 0.0f32 }
+    let p4z: f32 = if use_frustum { planes[18u64] } else { 0.0f32 }
+    let p4d: f32 = if use_frustum { planes[19u64] } else { 0.0f32 }
+    let p5x: f32 = if use_frustum { planes[20u64] } else { 0.0f32 }
+    let p5y: f32 = if use_frustum { planes[21u64] } else { 0.0f32 }
+    let p5z: f32 = if use_frustum { planes[22u64] } else { 0.0f32 }
+    let p5d: f32 = if use_frustum { planes[23u64] } else { 0.0f32 }
+
+    let cx: f32 = cam_lod[0u64]
+    let cy: f32 = cam_lod[1u64]
+    let cz: f32 = cam_lod[2u64]
+    let lod0_sq: f32 = cam_lod[3u64]
+    let lod1_sq: f32 = cam_lod[4u64]
+    let lod2_sq: f32 = cam_lod[5u64]
+
+    let vis: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let base: u64 = i * 12u64
+        let px: f32 = trs[base]
+        let py: f32 = trs[base + 1u64]
+        let pz: f32 = trs[base + 2u64]
+        let bound_r: f32 = trs[base + 10u64]
+
+        if use_frustum && bound_r >= 0.0f32 {
+            let neg_r: f32 = -bound_r
+            if p0x * px + p0y * py + p0z * pz + p0d < neg_r ||
+               p1x * px + p1y * py + p1z * pz + p1d < neg_r ||
+               p2x * px + p2y * py + p2z * pz + p2d < neg_r ||
+               p3x * px + p3y * py + p3z * pz + p3d < neg_r ||
+               p4x * px + p4y * py + p4z * pz + p4d < neg_r ||
+               p5x * px + p5y * py + p5z * pz + p5d < neg_r {
+                i = i + 1u64
+                continue
+            }
+        }
+
+        let qx: f32 = trs[base + 3u64]
+        let qy: f32 = trs[base + 4u64]
+        let qz: f32 = trs[base + 5u64]
+        let qw: f32 = trs[base + 6u64]
+        let sx: f32 = trs[base + 7u64]
+        let sy: f32 = trs[base + 8u64]
+        let sz: f32 = trs[base + 9u64]
+        let bias: f32 = trs[base + 11u64]
+
+        // Normalize quaternion safely (fallback to identity on zero-length)
+        let qlen2: f32 = qx * qx + qy * qy + qz * qz + qw * qw
+        if qlen2 <= 0.0f32 {
+            qx = 0.0f32
+            qy = 0.0f32
+            qz = 0.0f32
+            qw = 1.0f32
+        } else if qlen2 < 0.99999f32 || qlen2 > 1.00001f32 {
+            let inv: f32 = 1.0f32 / std.f32.sqrt(qlen2)
+            qx = qx * inv
+            qy = qy * inv
+            qz = qz * inv
+            qw = qw * inv
+        }
+
+        let x2: f32 = qx + qx
+        let y2: f32 = qy + qy
+        let z2: f32 = qz + qz
+        let xx: f32 = qx * x2
+        let xy: f32 = qx * y2
+        let xz: f32 = qx * z2
+        let yy: f32 = qy * y2
+        let yz: f32 = qy * z2
+        let zz: f32 = qz * z2
+        let wx: f32 = qw * x2
+        let wy: f32 = qw * y2
+        let wz: f32 = qw * z2
+
+        let c0: simd<f32, 4> = std.simd.f32x4.from_array([(1.0f32 - (yy + zz)) * sx, (xy + wz) * sx, (xz - wy) * sx, 0.0f32])
+        let c1: simd<f32, 4> = std.simd.f32x4.from_array([(xy - wz) * sy, (1.0f32 - (xx + zz)) * sy, (yz + wx) * sy, 0.0f32])
+        let c2: simd<f32, 4> = std.simd.f32x4.from_array([(xz + wy) * sz, (yz - wx) * sz, (1.0f32 - (xx + yy)) * sz, 0.0f32])
+        let c3: simd<f32, 4> = std.simd.f32x4.from_array([px, py, pz, 1.0f32])
+
+        let dst: u64 = vis * 16u64
+        std.simd.f32x4.store_slice(c0, mut out_mats, dst)
+        std.simd.f32x4.store_slice(c1, mut out_mats, dst + 4u64)
+        std.simd.f32x4.store_slice(c2, mut out_mats, dst + 8u64)
+        std.simd.f32x4.store_slice(c3, mut out_mats, dst + 12u64)
+
+        let dx: f32 = px - cx
+        let dy: f32 = py - cy
+        let dz: f32 = pz - cz
+        let d2: f32 = dx * dx + dy * dy + dz * dz
+        if bias > 0.0f32 {
+            d2 = d2 * bias
+        }
+        let lod: u8 = if d2 <= lod0_sq {
+            0u8
+        } else if d2 <= lod1_sq {
+            1u8
+        } else if d2 <= lod2_sq {
+            2u8
+        } else {
+            3u8
+        }
+
+        out_indices[vis] = i.to_u32()
+        out_lods[vis] = lod
+        vis = vis + 1u64
+        i = i + 1u64
+    }
+    vis.to_i32()
+}
+
+/// Zero-allocation stable O(N) 32-bit radix sort returning sorted index permutation.
+/// - `keys`: `count` u32 sort keys
+/// - `out_order`: `count` u32 permutation (`keys[out_order[i]] <= keys[out_order[i+1]]`)
+/// - `scratch`: `count` u32 temporary index buffer
+/// Includes O(N) already-sorted fast path (returns `0`) and skips uniform upper key bytes.
+/// Returns `1` if reordered, `0` if already sorted, `-1` on invalid arguments.
+@overflow(wrap)
+pub fn radix_sort_u32_impl(
+    keys: [u32],
+    count: u32,
+    mut out_order: [u32],
+    mut scratch: [u32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 {
+        return 0i32
+    }
+    if keys.len() < n || out_order.len() < n || scratch.len() < n {
+        return -1i32
+    }
+    if n == 1u64 {
+        out_order[0u64] = 0u32
+        return 0i32
+    }
+
+    // Single pass: initialize identity order, check already-sorted, and track active byte masks.
+    let sorted: bool = true
+    let prev: u32 = keys[0u64]
+    let diff_mask: u32 = 0u32
+    out_order[0u64] = 0u32
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let k: u32 = keys[i]
+        out_order[i] = i.to_u32()
+        if k < prev {
+            sorted = false
+        }
+        diff_mask = diff_mask | (k ^ prev)
+        prev = k
+        i = i + 1u64
+    }
+    if sorted {
+        return 0i32
+    }
+
+    // Stack-allocated 256-entry histogram (zero heap allocation).
+    let counts: [u32; 256] = [0u32; 256]
+    let in_out: bool = true // true => current indices live in `out_order`, false => in `scratch`
+    let pass: u32 = 0u32
+    loop {
+        if pass >= 4u32 { break }
+        let shift: u32 = pass * 8u32
+        if ((diff_mask >> shift) & 255u32) == 0u32 {
+            pass = pass + 1u32
+            continue
+        }
+        let b: u64 = 0u64
+        loop {
+            if b >= 256u64 { break }
+            counts[b] = 0u32
+            b = b + 1u64
+        }
+        let j: u64 = 0u64
+        if in_out {
+            loop {
+                if j >= n { break }
+                let idx: u32 = out_order[j]
+                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
+                counts[bucket] = counts[bucket] + 1u32
+                j = j + 1u64
+            }
+        } else {
+            loop {
+                if j >= n { break }
+                let idx: u32 = scratch[j]
+                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
+                counts[bucket] = counts[bucket] + 1u32
+                j = j + 1u64
+            }
+        }
+
+        // Prefix sum
+        let sum: u32 = 0u32
+        b = 0u64
+        loop {
+            if b >= 256u64 { break }
+            let c: u32 = counts[b]
+            counts[b] = sum
+            sum = sum + c
+            b = b + 1u64
+        }
+
+        // Stable scatter
+        j = 0u64
+        if in_out {
+            loop {
+                if j >= n { break }
+                let idx: u32 = out_order[j]
+                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
+                let pos: u64 = counts[bucket].to_u64()
+                counts[bucket] = (pos + 1u64).to_u32()
+                scratch[pos] = idx
+                j = j + 1u64
+            }
+        } else {
+            loop {
+                if j >= n { break }
+                let idx: u32 = scratch[j]
+                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
+                let pos: u64 = counts[bucket].to_u64()
+                counts[bucket] = (pos + 1u64).to_u32()
+                out_order[pos] = idx
+                j = j + 1u64
+            }
+        }
+        in_out = !in_out
+        pass = pass + 1u32
+    }
+
+    if !in_out {
+        let j: u64 = 0u64
+        loop {
+            if j >= n { break }
+            out_order[j] = scratch[j]
+            j = j + 1u64
+        }
+    }
+    1i32
+}
+
+/// SIMD128 masked 4x4 matrix compaction: copies `src_mats[i*16 .. i*16+16]` for every
+/// `i` where `mask[i] != 0` into tightly packed `dst_mats` and records `dst_indices`.
+/// Returns compacted count (`>= 0`) or `-1` on invalid arguments.
+@overflow(wrap)
+pub fn pack_mat4_masked_impl(
+    src_mats: [f32],
+    mask: [u8],
+    count: u32,
+    mut dst_mats: [f32],
+    mut dst_indices: [u32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 {
+        return 0i32
+    }
+    if src_mats.len() < n * 16u64 || mask.len() < n || dst_mats.len() < n * 16u64 || dst_indices.len() < n {
+        return -1i32
+    }
+    let out_n: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        if mask[i] != 0u8 {
+            let s: u64 = i * 16u64
+            let d: u64 = out_n * 16u64
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src_mats, s), mut dst_mats, d)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src_mats, s + 4u64), mut dst_mats, d + 4u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src_mats, s + 8u64), mut dst_mats, d + 8u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src_mats, s + 12u64), mut dst_mats, d + 12u64)
+            dst_indices[out_n] = i.to_u32()
+            out_n = out_n + 1u64
+        }
+        i = i + 1u64
+    }
+    out_n.to_i32()
+}
+
+@export("blood_pack_instances_trs")
+pub fn blood_pack_instances_trs(
+    planes: [f32],
+    cam_lod: [f32],
+    trs: [f32],
+    count: u32,
+    mut out_mats: [f32],
+    mut out_indices: [u32],
+    mut out_lods: [u8],
+) -> i32 {
+    pack_instances_trs_impl(planes, cam_lod, trs, count, mut out_mats, mut out_indices, mut out_lods)
+}
+
+@export("blood_radix_sort_u32")
+pub fn blood_radix_sort_u32(
+    keys: [u32],
+    count: u32,
+    mut out_order: [u32],
+    mut scratch: [u32],
+) -> i32 {
+    radix_sort_u32_impl(keys, count, mut out_order, mut scratch)
+}
+
+@export("blood_pack_mat4_masked")
+pub fn blood_pack_mat4_masked(
+    src_mats: [f32],
+    mask: [u8],
+    count: u32,
+    mut dst_mats: [f32],
+    mut dst_indices: [u32],
+) -> i32 {
+    pack_mat4_masked_impl(src_mats, mask, count, mut dst_mats, mut dst_indices)
+}
+
+/// SIMD128 batch ModelView matrix multiply (`out_mv[i] = cam_inv * worlds[i]`)
+/// with simultaneous 4-wide motion change detection against `prev_worlds` (if non-empty).
+/// Returns number of moved objects (`>= 0`) or `-1` on invalid arguments.
+@overflow(wrap)
+pub fn batch_modelview_and_motion_impl(
+    cam_inv: [f32],
+    worlds: [f32],
+    prev_worlds: [f32],
+    count: u32,
+    mut out_mv: [f32],
+    mut out_moved: [u8],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if cam_inv.len() < 16u64 || worlds.len() < n * 16u64 || out_mv.len() < n * 16u64 {
+        return -1i32
+    }
+    let check_prev: bool = prev_worlds.len() >= n * 16u64 && out_moved.len() >= n
+    let c0: simd<f32, 4> = std.simd.f32x4.load_slice(cam_inv, 0u64)
+    let c1: simd<f32, 4> = std.simd.f32x4.load_slice(cam_inv, 4u64)
+    let c2: simd<f32, 4> = std.simd.f32x4.load_slice(cam_inv, 8u64)
+    let c3: simd<f32, 4> = std.simd.f32x4.load_slice(cam_inv, 12u64)
+
+    let moved_count: u32 = 0u32
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let o: u64 = i * 16u64
+        let col: u64 = 0u64
+        loop {
+            if col >= 16u64 { break }
+            let bj: u64 = o + col
+            let v: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(c0, std.simd.f32x4.splat(worlds[bj])),
+                    std.simd.f32x4.mul(c1, std.simd.f32x4.splat(worlds[bj + 1u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(c2, std.simd.f32x4.splat(worlds[bj + 2u64])),
+                    std.simd.f32x4.mul(c3, std.simd.f32x4.splat(worlds[bj + 3u64])),
+                ),
+            )
+            std.simd.f32x4.store_slice(v, mut out_mv, o + col)
+            col = col + 4u64
+        }
+        if check_prev {
+            let d0: simd<f32, 4> = std.simd.f32x4.sub(std.simd.f32x4.load_slice(worlds, o), std.simd.f32x4.load_slice(prev_worlds, o))
+            let d1: simd<f32, 4> = std.simd.f32x4.sub(std.simd.f32x4.load_slice(worlds, o + 4u64), std.simd.f32x4.load_slice(prev_worlds, o + 4u64))
+            let d2: simd<f32, 4> = std.simd.f32x4.sub(std.simd.f32x4.load_slice(worlds, o + 8u64), std.simd.f32x4.load_slice(prev_worlds, o + 8u64))
+            let d3: simd<f32, 4> = std.simd.f32x4.sub(std.simd.f32x4.load_slice(worlds, o + 12u64), std.simd.f32x4.load_slice(prev_worlds, o + 12u64))
+            let sq: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(std.simd.f32x4.mul(d0, d0), std.simd.f32x4.mul(d1, d1)),
+                std.simd.f32x4.add(std.simd.f32x4.mul(d2, d2), std.simd.f32x4.mul(d3, d3)),
+            )
+            let diff_sum: f32 =
+                std.simd.f32x4.lane(sq, 0u64) +
+                std.simd.f32x4.lane(sq, 1u64) +
+                std.simd.f32x4.lane(sq, 2u64) +
+                std.simd.f32x4.lane(sq, 3u64)
+            if diff_sum != 0.0f32 {
+                out_moved[i] = 1u8
+                moved_count = moved_count + 1u32
+            } else {
+                out_moved[i] = 0u8
+            }
+        }
+        i = i + 1u64
+    }
+    moved_count.to_i32()
+}
+
+@export("blood_batch_modelview_and_motion")
+pub fn blood_batch_modelview_and_motion(
+    cam_inv: [f32],
+    worlds: [f32],
+    prev_worlds: [f32],
+    count: u32,
+    mut out_mv: [f32],
+    mut out_moved: [u8],
+) -> i32 {
+    batch_modelview_and_motion_impl(cam_inv, worlds, prev_worlds, count, mut out_mv, mut out_moved)
+}

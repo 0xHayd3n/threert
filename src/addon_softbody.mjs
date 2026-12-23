@@ -1,6 +1,19 @@
 // Signed-volume XPBD on a conforming five-tetrahedra-per-cell lattice.
 // Coordinates and collision primitives are local to the resulting Mesh.
 import {BufferAttribute, BufferGeometry, Vector3} from './scene.impl.mjs';
+import {engine as attachedEngine, bloodEngine as attachedBlood} from './engine_abi.mjs';
+
+const sbCleanup = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(ref => {
+      if (ref.ptr && ref.w) {
+        if (ref.isBlood) ref.w.blood_free?.(ref.ptr, ref.bytes);
+        else ref.w.rattle_free?.(ref.ptr, ref.bytes);
+        ref.ptr = 0; ref.bytes = 0;
+      }
+      if (ref.handle && ref.w && !ref.isBlood) { ref.w.rattle_softbody_destroy?.(ref.handle); ref.handle = 0; }
+      ref.w = null;
+    })
+  : null;
 
 const stencil = [[0,3,5,6],[1,0,3,5],[2,0,3,6],[4,0,5,6],[7,3,5,6]];
 const faces = [[1,2,3],[0,3,2],[0,1,3],[0,2,1]];
@@ -108,10 +121,16 @@ export class XpbdSolver {
 
 export class SoftBodyLattice extends XpbdSolver {
   constructor({nx=1,ny=1,nz=1,spacing=1,origin=new Vector3(),edgeCompliance=1e-6,
-    volumeCompliance=0,maxStretch=2,...solver}={}) {
+    volumeCompliance=0,maxStretch=2,engine:customEngine,...solver}={}) {
     super(solver);
     if (![nx,ny,nz].every(n => Number.isInteger(n) && n>0) || !(spacing>0)) throw new RangeError('Invalid lattice dimensions');
     Object.assign(this,{nx,ny,nz,spacing});
+    this._customEngine = customEngine;
+    this._origin = { x: origin?.x ?? 0, y: origin?.y ?? 0, z: origin?.z ?? 0 };
+    this._edgeCompliance = edgeCompliance;
+    this._volumeCompliance = volumeCompliance;
+    this._maxStretch = maxStretch;
+    this._wasmRef = { w: null, handle: 0, ptr: 0, bytes: 0, isBlood: false };
     for (let z=0;z<=nz;z++) for (let y=0;y<=ny;y++) for (let x=0;x<=nx;x++) {
       this.addVertex(new Vector3(x,y,z).multiplyScalar(spacing).add(origin));
     }
@@ -174,7 +193,207 @@ export class SoftBodyLattice extends XpbdSolver {
     this.geometry.boundingBox = this.geometry.boundingSphere = null;
     return this;
   }
-  regrowTornConstraints() { super.regrowTornConstraints(); return this.syncGeometry(); }
-  step(dt) { super.step(dt); return this.syncGeometry(); }
-  dispose() { this.geometry.dispose(); }
+  _releaseWasm() {
+    const ref = this._wasmRef;
+    if (!ref) return;
+    sbCleanup?.unregister(ref);
+    if (ref.ptr && ref.w) {
+      if (ref.isBlood) ref.w.blood_free?.(ref.ptr, ref.bytes);
+      else ref.w.rattle_free(ref.ptr, ref.bytes);
+      ref.ptr = 0; ref.bytes = 0;
+    }
+    if (ref.handle && ref.w && !ref.isBlood) { ref.w.rattle_softbody_destroy(ref.handle); ref.handle = 0; }
+    ref.w = null;
+    ref.isBlood = false;
+  }
+  _stepBlood(bw, dt) {
+    const nv = this.positions.length, ne = this.edges.length, nt = this.tets.length, ns = this.spheres.length;
+    if (!nv || this.substeps > 256 || this.iterations > 256) return false;
+    const ref = this._wasmRef;
+    if (ref.w && !ref.isBlood) this._releaseWasm();
+    if (ref.w && ref.w !== bw) this._releaseWasm();
+    const edgeIdxMap = this._edgeIdxMap || (this._edgeIdxMap = new Map(this.edges.map((e, idx) => [e, idx])));
+    let off = 0;
+    const take = (n, sz) => { off = (off + 15) & ~15; const a = off; off += Math.max(1, n) * sz; return a; };
+    const posO = take(nv * 3, 4), prevO = take(nv * 3, 4), velO = take(nv * 3, 4), invO = take(nv, 4);
+    const eIdsO = take(ne * 2, 4), eRestO = take(ne, 4), eLamO = take(ne, 4), eTornO = take(ne, 1);
+    const tIdsO = take(nt * 4, 4), tEdgesO = take(nt * 6, 4), tRestO = take(nt, 4), tLamO = take(nt, 4), tTornO = take(nt, 1);
+    const sphO = take(ns * 4, 4), prmO = take(12, 4);
+    const need = (off + 15) & ~15;
+    if (!ref.ptr || need > ref.bytes) {
+      if (ref.ptr) { bw.blood_free(ref.ptr, ref.bytes); ref.ptr = 0; ref.bytes = 0; }
+      const alloc = Math.ceil(need / 4096) * 4096 || 4096;
+      const ptr = bw.blood_alloc(alloc, 16) >>> 0;
+      if (!ptr) return false;
+      ref.w = bw; ref.ptr = ptr; ref.bytes = alloc; ref.isBlood = true;
+      sbCleanup?.register(this, ref, ref);
+    }
+    const base = ref.ptr, buf = bw.memory.buffer;
+    const pV = new Float32Array(buf, base + posO, nv * 3);
+    const vV = new Float32Array(buf, base + velO, nv * 3);
+    const mV = new Float32Array(buf, base + invO, nv);
+    for (let i = 0; i < nv; i++) {
+      const p = this.positions[i], v = this.velocities[i], o = i * 3;
+      pV[o] = p.x; pV[o + 1] = p.y; pV[o + 2] = p.z;
+      vV[o] = v.x; vV[o + 1] = v.y; vV[o + 2] = v.z;
+      mV[i] = this.invMass[i];
+    }
+    const eIds = new Uint32Array(buf, base + eIdsO, Math.max(1, ne * 2));
+    const eRest = new Float32Array(buf, base + eRestO, Math.max(1, ne));
+    const eTorn = new Uint8Array(buf, base + eTornO, Math.max(1, ne));
+    for (let i = 0; i < ne; i++) {
+      const e = this.edges[i];
+      eIds[i * 2] = e.a; eIds[i * 2 + 1] = e.b;
+      eRest[i] = e.restLen; eTorn[i] = e.torn ? 1 : 0;
+    }
+    const tIds = new Uint32Array(buf, base + tIdsO, Math.max(1, nt * 4));
+    const tEdges = new Uint32Array(buf, base + tEdgesO, Math.max(1, nt * 6));
+    const tRest = new Float32Array(buf, base + tRestO, Math.max(1, nt));
+    const tTorn = new Uint8Array(buf, base + tTornO, Math.max(1, nt));
+    for (let i = 0; i < nt; i++) {
+      const t = this.tets[i];
+      tIds[i * 4] = t.ids[0]; tIds[i * 4 + 1] = t.ids[1]; tIds[i * 4 + 2] = t.ids[2]; tIds[i * 4 + 3] = t.ids[3];
+      for (let k = 0; k < 6; k++) tEdges[i * 6 + k] = edgeIdxMap.get(t.edges[k]) ?? 0;
+      tRest[i] = t.restVolume; tTorn[i] = t.torn ? 1 : 0;
+    }
+    const sV = new Float32Array(buf, base + sphO, Math.max(1, ns * 4));
+    for (let i = 0; i < ns; i++) {
+      const { center, radius } = this.spheres[i], o = i * 4;
+      sV[o] = center.x; sV[o + 1] = center.y; sV[o + 2] = center.z; sV[o + 3] = radius;
+    }
+    const prm = new Float32Array(buf, base + prmO, 12);
+    const g = this.gravity;
+    prm[0] = dt; prm[1] = g.x; prm[2] = g.y; prm[3] = g.z;
+    prm[4] = this.floorY; prm[5] = this.restitution; prm[6] = this.damping;
+    prm[7] = this.substeps; prm[8] = this.iterations;
+    prm[9] = this._edgeCompliance; prm[10] = this._volumeCompliance; prm[11] = this._maxStretch;
+
+    const rc = bw.blood_softbody_step_xpbd(
+      base + posO, nv * 3, base + prevO, nv * 3, base + velO, nv * 3, base + invO, nv, nv,
+      base + eIdsO, Math.max(1, ne * 2), base + eRestO, Math.max(1, ne), base + eLamO, Math.max(1, ne), base + eTornO, Math.max(1, ne), ne,
+      base + tIdsO, Math.max(1, nt * 4), base + tEdgesO, Math.max(1, nt * 6), base + tRestO, Math.max(1, nt), base + tLamO, Math.max(1, nt), base + tTornO, Math.max(1, nt), nt,
+      base + sphO, Math.max(1, ns * 4), ns, base + prmO, 12
+    );
+    if (rc < 0) return false;
+    const outBuf = bw.memory.buffer;
+    const outP = new Float32Array(outBuf, base + posO, nv * 3);
+    const outV = new Float32Array(outBuf, base + velO, nv * 3);
+    for (let i = 0; i < nv; i++) {
+      const o = i * 3;
+      this.positions[i].set(outP[o], outP[o + 1], outP[o + 2]);
+      this.velocities[i].set(outV[o], outV[o + 1], outV[o + 2]);
+    }
+    const outET = new Uint8Array(outBuf, base + eTornO, Math.max(1, ne));
+    for (let i = 0; i < ne; i++) this.edges[i].torn = outET[i] !== 0;
+    const outTT = new Uint8Array(outBuf, base + tTornO, Math.max(1, nt));
+    for (let i = 0; i < nt; i++) {
+      const torn = outTT[i] !== 0;
+      if (torn && !this.tets[i].torn) this.topologyDirty = true;
+      this.tets[i].torn = torn;
+    }
+    return true;
+  }
+  _ensureWasm() {
+    const w = this._customEngine === null ? null : (this._customEngine ?? attachedEngine);
+    if (!w || typeof w.rattle_softbody_step !== 'function') {
+      if (this._wasmRef.handle) this._releaseWasm();
+      return null;
+    }
+    if (this._wasmRef.handle && this._wasmRef.w === w) return w;
+    if (this._wasmRef.handle) this._releaseWasm();
+    const id = w.rattle_softbody_create_box(
+      this.nx, this.ny, this.nz, this.spacing,
+      this._origin.x, this._origin.y, this._origin.z,
+      this._edgeCompliance, this._volumeCompliance, this._maxStretch,
+    );
+    if (!id) return null;
+    this._wasmRef.w = w;
+    this._wasmRef.handle = id;
+    sbCleanup?.register(this, this._wasmRef, this._wasmRef);
+    return w;
+  }
+  _ensureScratch(w, bytes) {
+    const ref = this._wasmRef;
+    if (bytes <= ref.bytes && ref.ptr) return ref.ptr;
+    if (ref.ptr) { w.rattle_free(ref.ptr, ref.bytes); ref.ptr = 0; ref.bytes = 0; }
+    const alloc = Math.ceil(bytes / 64) * 64 || 64;
+    const ptr = w.rattle_alloc(alloc);
+    if (!ptr) return 0;
+    ref.ptr = ptr; ref.bytes = alloc;
+    return ptr;
+  }
+  _stepWasm(w, dt) {
+    const id = this._wasmRef.handle, n = this.positions.length, spheres = this.spheres;
+    if (!id || this.substeps > 256 || this.iterations > 256) return false;
+    const g = this.gravity;
+    if (!w.rattle_softbody_set_params(id, g.x, g.y, g.z, this.floorY, this.restitution, this.damping, this.substeps, this.iterations)) {
+      return false;
+    }
+    const posBytes = n * 12, velBytes = n * 12, massBytes = n * 4, sphBytes = spheres.length * 16;
+    const base = this._ensureScratch(w, posBytes + velBytes + massBytes + sphBytes);
+    if (!base) return false;
+    const posPtr = base, velPtr = posPtr + posBytes, massPtr = velPtr + velBytes, sphPtr = massPtr + massBytes;
+    const pView = new Float32Array(w.memory.buffer, posPtr, n * 3);
+    const vView = new Float32Array(w.memory.buffer, velPtr, n * 3);
+    const mView = new Float32Array(w.memory.buffer, massPtr, n);
+    for (let i = 0; i < n; i++) {
+      const p = this.positions[i], v = this.velocities[i], o = i * 3;
+      pView[o] = p.x; pView[o + 1] = p.y; pView[o + 2] = p.z;
+      vView[o] = v.x; vView[o + 1] = v.y; vView[o + 2] = v.z;
+      mView[i] = this.invMass[i];
+    }
+    if (!w.rattle_softbody_set_state(id, posPtr, velPtr, massPtr, n)) return false;
+    if (spheres.length) {
+      const sView = new Float32Array(w.memory.buffer, sphPtr, spheres.length * 4);
+      for (let i = 0; i < spheres.length; i++) {
+        const { center, radius } = spheres[i], o = i * 4;
+        sView[o] = center.x; sView[o + 1] = center.y; sView[o + 2] = center.z; sView[o + 3] = radius;
+      }
+      if (!w.rattle_softbody_set_spheres(id, sphPtr, spheres.length)) return false;
+    } else if (!w.rattle_softbody_set_spheres(id, 0, 0)) {
+      return false;
+    }
+    if (!w.rattle_softbody_step(id, dt)) return false;
+    const outPos = new Float32Array(w.memory.buffer, w.rattle_softbody_positions_ptr(id), n * 3);
+    const outVel = new Float32Array(w.memory.buffer, w.rattle_softbody_velocities_ptr(id), n * 3);
+    for (let i = 0; i < n; i++) {
+      const o = i * 3;
+      this.positions[i].set(outPos[o], outPos[o + 1], outPos[o + 2]);
+      this.velocities[i].set(outVel[o], outVel[o + 1], outVel[o + 2]);
+    }
+    const eLen = this.edges.length;
+    if (eLen) {
+      const te = new Uint8Array(w.memory.buffer, w.rattle_softbody_torn_edges_ptr(id), eLen);
+      for (let i = 0; i < eLen; i++) this.edges[i].torn = te[i] !== 0;
+    }
+    const tLen = this.tets.length;
+    if (tLen) {
+      const tt = new Uint8Array(w.memory.buffer, w.rattle_softbody_torn_tets_ptr(id), tLen);
+      for (let i = 0; i < tLen; i++) {
+        const torn = tt[i] !== 0;
+        if (torn && !this.tets[i].torn) this.topologyDirty = true;
+        this.tets[i].torn = torn;
+      }
+    }
+    return true;
+  }
+  regrowTornConstraints() {
+    super.regrowTornConstraints();
+    if (this._wasmRef.handle && this._wasmRef.w) this._wasmRef.w.rattle_softbody_regrow(this._wasmRef.handle);
+    return this.syncGeometry();
+  }
+  step(dt) {
+    if (dt > 0) {
+      const bw = this._customEngine === null ? null
+        : (this._customEngine?.blood_softbody_step_xpbd ? this._customEngine
+          : (this._customEngine === undefined && attachedBlood?.blood_softbody_step_xpbd ? attachedBlood : null));
+      if (bw && this._stepBlood(bw, dt)) {
+        return this.syncGeometry();
+      }
+      const w = this._ensureWasm();
+      if (!w || !this._stepWasm(w, dt)) super.step(dt);
+    }
+    return this.syncGeometry();
+  }
+  dispose() { this._releaseWasm(); this.geometry.dispose(); }
 }

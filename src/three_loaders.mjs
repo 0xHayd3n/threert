@@ -622,10 +622,10 @@ export const TextureUtils = {
   }
 };
 export class VideoTexture extends T.Texture {
-  isVideoTexture = true; generateMipmaps = false;
+  isVideoTexture = true;
   constructor(video,mapping = T.UVMapping,wrapS = T.ClampToEdgeWrapping,wrapT = T.ClampToEdgeWrapping,magFilter = T.LinearFilter,
     minFilter = T.LinearFilter,format = T.RGBAFormat,type = T.UnsignedByteType,anisotropy = 1) {
-    super(video,format,type); Object.assign(this,{mapping,wrapS,wrapT,magFilter,minFilter,anisotropy});
+    super(video,format,type); this.generateMipmaps = false; Object.assign(this,{mapping,wrapS,wrapT,magFilter,minFilter,anisotropy});
     if (video?.requestVideoFrameCallback) {
       const update = () => { if (!this.isDisposed) { this.needsUpdate = true; this._frame = video.requestVideoFrameCallback(update); } };
       this._frame = video.requestVideoFrameCallback(update);
@@ -646,8 +646,10 @@ export class CompressedCubeTexture extends T.CompressedTexture {
   set images(images) { this.image = images; }
 }
 export class FramebufferTexture extends T.Texture {
-  isFramebufferTexture = true; generateMipmaps = false; minFilter = T.NearestFilter; magFilter = T.NearestFilter;
-  constructor(width,height) { super({width,height}); this.needsUpdate = true; }
+  isFramebufferTexture = true;
+  constructor(width,height) {
+    super({width,height}); this.generateMipmaps = false; this.minFilter = T.NearestFilter; this.magFilter = T.NearestFilter; this.needsUpdate = true;
+  }
 }
 const glEnums = new Map([
   [T.RGBAFormat,'RGBA'],[T.RedFormat,'RED'],[T.RGBA16FFormat,'RGBA'],[T.RGBA32FFormat,'RGBA'],[T.RG16FFormat,'RG'],[T.R16FFormat,'RED'],

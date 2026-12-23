@@ -33,6 +33,10 @@ import { NavMeshBuilder, NavCrowd } from 'three-rattle/nav';
 import { AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK } from 'three-rattle/animgraph';
 import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'three-rattle/vfx';
 import { SoftBodyLattice, XpbdSolver } from 'three-rattle/softbody';
+import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, packTrsMatrices } from 'three-rattle/blood';
+import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
+import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
+import { BpackArchive, encodeBpack, fnv1a64Path } from 'three-rattle/bpack';
 
 // Value-level equivalence in both directions, independent of erased interfaces.
 const entries: [typeof T, typeof GPU, typeof GL, typeof Graph] = [GPU, GL, Graph, T];
@@ -446,11 +450,11 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   const data = parseSplatPLY(bytes), sorter = new SplatSorter(engine);
   const indices: Uint32Array = sorter.sort(data.centers, [0, 0, 1, 0], .1, 100).slice();
   const cloud: T.GaussianSplatCloud = new GaussianSplatCloud(data, { sorter }).sort(camera);
-  const hierarchy = MeshletBuilder.build(geometry, { maxVertices: 48 });
+  const hierarchy = MeshletBuilder.build(geometry, { maxVertices: 48, engine });
   const clusters = new MeshletMesh(hierarchy).update(camera, 720, 1.5);
-  const nav = NavMeshBuilder.fromGeometry(geometry), crowd = new NavCrowd(nav);
+  const nav = NavMeshBuilder.fromGeometry(geometry, { engine }), crowd = new NavCrowd(nav);
   const agent = crowd.addAgent(new Vector3(), { radius: .25 });
-  crowd.setAgentTarget(agent, [1, 0, 2]); crowd.update(1 / 60);
+  crowd.setAgentTarget(agent, [1, 0, 2]); crowd.update(1 / 60); nav.dispose();
   const graph = new AnimStateMachine<{ speed: number }>().addState('idle').addState('run')
     .addTransition('idle', 'run', { condition: p => p.speed > 0, duration: .2 }).setFloat('speed', 3).update(.1);
   const position = new Spring(new Vector3()).step(camera.position, .01);
@@ -463,9 +467,50 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   const vfx = new VfxGraph({ emitter: new SphereEmitter({ speed: [1, 2] }), modules: [new GravityModule()] })
     .add(new DragModule(.1)).add(new ColorOverLifeModule());
   const particles: T.ParticleSystem = new ParticleSystem({ graph: vfx, capacity: 64 }).burst(4).step(.1);
-  const body = SoftBodyLattice.buildTetBox(2, 2, 2, .25, { iterations: 4 });
+  const body = SoftBodyLattice.buildTetBox(2, 2, 2, .25, { iterations: 4, engine });
   const solver: XpbdSolver = body.pin(body.index(0, 1, 0)).step(.01).syncGeometry();
-  return { indices, cloud, clusters, crowd, graph, timeline, weights, rig, hinge, reached, particles, volume: solver.volume };
+  const soa = new T.RattleSoaScene({ capacity: 4, engine });
+  const unitId = soa.spawn({ meshId: 0, materialId: 0, radius: 1 });
+  soa.setMeshes([{ indexCount: 3 }]).setTransform(unitId, 0, 0, -5).setMeta(unitId, { visible: true, radius: 1 });
+  soa.applyDeltas([{ index: unitId, px: 0, py: 0, pz: -4, hasRot: false }]);
+  const frustum = new Frustum().setFromProjectionMatrix(
+    new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.depthClip);
+  const soaVis: number = soa.updateAndCull(frustum, 1);
+  const qbvhCount: number = soa.buildQbvh();
+  const rayHit: T.SoaRaycastHit | null = soa.raycast([0, 0, 0], [0, 0, -1]);
+  const batchHits: T.SoaRaycastBatchResult = soa.raycastBatch(new Float32Array([0, 0, 0, 0, 0, -1]));
+  const boxHits: Uint32Array = soa.queryBox(new Box3(new Vector3(-5, -5, -10), new Vector3(5, 5, 0)));
+  const culler = new T.RattleSphereCuller(engine);
+  const culled: T.SphereCullResult = culler.cull(frustum, new Float32Array([0, 0, -5, 1]));
+  const batchCulled = T.cullSpheresBatch(frustum, new Float32Array([0, 0, -5, 1]), undefined, null);
+  const skinRig = new T.RattleRig(new Int32Array([-1, 0]), { engine });
+  skinRig.setTRS(new Float32Array([0, 1, 0, 0, 0, 0, 1, 1, 1, 1]), 1, 1).update();
+  const rigPalette: Float32Array = skinRig.packPalette([0, 1]);
+  const skinAtlas = new InstancedSkinAtlas(2);
+  skinRig.writeAtlasRow(skinAtlas, 0, [0, 1]);
+  const evalOut: Float32Array = T.evalSkinBatch(skinRig.worldMatricesView(), [new Matrix4(), new Matrix4()], { boneMap: [0, 1], engine });
+  soa.dispose(); culler.dispose(); skinRig.dispose(); skinAtlas.dispose();
+  const bloodModPromise: Promise<WebAssembly.Module | null> = ensureCompiledBloodModule();
+  const bloodOn: boolean = isBloodReady();
+  const halfFast: Uint16Array = float32ToFloat16Fast(new Float32Array([1, 2, 3, 4]));
+  const trsMats: Float32Array = packTrsMatrices(new Float32Array(10), 1);
+  const gridMap = new GridNavMap(8, { cellSize: 2 }).setBlocked(4, 4, true);
+  const jpsPts = findPathJPS(gridMap.passable, 8, 0, 0, 7, 7);
+  const thetaPts = findPathLazyTheta(gridMap.passable, 8, 0, 0, 7, 7);
+  const edt = computeDistanceField2D(gridMap.blocked, 8, 2);
+  const crowd2 = new Crowd2D();
+  const orcaOut = stepOrcaBatch([{ x: 0, y: 0, vx: 1, vy: 0 }]);
+  const sfOut = stepSocialForceBatch([{ x: 0, y: 0 }]);
+  const fusedOut = stepFusedCrowdBatch([{ x: 0, y: 0 }]);
+  const pibtOut = stepPibtBatch(gridMap.passable, 8, [{ cx: 0, cy: 0, gx: 1, gy: 0 }]);
+  const packed = encodeBpack([['hello/world.txt', 'ok']]);
+  const arc = BpackArchive.fromBytes(packed.bytes);
+  const hash64: bigint = fnv1a64Path('hello/world.txt');
+  const txt: string | null = arc.readText('HELLO\\WORLD.TXT');
+  arc.dispose();
+  return { indices, cloud, clusters, crowd, graph, timeline, weights, rig, rigPalette, hinge, reached, particles,
+    volume: solver.volume, soaVis, qbvhCount, rayHit, batchHits, boxHits, culled, batchCulled, evalOut,
+    bloodModPromise, bloodOn, halfFast, trsMats, jpsPts, thetaPts, edt, crowd2, orcaOut, sfOut, fusedOut, pibtOut, hash64, txt };
 }
 
 // Negative checks prevent accidentally widening the public contracts to untyped objects.

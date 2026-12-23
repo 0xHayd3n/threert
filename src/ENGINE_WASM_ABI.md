@@ -2,7 +2,7 @@
 
 `threert_engine.wasm` is compiled from our real Rattle `.rt` crates (`threers_math` + `threers_core`) via `rt2rs` (`rustc --target wasm32-unknown-unknown --crate-type cdylib -C opt-level=3 -C target-feature=+simd128 -C lto=fat`) to `wasm/threert_engine.wasm` (served at `/wasm/threert_engine.wasm`).
 
-The module has **131 function exports, 0 imports**. The exported linear `memory` is separate (132 exports in total). The release package names the binary `threert_engine.wasm`.
+The module has **206 function exports, 0 imports**. The exported linear `memory` is separate (207 exports in total). The release package names the binary `threert_engine.wasm`.
 
 ## 1. Memory Management
 - `memory`: `WebAssembly.Memory`
@@ -202,3 +202,111 @@ Reacquire `memory.buffer` after allocating and after sorting: either may grow me
 - `test_crates_b() -> u32` checks animation graphs, blending, IK, particle effects and XPBD soft bodies.
 
 Both return `1` on success and `0` on failure. These are tests of the Rattle implementations, not renderer or browser tests.
+
+## 14. General-purpose SoA scene, SIMD frustum culling, QBVH queries and indirect draw packing (`soa_scene.rt`, `indirect_gpu.rt`, `qbvh.rt`)
+
+All host pointers are validated against live `rattle_alloc` buffers; arbitrary, stale or overlapping input/output pointers are rejected without modifying state. Scene handles are 1-based (`0` is invalid).
+
+### Managed SoA scenes
+
+- `rattle_soa_create(capacity: u32) -> u32`: allocates a persistent `SoaScene` + `IndirectFrameBuilder` (capacity capped at `1,000,000`). Returns a 1-based scene handle, or `0` on failure.
+- `rattle_soa_destroy(scene_id: u32) -> u32`: releases the scene handle (`1` if live, `0` otherwise).
+- `rattle_soa_spawn(scene_id: u32, parent: u32, mesh_id: u32, material_id: u32, local_radius: f32) -> i32`: spawns an entity (`parent = 0xFFFFFFFF` for a root) and returns its dense slot index (`>= 0`), or `-1` on failure.
+- `rattle_soa_despawn(scene_id: u32, index: u32) -> u32`: detaches immediate children and recycles `index` (`1` on success, `0` if dead/invalid).
+- `rattle_soa_set_parent(scene_id: u32, index: u32, parent: u32) -> u32`: reparents `index` (`0xFFFFFFFF` for root), rejecting cycles (`1` on success, `0` otherwise).
+- `rattle_soa_set_transform(scene_id: u32, index: u32, px: f32, py: f32, pz: f32, qx: f32, qy: f32, qz: f32, qw: f32, sx: f32, sy: f32, sz: f32) -> u32`: writes finite TRS values and marks the slot dirty.
+- `rattle_soa_set_meta(scene_id: u32, index: u32, visible: u32, mesh_id: u32, material_id: u32, local_radius: f32, r: f32, g: f32, b: f32, a: f32) -> u32`: updates visibility, mesh/material IDs, nonnegative finite bounding radius and linear RGBA tint.
+- `rattle_soa_apply_deltas(scene_id: u32, ptr: u32, count: u32) -> i32`: applies `count` packed 36-byte records (`[index: u32, px, py, pz, qx, qy, qz, qw: f32, flags: u32]`, where bit 0 = update rotation, bit 1 = update visibility, bit 2 = visibility value). Returns changed count (`>= 0`) or `-1` on invalid input.
+- `rattle_soa_set_meshes(scene_id: u32, ptr: u32, count: u32) -> u32`: registers `count` 12-byte `MeshArchetype` records (`[index_count: u32, first_index: u32, base_vertex: i32]`, `index_count > 0`). Pass `count = 0` to clear.
+- `rattle_soa_update_and_cull(scene_id: u32, planes_ptr: u32, num_materials: u32) -> i32`: reads 6 frustum planes (`24 × f32` = `96` bytes, `[nx, ny, nz, d]` per plane), runs `SoaScene::update_world_matrices()` and `cull_frustum_4wide()`, and when `num_materials > 0` and meshes are registered also runs `IndirectFrameBuilder::build()`. Returns visible count (`>= 0`) or `-1` on error.
+
+Borrowed views (reacquire `memory.buffer` after any allocating call; never pass to `rattle_free`):
+
+- `rattle_soa_visible_ptr(scene_id: u32) -> u32`, `rattle_soa_visible_len(scene_id: u32) -> u32`: `u32` visible entity indices.
+- `rattle_soa_world_matrices_ptr(scene_id: u32) -> u32`, `rattle_soa_world_matrices_len(scene_id: u32) -> u32`: `f32` elements (`16 * slot_count`).
+- `rattle_soa_instances_ptr(scene_id: u32) -> u32`, `rattle_soa_instances_byte_len(scene_id: u32) -> u32`: 96-byte `GpuInstanceTransform` records (byte length).
+- `rattle_soa_commands_ptr(scene_id: u32) -> u32`, `rattle_soa_commands_count(scene_id: u32) -> u32`: 20-byte `DrawIndexedIndirectCmd` records (command count).
+
+### 4-wide QBVH spatial queries (`qbvh.rt`)
+
+- `rattle_soa_qbvh_build(scene_id: u32) -> i32`: updates world matrices and builds a 4-wide QBVH over all alive, visible entities in `scene_id`. Returns primitive count (`>= 0`) or `-1` on invalid handle.
+- `rattle_soa_qbvh_raycast(scene_id: u32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, out_t_ptr: u32) -> i32`: returns the closest hit entity index (`>= 0`) or `-1` on miss/invalid ray. When `out_t_ptr != 0` (live 4-byte allocation), writes the hit `f32` distance (`+Infinity` on miss).
+- `rattle_soa_qbvh_raycast_batch(scene_id: u32, rays_ptr: u32, count: u32, out_ids_ptr: u32, out_t_ptr: u32) -> i32`: casts `count` packed 24-byte rays (`[ox, oy, oz, dx, dy, dz]`) against the QBVH, writing `i32` entity indices (`-1` on miss) to `out_ids_ptr` and optional `f32` hit distances to `out_t_ptr` (`0` skips distances). All input and output ranges must be live and disjoint. Returns hit count (`>= 0`) or `-1` on error.
+- `rattle_soa_qbvh_query_box(scene_id: u32, min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32) -> i32`: collects all visible entity indices whose world AABB overlaps the closed box `[min, max]`. Returns hit count (`>= 0`) or `-1` on error.
+- `rattle_soa_qbvh_hits_ptr(scene_id: u32) -> u32`, `rattle_soa_qbvh_hits_len(scene_id: u32) -> u32`: borrowed `u32` entity indices from the last box query.
+
+### Stateless SIMD sphere culling
+
+- `rattle_cull_spheres(planes_ptr: u32, spheres_ptr: u32, count: u32, out_mask_ptr: u32) -> i32`: tests `count` packed `[cx, cy, cz, r]` `f32` spheres (`16 * count` bytes) against 6 `[nx, ny, nz, d]` planes (`96` bytes) using 4-wide WASM SIMD128, writing `count` bytes (`1` visible, `0` culled) to a strictly disjoint live output range `out_mask_ptr`. Negative radii are always marked visible (`1`); non-finite spheres are marked `0`. Returns visible count (`>= 0`) or `-1` on invalid/overlapping ranges.
+- `rattle_mat4_mul_batch_simd(units_ptr: u32, unit_count: u32, locals_ptr: u32, local_count: u32, jobs_ptr: u32, job_count: u32, out_ptr: u32, out_count: u32) -> i32`: evaluates `job_count` indexed 4×4 column-major `f32` matrix products via WASM SIMD128 (`f32x4`). Each job is 3 `u32`s `[unit_idx, local_idx, out_idx]`; `local_idx == 0xffffffff` copies `units[unit_idx]` directly into `out[out_idx]`. Validates all index bounds before writing; returns `job_count` on success or `-1` on invalid ranges/indices.
+
+## 15. Batched skeletal hierarchy and skin palette evaluation (`alo_rig.rt`, `skinning.rt`)
+
+Rig handles are 1-based (`0` is invalid). All input/output ranges are validated against live `rattle_alloc` buffers and failed calls do not partially mutate output.
+
+- `rattle_rig_create(parents_ptr: u32, local_mats_ptr: u32, inv_bind_ptr: u32, bone_count: u32) -> u32`: builds a `HierarchyRig` (`1..=65,536` bones). `parents_ptr` holds `bone_count` `i32` parent indices (`-1` = root). `local_mats_ptr` (`0` = identity) and `inv_bind_ptr` (`0` = auto-invert initial world matrices) hold `bone_count * 16` column-major `f32`s. Returns a 1-based rig handle, or `0` on failure.
+- `rattle_rig_destroy(rig_id: u32) -> u32`: frees the rig (`1` if live, `0` otherwise).
+- `rattle_rig_set_locals(rig_id: u32, mats_ptr: u32, start_bone: u32, count: u32) -> u32`: updates `count` local 4×4 matrices (`64 * count` bytes) starting at `start_bone`.
+- `rattle_rig_set_trs(rig_id: u32, trs_ptr: u32, start_bone: u32, count: u32) -> u32`: updates `count` local bone transforms from packed 40-byte TRS records (`[px, py, pz, qx, qy, qz, qw, sx, sy, sz]`).
+- `rattle_rig_update(rig_id: u32) -> u32`: runs `HierarchyRig::update_world_matrices()`, computes `world[i] * inv_bind[i]` for every bone, and updates both borrowed buffers. Returns `bone_count`, or `0` on failure.
+- `rattle_rig_pack_palette(rig_id: u32, map_ptr: u32, map_len: u32, out_ptr: u32) -> u32`: gathers `map_len` `u32` bone indices from the latest skin matrices into a disjoint `out_ptr` (`map_len * 64` bytes), or into the rig's internal palette slot when `out_ptr == 0`. Returns `map_len`, or `0` on failure.
+- `rattle_rig_world_ptr(rig_id: u32) -> u32`, `rattle_rig_world_len(rig_id: u32) -> u32`: borrowed `f32` world matrices (`16 * bone_count`).
+- `rattle_rig_palette_ptr(rig_id: u32) -> u32`, `rattle_rig_palette_len(rig_id: u32) -> u32`: borrowed `f32` skin matrices (`16 * palette_count`).
+- `rattle_skin_eval_batch(world_ptr: u32, inv_bind_ptr: u32, bone_count: u32, bone_map_ptr: u32, palette_count: u32, bind_pair_ptr: u32, out_ptr: u32) -> u32`: stateless batch skinning computing `bind_inv * world[idx] * inv_bind[idx] * bind` into a disjoint `out_ptr` (`palette_count * 64` bytes). `bone_map_ptr == 0` uses `0..palette_count`; `bind_pair_ptr == 0` omits the bind-matrix pair (`128` bytes = `bind_inv[16]` followed by `bind[16]`). Returns `palette_count`, or `0` on failure.
+
+## 16. Meshlet cluster / LOD hierarchy builder and cut selector (`meshlet.rt`)
+
+Single borrowed result slot. `MeshletBuilder.build()` copies results into owned JS arrays and clears the slot in `finally`.
+
+- `rattle_meshlet_build(pos_ptr: u32, pos_floats: u32, idx_ptr: u32, idx_count: u32, max_verts: u32, max_tris: u32) -> i32`: builds a crack-free spatial patch + multi-LOD meshlet hierarchy from packed XYZ `f32` positions (`pos_floats = 3 * vertex_count`) and optional `u32` triangle indices (`idx_ptr == 0 && idx_count == 0` uses sequential `0..vertex_count`). Zero `max_verts`/`max_tris` selects portable defaults (`64`, `124`). Returns total meshlet count (`>= 0`) or `-1` on invalid input/buffers without replacing the previous slot.
+- `rattle_meshlet_count() -> u32`, `rattle_meshlet_lod_count() -> u32`: meshlet count and LOD level count.
+- `rattle_meshlet_headers_ptr() -> u32`, `rattle_meshlet_headers_len() -> u32`: borrowed `15 * meshlet_count` 32-bit words per meshlet: `[vertex_offset: u32, vertex_count: u32, triangle_offset: u32, triangle_count: u32, bound_cx: f32, bound_cy: f32, bound_cz: f32, bound_r: f32, cone_ax: f32, cone_ay: f32, cone_az: f32, cone_cutoff: f32, lod_level: u32, parent_error: f32, cluster_error: f32]`.
+- `rattle_meshlet_vertices_ptr() -> u32`, `rattle_meshlet_vertices_len() -> u32`: borrowed `u32` meshlet vertex remapping table.
+- `rattle_meshlet_triangles_ptr() -> u32`, `rattle_meshlet_triangles_len() -> u32`: borrowed `u8` local triangle indices.
+- `rattle_meshlet_select_cut(cx: f32, cy: f32, cz: f32, proj_scale: f32, error_px: f32, backface_cull: u32) -> i32`: runs `select_meshlet_cut` for an object-space camera position. Returns selected meshlet count (`>= 0`) or `-1` on error/empty slot.
+- `rattle_meshlet_cut_ptr() -> u32`, `rattle_meshlet_cut_len() -> u32`: borrowed `u32` selected meshlet indices.
+- `rattle_meshlet_clear() -> u32`: idempotent clear returning `1`.
+
+## 17. XPBD tetrahedral soft-body solver (`softbody.rt`)
+
+Soft-body handles are 1-based (`0` is invalid). All getters return borrowed slices refreshed on creation, state sync, regrow, and step.
+
+- `rattle_softbody_create_box(nx: u32, ny: u32, nz: u32, spacing: f32, ox: f32, oy: f32, oz: f32, edge_comp: f32, vol_comp: f32, max_stretch: f32) -> u32`: builds a 5-tetrahedra-per-cell conforming box (`0..=64` per axis) shifted by `(ox, oy, oz)`. Returns a 1-based handle, or `0` on failure.
+- `rattle_softbody_destroy(id: u32) -> u32`: releases the handle (`1` if live, `0` otherwise).
+- `rattle_softbody_set_params(id: u32, gx: f32, gy: f32, gz: f32, floor_y: f32, restitution: f32, damping: f32, substeps: u32, iterations: u32) -> u32`: updates gravity, floor plane, bounce restitution, damping, substeps (`1..=256`), and solver iterations (`1..=256`).
+- `rattle_softbody_set_state(id: u32, pos_ptr: u32, vel_ptr: u32, inv_mass_ptr: u32, vert_count: u32) -> u32`: updates finite vertex positions (`12 * vert_count` bytes), velocities (`12 * vert_count` bytes), and nonnegative inverse masses (`4 * vert_count` bytes). Any `0` pointer skips that stream.
+- `rattle_softbody_set_spheres(id: u32, ptr: u32, count: u32) -> u32`: replaces collision spheres with `count` 16-byte `[cx, cy, cz, radius]` records (`count = 0` clears).
+- `rattle_softbody_regrow(id: u32) -> u32`: clears torn flags on all edges and tetrahedra.
+- `rattle_softbody_step(id: u32, dt: f32) -> u32`: advances the XPBD simulation by `dt >= 0` and refreshes all readout buffers (`1` on success, `0` on failure).
+- `rattle_softbody_volume(id: u32) -> f32`: returns total signed volume of untorn tetrahedra (`0.0` if invalid).
+- `rattle_softbody_positions_ptr(id: u32) -> u32`, `rattle_softbody_positions_len(id: u32) -> u32`: borrowed `3 * vert_count` `f32` positions.
+- `rattle_softbody_velocities_ptr(id: u32) -> u32`, `rattle_softbody_velocities_len(id: u32) -> u32`: borrowed `3 * vert_count` `f32` velocities.
+- `rattle_softbody_torn_edges_ptr(id: u32) -> u32`, `rattle_softbody_torn_edges_len(id: u32) -> u32`: borrowed `u8` (`0`/`1`) edge tear flags.
+- `rattle_softbody_torn_tets_ptr(id: u32) -> u32`, `rattle_softbody_torn_tets_len(id: u32) -> u32`: borrowed `u8` (`0`/`1`) tetrahedron tear flags.
+
+## 18. NavMesh builder, A* + funnel pathfinding and crowd steering (`navmesh.rt`)
+
+NavMesh handles are 1-based (`0` is invalid).
+
+- `rattle_nav_build(pos_ptr: u32, pos_floats: u32, idx_ptr: u32, idx_count: u32, max_slope_cos: f32) -> u32`: welds exact XYZ vertices, filters triangles with `normal.y >= max_slope_cos * |normal|`, builds half-edge polygon adjacency, and returns a 1-based handle (`0` on failure). Pass `idx_ptr == 0 && idx_count == 0` for non-indexed triangles.
+- `rattle_nav_destroy(id: u32) -> u32`: releases the navmesh handle (`1` if live, `0` otherwise).
+- `rattle_nav_poly_count(id: u32) -> u32`: number of walkable triangles.
+- `rattle_nav_poly_verts_ptr(id: u32) -> u32`: borrowed `3 * poly_count` `u32` welded vertex indices into the input vertex buffer.
+- `rattle_nav_poly_neighbors_ptr(id: u32) -> u32`: borrowed `3 * poly_count` `i32` neighbor polygon indices (`-1` = boundary wall).
+- `rattle_nav_find_nearest(id: u32, x: f32, y: f32, z: f32) -> i32`: returns nearest polygon index (`>= 0`) or `-1`.
+- `rattle_nav_find_path(id: u32, sx: f32, sy: f32, sz: f32, gx: f32, gy: f32, gz: f32) -> i32`: runs A* + string-pulling funnel + visibility shortcut, populating the path buffer and returning waypoint count (`>= 0`, `0` if unreachable) or `-1` on invalid input.
+- `rattle_nav_path_ptr(id: u32) -> u32`, `rattle_nav_path_len(id: u32) -> u32`: borrowed `3 * waypoint_count` `f32` XYZ waypoints.
+- `rattle_nav_step_crowd(nav_id: u32, agents_ptr: u32, count: u32, dt: f32) -> i32`: steps `count` packed 44-byte agents (`[px, py, pz, vx, vy, vz, dvx, dvy, dvz, radius, max_speed]` `f32`) in-place using reciprocal velocity avoidance (`step_crowd_agents`). When `nav_id > 0`, moved agents are also projected back onto the nearest triangle of `nav_id`. Returns `count` (`>= 0`) or `-1` on invalid handle/input.
+
+## 19. Blood-native WASM SIMD128 primary backend (`wasm/threert_blood.wasm`)
+
+`wasm/threert_blood.wasm` is a standalone, zero-`unsafe`, import-free (`WebAssembly.Module.imports === []`) Blood WASM SIMD128 binary (**82 exports + `memory`**, ~282 KB) that enables full `bloodOnly: true` operation without fetching `threert_engine.wasm`. Every hot kernel is verified `@budget(max_heap_allocs: 0)` and operates on caller-managed slabs allocated via `blood_alloc(bytes, align) -> ptr` and released via `blood_free(ptr, bytes)`.
+
+- **Compile-once module sharing:** `initBloodEngine()` compiles `threert_blood.wasm` via `WebAssembly.compileStreaming`, coalesces concurrent calls, and caches the `WebAssembly.Module` retrievable via `getCompiledBloodModule()` (or `ensureCompiledBloodModule()` from `three-rattle/blood`). Passing that `WebAssembly.Module` into `initBloodEngine(mod)` inside Web Workers instantiates with zero HTTP fetches.
+- **Slice ABI convention:** Blood slice parameters cross the WASM boundary as `(ptr: u32, len: u32)` element-count pairs (matching Blood's `wasm32` FFI).
+- **Scene, culling, skinning & math:** `blood_cull_spheres`, `blood_cull_spheres_soa`, `blood_cull_spheres_f64`, `blood_mat4_mul_batch`, `blood_trs_to_mat4_batch`, `blood_pack_instances_trs`, `blood_radix_sort_u32`, `blood_pack_mat4_masked`, `blood_skin_eval_batch`, `blood_rig_update`, `blood_rig_pack_palette`, `blood_soa_update_and_cull`, `blood_eval_easing`, `blood_oklab_lerp_rgb`, `blood_f32_to_f16`, `blood_f32_to_f16_cell`.
+- **Textures, IBL, HDR & bakes:** `blood_decode_bc` (BC1/3/4/5), `blood_gen_brdf_lut`, `blood_gen_pmrem_face`, `blood_parse_rgbe_hdr`, `blood_finish_atlas_filter`, `blood_surface_relief_sun`, `blood_surface_relief_raster`.
+- **Orbital atmosphere, clouds, stars & terrain:** `blood_atmo_generate_luts`, `blood_clouds_generate_shape_3d`, `blood_clouds_generate_detail_3d`, `blood_clouds_generate_curl_2d`, `blood_clouds_generate_weather_2d`, `blood_sky_generate_stars`, `blood_terrain_build_curved_grid`.
+- **Spatial, splats, softbody & 3D navigation:** `blood_sort_splats`, `blood_aabb_raycast_batch`, `blood_aabb_query_box`, `blood_softbody_step_xpbd`, `blood_nav_find_nearest`, `blood_nav_step_crowd`.
+- **2D Grid Nav, Crowd Steering & Binary Packs (`three-rattle/grid-nav`, `crowd2d`, `bpack`):** `blood_grid_los`, `blood_jps_find_path`, `blood_lazy_theta_find_path`, `blood_edt_2d`, `blood_pibt_step`, `blood_orca_batch`, `blood_social_force_batch`, `blood_land_crowd_step`, `blood_bpack_validate`, `blood_bpack_lookup_path`, `blood_bpack_batch_exists`.
+- **Animation, particles & tactical simulation:** `blood_pose_live`, `blood_pose_blend`, `blood_pose_gather`, `blood_pose_frame`, `blood_ala_pose_frame`, `blood_sync_skins_batch`, `blood_batch_modelview_and_motion`, `blood_particle_step_soa`, `blood_particle_step_emitter_soa`, `blood_bolt_build_strand`, `blood_space_path_search`, `blood_stamp_land_fog`, `blood_pack_fog_u8`, `blood_terrain_height_batch`, `blood_terrain_strike_batch`, `blood_ai_bake_threat_grid`, `blood_ai_score_targets`, `blood_state_hash`, `blood_lockstep_step`, `blood_supplied_worlds`, `blood_orbit_step`, `blood_conquest_hyperlane_route`, `blood_conquest_production_step`, `blood_conquest_autoresolve`, `blood_alo_inspect`, `blood_alo_deinterleave`, `blood_alo_strip_positions`, `blood_ala_inspect`, `blood_ted_inspect`, `blood_meg_inspect`.

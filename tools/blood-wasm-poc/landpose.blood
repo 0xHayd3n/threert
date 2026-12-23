@@ -1,0 +1,695 @@
+namespace threert_blood_poc;
+
+/// SIMD128 4x4 column-major matrix multiply `out[out_off..+16] = a[a_off..+16] * b[b_off..+16]`.
+@inline(always)
+@overflow(wrap)
+priv fn lp_mul_mat4(
+    a: [f32], a_off: u64,
+    b: [f32], b_off: u64,
+    mut out: [f32], out_off: u64,
+) {
+    let c0: simd<f32, 4> = std.simd.f32x4.load_slice(a, a_off)
+    let c1: simd<f32, 4> = std.simd.f32x4.load_slice(a, a_off + 4u64)
+    let c2: simd<f32, 4> = std.simd.f32x4.load_slice(a, a_off + 8u64)
+    let c3: simd<f32, 4> = std.simd.f32x4.load_slice(a, a_off + 12u64)
+
+    let col: u64 = 0u64
+    loop {
+        if col >= 16u64 { break }
+        let bj: u64 = b_off + col
+        let r0: simd<f32, 4> = std.simd.f32x4.mul(c0, std.simd.f32x4.splat(b[bj]))
+        let r1: simd<f32, 4> = std.simd.f32x4.add(r0, std.simd.f32x4.mul(c1, std.simd.f32x4.splat(b[bj + 1u64])))
+        let r2: simd<f32, 4> = std.simd.f32x4.add(r1, std.simd.f32x4.mul(c2, std.simd.f32x4.splat(b[bj + 2u64])))
+        let r3: simd<f32, 4> = std.simd.f32x4.add(r2, std.simd.f32x4.mul(c3, std.simd.f32x4.splat(b[bj + 3u64])))
+        std.simd.f32x4.store_slice(r3, mut out, out_off + col)
+        col = col + 4u64
+    }
+}
+
+/// Composes TRS `(px,py,pz, qx,qy,qz,qw, sx,sy,sz)` into column-major 4x4 matrix at `out[out_off..+16]`.
+/// Exact parity with `wasm/landpose.ts::compose`.
+@inline(always)
+@overflow(wrap)
+priv fn lp_compose(
+    mut out: [f32], out_off: u64,
+    px: f32, py: f32, pz: f32,
+    qx_in: f32, qy_in: f32, qz_in: f32, qw_in: f32,
+    sx: f32, sy: f32, sz: f32,
+) {
+    let x: f32 = qx_in
+    let y: f32 = qy_in
+    let z: f32 = qz_in
+    let w: f32 = qw_in
+    let l: f32 = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    if l == 0.0f32 {
+        x = 0.0f32
+        y = 0.0f32
+        z = 0.0f32
+        w = 1.0f32
+    } else {
+        let inv: f32 = 1.0f32 / l
+        x = x * inv
+        y = y * inv
+        z = z * inv
+        w = w * inv
+    }
+    let x2: f32 = x + x
+    let y2: f32 = y + y
+    let z2: f32 = z + z
+    let xx: f32 = x * x2
+    let xy: f32 = x * y2
+    let xz: f32 = x * z2
+    let yy: f32 = y * y2
+    let yz: f32 = y * z2
+    let zz: f32 = z * z2
+    let wx: f32 = w * x2
+    let wy: f32 = w * y2
+    let wz: f32 = w * z2
+
+    let c0: simd<f32, 4> = std.simd.f32x4.from_array([(1.0f32 - (yy + zz)) * sx, (xy + wz) * sx, (xz - wy) * sx, 0.0f32])
+    let c1: simd<f32, 4> = std.simd.f32x4.from_array([(xy - wz) * sy, (1.0f32 - (xx + zz)) * sy, (yz + wx) * sy, 0.0f32])
+    let c2: simd<f32, 4> = std.simd.f32x4.from_array([(xz + wy) * sz, (yz - wx) * sz, (1.0f32 - (xx + yy)) * sz, 0.0f32])
+    let c3: simd<f32, 4> = std.simd.f32x4.from_array([px, py, pz, 1.0f32])
+    std.simd.f32x4.store_slice(c0, mut out, out_off)
+    std.simd.f32x4.store_slice(c1, mut out, out_off + 4u64)
+    std.simd.f32x4.store_slice(c2, mut out, out_off + 8u64)
+    std.simd.f32x4.store_slice(c3, mut out, out_off + 12u64)
+}
+
+/// Evaluates a live skeletal pose from per-bone TRS (`10` f32 per bone) in topological `order`.
+/// Writes world matrices (`out_m`) and skin matrices `out_m * rest_inv` (`out_s`).
+/// Exact SIMD128 replacement for `wasm/landpose.ts::poseLive` (zero `unsafe`, zero heap allocs).
+@overflow(wrap)
+pub fn pose_live_impl(
+    parents: [i32],
+    rest_inv: [f32],
+    order: [i32],
+    trs: [f32],
+    nb: u32,
+    mut out_m: [f32],
+    mut out_s: [f32],
+) -> i32 {
+    let n: u64 = nb.to_u64()
+    if n == 0u64 { return 0i32 }
+    if parents.len() < n || order.len() < n || trs.len() < n * 10u64 ||
+       rest_inv.len() < n * 16u64 || out_m.len() < n * 16u64 || out_s.len() < n * 16u64 {
+        return -1i32
+    }
+    let tmp: [f32; 16] = [0.0f32; 16]
+    let k: u64 = 0u64
+    loop {
+        if k >= n { break }
+        let bi: i32 = order[k]
+        if bi < 0i32 || bi.to_u64() >= n { return -1i32 }
+        let i: u64 = bi.to_u64()
+        let t: u64 = i * 10u64
+        let m_off: u64 = i * 16u64
+        let p: i32 = parents[i]
+        if p < 0i32 {
+            lp_compose(
+                mut out_m, m_off,
+                trs[t], trs[t + 1u64], trs[t + 2u64],
+                trs[t + 3u64], trs[t + 4u64], trs[t + 5u64], trs[t + 6u64],
+                trs[t + 7u64], trs[t + 8u64], trs[t + 9u64],
+            )
+        } else {
+            if p.to_u64() >= n { return -1i32 }
+            let mut_tmp_slice = tmp
+            // Compose into stack tmp then multiply out_m[p] * tmp -> out_m[i]
+            let x: f32 = trs[t + 3u64]
+            let y: f32 = trs[t + 4u64]
+            let z: f32 = trs[t + 5u64]
+            let w: f32 = trs[t + 6u64]
+            let l: f32 = std.f32.sqrt(x * x + y * y + z * z + w * w)
+            if l == 0.0f32 { x = 0.0f32; y = 0.0f32; z = 0.0f32; w = 1.0f32 }
+            else { let inv: f32 = 1.0f32 / l; x = x * inv; y = y * inv; z = z * inv; w = w * inv }
+            let sx: f32 = trs[t + 7u64]
+            let sy: f32 = trs[t + 8u64]
+            let sz: f32 = trs[t + 9u64]
+            let x2: f32 = x + x; let y2: f32 = y + y; let z2: f32 = z + z
+            let xx: f32 = x * x2; let xy: f32 = x * y2; let xz: f32 = x * z2
+            let yy: f32 = y * y2; let yz: f32 = y * z2; let zz: f32 = z * z2
+            let wx: f32 = w * x2; let wy: f32 = w * y2; let wz: f32 = w * z2
+            let p_off: u64 = p.to_u64() * 16u64
+            let a0: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off)
+            let a1: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off + 4u64)
+            let a2: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off + 8u64)
+            let a3: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off + 12u64)
+
+            let r0: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a0, std.simd.f32x4.splat((1.0f32 - (yy + zz)) * sx)),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat((xy + wz) * sx)),
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat((xz - wy) * sx)),
+                ),
+            )
+            let r1: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a0, std.simd.f32x4.splat((xy - wz) * sy)),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat((1.0f32 - (xx + zz)) * sy)),
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat((yz + wx) * sy)),
+                ),
+            )
+            let r2: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a0, std.simd.f32x4.splat((xz + wy) * sz)),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat((yz - wx) * sz)),
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat((1.0f32 - (xx + yy)) * sz)),
+                ),
+            )
+            let r3: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a0, std.simd.f32x4.splat(trs[t])),
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat(trs[t + 1u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat(trs[t + 2u64])),
+                    a3,
+                ),
+            )
+            std.simd.f32x4.store_slice(r0, mut out_m, m_off)
+            std.simd.f32x4.store_slice(r1, mut out_m, m_off + 4u64)
+            std.simd.f32x4.store_slice(r2, mut out_m, m_off + 8u64)
+            std.simd.f32x4.store_slice(r3, mut out_m, m_off + 12u64)
+            let _ = mut_tmp_slice
+        }
+        lp_mul_mat4(out_m, m_off, rest_inv, m_off, mut out_s, m_off)
+        k = k + 1u64
+    }
+    let _ = tmp
+    nb.to_i32()
+}
+
+/// SIMD128 bone-matrix linear blend + optional extra-transform multiply (for turret/barrel overrides).
+/// Exact replacement for `wasm/landpose.ts::blend`.
+@overflow(wrap)
+pub fn pose_blend_impl(
+    src_a: [f32],
+    src_b: [f32],
+    k: f32,
+    idx: [i32],
+    n: u32,
+    flags: [u8],
+    xs: [f32],
+    mut out: [f32],
+) -> i32 {
+    let count: u64 = n.to_u64()
+    if count == 0u64 { return 0i32 }
+    if idx.len() < count || out.len() < count * 16u64 { return -1i32 }
+    let has_flags: bool = flags.len() > 0u64
+    let vk: simd<f32, 4> = std.simd.f32x4.splat(k)
+
+    let j: u64 = 0u64
+    loop {
+        if j >= count { break }
+        let bi_i: i32 = idx[j]
+        if bi_i < 0i32 { return -1i32 }
+        let bi: u64 = bi_i.to_u64()
+        let p: u64 = bi * 16u64
+        if p + 16u64 > src_a.len() || p + 16u64 > src_b.len() { return -1i32 }
+        let o: u64 = j * 16u64
+
+        let v0: simd<f32, 4> = std.simd.f32x4.load_slice(src_a, p)
+        let b0: simd<f32, 4> = std.simd.f32x4.add(v0, std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(src_b, p), v0), vk))
+        let v1: simd<f32, 4> = std.simd.f32x4.load_slice(src_a, p + 4u64)
+        let b1: simd<f32, 4> = std.simd.f32x4.add(v1, std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(src_b, p + 4u64), v1), vk))
+        let v2: simd<f32, 4> = std.simd.f32x4.load_slice(src_a, p + 8u64)
+        let b2: simd<f32, 4> = std.simd.f32x4.add(v2, std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(src_b, p + 8u64), v2), vk))
+        let v3: simd<f32, 4> = std.simd.f32x4.load_slice(src_a, p + 12u64)
+        let b3: simd<f32, 4> = std.simd.f32x4.add(v3, std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(src_b, p + 12u64), v3), vk))
+
+        let f: u8 = if has_flags && bi < flags.len() { flags[bi] } else { 0u8 }
+        if f == 0u8 {
+            std.simd.f32x4.store_slice(b0, mut out, o)
+            std.simd.f32x4.store_slice(b1, mut out, o + 4u64)
+            std.simd.f32x4.store_slice(b2, mut out, o + 8u64)
+            std.simd.f32x4.store_slice(b3, mut out, o + 12u64)
+        } else {
+            let x_off: u64 = (f.to_u64() - 1u64) * 16u64
+            if x_off + 16u64 > xs.len() { return -1i32 }
+            let a0: simd<f32, 4> = std.simd.f32x4.load_slice(xs, x_off)
+            let a1: simd<f32, 4> = std.simd.f32x4.load_slice(xs, x_off + 4u64)
+            let a2: simd<f32, 4> = std.simd.f32x4.load_slice(xs, x_off + 8u64)
+            let a3: simd<f32, 4> = std.simd.f32x4.load_slice(xs, x_off + 12u64)
+            let cols: [simd<f32, 4>; 4] = [b0, b1, b2, b3]
+            let ci: u64 = 0u64
+            loop {
+                if ci >= 4u64 { break }
+                let bv: simd<f32, 4> = cols[ci]
+                let r: simd<f32, 4> = std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(a0, std.simd.f32x4.splat(std.simd.f32x4.lane(bv, 0u64))),
+                        std.simd.f32x4.mul(a1, std.simd.f32x4.splat(std.simd.f32x4.lane(bv, 1u64))),
+                    ),
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(a2, std.simd.f32x4.splat(std.simd.f32x4.lane(bv, 2u64))),
+                        std.simd.f32x4.mul(a3, std.simd.f32x4.splat(std.simd.f32x4.lane(bv, 3u64))),
+                    ),
+                )
+                std.simd.f32x4.store_slice(r, mut out, o + ci * 4u64)
+                ci = ci + 1u64
+            }
+        }
+        j = j + 1u64
+    }
+    n.to_i32()
+}
+
+/// SIMD128 4x4 matrix gather (`out[j] = src[idx[j]]`).
+/// Exact replacement for `wasm/landpose.ts::gatherMat`.
+@overflow(wrap)
+pub fn pose_gather_impl(src: [f32], idx: [i32], n: u32, mut out: [f32]) -> i32 {
+    let count: u64 = n.to_u64()
+    if count == 0u64 { return 0i32 }
+    if idx.len() < count || out.len() < count * 16u64 { return -1i32 }
+    let j: u64 = 0u64
+    loop {
+        if j >= count { break }
+        let bi_i: i32 = idx[j]
+        if bi_i < 0i32 { return -1i32 }
+        let p: u64 = bi_i.to_u64() * 16u64
+        if p + 16u64 > src.len() { return -1i32 }
+        let o: u64 = j * 16u64
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src, p), mut out, o)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src, p + 4u64), mut out, o + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src, p + 8u64), mut out, o + 8u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src, p + 12u64), mut out, o + 12u64)
+        j = j + 1u64
+    }
+    n.to_i32()
+}
+
+/// Quantized `.ALA` animation frame pose evaluator (u16 translation + i16 rotation tracks).
+/// Exact replacement for `wasm/landpose.ts::poseFrame`.
+/// Per-bone track descriptor:
+/// - `rec_i32[i*7 .. +7]`: `[kind, trans_base_u16, trans_stride, trans_at, rot_base_i16, rot_stride, rot_at]`
+///   (`kind < 0` => rest pose; bit 0 => animated u16 trans; bit 1 => animated i16 rot; bit 2 => default rot)
+/// - `rec_f32[i*10 .. +10]`: `[ox, oy, oz, sx, sy, sz, def_qx, def_qy, def_qz, def_qw]`
+@overflow(wrap)
+pub fn pose_frame_impl(
+    parents: [i32],
+    rest: [f32],
+    rest_inv: [f32],
+    order: [i32],
+    rec_i32: [i32],
+    rec_f32: [f32],
+    trans_u16: [u16],
+    rot_i16: [i16],
+    nb: u32,
+    frame: i32,
+    mut out_m: [f32],
+    mut out_s: [f32],
+) -> i32 {
+    let n: u64 = nb.to_u64()
+    if n == 0u64 { return 0i32 }
+    if parents.len() < n || rest.len() < n * 10u64 || rest_inv.len() < n * 16u64 ||
+       order.len() < n || rec_i32.len() < n * 7u64 || rec_f32.len() < n * 10u64 ||
+       out_m.len() < n * 16u64 || out_s.len() < n * 16u64 {
+        return -1i32
+    }
+    let fr: i64 = frame.to_i64()
+    let k: u64 = 0u64
+    loop {
+        if k >= n { break }
+        let bi_i: i32 = order[k]
+        if bi_i < 0i32 || bi_i.to_u64() >= n { return -1i32 }
+        let i: u64 = bi_i.to_u64()
+        let r0: u64 = i * 10u64
+        let px: f32 = rest[r0]
+        let py: f32 = rest[r0 + 1u64]
+        let pz: f32 = rest[r0 + 2u64]
+        let qx: f32 = rest[r0 + 3u64]
+        let qy: f32 = rest[r0 + 4u64]
+        let qz: f32 = rest[r0 + 5u64]
+        let qw: f32 = rest[r0 + 6u64]
+        let sx: f32 = rest[r0 + 7u64]
+        let sy: f32 = rest[r0 + 8u64]
+        let sz: f32 = rest[r0 + 9u64]
+
+        let ri: u64 = i * 7u64
+        let rf: u64 = i * 10u64
+        let kind: i32 = rec_i32[ri]
+        if kind >= 0i32 {
+            let ox: f32 = rec_f32[rf]
+            let oy: f32 = rec_f32[rf + 1u64]
+            let oz: f32 = rec_f32[rf + 2u64]
+            if (kind & 1i32) != 0i32 {
+                let d_i: i64 = rec_i32[ri + 1u64].to_i64() + fr * rec_i32[ri + 2u64].to_i64() + rec_i32[ri + 3u64].to_i64()
+                if d_i < 0i64 || (d_i + 2i64).to_u64() >= trans_u16.len() { return -1i32 }
+                let d: u64 = d_i.to_u64()
+                px = ox + rec_f32[rf + 3u64] * trans_u16[d].to_f32()
+                py = oy + rec_f32[rf + 4u64] * trans_u16[d + 1u64].to_f32()
+                pz = oz + rec_f32[rf + 5u64] * trans_u16[d + 2u64].to_f32()
+            } else {
+                px = ox
+                py = oy
+                pz = oz
+            }
+            if (kind & 2i32) != 0i32 {
+                let d_i: i64 = rec_i32[ri + 4u64].to_i64() + fr * rec_i32[ri + 5u64].to_i64() + rec_i32[ri + 6u64].to_i64()
+                if d_i < 0i64 || (d_i + 3i64).to_u64() >= rot_i16.len() { return -1i32 }
+                let d: u64 = d_i.to_u64()
+                qx = rot_i16[d].to_f32()
+                qy = rot_i16[d + 1u64].to_f32()
+                qz = rot_i16[d + 2u64].to_f32()
+                qw = rot_i16[d + 3u64].to_f32()
+            } else if (kind & 4i32) != 0i32 {
+                qx = rec_f32[rf + 6u64]
+                qy = rec_f32[rf + 7u64]
+                qz = rec_f32[rf + 8u64]
+                qw = rec_f32[rf + 9u64]
+            }
+        }
+
+        let m_off: u64 = i * 16u64
+        let p: i32 = parents[i]
+        if p < 0i32 {
+            lp_compose(mut out_m, m_off, px, py, pz, qx, qy, qz, qw, sx, sy, sz)
+        } else {
+            if p.to_u64() >= n { return -1i32 }
+            let x: f32 = qx; let y: f32 = qy; let z: f32 = qz; let w: f32 = qw
+            let l: f32 = std.f32.sqrt(x * x + y * y + z * z + w * w)
+            if l == 0.0f32 { x = 0.0f32; y = 0.0f32; z = 0.0f32; w = 1.0f32 }
+            else { let inv: f32 = 1.0f32 / l; x = x * inv; y = y * inv; z = z * inv; w = w * inv }
+            let x2: f32 = x + x; let y2: f32 = y + y; let z2: f32 = z + z
+            let xx: f32 = x * x2; let xy: f32 = x * y2; let xz: f32 = x * z2
+            let yy: f32 = y * y2; let yz: f32 = y * z2; let zz: f32 = z * z2
+            let wx: f32 = w * x2; let wy: f32 = w * y2; let wz: f32 = w * z2
+            let p_off: u64 = p.to_u64() * 16u64
+            let a0: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off)
+            let a1: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off + 4u64)
+            let a2: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off + 8u64)
+            let a3: simd<f32, 4> = std.simd.f32x4.load_slice(out_m, p_off + 12u64)
+            let c0: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a0, std.simd.f32x4.splat((1.0f32 - (yy + zz)) * sx)),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat((xy + wz) * sx)),
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat((xz - wy) * sx)),
+                ),
+            )
+            let c1: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a0, std.simd.f32x4.splat((xy - wz) * sy)),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat((1.0f32 - (xx + zz)) * sy)),
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat((yz + wx) * sy)),
+                ),
+            )
+            let c2: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a0, std.simd.f32x4.splat((xz + wy) * sz)),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat((yz - wx) * sz)),
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat((1.0f32 - (xx + yy)) * sz)),
+                ),
+            )
+            let c3: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a0, std.simd.f32x4.splat(px)),
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat(py)),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat(pz)),
+                    a3,
+                ),
+            )
+            std.simd.f32x4.store_slice(c0, mut out_m, m_off)
+            std.simd.f32x4.store_slice(c1, mut out_m, m_off + 4u64)
+            std.simd.f32x4.store_slice(c2, mut out_m, m_off + 8u64)
+            std.simd.f32x4.store_slice(c3, mut out_m, m_off + 12u64)
+        }
+        lp_mul_mat4(out_m, m_off, rest_inv, m_off, mut out_s, m_off)
+        k = k + 1u64
+    }
+    nb.to_i32()
+}
+
+@export("blood_pose_live")
+pub fn blood_pose_live(
+    parents: [i32], rest_inv: [f32], order: [i32], trs: [f32], nb: u32,
+    mut out_m: [f32], mut out_s: [f32],
+) -> i32 {
+    pose_live_impl(parents, rest_inv, order, trs, nb, mut out_m, mut out_s)
+}
+
+@export("blood_pose_blend")
+pub fn blood_pose_blend(
+    src_a: [f32], src_b: [f32], k: f32, idx: [i32], n: u32,
+    flags: [u8], xs: [f32], mut out: [f32],
+) -> i32 {
+    pose_blend_impl(src_a, src_b, k, idx, n, flags, xs, mut out)
+}
+
+@export("blood_pose_gather")
+pub fn blood_pose_gather(src: [f32], idx: [i32], n: u32, mut out: [f32]) -> i32 {
+    pose_gather_impl(src, idx, n, mut out)
+}
+
+@export("blood_pose_frame")
+pub fn blood_pose_frame(
+    parents: [i32], rest: [f32], rest_inv: [f32], order: [i32],
+    rec_i32: [i32], rec_f32: [f32], trans_u16: [u16], rot_i16: [i16],
+    nb: u32, frame: i32, mut out_m: [f32], mut out_s: [f32],
+) -> i32 {
+    pose_frame_impl(parents, rest, rest_inv, order, rec_i32, rec_f32, trans_u16, rot_i16, nb, frame, mut out_m, mut out_s)
+}
+
+/// Fast accurate atan2(y, x) on [0, +inf) x [0, +inf) for slerp angle (no host imports).
+@inline(always)
+priv fn lp_atan_unit(z: f32) -> f32 {
+    // Minimax rational approximation on [0, 1], max error < 5e-6 rad
+    let z2: f32 = z * z
+    z * (0.99997726f32 + z2 * (-0.33262347f32 + z2 * (0.19354346f32 + z2 * (-0.11643287f32 + z2 * (0.05265332f32 - 0.01172120f32 * z2)))))
+}
+
+@inline(always)
+priv fn lp_atan2_pos(sin_v: f32, cos_v: f32) -> f32 {
+    if cos_v <= 0.0f32 { return 1.5707963f32 }
+    if sin_v <= 0.0f32 { return 0.0f32 }
+    if sin_v <= cos_v {
+        lp_atan_unit(sin_v / cos_v)
+    } else {
+        1.5707963f32 - lp_atan_unit(cos_v / sin_v)
+    }
+}
+
+/// Evaluates `count` animation bone tracks between keyframe slices `(pos0, rot0)` and `(pos1, rot1)`
+/// at blend fraction `k in [0, 1]`, writing interleaved `out_trs[i*7 .. +7] = [px, py, pz, qx, qy, qz, qw]`.
+/// Uses SIMD128 `f32x4` for quaternion interpolation (exact parity with `ala.js::AnimationPlayer.pose`).
+/// Zero `unsafe`, zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@overflow(wrap)
+pub fn ala_pose_frame_impl(
+    pos0: [f32],
+    pos1: [f32],
+    rot0: [f32],
+    rot1: [f32],
+    count: u32,
+    k: f32,
+    mut out_trs: [f32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if pos0.len() < n * 3u64 || pos1.len() < n * 3u64 ||
+       rot0.len() < n * 4u64 || rot1.len() < n * 4u64 ||
+       out_trs.len() < n * 7u64 {
+        return -1i32
+    }
+    let exact: bool = k <= 0.0f32
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let p_off: u64 = i * 3u64
+        let r_off: u64 = i * 4u64
+        let o_off: u64 = i * 7u64
+        if exact {
+            out_trs[o_off] = pos0[p_off]
+            out_trs[o_off + 1u64] = pos0[p_off + 1u64]
+            out_trs[o_off + 2u64] = pos0[p_off + 2u64]
+            let q: simd<f32, 4> = std.simd.f32x4.load_slice(rot0, r_off)
+            std.simd.f32x4.store_slice(q, mut out_trs, o_off + 3u64)
+        } else {
+            let p0x: f32 = pos0[p_off]
+            let p0y: f32 = pos0[p_off + 1u64]
+            let p0z: f32 = pos0[p_off + 2u64]
+            out_trs[o_off] = p0x + (pos1[p_off] - p0x) * k
+            out_trs[o_off + 1u64] = p0y + (pos1[p_off + 1u64] - p0y) * k
+            out_trs[o_off + 2u64] = p0z + (pos1[p_off + 2u64] - p0z) * k
+
+            let qa: simd<f32, 4> = std.simd.f32x4.load_slice(rot0, r_off)
+            let qb: simd<f32, 4> = std.simd.f32x4.load_slice(rot1, r_off)
+            let prod: simd<f32, 4> = std.simd.f32x4.mul(qa, qb)
+            let dot: f32 =
+                std.simd.f32x4.lane(prod, 0u64) +
+                std.simd.f32x4.lane(prod, 1u64) +
+                std.simd.f32x4.lane(prod, 2u64) +
+                std.simd.f32x4.lane(prod, 3u64)
+            let neg: bool = dot < 0.0f32
+            let cos_v: f32 = if neg { -dot } else { dot }
+            if cos_v >= 0.96f32 {
+                let u: f32 = 1.0f32 - k
+                let v: f32 = if neg { -k } else { k }
+                let rq: simd<f32, 4> = std.simd.f32x4.add(
+                    std.simd.f32x4.mul(qa, std.simd.f32x4.splat(u)),
+                    std.simd.f32x4.mul(qb, std.simd.f32x4.splat(v)),
+                )
+                let sq: simd<f32, 4> = std.simd.f32x4.mul(rq, rq)
+                let len: f32 = std.f32.sqrt(
+                    std.simd.f32x4.lane(sq, 0u64) +
+                    std.simd.f32x4.lane(sq, 1u64) +
+                    std.simd.f32x4.lane(sq, 2u64) +
+                    std.simd.f32x4.lane(sq, 3u64)
+                )
+                let inv: f32 = if len > 0.0f32 { 1.0f32 / len } else { 1.0f32 }
+                std.simd.f32x4.store_slice(std.simd.f32x4.mul(rq, std.simd.f32x4.splat(inv)), mut out_trs, o_off + 3u64)
+            } else {
+                let sin_sq: f32 = 1.0f32 - cos_v * cos_v
+                let sin_v: f32 = std.f32.sqrt(if sin_sq > 0.0f32 { sin_sq } else { 0.0f32 })
+                let angle: f32 = lp_atan2_pos(sin_v, cos_v)
+                let inv_sin: f32 = if sin_v > 0.000001f32 { 1.0f32 / sin_v } else { 1.0f32 }
+                let u: f32 = std.f32.sin((1.0f32 - k) * angle) * inv_sin
+                let v_mag: f32 = std.f32.sin(k * angle) * inv_sin
+                let v: f32 = if neg { -v_mag } else { v_mag }
+                let rq: simd<f32, 4> = std.simd.f32x4.add(
+                    std.simd.f32x4.mul(qa, std.simd.f32x4.splat(u)),
+                    std.simd.f32x4.mul(qb, std.simd.f32x4.splat(v)),
+                )
+                std.simd.f32x4.store_slice(rq, mut out_trs, o_off + 3u64)
+            }
+        }
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// SIMD128 `ModelInstance.syncSkins()` batch evaluator:
+/// For each bone slot `i in 0..count`:
+///   - `flags[i] == 1` (animHid/off): writes zeroed mat4 with `[15] = 1`
+///   - `flags[i] == 2` (skinMask/pinned): writes zeroed mat4 with `[12..15] = (pin_x, pin_y, pin_z, 1)`
+///   - `flags[i] == 3` (missing bone): leaves `out_mats[i*16..+16]` untouched
+///   - `flags[i] == 0`: writes `(rel * worlds[i]) * rest_invs[i]` if `rel.len() >= 16`, else `worlds[i] * rest_invs[i]`.
+@overflow(wrap)
+pub fn sync_skins_batch_impl(
+    worlds: [f32],
+    rest_invs: [f32],
+    flags: [u8],
+    rel: [f32],
+    pin_x: f32,
+    pin_y: f32,
+    pin_z: f32,
+    count: u32,
+    mut out_mats: [f32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if worlds.len() < n * 16u64 || rest_invs.len() < n * 16u64 ||
+       flags.len() < n || out_mats.len() < n * 16u64 {
+        return -1i32
+    }
+    let has_rel: bool = rel.len() >= 16u64
+    let r0: simd<f32, 4> = if has_rel { std.simd.f32x4.load_slice(rel, 0u64) } else { std.simd.f32x4.splat(0.0f32) }
+    let r1: simd<f32, 4> = if has_rel { std.simd.f32x4.load_slice(rel, 4u64) } else { std.simd.f32x4.splat(0.0f32) }
+    let r2: simd<f32, 4> = if has_rel { std.simd.f32x4.load_slice(rel, 8u64) } else { std.simd.f32x4.splat(0.0f32) }
+    let r3: simd<f32, 4> = if has_rel { std.simd.f32x4.load_slice(rel, 12u64) } else { std.simd.f32x4.splat(0.0f32) }
+    let zero4: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let off_c3: simd<f32, 4> = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let pin_c3: simd<f32, 4> = std.simd.f32x4.from_array([pin_x, pin_y, pin_z, 1.0f32])
+
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let fl: u8 = flags[i]
+        let o: u64 = i * 16u64
+        if fl == 3u8 {
+            i = i + 1u64
+            continue
+        }
+        if fl == 1u8 {
+            std.simd.f32x4.store_slice(zero4, mut out_mats, o)
+            std.simd.f32x4.store_slice(zero4, mut out_mats, o + 4u64)
+            std.simd.f32x4.store_slice(zero4, mut out_mats, o + 8u64)
+            std.simd.f32x4.store_slice(off_c3, mut out_mats, o + 12u64)
+        } else if fl == 2u8 {
+            std.simd.f32x4.store_slice(zero4, mut out_mats, o)
+            std.simd.f32x4.store_slice(zero4, mut out_mats, o + 4u64)
+            std.simd.f32x4.store_slice(zero4, mut out_mats, o + 8u64)
+            std.simd.f32x4.store_slice(pin_c3, mut out_mats, o + 12u64)
+        } else if !has_rel {
+            lp_mul_mat4(worlds, o, rest_invs, o, mut out_mats, o)
+        } else {
+            // Compute tmp = rel * worlds[i] in SIMD registers, then out = tmp * rest_invs[i]
+            let t0: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r0, std.simd.f32x4.splat(worlds[o])),
+                    std.simd.f32x4.mul(r1, std.simd.f32x4.splat(worlds[o + 1u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r2, std.simd.f32x4.splat(worlds[o + 2u64])),
+                    std.simd.f32x4.mul(r3, std.simd.f32x4.splat(worlds[o + 3u64])),
+                ),
+            )
+            let t1: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r0, std.simd.f32x4.splat(worlds[o + 4u64])),
+                    std.simd.f32x4.mul(r1, std.simd.f32x4.splat(worlds[o + 5u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r2, std.simd.f32x4.splat(worlds[o + 6u64])),
+                    std.simd.f32x4.mul(r3, std.simd.f32x4.splat(worlds[o + 7u64])),
+                ),
+            )
+            let t2: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r0, std.simd.f32x4.splat(worlds[o + 8u64])),
+                    std.simd.f32x4.mul(r1, std.simd.f32x4.splat(worlds[o + 9u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r2, std.simd.f32x4.splat(worlds[o + 10u64])),
+                    std.simd.f32x4.mul(r3, std.simd.f32x4.splat(worlds[o + 11u64])),
+                ),
+            )
+            let t3: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r0, std.simd.f32x4.splat(worlds[o + 12u64])),
+                    std.simd.f32x4.mul(r1, std.simd.f32x4.splat(worlds[o + 13u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(r2, std.simd.f32x4.splat(worlds[o + 14u64])),
+                    std.simd.f32x4.mul(r3, std.simd.f32x4.splat(worlds[o + 15u64])),
+                ),
+            )
+            let col: u64 = 0u64
+            loop {
+                if col >= 16u64 { break }
+                let bj: u64 = o + col
+                let v: simd<f32, 4> = std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(t0, std.simd.f32x4.splat(rest_invs[bj])),
+                        std.simd.f32x4.mul(t1, std.simd.f32x4.splat(rest_invs[bj + 1u64])),
+                    ),
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(t2, std.simd.f32x4.splat(rest_invs[bj + 2u64])),
+                        std.simd.f32x4.mul(t3, std.simd.f32x4.splat(rest_invs[bj + 3u64])),
+                    ),
+                )
+                std.simd.f32x4.store_slice(v, mut out_mats, o + col)
+                col = col + 4u64
+            }
+        }
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+@export("blood_ala_pose_frame")
+pub fn blood_ala_pose_frame(
+    pos0: [f32], pos1: [f32], rot0: [f32], rot1: [f32],
+    count: u32, k: f32, mut out_trs: [f32],
+) -> i32 {
+    ala_pose_frame_impl(pos0, pos1, rot0, rot1, count, k, mut out_trs)
+}
+
+@export("blood_sync_skins_batch")
+pub fn blood_sync_skins_batch(
+    worlds: [f32], rest_invs: [f32], flags: [u8], rel: [f32],
+    pin_x: f32, pin_y: f32, pin_z: f32, count: u32, mut out_mats: [f32],
+) -> i32 {
+    sync_skins_batch_impl(worlds, rest_invs, flags, rel, pin_x, pin_y, pin_z, count, mut out_mats)
+}

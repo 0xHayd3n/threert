@@ -161,8 +161,16 @@ function imageJSON(image) {
   return image?.toDataURL?.() ?? image?.src ?? image ?? '';
 }
 export class Source {
-  isSource = true; uuid = generateUUID(); dataReady = true; version = 0;
+  isSource = true; dataReady = true; version = 0;
   constructor(data = null) { this.data = data; }
+  get uuid() {
+    const value = generateUUID();
+    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
+    return value;
+  }
+  set uuid(value) {
+    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
+  }
   set needsUpdate(value) { if (value) this.version++; }
   toJSON(meta) {
     const images = meta && typeof meta === 'object' ? (meta.images ??= {}) : null;

@@ -1,0 +1,695 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Phase D: Blood SIMD128 Orbital Generators (`orbital_wasm.mjs` Section 11)
+// Exact parity with `crates/core/src/orbital_sky.rt` and `volumetric_clouds.rt`.
+// Zero `unsafe`, zero host imports.
+// ============================================================================
+
+@inline(always)
+priv fn orb_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn orb_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline(always)
+priv fn orb_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t: f32 = orb_clamp_f32((x - e0) / (e1 - e0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@inline(always)
+priv fn orb_byte(x: f32) -> u8 {
+    let v: f32 = orb_clamp_f32(x * 255.0f32 + 0.5f32, 0.0f32, 255.0f32)
+    v.to_u8()
+}
+
+@inline(always)
+priv fn orb_f32_to_u64_clamped(x: f32, max_v: u64) -> u64 {
+    if !(x > 0.0f32) { return 0u64 }
+    let mf: f32 = max_v.to_f32()
+    if x >= mf { return max_v }
+    x.to_u64()
+}
+
+// PCG32 (PCG-XSH-RR) matching `crates/math/src/rng.rt` bit-for-bit.
+@overflow(wrap)
+priv fn pcg_next(mut st: [u64]) -> u32 {
+    let old: u64 = st[0u64]
+    st[0u64] = old * 6_364_136_223_846_793_005u64 + st[1u64]
+    let xorshifted: u32 = (((old >> 18u64) ^ old) >> 27u64).to_u32()
+    let rot: u32 = (old >> 59u64).to_u32()
+    std.u32.rotate_right(xorshifted, rot)
+}
+
+@overflow(wrap)
+priv fn pcg_init(seed: u64, mut st: [u64]) {
+    st[0u64] = 0u64
+    st[1u64] = (seed << 1u64) | 1u64
+    let _ = pcg_next(mut st)
+    st[0u64] = st[0u64] + seed
+    let _ = pcg_next(mut st)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pcg_f32(mut st: [u64]) -> f32 {
+    (pcg_next(mut st) >> 8u32).to_f32() / 16_777_216.0f32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pcg_range(mut st: [u64], lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * pcg_f32(mut st)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn orb_hash3(x: u64, y: u64, z: u64, seed: u32) -> u32 {
+    let h: u32 = seed ^ (x.to_u32() * 0x8da6_b343u32) ^ (y.to_u32() * 0xd816_3841u32) ^ (z.to_u32() * 0xcb1a_b31fu32)
+    h = (h ^ (h >> 16u32)) * 0x7feb_352du32
+    h = (h ^ (h >> 15u32)) * 0x846c_a68bu32
+    h ^ (h >> 16u32)
+}
+
+@inline(always)
+priv fn orb_fade(t: f32) -> f32 {
+    t * t * t * (t * (6.0f32 * t - 15.0f32) + 10.0f32)
+}
+
+/// Generates `count` deterministic synthetic stars (8 f32/star: dir.xyz, rgb, mag, phase).
+/// Exact parity with `orbital_sky.rt::generate_star_catalog_f32`.
+@overflow(wrap)
+pub fn sky_generate_stars_impl(count: u32, seed: u32, mut out: [f32]) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 || n > 4_194_304u64 || out.len() < n * 8u64 {
+        return -1i32
+    }
+    let pi: f32 = 3.141592653589793f32
+    let tau: f32 = 6.283185307179586f32
+    let st_arr: [u64; 2] = [0u64; 2]
+    let st_v: Vec<u64> = st_arr.to_vec()
+    pcg_init(seed.to_u64(), mut st_v.slice_mut(0u64, 2u64))
+
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let lon: f32 = pcg_range(mut st_v.slice_mut(0u64, 2u64), 0.0f32, tau)
+        let dx: f32 = 0.0f32
+        let dy: f32 = 0.0f32
+        let dz: f32 = 0.0f32
+        if !(pcg_f32(mut st_v.slice_mut(0u64, 2u64)) < 0.45f32) {
+            let y: f32 = pcg_range(mut st_v.slice_mut(0u64, 2u64), -1.0f32, 1.0f32)
+            let r: f32 = std.f32.sqrt(1.0f32 - y * y)
+            dx = r * std.f32.cos(lon)
+            dy = y
+            dz = r * std.f32.sin(lon)
+        } else {
+            let b: f32 = 0.0f32
+            let tries: u32 = 0u32
+            loop {
+                if tries >= 8u32 { break }
+                lon = pcg_range(mut st_v.slice_mut(0u64, 2u64), 0.0f32, tau)
+                let u1: f32 = pcg_f32(mut st_v.slice_mut(0u64, 2u64))
+                let u2: f32 = pcg_f32(mut st_v.slice_mut(0u64, 2u64))
+                b = (u1 - u2) * (pi / 10.0f32)
+                let lane: f32 = 0.025f32 * std.f32.sin(3.0f32 * lon) + 0.012f32 * std.f32.sin(7.0f32 * lon)
+                if std.f32.abs(b - lane) > 0.035f32 || pcg_f32(mut st_v.slice_mut(0u64, 2u64)) > 0.45f32 + 0.4f32 * std.f32.cos(lon) {
+                    break
+                }
+                tries = tries + 1u32
+            }
+            let cb: f32 = std.f32.cos(b)
+            let gx: f32 = cb * std.f32.cos(lon)
+            let gy: f32 = cb * std.f32.sin(lon)
+            let gz: f32 = std.f32.sin(b)
+            dx = -0.05487556f32 * gx + 0.49410943f32 * gy - 0.86766615f32 * gz
+            dy = -0.48383502f32 * gx + 0.74698224f32 * gy + 0.45598378f32 * gz
+            dz = -0.87343709f32 * gx - 0.44482963f32 * gy - 0.19807637f32 * gz
+        }
+
+        let cls: f32 = pcg_f32(mut st_v.slice_mut(0u64, 2u64))
+        let bv: f32 = if cls < 0.11f32 { pcg_range(mut st_v.slice_mut(0u64, 2u64), -0.4f32, 0.0f32) }
+            else if cls < 0.47f32 { pcg_range(mut st_v.slice_mut(0u64, 2u64), 0.0f32, 0.52f32) }
+            else if cls < 0.68f32 { pcg_range(mut st_v.slice_mut(0u64, 2u64), 0.52f32, 0.82f32) }
+            else if cls < 0.93f32 { pcg_range(mut st_v.slice_mut(0u64, 2u64), 0.82f32, 1.4f32) }
+            else { pcg_range(mut st_v.slice_mut(0u64, 2u64), 1.4f32, 1.95f32) }
+
+        let temp: f32 = 4600.0f32 * (1.0f32 / (0.92f32 * bv + 1.7f32) + 1.0f32 / (0.92f32 * bv + 0.62f32))
+        let a: f32 = 1000.0f32 / orb_clamp_f32(temp, 1667.0f32, 25000.0f32)
+        let cx: f32 = if temp < 4000.0f32 {
+            ((-0.2661239f32 * a - 0.2343580f32) * a + 0.8776956f32) * a + 0.179910f32
+        } else {
+            ((-3.0258469f32 * a + 2.1070379f32) * a + 0.2226347f32) * a + 0.240390f32
+        }
+        let cy: f32 = if temp < 2222.0f32 {
+            ((-1.1063814f32 * cx - 1.34811020f32) * cx + 2.18555832f32) * cx - 0.20219683f32
+        } else if temp < 4000.0f32 {
+            ((-0.9549476f32 * cx - 1.37418593f32) * cx + 2.09137015f32) * cx - 0.16748867f32
+        } else {
+            ((3.0817580f32 * cx - 5.87338670f32) * cx + 3.75112997f32) * cx - 0.37001483f32
+        }
+        let cz: f32 = 1.0f32 - cx - cy
+        let red: f32 = std.f32.max(0.0f32, 3.2406f32 * cx - 1.5372f32 * cy - 0.4986f32 * cz)
+        let green: f32 = std.f32.max(0.0f32, -0.9689f32 * cx + 1.8758f32 * cy + 0.0415f32 * cz)
+        let blue: f32 = std.f32.max(0.0f32, 0.0557f32 * cx - 0.2040f32 * cy + 1.0570f32 * cz)
+        let inv_peak: f32 = 1.0f32 / std.f32.max(red, std.f32.max(green, blue))
+
+        let flux_rank: f32 = 0.00011220185f32 + 0.9998878f32 * pcg_f32(mut st_v.slice_mut(0u64, 2u64))
+        let mag: f32 = 6.5f32 + 0.86858896f32 * std.f64.ln(flux_rank.to_f64()).to_f32()
+        let phase: f32 = pcg_f32(mut st_v.slice_mut(0u64, 2u64))
+
+        let base: u64 = i * 8u64
+        out[base] = dx
+        out[base + 1u64] = dy
+        out[base + 2u64] = dz
+        out[base + 3u64] = red * inv_peak
+        out[base + 4u64] = green * inv_peak
+        out[base + 5u64] = blue * inv_peak
+        out[base + 6u64] = orb_clamp_f32(mag, -1.4f32, 6.5f32)
+        out[base + 7u64] = phase
+        i = i + 1u64
+    }
+    (n * 8u64).to_i32()
+}
+
+/// Generates Y-up curved horizon terrain mesh (`grid_res x grid_res` vertices, 8 f32/vert + triangle indices).
+/// Exact parity with `orbital_sky.rt::build_curved_terrain_grid_f32` + `build_grid_indices_u32`.
+@overflow(wrap)
+pub fn terrain_build_curved_grid_impl(
+    grid_res: u32,
+    outer_radius: f32,
+    planet_radius: f32,
+    altitude: f32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+) -> i32 {
+    let g: u64 = grid_res.to_u64()
+    if g < 2u64 || g > 340u64 ||
+       !(outer_radius > 0.0f32 && std.f32.is_finite(outer_radius)) ||
+       !(planet_radius > 0.0f32 && std.f32.is_finite(planet_radius)) ||
+       !std.f32.is_finite(altitude) {
+        return -1i32
+    }
+    let vcount: u64 = g * g
+    let icount: u64 = (g - 1u64) * (g - 1u64) * 6u64
+    if out_verts.len() < vcount * 8u64 || out_indices.len() < icount {
+        return -1i32
+    }
+    let outer: f32 = std.f32.min(outer_radius, planet_radius)
+    let side: f32 = (g - 1u64).to_f32()
+    let inv_side2: f32 = 2.0f32 / side
+
+    let j: u64 = 0u64
+    loop {
+        if j >= g { break }
+        let b: f32 = j.to_f32() * inv_side2 - 1.0f32
+        let ab: f32 = std.f32.abs(b)
+        let row_base: u64 = j * g
+        let i: u64 = 0u64
+        loop {
+            if i >= g { break }
+            let a: f32 = i.to_f32() * inv_side2 - 1.0f32
+            let aa: f32 = std.f32.abs(a)
+            let ring: f32 = if aa > ab { aa } else { ab }
+            let t: f32 = ring * ring
+            let r: f32 = outer * t
+            let len: f32 = std.f32.sqrt(a * a + b * b)
+            let scale: f32 = if len > 0.0f32 { t / len } else { 0.0f32 }
+            let u: f32 = a * scale
+            let v: f32 = b * scale
+            let root: f32 = std.f32.sqrt((planet_radius - r) * (planet_radius + r))
+            let sag: f32 = -(r * r) / (planet_radius + root)
+            let o: u64 = (row_base + i) * 8u64
+            let v0: simd<f32, 4> = std.simd.f32x4.from_array([u * outer, sag - altitude, v * outer, 0.5f32 + 4.0f32 * u])
+            let v1: simd<f32, 4> = std.simd.f32x4.from_array([0.5f32 + 4.0f32 * v, 0.5f32 + 0.5f32 * u, 0.5f32 + 0.5f32 * v, t])
+            std.simd.f32x4.store_slice(v0, mut out_verts, o)
+            std.simd.f32x4.store_slice(v1, mut out_verts, o + 4u64)
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+
+    let idx: u64 = 0u64
+    let g32: u32 = grid_res
+    j = 0u64
+    loop {
+        if j + 1u64 >= g { break }
+        let row: u32 = (j * g).to_u32()
+        let i: u64 = 0u64
+        loop {
+            if i + 1u64 >= g { break }
+            let a: u32 = row + i.to_u32()
+            let b: u32 = a + g32
+            out_indices[idx] = a
+            out_indices[idx + 1u64] = b
+            out_indices[idx + 2u64] = a + 1u32
+            out_indices[idx + 3u64] = a + 1u32
+            out_indices[idx + 4u64] = b
+            out_indices[idx + 5u64] = b + 1u32
+            idx = idx + 6u64
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    vcount.to_i32()
+}
+
+// ============================================================================
+// Tileable 3D Worley / Perlin & 2D Curl / Weather Generators (SIMD128-accelerated)
+// ============================================================================
+
+@overflow(wrap)
+priv fn worley_volume_simd(size: u64, period: u64, seed: u32, mut field: [f32]) {
+    let n: u64 = size * size * size
+    let i: u64 = 0u64
+    let vone: simd<f32, 4> = std.simd.f32x4.splat(1.0f32)
+    let n4: u64 = n & ~3u64
+    loop {
+        if i >= n4 { break }
+        std.simd.f32x4.store_slice(vone, mut field, i)
+        i = i + 4u64
+    }
+    loop {
+        if i >= n { break }
+        field[i] = 1.0f32
+        i = i + 1u64
+    }
+
+    let stride: f32 = size.to_f32() / period.to_f32()
+    let coords: Vec<f32> = Vec.with_capacity(size)
+    i = 0u64
+    loop {
+        if i >= size { break }
+        coords.push((i.to_f32() + 0.5f32) / stride)
+        i = i + 1u64
+    }
+
+    let lim: u64 = period + 2u64
+    let k: u64 = 0u64
+    loop {
+        if k >= lim { break }
+        let pk: u64 = (period + k - 1u64) % period
+        let j: u64 = 0u64
+        loop {
+            if j >= lim { break }
+            let pj: u64 = (period + j - 1u64) % period
+            let ii: u64 = 0u64
+            loop {
+                if ii >= lim { break }
+                let pi: u64 = (period + ii - 1u64) % period
+                let h: u32 = orb_hash3(pi, pj, pk, seed)
+                let px: f32 = ((h & 1023u32).to_f32() + 0.5f32) / 1024.0f32
+                let py: f32 = (((h >> 10u32) & 1023u32).to_f32() + 0.5f32) / 1024.0f32
+                let pz: f32 = (((h >> 20u32) & 1023u32).to_f32() + 0.5f32) / 1024.0f32
+                let cx: f32 = ii.to_f32() - 1.0f32 + px
+                let cy: f32 = j.to_f32() - 1.0f32 + py
+                let cz: f32 = k.to_f32() - 1.0f32 + pz
+
+                let x0: u64 = orb_f32_to_u64_clamped((cx - 1.0f32) * stride + 0.5f32, size)
+                let x1: u64 = orb_f32_to_u64_clamped((cx + 1.0f32) * stride + 0.5f32, size)
+                let y0: u64 = orb_f32_to_u64_clamped((cy - 1.0f32) * stride + 0.5f32, size)
+                let y1: u64 = orb_f32_to_u64_clamped((cy + 1.0f32) * stride + 0.5f32, size)
+                let z: u64 = orb_f32_to_u64_clamped((cz - 1.0f32) * stride + 0.5f32, size)
+                let z1: u64 = orb_f32_to_u64_clamped((cz + 1.0f32) * stride + 0.5f32, size)
+
+                let vcx: simd<f32, 4> = std.simd.f32x4.splat(cx)
+                loop {
+                    if z >= z1 { break }
+                    let dz: f32 = coords[z] - cz
+                    let y: u64 = y0
+                    loop {
+                        if y >= y1 { break }
+                        let dy: f32 = coords[y] - cy
+                        let d2: f32 = dy * dy + dz * dz
+                        if d2 < 1.0f32 {
+                            let base: u64 = (z * size + y) * size
+                            let vd2: simd<f32, 4> = std.simd.f32x4.splat(d2)
+                            let x: u64 = x0
+                            loop {
+                                if x + 4u64 > x1 { break }
+                                let vdx: simd<f32, 4> = std.simd.f32x4.sub(std.simd.f32x4.load_slice(coords.view_of(), x), vcx)
+                                let vd: simd<f32, 4> = std.simd.f32x4.add(vd2, std.simd.f32x4.mul(vdx, vdx))
+                                let cur: simd<f32, 4> = std.simd.f32x4.load_slice(field, base + x)
+                                std.simd.f32x4.store_slice(std.simd.f32x4.min(vd, cur), mut field, base + x)
+                                x = x + 4u64
+                            }
+                            loop {
+                                if x >= x1 { break }
+                                let dx: f32 = coords[x] - cx
+                                let d: f32 = d2 + dx * dx
+                                if d < field[base + x] { field[base + x] = d }
+                                x = x + 1u64
+                            }
+                        }
+                        y = y + 1u64
+                    }
+                    z = z + 1u64
+                }
+                ii = ii + 1u64
+            }
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+
+    i = 0u64
+    loop {
+        if i >= n4 { break }
+        let v: simd<f32, 4> = std.simd.f32x4.load_slice(field, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.sub(vone, std.simd.f32x4.sqrt(v)), mut field, i)
+        i = i + 4u64
+    }
+    loop {
+        if i >= n { break }
+        field[i] = 1.0f32 - std.f32.sqrt(field[i])
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn perlin_octave_3d(mut field: [f32], size: u64, period: u64, seed: u32, weight: f32) {
+    let p3: u64 = period * period * period
+    let gx: Vec<f32> = Vec.with_capacity(p3)
+    let gy: Vec<f32> = Vec.with_capacity(p3)
+    let gz: Vec<f32> = Vec.with_capacity(p3)
+    let i: u64 = 0u64
+    loop {
+        if i >= p3 { break }
+        let h: u32 = orb_hash3(i % period, (i / period) % period, i / (period * period), seed)
+        let a: f32 = if (h & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+        let b: f32 = if (h & 2u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+        let plane: u32 = (h >> 2u32) % 3u32
+        if plane == 0u32 { gx.push(a); gy.push(b); gz.push(0.0f32) }
+        else if plane == 1u32 { gx.push(a); gy.push(0.0f32); gz.push(b) }
+        else { gx.push(0.0f32); gy.push(a); gz.push(b) }
+        i = i + 1u64
+    }
+
+    let ax_lo: Vec<u64> = Vec.with_capacity(size)
+    let ax_hi: Vec<u64> = Vec.with_capacity(size)
+    let ax_f: Vec<f32> = Vec.with_capacity(size)
+    let ax_t: Vec<f32> = Vec.with_capacity(size)
+    i = 0u64
+    let scale: f32 = period.to_f32() / size.to_f32()
+    loop {
+        if i >= size { break }
+        let a: f32 = (i.to_f32() + 0.5f32) * scale
+        let lo: u64 = orb_f32_to_u64_clamped(a, period - 1u64)
+        let f: f32 = a - lo.to_f32()
+        ax_lo.push(lo)
+        ax_hi.push((lo + 1u64) % period)
+        ax_f.push(f)
+        ax_t.push(orb_fade(f))
+        i = i + 1u64
+    }
+
+    let k: u64 = 0u64
+    loop {
+        if k >= size { break }
+        let zlo: u64 = ax_lo[k]; let zhi: u64 = ax_hi[k]; let zf: f32 = ax_f[k]; let zt: f32 = ax_t[k]
+        let zf1: f32 = zf - 1.0f32
+        let j: u64 = 0u64
+        loop {
+            if j >= size { break }
+            let ylo: u64 = ax_lo[j]; let yhi: u64 = ax_hi[j]; let yf: f32 = ax_f[j]; let yt: f32 = ax_t[j]
+            let yf1: f32 = yf - 1.0f32
+            let b0: u64 = (zlo * period + ylo) * period
+            let b1: u64 = (zlo * period + yhi) * period
+            let b2: u64 = (zhi * period + ylo) * period
+            let b3: u64 = (zhi * period + yhi) * period
+            let base: u64 = (k * size + j) * size
+            let x: u64 = 0u64
+            loop {
+                if x >= size { break }
+                let xlo: u64 = ax_lo[x]; let xhi: u64 = ax_hi[x]; let xf: f32 = ax_f[x]; let xt: f32 = ax_t[x]
+                let xf1: f32 = xf - 1.0f32
+                let i00: u64 = b0 + xlo; let i01: u64 = b0 + xhi
+                let la: f32 = orb_lerp(gx[i00] * xf + gy[i00] * yf + gz[i00] * zf, gx[i01] * xf1 + gy[i01] * yf + gz[i01] * zf, xt)
+                let i10: u64 = b1 + xlo; let i11: u64 = b1 + xhi
+                let lb: f32 = orb_lerp(gx[i10] * xf + gy[i10] * yf1 + gz[i10] * zf, gx[i11] * xf1 + gy[i11] * yf1 + gz[i11] * zf, xt)
+                let i20: u64 = b2 + xlo; let i21: u64 = b2 + xhi
+                let lc: f32 = orb_lerp(gx[i20] * xf + gy[i20] * yf + gz[i20] * zf1, gx[i21] * xf1 + gy[i21] * yf + gz[i21] * zf1, xt)
+                let i30: u64 = b3 + xlo; let i31: u64 = b3 + xhi
+                let ld: f32 = orb_lerp(gx[i30] * xf + gy[i30] * yf1 + gz[i30] * zf1, gx[i31] * xf1 + gy[i31] * yf1 + gz[i31] * zf1, xt)
+                field[base + x] = field[base + x] + weight * orb_lerp(orb_lerp(la, lb, yt), orb_lerp(lc, ld, yt), zt)
+                x = x + 1u64
+            }
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn clouds_generate_shape_3d_impl(size_u: u32, seed: u32, mut out: [u8]) -> i32 {
+    let size: u64 = size_u.to_u64()
+    if size == 0u64 || size > 256u64 { return -1i32 }
+    let n: u64 = size * size * size
+    if out.len() < n * 4u64 { return -1i32 }
+
+    let perlin: Vec<f32> = Vec.with_capacity(n)
+    let a: Vec<f32> = Vec.with_capacity(n)
+    let b: Vec<f32> = Vec.with_capacity(n)
+    let c: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        perlin.push(0.0f32); a.push(0.0f32); b.push(0.0f32); c.push(0.0f32)
+        i = i + 1u64
+    }
+    let o: u32 = 0u32
+    let weight: f32 = 0.8f32
+    loop {
+        if o >= 4u32 { break }
+        perlin_octave_3d(mut perlin.slice_mut(0u64, n), size, 4u64 << o.to_u64(), seed ^ (0xb529_7a4du32 + o), weight)
+        weight = weight * 0.5f32
+        o = o + 1u32
+    }
+
+    worley_volume_simd(size, 4u64, seed, mut a.slice_mut(0u64, n))
+    worley_volume_simd(size, 8u64, seed ^ 1u32, mut b.slice_mut(0u64, n))
+    let ch: u64 = 1u64
+    loop {
+        if ch > 3u64 { break }
+        worley_volume_simd(size, 8u64 << ch, seed ^ (ch.to_u32() + 1u32), mut c.slice_mut(0u64, n))
+        i = 0u64
+        loop {
+            if i >= n { break }
+            let fbm: f32 = 0.625f32 * a[i] + 0.25f32 * b[i] + 0.125f32 * c[i]
+            if ch == 1u64 {
+                let billow: f32 = orb_smoothstep(0.0f32, 1.0f32, 0.5f32 + perlin[i])
+                out[i * 4u64] = orb_byte(orb_lerp(fbm, 1.0f32, billow))
+            }
+            out[i * 4u64 + ch] = orb_byte(fbm)
+            i = i + 1u64
+        }
+        // Shift a <- b, b <- c
+        i = 0u64
+        loop {
+            if i >= n { break }
+            a[i] = b[i]
+            b[i] = c[i]
+            i = i + 1u64
+        }
+        ch = ch + 1u64
+    }
+    (n * 4u64).to_i32()
+}
+
+@overflow(wrap)
+pub fn clouds_generate_detail_3d_impl(size_u: u32, seed: u32, mut out: [u8]) -> i32 {
+    let size: u64 = size_u.to_u64()
+    if size == 0u64 || size > 256u64 { return -1i32 }
+    let n: u64 = size * size * size
+    if out.len() < n * 4u64 { return -1i32 }
+    let w: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        w.push(0.0f32)
+        out[i * 4u64 + 3u64] = 255u8
+        i = i + 1u64
+    }
+    let ch: u64 = 0u64
+    loop {
+        if ch >= 3u64 { break }
+        worley_volume_simd(size, 6u64 << ch, seed ^ ch.to_u32(), mut w.slice_mut(0u64, n))
+        i = 0u64
+        loop {
+            if i >= n { break }
+            out[i * 4u64 + ch] = orb_byte(w[i])
+            i = i + 1u64
+        }
+        ch = ch + 1u64
+    }
+    (n * 4u64).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn orb_grad_dot_2d(x: u64, y: u64, dx: f32, dy: f32, seed: u32) -> f32 {
+    let h: u32 = orb_hash3(x, y, 0u64, seed)
+    let a: f32 = if (h & 1u32) == 0u32 { dx } else { -dx }
+    let b: f32 = if (h & 2u32) == 0u32 { dy } else { -dy }
+    if (h & 4u32) == 0u32 { (a + b) * 0.70710678f32 } else if (h & 8u32) == 0u32 { a } else { b }
+}
+
+@overflow(wrap)
+priv fn orb_fbm_2d(u: f32, v: f32, px: u64, py: u64, seed: u32) -> f32 {
+    let sum: f32 = 0.0f32
+    let weight: f32 = 1.0f32
+    let i: u32 = 0u32
+    loop {
+        if i >= 5u32 { break }
+        let w: u64 = px << i.to_u64()
+        let h: u64 = py << i.to_u64()
+        let x: f32 = u * w.to_f32()
+        let y: f32 = v * h.to_f32()
+        let ix: u64 = orb_f32_to_u64_clamped(x, 8_388_607u64)
+        let iy: u64 = orb_f32_to_u64_clamped(y, 8_388_607u64)
+        let fx: f32 = x - ix.to_f32()
+        let fy: f32 = y - iy.to_f32()
+        let x0: u64 = ix % w; let x1: u64 = (ix + 1u64) % w
+        let y0: u64 = iy % h; let y1: u64 = (iy + 1u64) % h
+        let s: u32 = seed ^ i
+        let a: f32 = orb_grad_dot_2d(x0, y0, fx, fy, s)
+        let b: f32 = orb_grad_dot_2d(x1, y0, fx - 1.0f32, fy, s)
+        let c: f32 = orb_grad_dot_2d(x0, y1, fx, fy - 1.0f32, s)
+        let d: f32 = orb_grad_dot_2d(x1, y1, fx - 1.0f32, fy - 1.0f32, s)
+        let ux: f32 = orb_fade(fx)
+        sum = sum + weight * orb_lerp(orb_lerp(a, b, ux), orb_lerp(c, d, ux), orb_fade(fy))
+        weight = weight * 0.5f32
+        i = i + 1u32
+    }
+    sum
+}
+
+@overflow(wrap)
+pub fn clouds_generate_curl_2d_impl(size_u: u32, seed: u32, mut out: [u8]) -> i32 {
+    let size: u64 = size_u.to_u64()
+    if size == 0u64 || size > 4096u64 { return -1i32 }
+    let n: u64 = size * size
+    if out.len() < n * 4u64 { return -1i32 }
+    let pot: Vec<f32> = Vec.with_capacity(n)
+    let inv: f32 = 1.0f32 / size.to_f32()
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let u: f32 = ((i % size).to_f32() + 0.5f32) * inv
+        let v: f32 = ((i / size).to_f32() + 0.5f32) * inv
+        pot.push(orb_fbm_2d(u, v, 5u64, 5u64, seed))
+        i = i + 1u64
+    }
+    let scale: f32 = 0.00001f32
+    let y: u64 = 0u64
+    loop {
+        if y >= size { break }
+        let yp: u64 = ((y + 1u64) % size) * size
+        let ym: u64 = ((y + size - 1u64) % size) * size
+        let yr: u64 = y * size
+        let x: u64 = 0u64
+        loop {
+            if x >= size { break }
+            let dx: f32 = pot[yp + x] - pot[ym + x]
+            let dy: f32 = pot[yr + (x + size - 1u64) % size] - pot[yr + (x + 1u64) % size]
+            scale = std.f32.max(scale, std.f32.max(std.f32.abs(dx), std.f32.abs(dy)))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let inv_s: f32 = 0.5f32 / scale
+    let o: u64 = 0u64
+    y = 0u64
+    loop {
+        if y >= size { break }
+        let yp: u64 = ((y + 1u64) % size) * size
+        let ym: u64 = ((y + size - 1u64) % size) * size
+        let yr: u64 = y * size
+        let x: u64 = 0u64
+        loop {
+            if x >= size { break }
+            let dx: f32 = pot[yp + x] - pot[ym + x]
+            let dy: f32 = pot[yr + (x + size - 1u64) % size] - pot[yr + (x + 1u64) % size]
+            out[o] = orb_byte(0.5f32 + dx * inv_s)
+            out[o + 1u64] = orb_byte(0.5f32 + dy * inv_s)
+            out[o + 2u64] = orb_byte(0.5f32 + pot[yr + x])
+            out[o + 3u64] = 255u8
+            o = o + 4u64
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    (n * 4u64).to_i32()
+}
+
+@overflow(wrap)
+pub fn clouds_generate_weather_2d_impl(
+    size_u: u32, seed: u32, coverage_bias: f32, anvil_bias: f32, mut out: [u8],
+) -> i32 {
+    let size: u64 = size_u.to_u64()
+    if size == 0u64 || size > 4096u64 || !std.f32.is_finite(coverage_bias) || !std.f32.is_finite(anvil_bias) {
+        return -1i32
+    }
+    let n: u64 = size * size
+    if out.len() < n * 4u64 { return -1i32 }
+    let inv: f32 = 1.0f32 / size.to_f32()
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let u: f32 = ((i % size).to_f32() + 0.5f32) * inv
+        let v: f32 = ((i / size).to_f32() + 0.5f32) * inv
+        let front: f32 = orb_fbm_2d(u, v, 3u64, 4u64, seed)
+        let cells: f32 = orb_fbm_2d(u, v, 9u64, 9u64, seed ^ 0x8571_7289u32)
+        let coverage: f32 = orb_smoothstep(-0.35f32, 0.4f32, front + 0.42f32 * cells + coverage_bias)
+        let profile: f32 = orb_smoothstep(-0.45f32, 0.52f32, orb_fbm_2d(u, v, 4u64, 3u64, seed ^ 0x1224_63afu32) + 0.35f32 * front + anvil_bias)
+        let cirrus: f32 = orb_fbm_2d(u, v + u + 1.0f32 + 0.06f32 * front, 3u64, 19u64, seed ^ 0xa23f_6845u32)
+        let rain: f32 = coverage * orb_smoothstep(0.35f32, 1.25f32, profile + 0.55f32 * coverage + 0.3f32 * cells)
+        let o: u64 = i * 4u64
+        out[o] = orb_byte(coverage)
+        out[o + 1u64] = orb_byte(profile)
+        out[o + 2u64] = orb_byte(orb_smoothstep(-0.05f32, 0.48f32, cirrus))
+        out[o + 3u64] = orb_byte(rain)
+        i = i + 1u64
+    }
+    (n * 4u64).to_i32()
+}
+
+@export("blood_sky_generate_stars")
+pub fn blood_sky_generate_stars(count: u32, seed: u32, mut out: [f32]) -> i32 {
+    sky_generate_stars_impl(count, seed, mut out)
+}
+
+@export("blood_terrain_build_curved_grid")
+pub fn blood_terrain_build_curved_grid(
+    grid_res: u32, outer_radius: f32, planet_radius: f32, altitude: f32,
+    mut out_verts: [f32], mut out_indices: [u32],
+) -> i32 {
+    terrain_build_curved_grid_impl(grid_res, outer_radius, planet_radius, altitude, mut out_verts, mut out_indices)
+}
+
+@export("blood_clouds_generate_shape_3d")
+pub fn blood_clouds_generate_shape_3d(size: u32, seed: u32, mut out: [u8]) -> i32 {
+    clouds_generate_shape_3d_impl(size, seed, mut out)
+}
+
+@export("blood_clouds_generate_detail_3d")
+pub fn blood_clouds_generate_detail_3d(size: u32, seed: u32, mut out: [u8]) -> i32 {
+    clouds_generate_detail_3d_impl(size, seed, mut out)
+}
+
+@export("blood_clouds_generate_curl_2d")
+pub fn blood_clouds_generate_curl_2d(size: u32, seed: u32, mut out: [u8]) -> i32 {
+    clouds_generate_curl_2d_impl(size, seed, mut out)
+}
+
+@export("blood_clouds_generate_weather_2d")
+pub fn blood_clouds_generate_weather_2d(
+    size: u32, seed: u32, coverage_bias: f32, anvil_bias: f32, mut out: [u8],
+) -> i32 {
+    clouds_generate_weather_2d_impl(size, seed, coverage_bias, anvil_bias, mut out)
+}

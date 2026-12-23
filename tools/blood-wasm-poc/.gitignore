@@ -1,0 +1,5 @@
+.blood/
+out/*.wasm
+*.db
+*.db-wal
+*.db-shm

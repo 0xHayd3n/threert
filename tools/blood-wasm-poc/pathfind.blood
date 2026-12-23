@@ -1,0 +1,932 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Blood Zero-Allocation Jump Point Search (JPS) + Supercover LOS + Lazy Theta*
+// Exact parity with `public/js/game/land-path-jps-theta.js`, zero `unsafe`,
+// zero heap allocations (`@budget(max_heap_allocs: 0)`).
+// ============================================================================
+
+@inline(always)
+priv fn pf_abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+@inline(always)
+priv fn pf_sign_i32(x: i32) -> i32 {
+    if x > 0i32 { 1i32 } else if x < 0i32 { -1i32 } else { 0i32 }
+}
+
+@inline(always)
+priv fn pf_octile(ax: i32, ay: i32, bx: i32, by: i32) -> f32 {
+    let dx: f32 = pf_abs_i32(ax - bx).to_f32()
+    let dy: f32 = pf_abs_i32(ay - by).to_f32()
+    if dx < dy { dy + 0.41421356f32 * dx } else { dx + 0.41421356f32 * dy }
+}
+
+@inline(always)
+priv fn pf_euclid(ax: i32, ay: i32, bx: i32, by: i32) -> f32 {
+    let dx: f32 = (ax - bx).to_f32()
+    let dy: f32 = (ay - by).to_f32()
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pf_pass(pass: [u8], n: i32, cx: i32, cy: i32) -> bool {
+    if cx < 0i32 || cy < 0i32 || cx >= n || cy >= n {
+        return false
+    }
+    pass[(cy * n + cx).to_u64()] != 0u8
+}
+
+/// Supercover any-angle grid line-of-sight test with strict no-corner-cutting.
+/// Exact parity with `hasAnyAngleGridLOS` (grid passability layer).
+/// Returns `1` if clear, `0` if blocked.
+@overflow(wrap)
+pub fn grid_los_impl(pass: [u8], n_u: u32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) -> i32 {
+    let n: i32 = n_u.to_i32()
+    let total: u64 = n_u.to_u64() * n_u.to_u64()
+    if n < 1i32 || pass.len() < total { return 0i32 }
+    let dx: f32 = (cx1 - cx0).to_f32()
+    let dy: f32 = (cy1 - cy0).to_f32()
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    if !(dist > 0.0001f32) {
+        return if pf_pass(pass, n, cx0, cy0) { 1i32 } else { 0i32 }
+    }
+    let steps_f: f32 = std.f32.floor(dist * 2.25f32 + 0.999999f32)
+    let steps: i32 = steps_f.to_i32()
+    if steps < 2i32 { steps = 2i32 }
+    let inv_steps: f32 = 1.0f32 / steps.to_f32()
+    let prev_ix: i32 = cx0
+    let prev_iy: i32 = cy0
+    let i: i32 = 1i32
+    loop {
+        if i > steps { break }
+        let t: f32 = i.to_f32() * inv_steps
+        let fx: f32 = cx0.to_f32() + dx * t
+        let fy: f32 = cy0.to_f32() + dy * t
+        let ix: i32 = std.f32.floor(fx + 0.5f32).to_i32()
+        let iy: i32 = std.f32.floor(fy + 0.5f32).to_i32()
+        if !pf_pass(pass, n, ix, iy) { return 0i32 }
+        if ix != prev_ix && iy != prev_iy {
+            if !pf_pass(pass, n, prev_ix, iy) || !pf_pass(pass, n, ix, prev_iy) {
+                return 0i32
+            }
+        }
+        prev_ix = ix
+        prev_iy = iy
+        i = i + 1i32
+    }
+    1i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pf_heap_push(mut heap_id: [i32], mut heap_f: [f32], len: u64, id: i32, f: f32) -> u64 {
+    if len >= heap_id.len() { return len }
+    let i: u64 = len
+    heap_id[i] = id
+    heap_f[i] = f
+    loop {
+        if i == 0u64 { break }
+        let p: u64 = (i - 1u64) >> 1u64
+        if heap_f[p] <= f { break }
+        heap_id[i] = heap_id[p]
+        heap_f[i] = heap_f[p]
+        i = p
+    }
+    heap_id[i] = id
+    heap_f[i] = f
+    len + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pf_heap_pop(mut heap_id: [i32], mut heap_f: [f32], len: u64) -> (i32, u64) {
+    let top: i32 = heap_id[0u64]
+    let next_len: u64 = len - 1u64
+    if next_len > 0u64 {
+        let last_id: i32 = heap_id[next_len]
+        let last_f: f32 = heap_f[next_len]
+        let i: u64 = 0u64
+        let half: u64 = next_len >> 1u64
+        loop {
+            if i >= half { break }
+            let c: u64 = (i << 1u64) + 1u64
+            let r: u64 = c + 1u64
+            if r < next_len && heap_f[r] < heap_f[c] {
+                c = r
+            }
+            if last_f <= heap_f[c] { break }
+            heap_id[i] = heap_id[c]
+            heap_f[i] = heap_f[c]
+            i = c
+        }
+        heap_id[i] = last_id
+        heap_f[i] = last_f
+    }
+    (top, next_len)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jps_jump_cardinal(pass: [u8], n: i32, gx: i32, gy: i32, x: i32, y: i32, dx: i32, dy: i32) -> i32 {
+    let cx: i32 = x
+    let cy: i32 = y
+    let s: i32 = 0i32
+    loop {
+        if s >= n { break }
+        if !pf_pass(pass, n, cx, cy) { return -1i32 }
+        if cx == gx && cy == gy { return cy * n + cx }
+        if dx != 0i32 {
+            if (!pf_pass(pass, n, cx - dx, cy + 1i32) && pf_pass(pass, n, cx, cy + 1i32)) ||
+               (!pf_pass(pass, n, cx - dx, cy - 1i32) && pf_pass(pass, n, cx, cy - 1i32)) {
+                return cy * n + cx
+            }
+        } else {
+            if (!pf_pass(pass, n, cx + 1i32, cy - dy) && pf_pass(pass, n, cx + 1i32, cy)) ||
+               (!pf_pass(pass, n, cx - 1i32, cy - dy) && pf_pass(pass, n, cx - 1i32, cy)) {
+                return cy * n + cx
+            }
+        }
+        cx = cx + dx
+        cy = cy + dy
+        s = s + 1i32
+    }
+    -1i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn jps_jump(pass: [u8], n: i32, gx: i32, gy: i32, x: i32, y: i32, dx: i32, dy: i32) -> i32 {
+    if dx == 0i32 || dy == 0i32 {
+        return jps_jump_cardinal(pass, n, gx, gy, x, y, dx, dy)
+    }
+    let cx: i32 = x
+    let cy: i32 = y
+    let s: i32 = 0i32
+    loop {
+        if s >= n { break }
+        if !pf_pass(pass, n, cx, cy) || !pf_pass(pass, n, cx - dx, cy) || !pf_pass(pass, n, cx, cy - dy) {
+            return -1i32
+        }
+        if cx == gx && cy == gy { return cy * n + cx }
+        if jps_jump_cardinal(pass, n, gx, gy, cx + dx, cy, dx, 0i32) != -1i32 ||
+           jps_jump_cardinal(pass, n, gx, gy, cx, cy + dy, 0i32, dy) != -1i32 {
+            return cy * n + cx
+        }
+        cx = cx + dx
+        cy = cy + dy
+        s = s + 1i32
+    }
+    -1i32
+}
+
+@overflow(wrap)
+priv fn pf_reconstruct(
+    parent: [i32], n: i32, goal_id: i32,
+    mut out_xy: [i32],
+) -> i32 {
+    let max_pts: u64 = out_xy.len() >> 1u64
+    let count: u64 = 0u64
+    let p: i32 = goal_id
+    loop {
+        if p < 0i32 { break }
+        if count >= max_pts { return -2i32 }
+        out_xy[count * 2u64] = p % n
+        out_xy[count * 2u64 + 1u64] = p / n
+        count = count + 1u64
+        p = parent[p.to_u64()]
+    }
+    // Reverse in-place so path runs start -> goal
+    let lo: u64 = 0u64
+    let hi: u64 = if count > 0u64 { count - 1u64 } else { 0u64 }
+    loop {
+        if lo >= hi { break }
+        let tx: i32 = out_xy[lo * 2u64]
+        let ty: i32 = out_xy[lo * 2u64 + 1u64]
+        out_xy[lo * 2u64] = out_xy[hi * 2u64]
+        out_xy[lo * 2u64 + 1u64] = out_xy[hi * 2u64 + 1u64]
+        out_xy[hi * 2u64] = tx
+        out_xy[hi * 2u64 + 1u64] = ty
+        lo = lo + 1u64
+        hi = hi - 1u64
+    }
+    count.to_i32()
+}
+
+/// Zero-allocation Jump Point Search (strict no-corner-cutting).
+/// Writes `[x0, y0, x1, y1, ...]` from start to goal into `out_xy`.
+/// Returns number of waypoints (`>= 1`) on success, `0` if unreachable, `< 0` on bad args.
+@overflow(wrap)
+pub fn jps_find_path_impl(
+    pass: [u8],
+    n_u: u32,
+    sx: i32, sy: i32,
+    gx: i32, gy: i32,
+    max_exp: u32,
+    mut g_score: [f32],
+    mut parent: [i32],
+    mut closed: [u8],
+    mut heap_id: [i32],
+    mut heap_f: [f32],
+    mut out_xy: [i32],
+    mut out_stats: [u32],
+) -> i32 {
+    let n: i32 = n_u.to_i32()
+    let total: u64 = n_u.to_u64() * n_u.to_u64()
+    if n < 3i32 || pass.len() < total || g_score.len() < total || parent.len() < total ||
+       closed.len() < total || heap_id.len() < 64u64 || heap_f.len() < heap_id.len() ||
+       out_xy.len() < 4u64 {
+        return -1i32
+    }
+    if !pf_pass(pass, n, sx, sy) || !pf_pass(pass, n, gx, gy) {
+        return 0i32
+    }
+    if sx == gx && sy == gy {
+        out_xy[0u64] = gx
+        out_xy[1u64] = gy
+        if out_stats.len() >= 2u64 { out_stats[0u64] = 0u32; out_stats[1u64] = 1u32 }
+        return 1i32
+    }
+
+    let i: u64 = 0u64
+    loop {
+        if i >= total { break }
+        g_score[i] = std.f32.INFINITY
+        parent[i] = -1i32
+        closed[i] = 0u8
+        i = i + 1u64
+    }
+
+    let start_id: i32 = sy * n + sx
+    let goal_id: i32 = gy * n + gx
+    g_score[start_id.to_u64()] = 0.0f32
+    let heap_len: u64 = pf_heap_push(mut heap_id, mut heap_f, 0u64, start_id, pf_octile(sx, sy, gx, gy))
+    let expanded: u32 = 0u32
+    let dirs_x: [i32; 8] = [0i32; 8]
+    let dirs_y: [i32; 8] = [0i32; 8]
+
+    loop {
+        if heap_len == 0u64 || expanded >= max_exp { break }
+        let popped = pf_heap_pop(mut heap_id, mut heap_f, heap_len)
+        let cur: i32 = popped.0
+        heap_len = popped.1
+        if closed[cur.to_u64()] != 0u8 { continue }
+        closed[cur.to_u64()] = 1u8
+        expanded = expanded + 1u32
+
+        if cur == goal_id {
+            let pts: i32 = pf_reconstruct(parent, n, goal_id, mut out_xy)
+            if out_stats.len() >= 2u64 {
+                out_stats[0u64] = expanded
+                out_stats[1u64] = if pts > 0i32 { pts.to_u32() } else { 0u32 }
+            }
+            return pts
+        }
+
+        let cx: i32 = cur % n
+        let cy: i32 = cur / n
+        let par: i32 = parent[cur.to_u64()]
+        let ndirs: u64 = 0u64
+
+        if par < 0i32 {
+            dirs_x[0u64] = 1i32; dirs_y[0u64] = 0i32
+            dirs_x[1u64] = -1i32; dirs_y[1u64] = 0i32
+            dirs_x[2u64] = 0i32; dirs_y[2u64] = 1i32
+            dirs_x[3u64] = 0i32; dirs_y[3u64] = -1i32
+            dirs_x[4u64] = 1i32; dirs_y[4u64] = 1i32
+            dirs_x[5u64] = 1i32; dirs_y[5u64] = -1i32
+            dirs_x[6u64] = -1i32; dirs_y[6u64] = 1i32
+            dirs_x[7u64] = -1i32; dirs_y[7u64] = -1i32
+            ndirs = 8u64
+        } else {
+            let px: i32 = par % n
+            let py: i32 = par / n
+            let dx: i32 = pf_sign_i32(cx - px)
+            let dy: i32 = pf_sign_i32(cy - py)
+            if dx != 0i32 && dy != 0i32 {
+                let c1: bool = pf_pass(pass, n, cx + dx, cy)
+                let c2: bool = pf_pass(pass, n, cx, cy + dy)
+                if c1 { dirs_x[ndirs] = dx; dirs_y[ndirs] = 0i32; ndirs = ndirs + 1u64 }
+                if c2 { dirs_x[ndirs] = 0i32; dirs_y[ndirs] = dy; ndirs = ndirs + 1u64 }
+                if c1 && c2 { dirs_x[ndirs] = dx; dirs_y[ndirs] = dy; ndirs = ndirs + 1u64 }
+            } else if dx != 0i32 {
+                let fwd: bool = pf_pass(pass, n, cx + dx, cy)
+                if fwd { dirs_x[ndirs] = dx; dirs_y[ndirs] = 0i32; ndirs = ndirs + 1u64 }
+                if pf_pass(pass, n, cx, cy + 1i32) && !pf_pass(pass, n, cx - dx, cy + 1i32) {
+                    dirs_x[ndirs] = 0i32; dirs_y[ndirs] = 1i32; ndirs = ndirs + 1u64
+                    if fwd && pf_pass(pass, n, cx + dx, cy + 1i32) {
+                        dirs_x[ndirs] = dx; dirs_y[ndirs] = 1i32; ndirs = ndirs + 1u64
+                    }
+                }
+                if pf_pass(pass, n, cx, cy - 1i32) && !pf_pass(pass, n, cx - dx, cy - 1i32) {
+                    dirs_x[ndirs] = 0i32; dirs_y[ndirs] = -1i32; ndirs = ndirs + 1u64
+                    if fwd && pf_pass(pass, n, cx + dx, cy - 1i32) {
+                        dirs_x[ndirs] = dx; dirs_y[ndirs] = -1i32; ndirs = ndirs + 1u64
+                    }
+                }
+            } else if dy != 0i32 {
+                let fwd: bool = pf_pass(pass, n, cx, cy + dy)
+                if fwd { dirs_x[ndirs] = 0i32; dirs_y[ndirs] = dy; ndirs = ndirs + 1u64 }
+                if pf_pass(pass, n, cx + 1i32, cy) && !pf_pass(pass, n, cx + 1i32, cy - dy) {
+                    dirs_x[ndirs] = 1i32; dirs_y[ndirs] = 0i32; ndirs = ndirs + 1u64
+                    if fwd && pf_pass(pass, n, cx + 1i32, cy + dy) {
+                        dirs_x[ndirs] = 1i32; dirs_y[ndirs] = dy; ndirs = ndirs + 1u64
+                    }
+                }
+                if pf_pass(pass, n, cx - 1i32, cy) && !pf_pass(pass, n, cx - 1i32, cy - dy) {
+                    dirs_x[ndirs] = -1i32; dirs_y[ndirs] = 0i32; ndirs = ndirs + 1u64
+                    if fwd && pf_pass(pass, n, cx - 1i32, cy + dy) {
+                        dirs_x[ndirs] = -1i32; dirs_y[ndirs] = dy; ndirs = ndirs + 1u64
+                    }
+                }
+            }
+        }
+
+        let cur_g: f32 = g_score[cur.to_u64()]
+        let di: u64 = 0u64
+        loop {
+            if di >= ndirs { break }
+            let dx: i32 = dirs_x[di]
+            let dy: i32 = dirs_y[di]
+            let jp: i32 = jps_jump(pass, n, gx, gy, cx + dx, cy + dy, dx, dy)
+            if jp >= 0i32 && closed[jp.to_u64()] == 0u8 {
+                let jx: i32 = jp % n
+                let jy: i32 = jp / n
+                let ng: f32 = cur_g + pf_octile(cx, cy, jx, jy)
+                if ng + 0.00001f32 < g_score[jp.to_u64()] {
+                    g_score[jp.to_u64()] = ng
+                    parent[jp.to_u64()] = cur
+                    heap_len = pf_heap_push(mut heap_id, mut heap_f, heap_len, jp, ng + pf_octile(jx, jy, gx, gy))
+                }
+            }
+            di = di + 1u64
+        }
+    }
+
+    if out_stats.len() >= 2u64 { out_stats[0u64] = expanded; out_stats[1u64] = 0u32 }
+    0i32
+}
+
+/// Zero-allocation Lazy Theta* any-angle shortest pathfinder using Blood supercover LOS.
+@overflow(wrap)
+pub fn lazy_theta_find_path_impl(
+    pass: [u8],
+    n_u: u32,
+    sx: i32, sy: i32,
+    gx: i32, gy: i32,
+    max_exp: u32,
+    mut g_score: [f32],
+    mut parent: [i32],
+    mut closed: [u8],
+    mut heap_id: [i32],
+    mut heap_f: [f32],
+    mut out_xy: [i32],
+    mut out_stats: [u32],
+) -> i32 {
+    let n: i32 = n_u.to_i32()
+    let total: u64 = n_u.to_u64() * n_u.to_u64()
+    if n < 3i32 || pass.len() < total || g_score.len() < total || parent.len() < total ||
+       closed.len() < total || heap_id.len() < 64u64 || heap_f.len() < heap_id.len() ||
+       out_xy.len() < 4u64 {
+        return -1i32
+    }
+    if !pf_pass(pass, n, sx, sy) || !pf_pass(pass, n, gx, gy) {
+        return 0i32
+    }
+    if sx == gx && sy == gy {
+        out_xy[0u64] = gx; out_xy[1u64] = gy
+        if out_stats.len() >= 2u64 { out_stats[0u64] = 0u32; out_stats[1u64] = 1u32 }
+        return 1i32
+    }
+    // Direct LOS fast path
+    if grid_los_impl(pass, n_u, sx, sy, gx, gy) != 0i32 {
+        out_xy[0u64] = sx; out_xy[1u64] = sy
+        out_xy[2u64] = gx; out_xy[3u64] = gy
+        if out_stats.len() >= 2u64 { out_stats[0u64] = 1u32; out_stats[1u64] = 2u32 }
+        return 2i32
+    }
+
+    let i: u64 = 0u64
+    loop {
+        if i >= total { break }
+        g_score[i] = std.f32.INFINITY
+        parent[i] = -1i32
+        closed[i] = 0u8
+        i = i + 1u64
+    }
+
+    let start_id: i32 = sy * n + sx
+    let goal_id: i32 = gy * n + gx
+    g_score[start_id.to_u64()] = 0.0f32
+    parent[start_id.to_u64()] = start_id
+    let heap_len: u64 = pf_heap_push(mut heap_id, mut heap_f, 0u64, start_id, pf_euclid(sx, sy, gx, gy))
+    let expanded: u32 = 0u32
+    let nx_off: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, 1i32, -1i32, -1i32]
+    let ny_off: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, -1i32, 1i32, -1i32]
+    let n_cost: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.41421356f32, 1.41421356f32, 1.41421356f32, 1.41421356f32]
+
+    loop {
+        if heap_len == 0u64 || expanded >= max_exp { break }
+        let popped = pf_heap_pop(mut heap_id, mut heap_f, heap_len)
+        let cur: i32 = popped.0
+        heap_len = popped.1
+        if closed[cur.to_u64()] != 0u8 { continue }
+
+        let cx: i32 = cur % n
+        let cy: i32 = cur / n
+        let par: i32 = parent[cur.to_u64()]
+        if cur != start_id && par >= 0i32 {
+            let px: i32 = par % n
+            let py: i32 = par / n
+            if grid_los_impl(pass, n_u, px, py, cx, cy) == 0i32 {
+                // Lazy repair: pick best closed 8-neighbor
+                let best_g: f32 = std.f32.INFINITY
+                let best_p: i32 = -1i32
+                let k: u64 = 0u64
+                loop {
+                    if k >= 8u64 { break }
+                    let dx: i32 = nx_off[k]
+                    let dy: i32 = ny_off[k]
+                    let tx: i32 = cx + dx
+                    let ty: i32 = cy + dy
+                    if pf_pass(pass, n, tx, ty) &&
+                       (dx == 0i32 || dy == 0i32 || (pf_pass(pass, n, cx + dx, cy) && pf_pass(pass, n, cx, cy + dy))) {
+                        let tid: i32 = ty * n + tx
+                        if closed[tid.to_u64()] != 0u8 {
+                            let cand: f32 = g_score[tid.to_u64()] + n_cost[k]
+                            if cand < best_g { best_g = cand; best_p = tid }
+                        }
+                    }
+                    k = k + 1u64
+                }
+                if best_p >= 0i32 {
+                    g_score[cur.to_u64()] = best_g
+                    parent[cur.to_u64()] = best_p
+                }
+            }
+        }
+
+        closed[cur.to_u64()] = 1u8
+        expanded = expanded + 1u32
+
+        if cur == goal_id {
+            // Break start self-loop before reconstruct
+            parent[start_id.to_u64()] = -1i32
+            let pts: i32 = pf_reconstruct(parent, n, goal_id, mut out_xy)
+            if out_stats.len() >= 2u64 {
+                out_stats[0u64] = expanded
+                out_stats[1u64] = if pts > 0i32 { pts.to_u32() } else { 0u32 }
+            }
+            return pts
+        }
+
+        let p_eff: i32 = parent[cur.to_u64()]
+        let pex: i32 = p_eff % n
+        let pey: i32 = p_eff / n
+        let pg: f32 = g_score[p_eff.to_u64()]
+        let k: u64 = 0u64
+        loop {
+            if k >= 8u64 { break }
+            let dx: i32 = nx_off[k]
+            let dy: i32 = ny_off[k]
+            let tx: i32 = cx + dx
+            let ty: i32 = cy + dy
+            if pf_pass(pass, n, tx, ty) &&
+               (dx == 0i32 || dy == 0i32 || (pf_pass(pass, n, cx + dx, cy) && pf_pass(pass, n, cx, cy + dy))) {
+                let tid: i32 = ty * n + tx
+                if closed[tid.to_u64()] == 0u8 {
+                    let ng: f32 = pg + pf_euclid(pex, pey, tx, ty)
+                    if ng + 0.00001f32 < g_score[tid.to_u64()] {
+                        g_score[tid.to_u64()] = ng
+                        parent[tid.to_u64()] = p_eff
+                        heap_len = pf_heap_push(mut heap_id, mut heap_f, heap_len, tid, ng + pf_euclid(tx, ty, gx, gy))
+                    }
+                }
+            }
+            k = k + 1u64
+        }
+    }
+
+    if out_stats.len() >= 2u64 { out_stats[0u64] = expanded; out_stats[1u64] = 0u32 }
+    0i32
+}
+
+@export("blood_grid_los")
+pub fn blood_grid_los(pass: [u8], n: u32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) -> i32 {
+    grid_los_impl(pass, n, cx0, cy0, cx1, cy1)
+}
+
+@export("blood_jps_find_path")
+pub fn blood_jps_find_path(
+    pass: [u8], n: u32, sx: i32, sy: i32, gx: i32, gy: i32, max_exp: u32,
+    mut g_score: [f32], mut parent: [i32], mut closed: [u8],
+    mut heap_id: [i32], mut heap_f: [f32], mut out_xy: [i32], mut out_stats: [u32],
+) -> i32 {
+    jps_find_path_impl(pass, n, sx, sy, gx, gy, max_exp, mut g_score, mut parent, mut closed, mut heap_id, mut heap_f, mut out_xy, mut out_stats)
+}
+
+@export("blood_lazy_theta_find_path")
+pub fn blood_lazy_theta_find_path(
+    pass: [u8], n: u32, sx: i32, sy: i32, gx: i32, gy: i32, max_exp: u32,
+    mut g_score: [f32], mut parent: [i32], mut closed: [u8],
+    mut heap_id: [i32], mut heap_f: [f32], mut out_xy: [i32], mut out_stats: [u32],
+) -> i32 {
+    lazy_theta_find_path_impl(pass, n, sx, sy, gx, gy, max_exp, mut g_score, mut parent, mut closed, mut heap_id, mut heap_f, mut out_xy, mut out_stats)
+}
+
+// ============================================================================
+// Exact 2D Euclidean Distance Transform (Felzenszwalb-Huttenlocher 2012)
+// Exact parity with `public/js/game/land-nav-clearance.js::LandClearanceField.sync()`.
+// Zero `unsafe`, zero heap allocations (`@budget(max_heap_allocs: 0)`).
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn edt_1d(
+    f: [f64],
+    mut d: [f64],
+    len: u64,
+    mut v: [i32],
+    mut z: [f64],
+) {
+    let inf: f64 = 1.0e12f64
+    let k: i32 = 0i32
+    v[0u64] = 0i32
+    z[0u64] = -inf
+    z[1u64] = inf
+    let q: u64 = 1u64
+    loop {
+        if q >= len { break }
+        let fq: f64 = f[q]
+        let qf: f64 = q.to_f64()
+        let q2: f64 = qf * qf
+        let vk: i32 = v[k.to_u64()]
+        let vkf: f64 = vk.to_f64()
+        let s: f64 = ((fq + q2) - (f[vk.to_u64()] + vkf * vkf)) / (2.0f64 * qf - 2.0f64 * vkf)
+        loop {
+            if !(s <= z[k.to_u64()]) { break }
+            k = k - 1i32
+            let vk2: i32 = v[k.to_u64()]
+            let vk2f: f64 = vk2.to_f64()
+            s = ((fq + q2) - (f[vk2.to_u64()] + vk2f * vk2f)) / (2.0f64 * qf - 2.0f64 * vk2f)
+        }
+        k = k + 1i32
+        v[k.to_u64()] = q.to_i32()
+        z[k.to_u64()] = s
+        z[(k + 1i32).to_u64()] = inf
+        q = q + 1u64
+    }
+    let k2: u64 = 0u64
+    q = 0u64
+    loop {
+        if q >= len { break }
+        let qf2: f64 = q.to_f64()
+        loop {
+            if !(z[k2 + 1u64] < qf2) { break }
+            k2 = k2 + 1u64
+        }
+        let vk3: i32 = v[k2]
+        let diff: f64 = qf2 - vk3.to_f64()
+        d[q] = diff * diff + f[vk3.to_u64()]
+        q = q + 1u64
+    }
+}
+
+/// Computes exact world-unit 2D Euclidean Distance Transform for an `n x n` obstacle grid.
+/// `blocked[i] != 0` marks impassable cells; outputs `out_dist[i] = sqrt(d_sq) * cell`.
+/// Scratch requirements: `work_grid >= n*n`, `work_f >= n`, `work_d >= n`, `work_v >= n`, `work_z >= n+1`.
+/// Returns `1` if any obstacles were present, `0` if open (all cells filled with `10000.0`), `-1` on error.
+@overflow(wrap)
+pub fn edt_2d_impl(
+    blocked: [u8],
+    n_u: u32,
+    cell: f32,
+    mut work_grid: [f64],
+    mut work_f: [f64],
+    mut work_d: [f64],
+    mut work_v: [i32],
+    mut work_z: [f64],
+    mut out_dist: [f32],
+) -> i32 {
+    let n: u64 = n_u.to_u64()
+    if n < 2u64 { return -1i32 }
+    let total: u64 = n * n
+    if blocked.len() < total || out_dist.len() < total ||
+       work_grid.len() < total || work_f.len() < n || work_d.len() < n ||
+       work_v.len() < n || work_z.len() < n + 1u64 {
+        return -1i32
+    }
+    let inf: f64 = 1.0e12f64
+    let any_blocked: bool = false
+    let idx: u64 = 0u64
+    loop {
+        if idx >= total { break }
+        if blocked[idx] != 0u8 {
+            work_grid[idx] = 0.0f64
+            any_blocked = true
+        } else {
+            work_grid[idx] = inf
+        }
+        idx = idx + 1u64
+    }
+    if !any_blocked {
+        let i: u64 = 0u64
+        loop {
+            if i >= total { break }
+            out_dist[i] = 10000.0f32
+            i = i + 1u64
+        }
+        return 0i32
+    }
+    // Pass 1: transform along columns (Y)
+    let ix: u64 = 0u64
+    loop {
+        if ix >= n { break }
+        let iy: u64 = 0u64
+        loop {
+            if iy >= n { break }
+            work_f[iy] = work_grid[iy * n + ix]
+            iy = iy + 1u64
+        }
+        edt_1d(work_f, mut work_d, n, mut work_v, mut work_z)
+        iy = 0u64
+        loop {
+            if iy >= n { break }
+            work_grid[iy * n + ix] = work_d[iy]
+            iy = iy + 1u64
+        }
+        ix = ix + 1u64
+    }
+    // Pass 2: transform along rows (X) and convert to world-unit Euclidean distance
+    let cell_f64: f64 = cell.to_f64()
+    let iy2: u64 = 0u64
+    loop {
+        if iy2 >= n { break }
+        let row: u64 = iy2 * n
+        let j: u64 = 0u64
+        loop {
+            if j >= n { break }
+            work_f[j] = work_grid[row + j]
+            j = j + 1u64
+        }
+        edt_1d(work_f, mut work_d, n, mut work_v, mut work_z)
+        j = 0u64
+        loop {
+            if j >= n { break }
+            let dv: f64 = work_d[j]
+            let sq: f64 = if dv > 0.0f64 { std.f64.sqrt(dv) } else { 0.0f64 }
+            out_dist[row + j] = (sq * cell_f64).to_f32()
+            j = j + 1u64
+        }
+        iy2 = iy2 + 1u64
+    }
+    1i32
+}
+
+// ============================================================================
+// Zero-Allocation PIBT (Priority Inheritance with Backtracking) Crowd Solver
+// Exact parity with `public/js/game/pibt-crowd-nav.js::solvePibtStep()`.
+// Guarantees zero vertex collisions and zero head-on edge swaps.
+// ============================================================================
+
+@overflow(wrap)
+priv fn pibt_assign(
+    ai: i32,
+    forbid_cell: i32,
+    depth: i32,
+    pass: [u8],
+    grid_n: i32,
+    agents_in: [i32],
+    mut occ_now: [i32],
+    mut occ_next: [i32],
+    mut out_next: [i32],
+) -> bool {
+    let base: u64 = ai.to_u64() * 5u64
+    let obase: u64 = ai.to_u64() * 3u64
+    if out_next[obase] != -2147483648i32 { return true }
+    let cx: i32 = agents_in[base]
+    let cy: i32 = agents_in[base + 1u64]
+    let gx: i32 = agents_in[base + 2u64]
+    let gy: i32 = agents_in[base + 3u64]
+    let movable: i32 = agents_in[base + 4u64]
+    let origin_cell: i32 = cy * grid_n + cx
+
+    if movable == 0i32 || depth > 12i32 {
+        if origin_cell == forbid_cell || occ_next[origin_cell.to_u64()] != -1i32 {
+            return false
+        }
+        out_next[obase] = cx
+        out_next[obase + 1u64] = cy
+        occ_next[origin_cell.to_u64()] = ai
+        return true
+    }
+
+    // Up to 5 candidates: 4 cardinal neighbors + stay in place
+    let c_x: [i32; 5] = [0i32; 5]
+    let c_y: [i32; 5] = [0i32; 5]
+    let c_cell: [i32; 5] = [0i32; 5]
+    let c_score: [f32; 5] = [0.0f32; 5]
+    let nc: u64 = 0u64
+
+    let dx_arr: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
+    let dy_arr: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
+    let di: u64 = 0u64
+    loop {
+        if di >= 4u64 { break }
+        let nx: i32 = cx + dx_arr[di]
+        let ny: i32 = cy + dy_arr[di]
+        if nx >= 0i32 && ny >= 0i32 && nx < grid_n && ny < grid_n {
+            let cell: i32 = ny * grid_n + nx
+            if pass[cell.to_u64()] != 0u8 && cell != forbid_cell {
+                let occ: i32 = occ_now[cell.to_u64()]
+                let pen: f32 = if occ != -1i32 && occ != ai { 0.35f32 } else { 0.0f32 }
+                let dist: f32 = (pf_abs_i32(nx - gx) + pf_abs_i32(ny - gy)).to_f32()
+                c_x[nc] = nx
+                c_y[nc] = ny
+                c_cell[nc] = cell
+                c_score[nc] = dist + pen
+                nc = nc + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+    if origin_cell != forbid_cell {
+        c_x[nc] = cx
+        c_y[nc] = cy
+        c_cell[nc] = origin_cell
+        c_score[nc] = (pf_abs_i32(cx - gx) + pf_abs_i32(cy - gy)).to_f32() + 0.08f32
+        nc = nc + 1u64
+    }
+
+    // Deterministic insertion sort by (score, cx, cy)
+    let si: u64 = 1u64
+    loop {
+        if si >= nc { break }
+        let kx: i32 = c_x[si]
+        let ky: i32 = c_y[si]
+        let kc: i32 = c_cell[si]
+        let ks: f32 = c_score[si]
+        let sj: u64 = si
+        loop {
+            if sj == 0u64 { break }
+            let ps: f32 = c_score[sj - 1u64]
+            let px: i32 = c_x[sj - 1u64]
+            let py: i32 = c_y[sj - 1u64]
+            let better: bool = ks < ps || (ks == ps && (kx < px || (kx == px && ky < py)))
+            if !better { break }
+            c_x[sj] = px
+            c_y[sj] = py
+            c_cell[sj] = c_cell[sj - 1u64]
+            c_score[sj] = ps
+            sj = sj - 1u64
+        }
+        c_x[sj] = kx
+        c_y[sj] = ky
+        c_cell[sj] = kc
+        c_score[sj] = ks
+        si = si + 1u64
+    }
+
+    let ci: u64 = 0u64
+    loop {
+        if ci >= nc { break }
+        let cell: i32 = c_cell[ci]
+        if occ_next[cell.to_u64()] != -1i32 {
+            ci = ci + 1u64
+            continue
+        }
+        let blocker: i32 = occ_now[cell.to_u64()]
+        if blocker != -1i32 && blocker != ai {
+            let bb: u64 = blocker.to_u64() * 3u64
+            if out_next[bb] == cx && out_next[bb + 1u64] == cy {
+                ci = ci + 1u64
+                continue
+            }
+        }
+        out_next[obase] = c_x[ci]
+        out_next[obase + 1u64] = c_y[ci]
+        occ_next[cell.to_u64()] = ai
+
+        if blocker != -1i32 && blocker != ai {
+            let bb2: u64 = blocker.to_u64() * 3u64
+            if out_next[bb2] == -2147483648i32 {
+                out_next[bb2 + 2u64] = 1i32
+                let ok: bool = pibt_assign(blocker, origin_cell, depth + 1i32, pass, grid_n, agents_in, mut occ_now, mut occ_next, mut out_next)
+                if !ok {
+                    occ_next[cell.to_u64()] = -1i32
+                    out_next[obase] = -2147483648i32
+                    out_next[obase + 1u64] = -2147483648i32
+                    ci = ci + 1u64
+                    continue
+                }
+            }
+        }
+        return true
+    }
+
+    if occ_next[origin_cell.to_u64()] == -1i32 {
+        out_next[obase] = cx
+        out_next[obase + 1u64] = cy
+        occ_next[origin_cell.to_u64()] = ai
+    }
+    false
+}
+
+/// Runs one deterministic PIBT cooperative crowd step for `count` priority-ordered agents
+/// inside an `[0..grid_n) x [0..grid_n)` grid.
+/// `agents_in[i*5 .. +5] = [cx, cy, goal_cx, goal_cy, movable(0|1)]`.
+/// `occ_now` and `occ_next` must have length >= `grid_n * grid_n` (initialized to `-1` by caller or cleared automatically if `clear_grid != 0`; this function always cleans up every slot it writes so repeated calls stay O(count)!).
+/// `out_next[i*3 .. +3] = [next_cx, next_cy, inherited(0|1)]`.
+@overflow(wrap)
+pub fn pibt_step_impl(
+    pass: [u8],
+    grid_n_u: u32,
+    agents_in: [i32],
+    count_u: u32,
+    clear_grid: u32,
+    mut occ_now: [i32],
+    mut occ_next: [i32],
+    mut out_next: [i32],
+) -> i32 {
+    let n: u64 = count_u.to_u64()
+    let gn: i32 = grid_n_u.to_i32()
+    let total: u64 = grid_n_u.to_u64() * grid_n_u.to_u64()
+    if n == 0u64 { return 0i32 }
+    if gn < 1i32 || pass.len() < total || occ_now.len() < total || occ_next.len() < total ||
+       agents_in.len() < n * 5u64 || out_next.len() < n * 3u64 {
+        return -1i32
+    }
+    if clear_grid != 0u32 {
+        let g: u64 = 0u64
+        loop {
+            if g >= total { break }
+            occ_now[g] = -1i32
+            occ_next[g] = -1i32
+            g = g + 1u64
+        }
+    }
+    // Seed current occupancy & sentinel outputs
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let b: u64 = i * 5u64
+        let cx: i32 = agents_in[b]
+        let cy: i32 = agents_in[b + 1u64]
+        if cx < 0i32 || cy < 0i32 || cx >= gn || cy >= gn { return -1i32 }
+        occ_now[(cy * gn + cx).to_u64()] = i.to_i32()
+        let ob: u64 = i * 3u64
+        out_next[ob] = -2147483648i32
+        out_next[ob + 1u64] = -2147483648i32
+        out_next[ob + 2u64] = 0i32
+        i = i + 1u64
+    }
+    // Solve in priority order
+    i = 0u64
+    loop {
+        if i >= n { break }
+        if out_next[i * 3u64] == -2147483648i32 {
+            let _ = pibt_assign(i.to_i32(), -1i32, 0i32, pass, gn, agents_in, mut occ_now, mut occ_next, mut out_next)
+        }
+        i = i + 1u64
+    }
+    // Fallback unassigned to stay + O(count) reset of occ_now / occ_next so next call needs clear_grid=0!
+    let moved: u32 = 0u32
+    i = 0u64
+    loop {
+        if i >= n { break }
+        let b: u64 = i * 5u64
+        let ob: u64 = i * 3u64
+        let cx: i32 = agents_in[b]
+        let cy: i32 = agents_in[b + 1u64]
+        if out_next[ob] == -2147483648i32 {
+            out_next[ob] = cx
+            out_next[ob + 1u64] = cy
+        }
+        let nx: i32 = out_next[ob]
+        let ny: i32 = out_next[ob + 1u64]
+        if nx != cx || ny != cy { moved = moved + 1u32 }
+        occ_now[(cy * gn + cx).to_u64()] = -1i32
+        occ_next[(ny * gn + nx).to_u64()] = -1i32
+        i = i + 1u64
+    }
+    moved.to_i32()
+}
+
+@export("blood_edt_2d")
+pub fn blood_edt_2d(
+    blocked: [u8], n: u32, cell: f32,
+    mut work_grid: [f64], mut work_f: [f64], mut work_d: [f64],
+    mut work_v: [i32], mut work_z: [f64], mut out_dist: [f32],
+) -> i32 {
+    edt_2d_impl(blocked, n, cell, mut work_grid, mut work_f, mut work_d, mut work_v, mut work_z, mut out_dist)
+}
+
+@export("blood_pibt_step")
+pub fn blood_pibt_step(
+    pass: [u8], grid_n: u32, agents_in: [i32], count: u32, clear_grid: u32,
+    mut occ_now: [i32], mut occ_next: [i32], mut out_next: [i32],
+) -> i32 {
+    pibt_step_impl(pass, grid_n, agents_in, count, clear_grid, mut occ_now, mut occ_next, mut out_next)
+}

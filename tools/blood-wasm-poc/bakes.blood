@@ -1,0 +1,543 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Battle-Load Pixel & Terrain Baking Kernels (`@budget(max_heap_allocs: 0)`):
+//   1. `blood_finish_atlas_filter`   — 48px cubemap 3-band spherical-cap filter
+//                                      matching `public/js/finishatlas.js`
+//   2. `blood_surface_relief_sun`    — Terrain slope + 4-tap ridge occlusion
+//                                      matching `surface-relief-bake.js:sunRows`
+//   3. `blood_surface_relief_raster` — Full bilinear multi-layer painted relief
+//                                      matching `surface-relief-bake.js:rasterState`
+// Zero `unsafe`, zero host imports.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn bk_log2_f64(x: f64) -> f64 {
+    if x <= 0.0f64 { return -1000.0f64 }
+    let bits: u64 = std.f64.to_bits(x)
+    let exp_i: i64 = ((bits >> 52u64) & 0x7ffu64).to_i64() - 1023i64
+    let mant_bits: u64 = (bits & 0x000f_ffff_ffff_ffffu64) | 0x3ff0_0000_0000_0000u64
+    let m: f64 = std.f64.from_bits(mant_bits)
+    // Fold m into [sqrt(0.5), sqrt(2)] for high-accuracy odd series ln(m) = 2 * (y + y^3/3 + y^5/5 + y^7/7 + y^9/9)
+    let adj_e: f64 = exp_i.to_f64()
+    let mf: f64 = m
+    if mf > 1.4142135623730951f64 {
+        mf = mf * 0.5f64
+        adj_e = adj_e + 1.0f64
+    }
+    let y: f64 = (mf - 1.0f64) / (mf + 1.0f64)
+    let y2: f64 = y * y
+    let ln_m: f64 = 2.0f64 * y * (1.0f64 + y2 * (0.3333333333333333f64 + y2 * (0.2f64 + y2 * (0.14285714285714285f64 + y2 * (0.1111111111111111f64 + y2 * 0.09090909090909091f64)))))
+    adj_e + ln_m * 1.4426950408889634f64
+}
+
+@inline
+@overflow(wrap)
+priv fn bk_exp2_f64(x: f64) -> f64 {
+    if x <= -126.0f64 { return 0.0f64 }
+    if x >= 127.0f64 { return 1.7e38f64 }
+    let k: i64 = sp_floor_i64(x + 0.5f64)
+    let f: f64 = (x - k.to_f64()) * 0.6931471805599453f64
+    let p: f64 = 1.0f64 + f * (1.0f64 + f * (0.5f64 + f * (0.16666666666666666f64 + f * (0.041666666666666664f64 + f * (0.008333333333333333f64 + f * (0.001388888888888889f64 + f * 0.0001984126984126984f64))))))
+    let scale: f64 = std.f64.from_bits(((k + 1023i64).to_u64()) << 52u64)
+    p * scale
+}
+
+@inline
+priv fn bk_pow_f64(base: f64, exp: f64) -> f64 {
+    if base <= 0.0f64 { return 0.0f64 }
+    bk_exp2_f64(exp * bk_log2_f64(base))
+}
+
+@inline
+priv fn bk_srgb_to_linear(u: f64) -> f64 {
+    if u <= 0.04045f64 { u / 12.92f64 } else { bk_pow_f64((u + 0.055f64) / 1.055f64, 2.4f64) }
+}
+
+@inline
+priv fn bk_encode_srgb_u8(x: f64) -> u8 {
+    let xc: f64 = if x <= 0.0f64 { 0.0f64 } else if x >= 1.0f64 { 1.0f64 } else { x }
+    let s: f64 = if xc <= 0.0031308f64 { 12.92f64 * xc } else { 1.055f64 * bk_pow_f64(xc, 1.0f64 / 2.4f64) - 0.055f64 }
+    let v: i64 = sp_floor_i64(s * 255.0f64 + 0.5f64)
+    if v < 0i64 { 0u8 } else if v > 255i64 { 255u8 } else { v.to_u8() }
+}
+
+@inline(always)
+priv fn bk_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn bk_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn bk_texel_offset(x: f64, y: f64, z: f64, size: u64) -> u64 {
+    let ax: f64 = if x < 0.0f64 { -x } else { x }
+    let ay: f64 = if y < 0.0f64 { -y } else { y }
+    let az: f64 = if z < 0.0f64 { -z } else { z }
+    let face: u64 = 0u64
+    let d: f64 = ax
+    let ru: f64 = 0.0f64
+    let rv: f64 = 0.0f64
+    if ax >= ay && ax >= az {
+        d = ax
+        if x > 0.0f64 { face = 0u64; ru = -y; rv = z } else { face = 1u64; ru = y; rv = z }
+    } else if ay >= az {
+        d = ay
+        if y > 0.0f64 { face = 2u64; ru = x; rv = z } else { face = 3u64; ru = -x; rv = z }
+    } else {
+        d = az
+        if z > 0.0f64 { face = 4u64; ru = -x; rv = y } else { face = 5u64; ru = x; rv = y }
+    }
+    let sf: f64 = size.to_f64()
+    let max_i: i64 = (size - 1u64).to_i64()
+    let ix: i64 = bk_clamp_i64(sp_floor_i64(((1.0f64 + ru / d) * sf) * 0.5f64), 0i64, max_i)
+    let iy: i64 = bk_clamp_i64(sp_floor_i64(((1.0f64 + rv / d) * sf) * 0.5f64), 0i64, max_i)
+    4u64 * (iy.to_u64() * 6u64 * size + face * size + ix.to_u64())
+}
+
+/// 3-band linear-light cubemap spherical-cap convolution matching `public/js/finishatlas.js`.
+/// `px_in`: `6 * size * size * 4` RGBA bytes.
+/// `out_atlas`: `3 * 6 * size * size * 4` RGBA bytes.
+@overflow(wrap)
+pub fn finish_atlas_filter_impl(
+    px_in: [u8],
+    size: u32,
+    mut out_atlas: [u8],
+) -> i32 {
+    let sz: u64 = size.to_u64()
+    let band_bytes: u64 = 6u64 * sz * sz * 4u64
+    if sz == 0u64 || px_in.len() < band_bytes || out_atlas.len() < band_bytes * 3u64 {
+        return -1i32
+    }
+
+    // Build exact 256-entry sRGB -> linear LUT on stack (0 heap allocs)
+    let lin: [f64; 256] = [0.0f64; 256]
+    let li: u64 = 0u64
+    loop {
+        if li >= 256u64 { break }
+        lin[li] = bk_srgb_to_linear(li.to_f64() / 255.0f64)
+        li = li + 1u64
+    }
+
+    // Copy band 0 verbatim
+    let bi: u64 = 0u64
+    loop {
+        if bi >= band_bytes { break }
+        out_atlas[bi] = px_in[bi]
+        bi = bi + 1u64
+    }
+
+    // Axes table: [fx, fy, fz, rx, ry, rz, ux, uy, uz] x 6 faces
+    let ax_tbl: [f64; 54] = [
+         1.0f64,  0.0f64,  0.0f64,  0.0f64, -1.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,
+        -1.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,
+         0.0f64,  1.0f64,  0.0f64,  1.0f64,  0.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,
+         0.0f64, -1.0f64,  0.0f64, -1.0f64,  0.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,
+         0.0f64,  0.0f64,  1.0f64, -1.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,  0.0f64,
+         0.0f64,  0.0f64, -1.0f64,  1.0f64,  0.0f64,  0.0f64,  0.0f64,  1.0f64,  0.0f64,
+    ]
+    let kj: [f64; 40] = [0.0f64; 40]
+    let kk: [f64; 40] = [0.0f64; 40]
+    let kl: [f64; 40] = [0.0f64; 40]
+    let sf: f64 = sz.to_f64()
+
+    let band: u64 = 1u64
+    loop {
+        if band > 2u64 { break }
+        let cap_k: f64 = if band == 1u64 { 0.075f64 } else { 0.42f64 }
+        let ki: u64 = 0u64
+        loop {
+            if ki >= 40u64 { break }
+            let z: f64 = 1.0f64 - ((ki.to_f64() + 0.5f64) / 40.0f64) * cap_k
+            let r: f64 = std.f64.sqrt(1.0f64 - z * z)
+            let ang: f64 = ki.to_f64() * 2.39996f64
+            kj[ki] = sp_cos(ang) * r
+            kk[ki] = sp_sin(ang) * r
+            kl[ki] = z
+            ki = ki + 1u64
+        }
+
+        let band_off: u64 = band * band_bytes
+        let f: u64 = 0u64
+        loop {
+            if f >= 6u64 { break }
+            let ab: u64 = f * 9u64
+            let a0: f64 = ax_tbl[ab]; let a1: f64 = ax_tbl[ab + 1u64]; let a2: f64 = ax_tbl[ab + 2u64]
+            let a3: f64 = ax_tbl[ab + 3u64]; let a4: f64 = ax_tbl[ab + 4u64]; let a5: f64 = ax_tbl[ab + 5u64]
+            let a6: f64 = ax_tbl[ab + 6u64]; let a7: f64 = ax_tbl[ab + 7u64]; let a8: f64 = ax_tbl[ab + 8u64]
+
+            let y: u64 = 0u64
+            loop {
+                if y >= sz { break }
+                let v: f64 = (2.0f64 * y.to_f64() + 1.0f64) / sf - 1.0f64
+                let row_base: u64 = band_off + 4u64 * (y * 6u64 * sz + f * sz)
+                let x: u64 = 0u64
+                loop {
+                    if x >= sz { break }
+                    let u: f64 = (2.0f64 * x.to_f64() + 1.0f64) / sf - 1.0f64
+                    let inv_n: f64 = 1.0f64 / std.f64.sqrt(1.0f64 + u * u + v * v)
+                    let nx: f64 = (a0 + a3 * u + a6 * v) * inv_n
+                    let ny: f64 = (a1 + a4 * u + a7 * v) * inv_n
+                    let nz: f64 = (a2 + a5 * u + a8 * v) * inv_n
+                    let t: f64 = std.f64.sqrt(nx * nx + ny * ny)
+                    let tx: f64 = if t > 0.0f64 { -ny / t } else { 1.0f64 }
+                    let ty: f64 = if t > 0.0f64 { nx / t } else { 0.0f64 }
+                    let bx: f64 = -nz * ty
+                    let by: f64 = nz * tx
+                    let bz: f64 = nx * ty - ny * tx
+
+                    let sr: f64 = 0.0f64
+                    let sg: f64 = 0.0f64
+                    let sb: f64 = 0.0f64
+                    let ti: u64 = 0u64
+                    loop {
+                        if ti >= 40u64 { break }
+                        let jv: f64 = kj[ti]
+                        let kv: f64 = kk[ti]
+                        let lv: f64 = kl[ti]
+                        let off: u64 = bk_texel_offset(
+                            nx * lv + tx * jv + bx * kv,
+                            ny * lv + ty * jv + by * kv,
+                            nz * lv + bz * kv,
+                            sz,
+                        )
+                        sr = sr + lin[px_in[off].to_u64()]
+                        sg = sg + lin[px_in[off + 1u64].to_u64()]
+                        sb = sb + lin[px_in[off + 2u64].to_u64()]
+                        ti = ti + 1u64
+                    }
+                    let dst: u64 = row_base + x * 4u64
+                    out_atlas[dst] = bk_encode_srgb_u8(sr / 40.0f64)
+                    out_atlas[dst + 1u64] = bk_encode_srgb_u8(sg / 40.0f64)
+                    out_atlas[dst + 2u64] = bk_encode_srgb_u8(sb / 40.0f64)
+                    out_atlas[dst + 3u64] = 255u8
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
+            f = f + 1u64
+        }
+        band = band + 1u64
+    }
+    (band_bytes * 3u64).to_i32()
+}
+
+/// Authored terrain relief sun occlusion grid matching `surface-relief-bake.js:sunRows`.
+@overflow(wrap)
+pub fn surface_relief_sun_impl(
+    h: [f32],
+    stride: u32,
+    width: u32,
+    height: u32,
+    sun_dir: [f32],
+    mut out_sun: [f32],
+) -> i32 {
+    let w: u64 = width.to_u64()
+    let hh: u64 = height.to_u64()
+    let n: u64 = stride.to_u64()
+    if w == 0u64 || hh == 0u64 || n < w || sun_dir.len() < 3u64 || h.len() < hh * n || out_sun.len() < w * hh {
+        return -1i32
+    }
+    let cell: f32 = 20.0f32
+    let sx: f32 = sun_dir[0u64]
+    let sy: f32 = sun_dir[1u64]
+    let sz: f32 = sun_dir[2u64]
+    let horiz: f32 = std.f32.sqrt(sx * sx + sy * sy)
+    let has_taps: bool = horiz > 0.01f32
+    let tap_dx: [i64; 4] = [0i64; 4]
+    let tap_dy: [i64; 4] = [0i64; 4]
+    let tap_rise: [f32; 4] = [0.0f32; 4]
+    if has_taps {
+        let ks: [f32; 4] = [1.0f32, 3.0f32, 7.0f32, 15.0f32]
+        let ti: u64 = 0u64
+        loop {
+            if ti >= 4u64 { break }
+            let k: f32 = ks[ti]
+            tap_dx[ti] = sp_floor_i64(((sx / horiz) * k).to_f64() + 0.5f64)
+            tap_dy[ti] = sp_floor_i64(((sy / horiz) * k).to_f64() + 0.5f64)
+            tap_rise[ti] = (k * cell * sz) / horiz
+            ti = ti + 1u64
+        }
+    }
+
+    let wi: i64 = w.to_i64()
+    let hi: i64 = hh.to_i64()
+    let y: u64 = 0u64
+    loop {
+        if y >= hh { break }
+        let ym: u64 = if y > 0u64 { y - 1u64 } else { 0u64 }
+        let yp: u64 = if y + 1u64 < hh { y + 1u64 } else { hh - 1u64 }
+        let row_h: u64 = y * n
+        let row_o: u64 = y * w
+        let x: u64 = 0u64
+        loop {
+            if x >= w { break }
+            let xm: u64 = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xp: u64 = if x + 1u64 < w { x + 1u64 } else { w - 1u64 }
+            let lv: f32 = h[row_h + xm]
+            let rv: f32 = h[row_h + xp]
+            let dv: f32 = h[ym * n + x]
+            let uv: f32 = h[yp * n + x]
+            let nx: f32 = (lv - rv) / (2.0f32 * cell)
+            let ny: f32 = (dv - uv) / (2.0f32 * cell)
+            let nlen: f32 = std.f32.sqrt(nx * nx + ny * ny + 1.0f32)
+            let top: f32 = h[row_h + x]
+            let blocked: f32 = 0.0f32
+            if has_taps {
+                let ti: u64 = 0u64
+                loop {
+                    if ti >= 4u64 { break }
+                    let xx: i64 = x.to_i64() + tap_dx[ti]
+                    let yy: i64 = y.to_i64() + tap_dy[ti]
+                    if xx >= 0i64 && yy >= 0i64 && xx < wi && yy < hi {
+                        let b: f32 = h[yy.to_u64() * n + xx.to_u64()] - top - tap_rise[ti]
+                        if b > blocked { blocked = b }
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            let ndl: f32 = bk_clamp_f32((nx * sx + ny * sy + sz) / nlen, 0.0f32, 1.0f32)
+            let occ: f32 = 1.0f32 - 0.6f32 * bk_clamp_f32(blocked / 30.0f32, 0.0f32, 1.0f32)
+            out_sun[row_o + x] = ndl * occ
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    (w * hh).to_i32()
+}
+
+@inline(always)
+priv fn bk_wrap_i64(v: i64, m: i64) -> u64 {
+    let r: i64 = v % m
+    (if r < 0i64 { r + m } else { r }).to_u64()
+}
+
+/// Full multi-layer bilinear terrain relief rasterizer matching `surface-relief-bake.js:rasterState`.
+/// `tile_offsets`: 16 entries (byte offset into `tiles_rgba`, or `0xffff_ffff` when untextured).
+/// `tile_meta`: 16 x 10 floats `[w, h, ux, uy, vx, vy, vz, dr, dg, db]`.
+/// `untextured_rgb`: 17 x 3 floats (0..15 per layer fallback/untextured, 16 = global fallback or neutral).
+/// `params`: 21 floats `[n, width, height, cw, ch, spanX, spanY, skyR, skyG, skyB, dirR, dirG, dirB, lightDirZ, wet, level, fade, wr, wg, wb, hasFallback]`.
+@overflow(wrap)
+pub fn surface_relief_raster_impl(
+    h: [f32],
+    cell: [u8],
+    shade: [u8],
+    sun: [f32],
+    tiles_rgba: [u8],
+    tile_offsets: [u32],
+    tile_meta: [f32],
+    untextured_rgb: [f32],
+    params: [f32],
+    mut out_img: [u8],
+) -> i32 {
+    if params.len() < 21u64 || tile_offsets.len() < 16u64 || tile_meta.len() < 160u64 || untextured_rgb.len() < 51u64 {
+        return -1i32
+    }
+    let n: u64 = params[0u64].to_u64()
+    let width: u64 = params[1u64].to_u64()
+    let height: u64 = params[2u64].to_u64()
+    let cw: u64 = params[3u64].to_u64()
+    let ch: u64 = params[4u64].to_u64()
+    if cw == 0u64 || ch == 0u64 || width < 2u64 || height < 2u64 || out_img.len() < cw * ch * 4u64 {
+        return -1i32
+    }
+    let span_x: f64 = params[5u64].to_f64()
+    let span_y: f64 = params[6u64].to_f64()
+    let sky_r: f64 = params[7u64].to_f64()
+    let sky_g: f64 = params[8u64].to_f64()
+    let sky_b: f64 = params[9u64].to_f64()
+    let dir_r: f64 = params[10u64].to_f64()
+    let dir_g: f64 = params[11u64].to_f64()
+    let dir_b: f64 = params[12u64].to_f64()
+    let light_dir_z: f64 = params[13u64].to_f64()
+    let wet: bool = params[14u64] != 0.0f32
+    let level: f64 = params[15u64].to_f64()
+    let fade: f64 = params[16u64].to_f64()
+    let fade_den: f64 = if fade > 2.0f64 { fade } else { 2.0f64 }
+    let wr: f64 = params[17u64].to_f64()
+    let wg: f64 = params[18u64].to_f64()
+    let wb: f64 = params[19u64].to_f64()
+    let has_fallback: bool = params[20u64] != 0.0f32
+    let water_light: f64 = 0.72f64 + 0.35f64 * (if light_dir_z > 0.0f64 { light_dir_z } else { 0.0f64 })
+
+    let max_gx: f64 = width.to_f64() - 1.001f64
+    let max_gy: f64 = height.to_f64() - 1.001f64
+    let cwf: f64 = cw.to_f64()
+    let chf: f64 = ch.to_f64()
+
+    let ci: [u64; 4] = [0u64; 4]
+    let cv4: [u64; 4] = [0u64; 4]
+    let wt: [f64; 4] = [0.0f64; 4]
+
+    let py: u64 = 0u64
+    loop {
+        if py >= ch { break }
+        let wy: f64 = ((py.to_f64() + 0.5f64) / chf) * span_y
+        let gy_raw: f64 = wy / 20.0f64
+        let gy: f64 = if gy_raw < 0.0f64 { 0.0f64 } else if gy_raw > max_gy { max_gy } else { gy_raw }
+        let y0: u64 = gy.to_u64()
+        let fy: f64 = gy - y0.to_f64()
+        let y1: u64 = if y0 + 1u64 < height { y0 + 1u64 } else { height - 1u64 }
+        let qy: f64 = 1.0f64 - fy
+        let r00: u64 = y0 * n
+        let r10: u64 = y1 * n
+        let w00: u64 = y0 * width
+        let w10: u64 = y1 * width
+
+        let px: u64 = 0u64
+        loop {
+            if px >= cw { break }
+            let wx: f64 = ((px.to_f64() + 0.5f64) / cwf) * span_x
+            let gx_raw: f64 = wx / 20.0f64
+            let gx: f64 = if gx_raw < 0.0f64 { 0.0f64 } else if gx_raw > max_gx { max_gx } else { gx_raw }
+            let x0: u64 = gx.to_u64()
+            let fx: f64 = gx - x0.to_f64()
+            let x1: u64 = if x0 + 1u64 < width { x0 + 1u64 } else { width - 1u64 }
+            let qx: f64 = 1.0f64 - fx
+
+            ci[0u64] = r00 + x0; ci[1u64] = r00 + x1; ci[2u64] = r10 + x0; ci[3u64] = r10 + x1
+            cv4[0u64] = w00 + x0; cv4[1u64] = w00 + x1; cv4[2u64] = w10 + x0; cv4[3u64] = w10 + x1
+            wt[0u64] = qx * qy; wt[1u64] = fx * qy; wt[2u64] = qx * fy; wt[3u64] = fx * fy
+
+            let rr: f64 = 0.0f64
+            let gg: f64 = 0.0f64
+            let bb: f64 = 0.0f64
+            let top: f64 = 0.0f64
+            let dark: f64 = 0.0f64
+            let direct: f64 = 0.0f64
+            let last_layer: u64 = 999u64
+            let last_h: f64 = 0.0f64
+            let tex_r: f64 = 0.0f64
+            let tex_g: f64 = 0.0f64
+            let tex_b: f64 = 0.0f64
+
+            let c: u64 = 0u64
+            loop {
+                if c >= 4u64 { break }
+                let weight: f64 = wt[c]
+                if weight >= 0.002f64 {
+                    let idx: u64 = ci[c]
+                    let layer: u64 = cell[idx].to_u64()
+                    let t_off: u32 = if layer < 16u64 { tile_offsets[layer] } else { 0xffff_ffffu32 }
+                    if t_off == 0xffff_ffffu32 {
+                        let u_idx: u64 = if has_fallback { 48u64 } else if layer < 16u64 { layer * 3u64 } else { 48u64 }
+                        rr = rr + untextured_rgb[u_idx].to_f64() * weight
+                        gg = gg + untextured_rgb[u_idx + 1u64].to_f64() * weight
+                        bb = bb + untextured_rgb[u_idx + 2u64].to_f64() * weight
+                    } else {
+                        let tm: u64 = layer * 10u64
+                        let vz: f64 = tile_meta[tm + 6u64].to_f64()
+                        let hv: f64 = h[idx].to_f64()
+                        if layer != last_layer || (vz != 0.0f64 && last_h != hv) {
+                            last_layer = layer
+                            last_h = hv
+                            let tw: i64 = tile_meta[tm].to_i64()
+                            let th: i64 = tile_meta[tm + 1u64].to_i64()
+                            let u_coord: f64 = tile_meta[tm + 2u64].to_f64() * wx + tile_meta[tm + 3u64].to_f64() * wy
+                            let v_coord: f64 = tile_meta[tm + 4u64].to_f64() * wx + tile_meta[tm + 5u64].to_f64() * wy + vz * hv
+                            let fu: f64 = (u_coord - sp_floor_i64(u_coord).to_f64()) * tw.to_f64() - 0.5f64
+                            let fv: f64 = (v_coord - sp_floor_i64(v_coord).to_f64()) * th.to_f64() - 0.5f64
+                            let sx0: i64 = sp_floor_i64(fu)
+                            let sy0: i64 = sp_floor_i64(fv)
+                            let tx: f64 = fu - sx0.to_f64()
+                            let ty: f64 = fv - sy0.to_f64()
+                            let xa: u64 = bk_wrap_i64(sx0, tw)
+                            let xb: u64 = if xa + 1u64 == tw.to_u64() { 0u64 } else { xa + 1u64 }
+                            let ya: u64 = bk_wrap_i64(sy0, th)
+                            let yb: u64 = if ya + 1u64 == th.to_u64() { 0u64 } else { ya + 1u64 }
+                            let twu: u64 = tw.to_u64()
+                            let base_t: u64 = t_off.to_u64()
+                            let o00: u64 = base_t + (ya * twu + xa) * 4u64
+                            let o10: u64 = base_t + (ya * twu + xb) * 4u64
+                            let o01: u64 = base_t + (yb * twu + xa) * 4u64
+                            let o11: u64 = base_t + (yb * twu + xb) * 4u64
+                            let w00t: f64 = (1.0f64 - tx) * (1.0f64 - ty)
+                            let w10t: f64 = tx * (1.0f64 - ty)
+                            let w01t: f64 = (1.0f64 - tx) * ty
+                            let w11t: f64 = tx * ty
+                            tex_r = tiles_rgba[o00].to_f64() * w00t + tiles_rgba[o10].to_f64() * w10t + tiles_rgba[o01].to_f64() * w01t + tiles_rgba[o11].to_f64() * w11t
+                            tex_g = tiles_rgba[o00 + 1u64].to_f64() * w00t + tiles_rgba[o10 + 1u64].to_f64() * w10t + tiles_rgba[o01 + 1u64].to_f64() * w01t + tiles_rgba[o11 + 1u64].to_f64() * w11t
+                            tex_b = tiles_rgba[o00 + 2u64].to_f64() * w00t + tiles_rgba[o10 + 2u64].to_f64() * w10t + tiles_rgba[o01 + 2u64].to_f64() * w01t + tiles_rgba[o11 + 2u64].to_f64() * w11t
+                        }
+                        rr = rr + tex_r * tile_meta[tm + 7u64].to_f64() * weight
+                        gg = gg + tex_g * tile_meta[tm + 8u64].to_f64() * weight
+                        bb = bb + tex_b * tile_meta[tm + 9u64].to_f64() * weight
+                    }
+                    top = top + h[idx].to_f64() * weight
+                    dark = dark + shade[idx].to_f64() * weight
+                    direct = direct + sun[cv4[c]].to_f64() * weight
+                }
+                c = c + 1u64
+            }
+
+            let d_norm: f64 = dark / 254.0f64
+            let d_clamped: f64 = if d_norm < 0.0f64 { 0.0f64 } else if d_norm > 1.0f64 { 1.0f64 } else { d_norm }
+            let shelter: f64 = 0.48f64 + 0.52f64 * d_clamped
+            let cr: f64 = rr * (sky_r * shelter + dir_r * direct)
+            let cg: f64 = gg * (sky_g * shelter + dir_g * direct)
+            let cb: f64 = bb * (sky_b * shelter + dir_b * direct)
+            if wet && top < level {
+                let df: f64 = (level - top) / fade_den
+                let dfc: f64 = if df < 0.0f64 { 0.0f64 } else if df > 1.0f64 { 1.0f64 } else { df }
+                let a_raw: f64 = 0.46f64 + 0.5f64 * dfc
+                let a: f64 = if a_raw < 0.0f64 { 0.0f64 } else if a_raw > 0.92f64 { 0.92f64 } else { a_raw }
+                cr = cr + (wr * water_light - cr) * a
+                cg = cg + (wg * water_light - cg) * a
+                cb = cb + (wb * water_light - cb) * a
+            }
+            let out_o: u64 = (py * cw + px) * 4u64
+            // Match Uint8ClampedArray rounding (round-half-to-even / nearest clamped [0,255])
+            let ri: i64 = sp_floor_i64(cr + 0.5f64)
+            let gi: i64 = sp_floor_i64(cg + 0.5f64)
+            let bi: i64 = sp_floor_i64(cb + 0.5f64)
+            out_img[out_o] = if ri < 0i64 { 0u8 } else if ri > 255i64 { 255u8 } else { ri.to_u8() }
+            out_img[out_o + 1u64] = if gi < 0i64 { 0u8 } else if gi > 255i64 { 255u8 } else { gi.to_u8() }
+            out_img[out_o + 2u64] = if bi < 0i64 { 0u8 } else if bi > 255i64 { 255u8 } else { bi.to_u8() }
+            out_img[out_o + 3u64] = 255u8
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+    (cw * ch).to_i32()
+}
+
+@export("blood_finish_atlas_filter")
+pub fn blood_finish_atlas_filter(
+    px_in: [u8],
+    size: u32,
+    mut out_atlas: [u8],
+) -> i32 {
+    finish_atlas_filter_impl(px_in, size, mut out_atlas)
+}
+
+@export("blood_surface_relief_sun")
+pub fn blood_surface_relief_sun(
+    h: [f32],
+    stride: u32,
+    width: u32,
+    height: u32,
+    sun_dir: [f32],
+    mut out_sun: [f32],
+) -> i32 {
+    surface_relief_sun_impl(h, stride, width, height, sun_dir, mut out_sun)
+}
+
+@export("blood_surface_relief_raster")
+pub fn blood_surface_relief_raster(
+    h: [f32],
+    cell: [u8],
+    shade: [u8],
+    sun: [f32],
+    tiles_rgba: [u8],
+    tile_offsets: [u32],
+    tile_meta: [f32],
+    untextured_rgb: [f32],
+    params: [f32],
+    mut out_img: [u8],
+) -> i32 {
+    surface_relief_raster_impl(h, cell, shade, sun, tiles_rgba, tile_offsets, tile_meta, untextured_rgb, params, mut out_img)
+}

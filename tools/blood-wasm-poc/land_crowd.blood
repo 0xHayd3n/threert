@@ -1,0 +1,552 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Fused Zero-Alloc Land Crowd Steering Kernels (`@budget(max_heap_allocs: 0)`):
+//   1. `blood_orca_batch`      — Exact RVO2 2D ORCA velocity-obstacle LP solver
+//   2. `blood_land_crowd_step` — Fused neighbor filter + ORCA + Helbing Social
+//                                Force + giant walker parting + blast scatter
+// Zero `unsafe`, zero host imports.
+// ============================================================================
+
+const LC_EPS: f64 = 1e-6f64;
+const LC_PI_180: f64 = 0.017453292519943295f64;
+
+@inline(always)
+priv fn lc_det2(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * by - ay * bx
+}
+
+@inline(always)
+priv fn lc_abs(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+@inline(always)
+priv fn lc_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn lc_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn lc_resp(a_cls: f64, a_moving: bool, b_cls: f64, b_moving: bool) -> f64 {
+    let a_heavy: bool = a_cls > 6.0f64
+    let b_heavy: bool = b_cls > 6.0f64
+    if !a_heavy && b_heavy {
+        return if b_moving { 0.94f64 } else { 0.82f64 }
+    }
+    if a_heavy && !b_heavy { return 0.08f64 }
+    if a_moving && !b_moving { return 0.85f64 }
+    if !a_moving && b_moving { return 0.15f64 }
+    0.5f64
+}
+
+/// Exact 2D incremental linear program matching `orca-avoidance.js:solveLinearProgram`.
+@overflow(wrap)
+priv fn lc_solve_lp(
+    lx: [f64; 16],
+    ly: [f64; 16],
+    dx: [f64; 16],
+    dy: [f64; 16],
+    line_count: u64,
+    max_speed: f64,
+    pref_vx: f64,
+    pref_vy: f64,
+) -> (f64, f64) {
+    let vx: f64 = pref_vx
+    let vy: f64 = pref_vy
+    let pref_mag: f64 = std.f64.sqrt(vx * vx + vy * vy)
+    if pref_mag > max_speed && pref_mag > LC_EPS {
+        let s: f64 = max_speed / pref_mag
+        vx = vx * s
+        vy = vy * s
+    }
+
+    let i: u64 = 0u64
+    loop {
+        if i >= line_count { break }
+        let lpx: f64 = lx[i]
+        let lpy: f64 = ly[i]
+        let ldx: f64 = dx[i]
+        let ldy: f64 = dy[i]
+
+        if lc_det2(ldx, ldy, vx - lpx, vy - lpy) >= -LC_EPS {
+            i = i + 1u64
+            continue
+        }
+
+        let dot_p: f64 = lpx * ldx + lpy * ldy
+        let disc: f64 = dot_p * dot_p + max_speed * max_speed - (lpx * lpx + lpy * lpy)
+        if disc < 0.0f64 {
+            let nx: f64 = -ldy
+            let ny: f64 = ldx
+            let raw_push: f64 = -(nx * (vx - lpx) + ny * (vy - lpy))
+            let push: f64 = lc_min(max_speed, lc_max(0.0f64, raw_push))
+            vx = vx + nx * push
+            vy = vy + ny * push
+            i = i + 1u64
+            continue
+        }
+
+        let sqrt_disc: f64 = std.f64.sqrt(disc)
+        let t_left: f64 = -dot_p - sqrt_disc
+        let t_right: f64 = -dot_p + sqrt_disc
+        let infeasible: bool = false
+
+        let j: u64 = 0u64
+        loop {
+            if j >= i { break }
+            let denom: f64 = lc_det2(ldx, ldy, dx[j], dy[j])
+            let numer: f64 = lc_det2(dx[j], dy[j], lpx - lx[j], lpy - ly[j])
+            if lc_abs(denom) <= LC_EPS {
+                if numer < 0.0f64 {
+                    infeasible = true
+                    break
+                }
+                j = j + 1u64
+                continue
+            }
+            let t: f64 = numer / denom
+            if denom >= 0.0f64 {
+                if t < t_right { t_right = t }
+            } else {
+                if t > t_left { t_left = t }
+            }
+            if t_left > t_right {
+                infeasible = true
+                break
+            }
+            j = j + 1u64
+        }
+
+        if infeasible {
+            let nx: f64 = -ldy
+            let ny: f64 = ldx
+            vx = vx * 0.6f64 + nx * max_speed * 0.4f64
+            vy = vy * 0.6f64 + ny * max_speed * 0.4f64
+        } else {
+            let t_opt: f64 = ldx * (pref_vx - lpx) + ldy * (pref_vy - lpy)
+            let t_clamped: f64 = if t_opt < t_left { t_left } else if t_opt > t_right { t_right } else { t_opt }
+            vx = lpx + t_clamped * ldx
+            vy = lpy + t_clamped * ldy
+        }
+        i = i + 1u64
+    }
+
+    let final_mag: f64 = std.f64.sqrt(vx * vx + vy * vy)
+    if final_mag > max_speed && final_mag > LC_EPS {
+        let s: f64 = max_speed / final_mag
+        vx = vx * s
+        vy = vy * s
+    }
+    (vx, vy)
+}
+
+/// Appends one ORCA half-plane for agent `a` vs neighbor `b` into stack arrays if within time horizon.
+@overflow(wrap)
+priv fn lc_add_orca_line(
+    ax: f64, ay: f64, avx: f64, avy: f64, ra: f64, max_speed: f64, a_cls: f64, a_moving: bool, a_id: u32,
+    bx: f64, by: f64, bvx: f64, bvy: f64, rb: f64, b_cls: f64, b_moving: bool,
+    horizon: f64,
+    mut lx: [f64; 16], mut ly: [f64; 16], mut dx: [f64; 16], mut dy: [f64; 16],
+    line_count: u64,
+) -> u64 {
+    if line_count >= 16u64 { return line_count }
+    let rel_x: f64 = bx - ax
+    let rel_y: f64 = by - ay
+    let dist_sq: f64 = rel_x * rel_x + rel_y * rel_y
+    let combined_r: f64 = ra + rb
+    let combined_r_sq: f64 = combined_r * combined_r
+    let b_spd: f64 = std.f64.sqrt(bvx * bvx + bvy * bvy)
+    let reach: f64 = combined_r + (max_speed + b_spd) * horizon
+    if dist_sq > reach * reach { return line_count }
+
+    let inv_horizon: f64 = 1.0f64 / horizon
+    let rel_vx: f64 = avx - bvx
+    let rel_vy: f64 = avy - bvy
+    let ux: f64 = 0.0f64
+    let uy: f64 = 0.0f64
+    let dir_x: f64 = 0.0f64
+    let dir_y: f64 = 0.0f64
+
+    if dist_sq > combined_r_sq {
+        let wx: f64 = rel_vx - inv_horizon * rel_x
+        let wy: f64 = rel_vy - inv_horizon * rel_y
+        let w_len_sq: f64 = wx * wx + wy * wy
+        let dot_prod: f64 = wx * rel_x + wy * rel_y
+        if dot_prod < 0.0f64 && dot_prod * dot_prod > combined_r_sq * w_len_sq {
+            let w_raw: f64 = std.f64.sqrt(w_len_sq)
+            let w_len: f64 = if w_raw > 0.0f64 { w_raw } else { LC_EPS }
+            let unit_wx: f64 = wx / w_len
+            let unit_wy: f64 = wy / w_len
+            dir_x = unit_wy
+            dir_y = -unit_wx
+            let push: f64 = combined_r * inv_horizon - w_len
+            ux = push * unit_wx
+            uy = push * unit_wy
+        } else {
+            let leg: f64 = std.f64.sqrt(lc_max(0.0f64, dist_sq - combined_r_sq))
+            let cross: f64 = lc_det2(rel_x, rel_y, wx, wy)
+            if lc_abs(cross) < 1e-4f64 { cross = -1.0f64 }
+            if cross > 0.0f64 {
+                dir_x = (rel_x * leg - rel_y * combined_r) / dist_sq
+                dir_y = (rel_x * combined_r + rel_y * leg) / dist_sq
+            } else {
+                dir_x = -(rel_x * leg + rel_y * combined_r) / dist_sq
+                dir_y = -(-rel_x * combined_r + rel_y * leg) / dist_sq
+            }
+            let proj: f64 = rel_vx * dir_x + rel_vy * dir_y
+            ux = proj * dir_x - rel_vx
+            uy = proj * dir_y - rel_vy
+        }
+    } else {
+        let inv_step: f64 = 1.0f64 / 0.35f64
+        let wx: f64 = rel_vx - inv_step * rel_x
+        let wy: f64 = rel_vy - inv_step * rel_y
+        let w_len: f64 = std.f64.sqrt(wx * wx + wy * wy)
+        let unit_wx: f64 = 1.0f64
+        let unit_wy: f64 = 0.0f64
+        if w_len < LC_EPS {
+            let deg: u32 = (a_id * 2654435761u32) % 360u32
+            let ang: f64 = deg.to_f64() * LC_PI_180
+            unit_wx = sp_cos(ang)
+            unit_wy = sp_sin(ang)
+            w_len = 0.0f64
+        } else {
+            unit_wx = wx / w_len
+            unit_wy = wy / w_len
+        }
+        dir_x = unit_wy
+        dir_y = -unit_wx
+        let push: f64 = combined_r * inv_step - w_len
+        ux = push * unit_wx
+        uy = push * unit_wy
+    }
+
+    let resp: f64 = lc_resp(a_cls, a_moving, b_cls, b_moving)
+    lx[line_count] = avx + resp * ux
+    ly[line_count] = avy + resp * uy
+    dx[line_count] = dir_x
+    dy[line_count] = dir_y
+    line_count + 1u64
+}
+
+/// Batch RVO2 2D ORCA velocity solver matching `public/js/game/orca-avoidance.js`.
+/// `agents`: 11 floats per agent `[x, y, vx, vy, prefVx, prefVy, radius, maxSpeed, cls, moving, id]`.
+/// `params`: `[horizon]`.
+/// `out_vel`: 3 floats per agent `[vx, vy, lines]`.
+@overflow(wrap)
+pub fn orca_batch_impl(
+    agents: [f32],
+    count: u32,
+    params: [f32],
+    mut out_vel: [f32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if params.len() < 1u64 || agents.len() < n * 11u64 || out_vel.len() < n * 3u64 {
+        return -1i32
+    }
+    let h_raw: f64 = params[0u64].to_f64()
+    let horizon: f64 = if h_raw > 0.0f64 { h_raw } else { 1.65f64 }
+
+    let lx: [f64; 16] = [0.0f64; 16]
+    let ly: [f64; 16] = [0.0f64; 16]
+    let dx: [f64; 16] = [0.0f64; 16]
+    let dy: [f64; 16] = [0.0f64; 16]
+
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let ba: u64 = i * 11u64
+        let ax: f64 = agents[ba].to_f64()
+        let ay: f64 = agents[ba + 1u64].to_f64()
+        let avx: f64 = agents[ba + 2u64].to_f64()
+        let avy: f64 = agents[ba + 3u64].to_f64()
+        let pref_vx: f64 = agents[ba + 4u64].to_f64()
+        let pref_vy: f64 = agents[ba + 5u64].to_f64()
+        let ra: f64 = lc_max(2.0f64, agents[ba + 6u64].to_f64())
+        let ms_raw: f64 = agents[ba + 7u64].to_f64()
+        let pref_len: f64 = std.f64.sqrt(pref_vx * pref_vx + pref_vy * pref_vy)
+        let max_speed: f64 = lc_max(1.0f64, if ms_raw > 0.0f64 { ms_raw } else if pref_len > 0.0f64 { pref_len } else { 30.0f64 })
+        let a_cls: f64 = agents[ba + 8u64].to_f64()
+        let a_moving: bool = agents[ba + 9u64] != 0.0f32
+        let a_id: u32 = agents[ba + 10u64].to_u32()
+
+        let lines: u64 = 0u64
+        let j: u64 = 0u64
+        loop {
+            if j >= n || lines >= 16u64 { break }
+            if j != i {
+                let bb: u64 = j * 11u64
+                let rb: f64 = lc_max(2.0f64, agents[bb + 6u64].to_f64())
+                lines = lc_add_orca_line(
+                    ax, ay, avx, avy, ra, max_speed, a_cls, a_moving, a_id,
+                    agents[bb].to_f64(), agents[bb + 1u64].to_f64(),
+                    agents[bb + 2u64].to_f64(), agents[bb + 3u64].to_f64(),
+                    rb, agents[bb + 8u64].to_f64(), agents[bb + 9u64] != 0.0f32,
+                    horizon,
+                    mut lx, mut ly, mut dx, mut dy, lines,
+                )
+            }
+            j = j + 1u64
+        }
+
+        let ob: u64 = i * 3u64
+        if lines == 0u64 {
+            out_vel[ob] = pref_vx.to_f32()
+            out_vel[ob + 1u64] = pref_vy.to_f32()
+            out_vel[ob + 2u64] = 0.0f32
+        } else {
+            let (ovx, ovy) = lc_solve_lp(lx, ly, dx, dy, lines, max_speed, pref_vx, pref_vy)
+            out_vel[ob] = ovx.to_f32()
+            out_vel[ob + 1u64] = ovy.to_f32()
+            out_vel[ob + 2u64] = lines.to_f32()
+        }
+        i = i + 1u64
+    }
+    n.to_i32()
+}
+
+/// Fused Land Crowd Steering step (`landcollide.js`): neighbor compatibility filter +
+/// RVO2 2D ORCA + Helbing Social Force + giant walker parting + blast hazard scatter.
+/// `agents`: 13 floats per unit `[x, y, vx, vy, prefVx, prefVy, heading, radius, maxSpeed, cls, flags, id, team]`
+///   (`flags` bit 0 = moving, bit 1 = wantSteer).
+/// `hazards`: 3 floats `[x, y, radius]`.
+/// `params`: 6 floats `[lambda, socialStrength, socialRange, maxForce, horizonInf, horizonVeh]`.
+/// `out_steer`: 6 floats per unit `[orcaVx, orcaVy, orcaLines, sfFx, sfFy, flags]`
+///   (`flags`: bit 0 = hasNeighbors, bit 1 = hasCloseCrowd, bit 2 = hasTightJam, bit 3 = walkerParting, bit 4 = scatterActive).
+@overflow(wrap)
+pub fn land_crowd_step_impl(
+    agents: [f32],
+    count: u32,
+    hazards: [f32],
+    hazard_count: u32,
+    params: [f32],
+    mut out_steer: [f32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    let nh: u64 = hazard_count.to_u64()
+    if params.len() < 6u64 || agents.len() < n * 13u64 || hazards.len() < nh * 3u64 || out_steer.len() < n * 6u64 {
+        return -1i32
+    }
+    let lambda: f32 = params[0u64]
+    let str_base: f32 = params[1u64]
+    let rng_base: f32 = params[2u64]
+    let max_force: f32 = params[3u64]
+    let hor_inf: f64 = params[4u64].to_f64()
+    let hor_veh: f64 = params[5u64].to_f64()
+
+    let lx: [f64; 16] = [0.0f64; 16]
+    let ly: [f64; 16] = [0.0f64; 16]
+    let dx: [f64; 16] = [0.0f64; 16]
+    let dy: [f64; 16] = [0.0f64; 16]
+
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let ba: u64 = i * 13u64
+        let ob: u64 = i * 6u64
+        let a_flags: u32 = agents[ba + 10u64].to_u32()
+        if (a_flags & 2u32) == 0u32 {
+            out_steer[ob] = 0.0f32
+            out_steer[ob + 1u64] = 0.0f32
+            out_steer[ob + 2u64] = 0.0f32
+            out_steer[ob + 3u64] = 0.0f32
+            out_steer[ob + 4u64] = 0.0f32
+            out_steer[ob + 5u64] = 0.0f32
+            i = i + 1u64
+            continue
+        }
+
+        let ax: f32 = agents[ba]
+        let ay: f32 = agents[ba + 1u64]
+        let avx: f32 = agents[ba + 2u64]
+        let avy: f32 = agents[ba + 3u64]
+        let pref_vx: f64 = agents[ba + 4u64].to_f64()
+        let pref_vy: f64 = agents[ba + 5u64].to_f64()
+        let ahead: f32 = agents[ba + 6u64]
+        let a_rad: f32 = agents[ba + 7u64]
+        let max_speed: f64 = lc_max(1.0f64, agents[ba + 8u64].to_f64())
+        let a_cls: f32 = agents[ba + 9u64]
+        let a_moving: bool = (a_flags & 1u32) != 0u32
+        let a_id: u32 = agents[ba + 11u64].to_u32()
+        let a_team: i32 = agents[ba + 12u64].to_i32()
+
+        let ra_orca: f64 = lc_max(2.0f64, (a_rad * 1.05f32).to_f64())
+        let ra_sf: f32 = if a_rad > 3.0f32 { a_rad } else { 3.0f32 }
+        let base_pad: f32 = if a_cls <= 6.0f32 { 44.0f32 } else { 70.0f32 }
+        let horizon: f64 = if a_cls <= 6.0f32 { hor_inf } else { hor_veh }
+
+        let fwd_x: f32 = 1.0f32
+        let fwd_y: f32 = 0.0f32
+        let v_mag: f32 = std.f32.sqrt(avx * avx + avy * avy)
+        if v_mag > 1.0f32 {
+            fwd_x = avx / v_mag
+            fwd_y = avy / v_mag
+        } else if ahead == ahead {
+            fwd_x = sim_cos_f32(ahead)
+            fwd_y = sim_sin_f32(ahead)
+        }
+
+        let lines: u64 = 0u64
+        let fx: f32 = 0.0f32
+        let fy: f32 = 0.0f32
+        let out_flags: u32 = 0u32
+
+        let j: u64 = 0u64
+        loop {
+            if j >= n { break }
+            if j != i {
+                let bb: u64 = j * 13u64
+                let b_cls: f32 = agents[bb + 9u64]
+                let b_team: i32 = agents[bb + 12u64].to_i32()
+                let soft: bool = a_team >= 0i32 && a_team == b_team
+                if soft || (a_cls <= 6.0f32 && b_cls <= 6.0f32) {
+                    let bx: f32 = agents[bb]
+                    let by: f32 = agents[bb + 1u64]
+                    let ddx: f32 = bx - ax
+                    let ddy: f32 = by - ay
+                    let d2: f32 = ddx * ddx + ddy * ddy
+                    let b_rad: f32 = agents[bb + 7u64]
+                    let r_sum: f32 = a_rad + b_rad
+                    let interact_r: f32 = r_sum + (if b_cls >= 7.0f32 { 74.0f32 } else { base_pad })
+                    if d2 <= interact_r * interact_r {
+                        out_flags = out_flags | 1u32
+                        let crowd_r: f32 = r_sum + (if b_cls >= 7.0f32 { 46.0f32 } else { 22.0f32 })
+                        if d2 <= crowd_r * crowd_r { out_flags = out_flags | 2u32 }
+                        let jam_r: f32 = r_sum * 1.28f32
+                        if d2 <= jam_r * jam_r { out_flags = out_flags | 4u32 }
+
+                        let bvx: f32 = agents[bb + 2u64]
+                        let bvy: f32 = agents[bb + 3u64]
+                        let b_moving: bool = (agents[bb + 10u64].to_u32() & 1u32) != 0u32
+                        let rb_orca: f64 = lc_max(2.0f64, (b_rad * 1.05f32).to_f64())
+                        lines = lc_add_orca_line(
+                            ax.to_f64(), ay.to_f64(), avx.to_f64(), avy.to_f64(),
+                            ra_orca, max_speed, a_cls.to_f64(), a_moving, a_id,
+                            bx.to_f64(), by.to_f64(), bvx.to_f64(), bvy.to_f64(),
+                            rb_orca, b_cls.to_f64(), b_moving,
+                            horizon,
+                            mut lx, mut ly, mut dx, mut dy, lines,
+                        )
+
+                        // Helbing Social Force accumulation for infantry/light vehicles
+                        if a_cls <= 6.0f32 && d2 > 1e-10f32 {
+                            let rb_sf_raw: f32 = b_rad * 1.05f32
+                            let rb_sf: f32 = if rb_sf_raw > 3.0f32 { rb_sf_raw } else { 3.0f32 }
+                            let is_walker: bool = b_cls > 6.0f32 || rb_sf >= 20.0f32
+                            let cutoff: f32 = ra_sf + rb_sf + (if is_walker { 48.0f32 } else { 26.0f32 })
+                            if d2 <= cutoff * cutoff {
+                                let dist: f32 = std.f32.sqrt(d2)
+                                let nx: f32 = -ddx / dist
+                                let ny: f32 = -ddy / dist
+                                let cos_phi: f32 = fwd_x * (-nx) + fwd_y * (-ny)
+                                let fov_w: f32 = lambda + (1.0f32 - lambda) * ((1.0f32 + cos_phi) * 0.5f32)
+                                let pen: f32 = ra_sf + rb_sf - dist
+                                let r_scale: f32 = if is_walker { rng_base * 1.65f32 } else { rng_base }
+                                let str_w: f32 = if is_walker { str_base * 2.15f32 } else { str_base }
+                                let ex_arg: f32 = pen / r_scale
+                                let ex_c: f32 = if ex_arg > 2.2f32 { 2.2f32 } else { ex_arg }
+                                let mag: f32 = str_w * sim_exp_f32(ex_c) * fov_w
+                                fx = fx + nx * mag
+                                fy = fy + ny * mag
+                                if is_walker {
+                                    out_flags = out_flags | 8u32
+                                    let b_spd: f32 = std.f32.sqrt(bvx * bvx + bvy * bvy)
+                                    if b_spd > 2.0f32 {
+                                        let bdx: f32 = bvx / b_spd
+                                        let bdy: f32 = bvy / b_spd
+                                        let s_dx: f32 = ax - bx
+                                        let s_dy: f32 = ay - by
+                                        let side: f32 = if s_dx * (-bdy) + s_dy * bdx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                                        let frac: f32 = 1.0f32 - dist / cutoff
+                                        let push: f32 = 0.85f32 * (if frac > 0.0f32 { frac } else { 0.0f32 })
+                                        fx = fx + (-bdy * side) * push
+                                        fy = fy + (bdx * side) * push
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+
+        // Blast / ordnance scatter wave
+        if a_cls <= 6.0f32 && nh > 0u64 {
+            let h: u64 = 0u64
+            loop {
+                if h >= nh { break }
+                let hb: u64 = h * 3u64
+                let hdx: f32 = ax - hazards[hb]
+                let hdy: f32 = ay - hazards[hb + 1u64]
+                let rad_r: f32 = hazards[hb + 2u64]
+                let rad: f32 = if rad_r > 24.0f32 { rad_r } else { 24.0f32 }
+                let lim: f32 = rad * 1.45f32
+                let d2: f32 = hdx * hdx + hdy * hdy
+                if d2 <= lim * lim {
+                    let dist: f32 = std.f32.sqrt(d2)
+                    let nx: f32 = if dist > 1e-5f32 { hdx / dist } else { 1.0f32 }
+                    let ny: f32 = if dist > 1e-5f32 { hdy / dist } else { 0.0f32 }
+                    let den: f32 = if rad * 0.45f32 > 12.0f32 { rad * 0.45f32 } else { 12.0f32 }
+                    let arg: f32 = (rad - dist) / den
+                    let c: f32 = if arg > 2.0f32 { 2.0f32 } else { arg }
+                    let urg: f32 = sim_exp_f32(c) * 1.9f32
+                    fx = fx + nx * urg
+                    fy = fy + ny * urg
+                    out_flags = out_flags | 16u32
+                }
+                h = h + 1u64
+            }
+        }
+
+        let sf_mag: f32 = std.f32.sqrt(fx * fx + fy * fy)
+        if sf_mag > max_force {
+            let s: f32 = max_force / sf_mag
+            fx = fx * s
+            fy = fy * s
+        }
+
+        if lines == 0u64 {
+            out_steer[ob] = pref_vx.to_f32()
+            out_steer[ob + 1u64] = pref_vy.to_f32()
+            out_steer[ob + 2u64] = 0.0f32
+        } else {
+            let (ovx, ovy) = lc_solve_lp(lx, ly, dx, dy, lines, max_speed, pref_vx, pref_vy)
+            out_steer[ob] = ovx.to_f32()
+            out_steer[ob + 1u64] = ovy.to_f32()
+            out_steer[ob + 2u64] = lines.to_f32()
+        }
+        out_steer[ob + 3u64] = fx
+        out_steer[ob + 4u64] = fy
+        out_steer[ob + 5u64] = out_flags.to_f32()
+        i = i + 1u64
+    }
+    n.to_i32()
+}
+
+@export("blood_orca_batch")
+pub fn blood_orca_batch(
+    agents: [f32],
+    count: u32,
+    params: [f32],
+    mut out_vel: [f32],
+) -> i32 {
+    orca_batch_impl(agents, count, params, mut out_vel)
+}
+
+@export("blood_land_crowd_step")
+pub fn blood_land_crowd_step(
+    agents: [f32],
+    count: u32,
+    hazards: [f32],
+    hazard_count: u32,
+    params: [f32],
+    mut out_steer: [f32],
+) -> i32 {
+    land_crowd_step_impl(agents, count, hazards, hazard_count, params, mut out_steer)
+}

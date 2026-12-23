@@ -1159,9 +1159,9 @@ export class CubeTexture extends Texture<TextureImage[]> {
   images: TextureImage[];
 }
 export interface RenderTargetOptions {
-  width?: number; height?: number; depth?: number; count?: 1 | 2 | 3 | 4;
+  width?: number; height?: number; depth?: number; count?: 0 | 1 | 2 | 3 | 4;
   type?: TextureType; generateMipmaps?: boolean;
-  format?: ColorFormat;
+  format?: ColorFormat; formats?: ColorFormat[];
   samples?: 0 | 1 | 4; colorSpace?: string;
   resolveDepthBuffer?: boolean; resolveStencilBuffer?: boolean;
   depthBuffer?: boolean; stencilBuffer?: boolean;
@@ -1956,8 +1956,8 @@ export interface ALOModel {
 /** Requires the bundled WASM. All returned data is copied out of the parse slot. */
 export class ALOLoader extends BinaryAssetLoader<ALOModel> { parse(bytes: AssetBytes): ALOModel }
 export type BCDecoderFormat = DecodableBCFormat | 1 | 3 | 4 | 5 | `bc${1 | 3 | 4 | 5}` | `BC${1 | 3 | 4 | 5}`;
-/** Owned RGBA8 (BC1/3), R8 (BC4) or RG8 (BC5) bytes for one layer of one mip. */
-export function decodeCompressedBlock(format: BCDecoderFormat, data: AssetBytes, width: number, height: number): Uint8Array;
+/** Owned RGBA8 (BC1/3), R8 (BC4) or RG8 (BC5) bytes for one layer of one mip. When `out` is provided, writes directly into `out`. */
+export function decodeCompressedBlock(format: BCDecoderFormat, data: AssetBytes, width: number, height: number, out?: Uint8Array): Uint8Array;
 
 export interface AtmosphereDimensions {
   transW: number; transH: number; irrW: number; irrH: number;
@@ -2238,7 +2238,7 @@ export interface RendererOptions<C extends RendererCanvas = RendererCanvas> exte
   composer?: ComposerOptions;
   onError?: (error: unknown) => void;
 }
-export interface GpuTiming { gpuTimingSupported: boolean; gpuMs: number | null }
+export interface GpuTiming { gpuTimingSupported: boolean; gpuMs: number | null; gpuPasses?: Record<string, number> | null }
 export interface RenderStats extends GpuTiming {
   drawCalls: number;
   points?: number; lines?: number;
@@ -2260,6 +2260,8 @@ export interface RendererCapabilities<B extends Backend = Backend> {
   floatTextures: boolean;
   maxTextureSize: number; maxArrayLayers: number; maxAnisotropy: number;
   timestampQuery: boolean; offscreenCanvas: boolean;
+  indirectFirstInstance?: boolean; shaderF16?: boolean;
+  rg11b10ufloatRenderable?: boolean; depth32FloatStencil8?: boolean; subgroups?: boolean;
 }
 export interface RendererInfo {
   render: { frame: number; calls: number; triangles: number; points: number; lines: number };
@@ -2333,6 +2335,7 @@ interface RendererSettings<B extends Backend = Backend> extends ComposerSettings
   setAnimationLoop(callback: AnimationLoop | null): this;
   compile(scene: Scene, camera: Camera): Set<SurfaceMaterial>;
   compileAsync(scene: Scene, camera: Camera): Promise<Set<SurfaceMaterial>>;
+  pendingPipelines?(): string[];
   clear(color?: boolean, depth?: boolean, stencil?: boolean): this;
   clearColor(): this; clearDepth(): this; clearStencil(): this;
   getClearColor(out?: Color): Color; getClearAlpha(): number; setClearAlpha(alpha: number): this;
@@ -2649,7 +2652,7 @@ export interface Meshlet {
   boundCenter: Vector3; boundRadius: number; coneAxis: Vector3; coneCutoff: number;
   lodLevel: number; parentError: number; clusterError: number;
 }
-export interface MeshletOptions { maxVertices?: number; maxTriangles?: number }
+export interface MeshletOptions { maxVertices?: number; maxTriangles?: number; engine?: EngineExports | null }
 export class MeshletHierarchy {
   constructor(geometry: BufferGeometry); geometry: BufferGeometry; meshlets: Meshlet[]; lodCount: number;
   meshletVertices: number[] | Uint32Array; meshletTriangles: number[] | Uint8Array; indexCount?: number;
@@ -2671,12 +2674,13 @@ export class MeshletMesh extends Group {
 type NavPoint = Vector3Like | ArrayLike<number>;
 export interface NavPolygon { vertices: number[]; neighbors: number[]; center: Vector3; area: number; normal: Vector3 }
 export class NavMeshBuilder {
-  static fromGeometry(geometry: BufferGeometry, options?: { maxSlopeAngle?: number }): NavMesh;
+  static fromGeometry(geometry: BufferGeometry, options?: { maxSlopeAngle?: number; engine?: EngineExports | null }): NavMesh;
 }
 export class NavMesh {
   constructor(vertices?: Vector3[], polys?: NavPolygon[]); vertices: Vector3[]; polys: NavPolygon[];
   findNearestPoly(point: NavPoint): number; findPath(start: NavPoint, goal: NavPoint): Vector3[];
   createDebugHelper(color?: ColorRepresentation): LineSegments<BufferGeometry, LineBasicMaterial>;
+  dispose(): void;
 }
 export interface NavAgent {
   id: number; position: Vector3; velocity: Vector3; desiredVelocity: Vector3; radius: number; maxSpeed: number;
@@ -2817,7 +2821,7 @@ export class XpbdSolver {
 }
 export interface LatticeOptions extends XpbdOptions {
   nx?: number; ny?: number; nz?: number; spacing?: number; origin?: Vector3Like;
-  edgeCompliance?: number; volumeCompliance?: number; maxStretch?: number;
+  edgeCompliance?: number; volumeCompliance?: number; maxStretch?: number; engine?: EngineExports | null;
 }
 export class SoftBodyLattice extends XpbdSolver {
   constructor(options?: LatticeOptions); geometry: BufferGeometry; nx: number; ny: number; nz: number; spacing: number;
@@ -2927,11 +2931,304 @@ export interface EngineExports extends EngineMemory {
   rattle_sort_splats(xyzPtr: number, count: number, vx: number, vy: number, vz: number, vw: number,
     near: number, far: number, outPtr: number): number;
   test_crates_a(): number; test_crates_b(): number;
+  /** Section 14: General-purpose SoA scene, SIMD frustum culling, and indirect draw packing. */
+  rattle_soa_create(capacity: number): number;
+  rattle_soa_destroy(sceneId: number): number;
+  rattle_soa_spawn(sceneId: number, parent: number, meshId: number, materialId: number, localRadius: number): number;
+  rattle_soa_despawn(sceneId: number, index: number): number;
+  rattle_soa_set_parent(sceneId: number, index: number, parent: number): number;
+  rattle_soa_set_transform(sceneId: number, index: number, px: number, py: number, pz: number,
+    qx: number, qy: number, qz: number, qw: number, sx: number, sy: number, sz: number): number;
+  rattle_soa_set_meta(sceneId: number, index: number, visible: number, meshId: number, materialId: number,
+    localRadius: number, r: number, g: number, b: number, a: number): number;
+  rattle_soa_apply_deltas(sceneId: number, ptr: number, count: number): number;
+  rattle_soa_set_meshes(sceneId: number, ptr: number, count: number): number;
+  rattle_soa_update_and_cull(sceneId: number, planesPtr: number, numMaterials: number): number;
+  rattle_soa_visible_ptr(sceneId: number): number; rattle_soa_visible_len(sceneId: number): number;
+  rattle_soa_world_matrices_ptr(sceneId: number): number; rattle_soa_world_matrices_len(sceneId: number): number;
+  rattle_soa_instances_ptr(sceneId: number): number; rattle_soa_instances_byte_len(sceneId: number): number;
+  rattle_soa_commands_ptr(sceneId: number): number; rattle_soa_commands_count(sceneId: number): number;
+  rattle_soa_qbvh_build(sceneId: number): number;
+  rattle_soa_qbvh_raycast(sceneId: number, ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, outTPtr: number): number;
+  rattle_soa_qbvh_raycast_batch(sceneId: number, raysPtr: number, count: number, outIdsPtr: number, outTPtr: number): number;
+  rattle_soa_qbvh_query_box(sceneId: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): number;
+  rattle_soa_qbvh_hits_ptr(sceneId: number): number; rattle_soa_qbvh_hits_len(sceneId: number): number;
+  rattle_cull_spheres(planesPtr: number, spheresPtr: number, count: number, outMaskPtr: number): number;
+  rattle_mat4_mul_batch_simd(
+    unitsPtr: number, unitCount: number, localsPtr: number, localCount: number,
+    jobsPtr: number, jobCount: number, outPtr: number, outCount: number,
+  ): number;
+  /** Section 15: Batched skeletal hierarchy and compact skin palette evaluation. */
+  rattle_rig_create(parentsPtr: number, localMatsPtr: number, invBindPtr: number, boneCount: number): number;
+  rattle_rig_destroy(rigId: number): number;
+  rattle_rig_set_locals(rigId: number, matsPtr: number, startBone: number, count: number): number;
+  rattle_rig_set_trs(rigId: number, trsPtr: number, startBone: number, count: number): number;
+  rattle_rig_update(rigId: number): number;
+  rattle_rig_pack_palette(rigId: number, mapPtr: number, mapLen: number, outPtr: number): number;
+  rattle_rig_world_ptr(rigId: number): number; rattle_rig_world_len(rigId: number): number;
+  rattle_rig_palette_ptr(rigId: number): number; rattle_rig_palette_len(rigId: number): number;
+  rattle_skin_eval_batch(worldPtr: number, invBindPtr: number, boneCount: number, boneMapPtr: number,
+    paletteCount: number, bindPairPtr: number, outPtr: number): number;
+  /** Section 16: Meshlet cluster and LOD hierarchy builder + cut selector. */
+  rattle_meshlet_build(posPtr: number, posFloats: number, idxPtr: number, idxCount: number, maxVerts: number, maxTris: number): number;
+  rattle_meshlet_count(): number; rattle_meshlet_lod_count(): number;
+  rattle_meshlet_headers_ptr(): number; rattle_meshlet_headers_len(): number;
+  rattle_meshlet_vertices_ptr(): number; rattle_meshlet_vertices_len(): number;
+  rattle_meshlet_triangles_ptr(): number; rattle_meshlet_triangles_len(): number;
+  rattle_meshlet_select_cut(cx: number, cy: number, cz: number, projScale: number, errorPx: number, backfaceCull: number): number;
+  rattle_meshlet_cut_ptr(): number; rattle_meshlet_cut_len(): number;
+  rattle_meshlet_clear(): number;
+  /** Section 17: XPBD tetrahedral soft-body solver. */
+  rattle_softbody_create_box(nx: number, ny: number, nz: number, spacing: number, ox: number, oy: number, oz: number,
+    edgeComp: number, volComp: number, maxStretch: number): number;
+  rattle_softbody_destroy(id: number): number;
+  rattle_softbody_set_params(id: number, gx: number, gy: number, gz: number, floorY: number, restitution: number,
+    damping: number, substeps: number, iterations: number): number;
+  rattle_softbody_set_state(id: number, posPtr: number, velPtr: number, invMassPtr: number, vertCount: number): number;
+  rattle_softbody_set_spheres(id: number, ptr: number, count: number): number;
+  rattle_softbody_regrow(id: number): number;
+  rattle_softbody_step(id: number, dt: number): number;
+  rattle_softbody_volume(id: number): number;
+  rattle_softbody_positions_ptr(id: number): number; rattle_softbody_positions_len(id: number): number;
+  rattle_softbody_velocities_ptr(id: number): number; rattle_softbody_velocities_len(id: number): number;
+  rattle_softbody_torn_edges_ptr(id: number): number; rattle_softbody_torn_edges_len(id: number): number;
+  rattle_softbody_torn_tets_ptr(id: number): number; rattle_softbody_torn_tets_len(id: number): number;
+  /** Section 18: NavMesh builder, A* + funnel pathfinding, and crowd steering. */
+  rattle_nav_build(posPtr: number, posFloats: number, idxPtr: number, idxCount: number, maxSlopeCos: number): number;
+  rattle_nav_destroy(id: number): number;
+  rattle_nav_poly_count(id: number): number;
+  rattle_nav_poly_verts_ptr(id: number): number; rattle_nav_poly_neighbors_ptr(id: number): number;
+  rattle_nav_find_nearest(id: number, x: number, y: number, z: number): number;
+  rattle_nav_find_path(id: number, sx: number, sy: number, sz: number, gx: number, gy: number, gz: number): number;
+  rattle_nav_path_ptr(id: number): number; rattle_nav_path_len(id: number): number;
+  rattle_nav_step_crowd(navId: number, agentsPtr: number, count: number, dt: number): number;
 }
-export interface EngineOptions { required?: boolean }
+export interface SoaRaycastHit { index: number; distance: number }
+export interface SoaRaycastBatchResult { hitCount: number; ids: Int32Array; distances: Float32Array | null }
+export interface SoaSceneOptions { capacity?: number; engine?: EngineExports }
+export interface SoaSpawnOptions { parent?: number; meshId?: number; materialId?: number; radius?: number }
+export interface SoaMetaOptions {
+  visible?: boolean; meshId?: number; materialId?: number; radius?: number;
+  color?: Color | readonly [number, number, number, number] | ArrayLike<number>;
+}
+export interface SoaMeshArchetype { indexCount: number; firstIndex?: number; baseVertex?: number }
+export interface SoaDelta {
+  index: number; px: number; py: number; pz: number;
+  qx?: number; qy?: number; qz?: number; qw?: number; hasRot?: boolean; visible?: boolean;
+}
+export class RattleSoaScene {
+  constructor(options?: SoaSceneOptions);
+  handle: number; isDisposed: boolean;
+  spawn(options?: SoaSpawnOptions): number;
+  despawn(index: number): boolean;
+  setParent(index: number, parent?: number): boolean;
+  setTransform(index: number, px: number, py: number, pz: number, qx?: number, qy?: number, qz?: number,
+    qw?: number, sx?: number, sy?: number, sz?: number): this;
+  setMeta(index: number, options?: SoaMetaOptions): this;
+  setMeshes(meshes: ArrayLike<SoaMeshArchetype>): this;
+  applyDeltas(deltas: ArrayLike<SoaDelta> | ArrayBufferView, count?: number): number;
+  updateAndCull(frustumOrPlanes: Frustum | ArrayLike<number>, numMaterials?: number): number;
+  /** Borrowed views into WASM memory; reacquire after any allocating call. */
+  visibleIndicesView(): Uint32Array;
+  worldMatricesView(): Float32Array;
+  instancesBytesView(): Uint8Array;
+  commandsBytesView(): Uint8Array;
+  bindIndirectMesh<T extends InstancedMesh>(mesh: T): T;
+  buildQbvh(): number;
+  raycast(origin: Vector3Like | ArrayLike<number>, direction: Vector3Like | ArrayLike<number>): SoaRaycastHit | null;
+  raycastBatch(rays: ArrayLike<number>, outIds?: Int32Array, outDistances?: Float32Array | null): SoaRaycastBatchResult;
+  queryBox(box: Box3): Uint32Array;
+  queryBox(min: Vector3Like | ArrayLike<number>, max: Vector3Like | ArrayLike<number>): Uint32Array;
+  qbvhHitsView(): Uint32Array;
+  dispose(): void;
+}
+export interface SphereCullResult { visibleCount: number; mask: Uint8Array }
+export class RattleSphereCuller {
+  constructor(engine?: EngineExports | null);
+  isDisposed: boolean;
+  setSpheres(spheres: ArrayLike<number>, count?: number): this;
+  updateSphere(index: number, x: number, y: number, z: number, r: number): this;
+  cullResident(frustumOrPlanes: Frustum | ArrayLike<number>, count?: number, outMask?: Uint8Array): SphereCullResult;
+  cull(frustumOrPlanes: Frustum | ArrayLike<number>, spheres: ArrayLike<number>, outMask?: Uint8Array): SphereCullResult;
+  dispose(): void;
+}
+export function cullSpheresBatch(frustumOrPlanes: Frustum | ArrayLike<number>, spheres: ArrayLike<number>,
+  outMask?: Uint8Array, engine?: EngineExports | null): SphereCullResult;
+export class RattleMatrixBatch {
+  constructor(engine?: EngineExports | null);
+  unitCount: number;
+  localCount: number;
+  jobCount: number;
+  isDisposed: boolean;
+  slot(): number;
+  setLocal(slot: number, elements: ArrayLike<number>): void;
+  begin(): void;
+  addUnit(elements: ArrayLike<number>): number;
+  add(unitIdx: number, localSlot: number, outIdx: number): void;
+  run(outCount?: number): Float32Array;
+  dispose(): void;
+}
+export interface RattleRigOptions {
+  localMatrices?: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>;
+  inverseBindMatrices?: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>;
+  engine?: EngineExports;
+}
+export class RattleRig {
+  constructor(parents: ArrayLike<number>, options?: RattleRigOptions);
+  handle: number; readonly boneCount: number; isDisposed: boolean;
+  setLocals(matrices: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>, startBone?: number, count?: number): this;
+  /** Ten floats per bone: px, py, pz, qx, qy, qz, qw, sx, sy, sz. */
+  setTRS(trs: ArrayLike<number>, startBone?: number, count?: number): this;
+  update(): number;
+  worldMatricesView(): Float32Array;
+  paletteView(): Float32Array;
+  packPalette(boneMap: ArrayLike<number>, out?: Float32Array): Float32Array;
+  writeAtlasRow(atlas: InstancedSkinAtlas, instanceIndex: number, boneMap?: ArrayLike<number>): this;
+  dispose(): void;
+}
+export interface EvalSkinBatchOptions {
+  boneMap?: ArrayLike<number> | null;
+  bindMatrix?: Matrix4 | ArrayLike<number> | null;
+  bindMatrixInverse?: Matrix4 | ArrayLike<number> | null;
+  out?: Float32Array | null;
+  engine?: EngineExports | null;
+}
+export interface RattleSkinEvalOptions {
+  boneMap?: ArrayLike<number> | null;
+  bindMatrix?: Matrix4 | ArrayLike<number> | null;
+  bindMatrixInverse?: Matrix4 | ArrayLike<number> | null;
+  out?: Float32Array | null;
+  staticInverseBind?: boolean;
+}
+export class RattleSkinEvaluator {
+  constructor(engine?: EngineExports | null);
+  isDisposed: boolean;
+  invalidateCache(): void;
+  eval(
+    worldMatrices: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>,
+    inverseBindMatrices: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>,
+    options?: RattleSkinEvalOptions,
+  ): Float32Array;
+  dispose(): void;
+}
+export function evalSkinBatch(
+  worldMatrices: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>,
+  inverseBindMatrices: ArrayLike<number> | ArrayLike<Matrix4 | Object3D>,
+  options?: EvalSkinBatchOptions,
+): Float32Array;
+export class RattleFramePrep {
+  constructor(engine?: BloodEngineExports | null);
+  isDisposed: boolean;
+  packInstancesTRS(
+    trs: Float32Array, count: number, camLod: Float32Array, planes: Float32Array | null,
+    outMats: Float32Array, outIndices: Uint32Array, outLods: Uint8Array,
+  ): number;
+  radixSortU32(keys: Uint32Array, count: number, outOrder: Uint32Array): number;
+  packMat4Masked(srcMats: Float32Array, mask: Uint8Array, count: number, dstMats: Float32Array, dstIndices: Uint32Array): number;
+  dispose(): void;
+}
+export class RattleSpatialQuery {
+  constructor(engine?: BloodEngineExports | null);
+  isDisposed: boolean;
+  raycastBatch(boxesSoa: Float32Array, boxCount: number, rays: Float32Array, rayCount: number, outIds: Int32Array, outTs: Float32Array): number;
+  queryBox(boxesSoa: Float32Array, boxCount: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, outHits: Uint32Array): number;
+  dispose(): void;
+}
+export interface BloodEngineExports extends EngineMemory {
+  blood_alloc(bytes: number, align: number): number;
+  blood_free(ptr: number, bytes: number): void;
+  __wasm_call_ctors?(): void;
+  blood_cull_spheres(planesPtr: number, planesLen: number, spheresPtr: number, spheresLen: number, outPtr: number, outLen: number): number;
+  blood_cull_spheres_soa(planesPtr: number, planesLen: number, xsPtr: number, xsLen: number, ysPtr: number, ysLen: number, zsPtr: number, zsLen: number, rsPtr: number, rsLen: number, outPtr: number, outLen: number): number;
+  blood_cull_spheres_f64(planesPtr: number, planesLen: number, spheresPtr: number, spheresLen: number, outPtr: number, outLen: number): number;
+  blood_pack_instances_trs(planesPtr: number, planesLen: number, camPtr: number, camLen: number, trsPtr: number, trsLen: number, count: number, outMatsPtr: number, outMatsLen: number, outIdxPtr: number, outIdxLen: number, outLodPtr: number, outLodLen: number): number;
+  blood_radix_sort_u32(keysPtr: number, keysLen: number, count: number, outOrderPtr: number, outOrderLen: number, scratchPtr: number, scratchLen: number): number;
+  blood_pack_mat4_masked(srcPtr: number, srcLen: number, maskPtr: number, maskLen: number, count: number, dstPtr: number, dstLen: number, outIdxPtr: number, outIdxLen: number): number;
+  blood_skin_eval_batch(worldPtr: number, worldLen: number, invPtr: number, invLen: number, boneCount: number, mapPtr: number, mapLen: number, paletteCount: number, bindPtr: number, bindLen: number, outPtr: number, outLen: number): number;
+  blood_decode_bc(fmt: number, blocksPtr: number, blocksLen: number, width: number, height: number, outPtr: number, outLen: number): number;
+  blood_mat4_mul_batch(unitsPtr: number, unitsLen: number, localsPtr: number, localsLen: number, jobsPtr: number, jobsLen: number, outPtr: number, outLen: number): number;
+  blood_alo_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
+  blood_alo_deinterleave(rawPtr: number, rawLen: number, nVerts: number, stride: number, flags: number, posPtr: number, posLen: number, nrmPtr: number, nrmLen: number, uvPtr: number, uvLen: number, tanPtr: number, tanLen: number, binPtr: number, binLen: number, colPtr: number, colLen: number, skinIdxPtr: number, skinIdxLen: number, skinWPtr: number, skinWLen: number): number;
+  blood_supplied_worlds(planetCount: number, homeIdx: number, depotIdx: number, depotActive: number, availPtr: number, availLen: number, offsetsPtr: number, offsetsLen: number, targetsPtr: number, targetsLen: number, queuePtr: number, queueLen: number, outPtr: number, outLen: number): number;
+  blood_orbit_step(curPlanet: number, curRecon: number, action: number, targetPlanet: number, flags: number, outPtr: number, outLen: number): number;
+  blood_pose_live(parentsPtr: number, parentsLen: number, localPtr: number, localLen: number, invPtr: number, invLen: number, boneCount: number, outWorldPtr: number, outWorldLen: number, outSkinPtr: number, outSkinLen: number): number;
+  blood_pose_blend(aPtr: number, aLen: number, bPtr: number, bLen: number, t: number, boneCount: number, outPtr: number, outLen: number): number;
+  blood_pose_gather(framesPtr: number, framesLen: number, boneCount: number, frameIdx: number, outPtr: number, outLen: number): number;
+  blood_pose_frame(framesPtr: number, framesLen: number, boneCount: number, f0: number, f1: number, frac: number, outPtr: number, outLen: number): number;
+  blood_grid_los(gridPtr: number, gridLen: number, w: number, h: number, x0: number, y0: number, x1: number, y1: number): number;
+  blood_jps_find_path(gridPtr: number, gridLen: number, w: number, h: number, sx: number, sy: number, gx: number, gy: number, workPtr: number, workLen: number, outPtr: number, outLen: number): number;
+  blood_lazy_theta_find_path(gridPtr: number, gridLen: number, w: number, h: number, sx: number, sy: number, gx: number, gy: number, workPtr: number, workLen: number, outPtr: number, outLen: number): number;
+  blood_f32_to_f16(srcPtr: number, srcLen: number, count: number, dstPtr: number, dstLen: number): number;
+  blood_f32_to_f16_cell(srcPtr: number, srcLen: number, count: number, dstPtr: number, dstLen: number, x: number, y: number, z: number, cell: number): number;
+  blood_particle_step_soa(posPtr: number, posLen: number, velPtr: number, velLen: number, agePtr: number, ageLen: number, paramsPtr: number, paramsLen: number, count: number, dt: number, drag: number, gx: number, gy: number, gz: number, outPtr: number, outLen: number): number;
+  blood_sky_generate_stars(count: number, seed: number, outPtr: number, outLen: number): number;
+  blood_terrain_build_curved_grid(gridRes: number, outerRadius: number, planetRadius: number, altitude: number, vertsPtr: number, vertsLen: number, idxPtr: number, idxLen: number): number;
+  blood_clouds_generate_shape_3d(size: number, seed: number, outPtr: number, outLen: number): number;
+  blood_clouds_generate_detail_3d(size: number, seed: number, outPtr: number, outLen: number): number;
+  blood_clouds_generate_curl_2d(size: number, seed: number, outPtr: number, outLen: number): number;
+  blood_clouds_generate_weather_2d(size: number, seed: number, coverageBias: number, anvilBias: number, outPtr: number, outLen: number): number;
+  blood_sort_splats(xyzPtr: number, xyzLen: number, count: number, vx: number, vy: number, vz: number, vw: number, near: number, far: number, outPtr: number, outLen: number, workPtr: number, workLen: number): number;
+  blood_aabb_raycast_batch(boxesPtr: number, boxesLen: number, boxCount: number, raysPtr: number, raysLen: number, rayCount: number, outIdsPtr: number, outIdsLen: number, outTsPtr: number, outTsLen: number): number;
+  blood_aabb_query_box(boxesPtr: number, boxesLen: number, boxCount: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, outPtr: number, outLen: number): number;
+  blood_state_hash(valsPtr: number, valsLen: number, count: number): number;
+  blood_lockstep_step(curTurn: number, curMask: number, curResyncs: number, curAuth: number, action: number, arg0: number, arg1: number, maxPlayers: number, outPtr: number, outLen: number): number;
+  blood_conquest_hyperlane_route(planetCount: number, startIdx: number, goalIdx: number, passPtr: number, passLen: number, offPtr: number, offLen: number, tgtPtr: number, tgtLen: number, workPtr: number, workLen: number, outPtr: number, outLen: number): number;
+  blood_conquest_production_step(credits: number, usedPop: number, maxPop: number, qLen: number, maxQ: number, heroMask: number, action: number, cost: number, popCost: number, heroBit: number, outPtr: number, outLen: number): number;
+  blood_conquest_autoresolve(aStr: number, dStr: number, aHull: number, dHull: number, terrainMod: number, outPtr: number, outLen: number): number;
+  blood_ala_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
+  blood_ted_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
+  blood_meg_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
+  blood_ala_pose_frame(p0Ptr: number, p0Len: number, p1Ptr: number, p1Len: number, r0Ptr: number, r0Len: number, r1Ptr: number, r1Len: number, count: number, k: number, outPtr: number, outLen: number): number;
+  blood_sync_skins_batch(worldsPtr: number, worldsLen: number, restPtr: number, restLen: number, flagsPtr: number, flagsLen: number, relPtr: number, relLen: number, pinX: number, pinY: number, pinZ: number, count: number, outPtr: number, outLen: number): number;
+  blood_batch_modelview_and_motion(camPtr: number, camLen: number, worldsPtr: number, worldsLen: number, prevPtr: number, prevLen: number, count: number, outMvPtr: number, outMvLen: number, outMovedPtr: number, outMovedLen: number): number;
+  blood_edt_2d(blockedPtr: number, blockedLen: number, n: number, cell: number, wgPtr: number, wgLen: number, wfPtr: number, wfLen: number, wdPtr: number, wdLen: number, wvPtr: number, wvLen: number, wzPtr: number, wzLen: number, outPtr: number, outLen: number): number;
+  blood_pibt_step(passPtr: number, passLen: number, gridN: number, agentsPtr: number, agentsLen: number, count: number, clearGrid: number, occNowPtr: number, occNowLen: number, occNextPtr: number, occNextLen: number, outPtr: number, outLen: number): number;
+  blood_stamp_land_fog(seenPtr: number, seenLen: number, lightPtr: number, lightLen: number, size: number, cell: number, eyesPtr: number, eyesLen: number, horPtr: number, horLen: number, eyeCount: number, dt: number, regrow: number, featherCells: number): number;
+  blood_pack_fog_u8(seenPtr: number, seenLen: number, lightPtr: number, lightLen: number, count: number, outPtr: number, outLen: number): number;
+  blood_terrain_height_batch(hPtr: number, hLen: number, w: number, h: number, stride: number, cell: number, tris: number, xyPtr: number, xyLen: number, count: number, outPtr: number, outLen: number): number;
+  blood_terrain_strike_batch(hPtr: number, hLen: number, w: number, h: number, stride: number, cell: number, segsPtr: number, segsLen: number, count: number, outPtr: number, outLen: number): number;
+  blood_bpack_validate(bytesPtr: number, bytesLen: number, outHeaderPtr: number, outHeaderLen: number): number;
+  blood_bpack_lookup_path(bytesPtr: number, bytesLen: number, pathPtr: number, pathLen: number, outEntryPtr: number, outEntryLen: number): number;
+  blood_bpack_batch_exists(bytesPtr: number, bytesLen: number, pathsPtr: number, pathsLen: number, count: number, outFlagsPtr: number, outFlagsLen: number): number;
+  blood_alo_strip_positions(aloPtr: number, aloLen: number, outPtr: number, outLen: number): number;
+  blood_atmo_generate_luts(planetId: number, paramsPtr: number, paramsLen: number, dimsPtr: number, dimsLen: number, outTransPtr: number, outTransLen: number, outIrrPtr: number, outIrrLen: number, outScatPtr: number, outScatLen: number): number;
+  blood_ai_bake_threat_grid(unitsPtr: number, unitsLen: number, count: number, cols: number, rows: number, l1Ptr: number, l1Len: number, l2Ptr: number, l2Len: number, l3Ptr: number, l3Len: number, ltotPtr: number, ltotLen: number): number;
+  blood_ai_score_targets(targetsPtr: number, targetsLen: number, count: number, weightsPtr: number, weightsLen: number, outScoresPtr: number, outScoresLen: number): number;
+  blood_social_force_batch(agentsPtr: number, agentsLen: number, count: number, hazardsPtr: number, hazardsLen: number, hazardCount: number, paramsPtr: number, paramsLen: number, outPtr: number, outLen: number): number;
+  blood_bolt_build_strand(endpointsPtr: number, endpointsLen: number, dispPtr: number, dispLen: number, seed: number, outPtr: number, outLen: number): number;
+  blood_particle_step_emitter_soa(posLifePtr: number, posLifeLen: number, velRotPtr: number, velRotLen: number, auxPtr: number, auxLen: number, paramsPtr: number, paramsLen: number, rotTrackPtr: number, rotTrackLen: number, count: number, cap: number): number;
+  blood_space_path_search(pPtr: number, pLen: number, stillF64Ptr: number, stillF64Len: number, stillI32Ptr: number, stillI32Len: number, trackF32Ptr: number, trackF32Len: number, trackF64Ptr: number, trackF64Len: number, trackI32Ptr: number, trackI32Len: number, nodesF64Ptr: number, nodesF64Len: number, nodesI32Ptr: number, nodesI32Len: number, hashI32Ptr: number, hashI32Len: number, hashF64Ptr: number, hashF64Len: number): number;
+  blood_orca_batch(agentsPtr: number, agentsLen: number, count: number, paramsPtr: number, paramsLen: number, outPtr: number, outLen: number): number;
+  blood_land_crowd_step(agentsPtr: number, agentsLen: number, count: number, hazardsPtr: number, hazardsLen: number, hazardCount: number, paramsPtr: number, paramsLen: number, outPtr: number, outLen: number): number;
+  blood_finish_atlas_filter(pxPtr: number, pxLen: number, size: number, outPtr: number, outLen: number): number;
+  blood_surface_relief_sun(hPtr: number, hLen: number, stride: number, width: number, height: number, sunDirPtr: number, sunDirLen: number, outPtr: number, outLen: number): number;
+  blood_surface_relief_raster(hPtr: number, hLen: number, cellPtr: number, cellLen: number, shadePtr: number, shadeLen: number, sunPtr: number, sunLen: number, tilesPtr: number, tilesLen: number, offPtr: number, offLen: number, metaPtr: number, metaLen: number, untexPtr: number, untexLen: number, paramsPtr: number, paramsLen: number, outPtr: number, outLen: number): number;
+  blood_eval_easing(kind: number, t: number): number;
+  blood_oklab_lerp_rgb(ar: number, ag: number, ab: number, br: number, bg: number, bb: number, t: number, outPtr: number, outLen: number): number;
+  blood_gen_brdf_lut(size: number, outPtr: number, outLen: number): number;
+  blood_gen_pmrem_face(size: number, face: number, roughness: number, isMip0: number, outPtr: number, outLen: number): number;
+  blood_parse_rgbe_hdr(bytesPtr: number, bytesLen: number, pStart: number, rows: number, span: number, revMajor: number, revMinor: number, majorX: number, width: number, height: number, rowPtr: number, rowLen: number, outPtr: number, outLen: number): number;
+  blood_trs_to_mat4_batch(trsPtr: number, trsLen: number, count: number, outPtr: number, outLen: number): number;
+  blood_rig_update(parentsPtr: number, parentsLen: number, localsPtr: number, localsLen: number, invPtr: number, invLen: number, boneCount: number, outWorldPtr: number, outWorldLen: number, outSkinPtr: number, outSkinLen: number): number;
+  blood_rig_pack_palette(skinPtr: number, skinLen: number, boneCount: number, mapPtr: number, mapLen: number, count: number, outPtr: number, outLen: number): number;
+  blood_soa_update_and_cull(parentsPtr: number, parentsLen: number, alivePtr: number, aliveLen: number, visPtr: number, visLen: number, trsPtr: number, trsLen: number, radiiPtr: number, radiiLen: number, meshIdsPtr: number, meshIdsLen: number, matIdsPtr: number, matIdsLen: number, colorsPtr: number, colorsLen: number, count: number, planesPtr: number, planesLen: number, meshesPtr: number, meshesLen: number, meshCount: number, worldPtr: number, worldLen: number, boxesPtr: number, boxesLen: number, outVisPtr: number, outVisLen: number, outInstPtr: number, outInstLen: number, outCmdsPtr: number, outCmdsLen: number, outCountsPtr: number, outCountsLen: number): number;
+  blood_softbody_step_xpbd(posPtr: number, posLen: number, prevPtr: number, prevLen: number, velPtr: number, velLen: number, invPtr: number, invLen: number, vertCount: number, edgeIdsPtr: number, edgeIdsLen: number, edgeRestPtr: number, edgeRestLen: number, edgeLamPtr: number, edgeLamLen: number, edgeTornPtr: number, edgeTornLen: number, edgeCount: number, tetIdsPtr: number, tetIdsLen: number, tetEdgesPtr: number, tetEdgesLen: number, tetRestPtr: number, tetRestLen: number, tetLamPtr: number, tetLamLen: number, tetTornPtr: number, tetTornLen: number, tetCount: number, sphPtr: number, sphLen: number, sphCount: number, paramsPtr: number, paramsLen: number): number;
+  blood_nav_find_nearest(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, px: number, py: number, pz: number, outPtPtr: number, outPtLen: number): number;
+  blood_nav_step_crowd(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, agentsPtr: number, agentsLen: number, agentCount: number, dt: number): number;
+}
+export interface EngineOptions { required?: boolean; blood?: boolean | RequestInfo | URL | WebAssembly.Module | BloodEngineExports | null; bloodOnly?: boolean }
+/** null detaches the Blood WASM accelerator. Omit the URL to load the bundled SIMD128 module. */
+export function initBloodEngine(url: null, options?: { required?: boolean }): Promise<null>;
+export function initBloodEngine(mod: WebAssembly.Module, options: { required: true }): Promise<BloodEngineExports>;
+export function initBloodEngine(mod: WebAssembly.Module, options?: { required?: boolean }): Promise<BloodEngineExports | null>;
+export function initBloodEngine<T extends EngineMemory>(exports: T, options: { required: true }): Promise<T>;
+export function initBloodEngine<T extends EngineMemory>(exports: T, options?: { required?: boolean }): Promise<T | null>;
+export function initBloodEngine(url: RequestInfo | URL | undefined, options: { required: true }): Promise<BloodEngineExports>;
+export function initBloodEngine(url?: RequestInfo | URL | null, options?: { required?: boolean }): Promise<BloodEngineExports | null>;
 /** null detaches the engine. Omit the URL to resolve the bundled binary relative to this module. */
 export function initRattleEngine(url: null, options?: EngineOptions): Promise<null>;
 export function initRattleEngine<T extends EngineMemory>(exports: T, options: { required: true }): Promise<T>;
-export function initRattleEngine<T extends EngineMemory>(exports: T, options?: EngineOptions): Promise<T | null>;
-export function initRattleEngine(url: RequestInfo | URL | undefined, options: { required: true }): Promise<EngineExports>;
-export function initRattleEngine(url?: RequestInfo | URL | null, options?: EngineOptions): Promise<EngineExports | null>;
+export function initRattleEngine<T extends EngineMemory>(exports: T, options?: { required?: boolean; blood?: EngineOptions['blood']; bloodOnly?: boolean }): Promise<T | null>;
+export function initRattleEngine(url: RequestInfo | URL | undefined, options: { required: true; bloodOnly: true; blood?: EngineOptions['blood'] }): Promise<BloodEngineExports | EngineExports>;
+export function initRattleEngine(url: RequestInfo | URL | undefined, options: { required: true; blood?: EngineOptions['blood']; bloodOnly?: false }): Promise<EngineExports>;
+export function initRattleEngine(url?: RequestInfo | URL | null, options?: EngineOptions): Promise<EngineExports | BloodEngineExports | null>;

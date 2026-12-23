@@ -419,9 +419,15 @@ export async function createWebGPU(options) {
     adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     // Nonzero firstInstance would be silently skipped without this feature.
     if (!adapter?.features.has('indirect-first-instance')) return null;
-    const requiredFeatures = ['indirect-first-instance'];
-    for (const feature of ['timestamp-query','texture-compression-bc','float32-filterable']) if (adapter.features.has(feature)) requiredFeatures.push(feature);
-    device = await adapter.requestDevice({ requiredFeatures });
+    const coreFeatures = ['indirect-first-instance','timestamp-query','texture-compression-bc','float32-filterable']
+      .filter(f => adapter.features.has(f));
+    const optionalFeatures = ['shader-f16','rg11b10ufloat-renderable','depth32float-stencil8','subgroups']
+      .filter(f => adapter.features.has(f));
+    try {
+      device = await adapter.requestDevice({ requiredFeatures: [...coreFeatures, ...optionalFeatures] });
+    } catch {
+      device = await adapter.requestDevice({ requiredFeatures: coreFeatures });
+    }
   } catch { return null; }
   const info = device.adapterInfo || adapter.info;
   const gpu = [info?.vendor,info?.architecture,info?.description].filter(Boolean).join(' ') || 'WebGPU';
@@ -634,12 +640,14 @@ async function initialize(device,ctx,options,gpu,onError) {
     for (let i = 1; i < mipLevelCount; i++) fullscreenPass(encoder,'blit',level(i),group(mips,[level(i-1),linear]),fmt);
     const view = texture.createView(); pair.set(srgb,{texture,view,version:t.version}); return view;
   }
+  const mapScratch = new Array(13), viewScratch = new Array(16);
   function prepare(mesh,encoder,settings,scene,camera) {
     let r = draws.get(mesh);
     const {geometry:source,material} = mesh;
     if (r && (r.source !== source || r.material !== material)) { r.dispose(); r = null; }
     if (!r) {
-      r = { source,material,uniform:buffer(OBJECT_FLOATS*4,B.UNIFORM),params:new Float32Array(OBJECT_FLOATS) };
+      r = { source,material,uniform:buffer(OBJECT_FLOATS*4,B.UNIFORM),params:new Float32Array(OBJECT_FLOATS),
+        views:new Array(16) };
       memory.buffers++;
       r.dispose = () => {
         for (const name of ['uniform','bones','instances','commands']) if (r[name]) { commands.destroy(r[name]); memory.buffers--; }
@@ -657,16 +665,33 @@ async function initialize(device,ctx,options,gpu,onError) {
       upload(r[name],src);
     }
     if (mesh.isSkinnedMesh) dynamic('bones',mesh.getPalette(),B.STORAGE);
-    if (r.kind==='instance') dynamic('instances',instancesFor(mesh),B.STORAGE);
+    if (r.kind==='instance') {
+      const staticInst = mesh.isInstancedMesh && !mesh.indirect &&
+        (mesh.instanceMatrix.version > 0 || mesh.instanceColor.version > 0);
+      const src = instancesFor(mesh);
+      const sameInst = staticInst && r.instances && r.instances.size >= src.byteLength &&
+        r.instSrc === src && r.instMatVer === mesh.instanceMatrix.version &&
+        r.instColVer === mesh.instanceColor.version && r.instCount === mesh.count;
+      if (!sameInst) {
+        dynamic('instances',src,B.STORAGE);
+        r.instSrc = src; r.instMatVer = mesh.instanceMatrix.version;
+        r.instColVer = mesh.instanceColor.version; r.instCount = mesh.count;
+      }
+    }
     if (mesh.indirect) dynamic('commands',mesh.indirect.commands,B.INDIRECT);
-    const views = mapsFor(material).map((t,i) => textureView(t,i===0 || i===3,encoder));
+    const maps = mapsFor(material, mapScratch);
+    for (let i = 0; i < 13; i++) viewScratch[i] = textureView(maps[i],i===0 || i===3,encoder);
     const cube = material.envMap?.isCubeTexture && !material.envMap.isDisposed ? programmable.targets.image(material.envMap) : env.cube;
     const background = material.transmission>0 ? capture.view : env.lut;
-    views.push(cube,background,r.geo.morph);
-    if (!r.bind || r.env!==env || views.some((v,i) => v!==r.views[i])) {
-      r.views = views; r.env = env;
-      r.bind = group(objects,[r.uniform,r.instances || dummy,r.bones || dummy,sampler,views[0],views[7],views[12],r.geo.morph || env.lut]);
-      r.textures = group(textures,[...views.slice(1,7),...views.slice(8,12),shadowView,cube,pmremSampler,env.lut,linear,background]);
+    viewScratch[13] = cube; viewScratch[14] = background; viewScratch[15] = r.geo.morph;
+    let changed = !r.bind || r.env !== env;
+    if (!changed) for (let i = 0; i < 16; i++) if (viewScratch[i] !== r.views[i]) { changed = true; break; }
+    if (changed) {
+      for (let i = 0; i < 16; i++) r.views[i] = viewScratch[i];
+      r.env = env;
+      r.bind = group(objects,[r.uniform,r.instances || dummy,r.bones || dummy,sampler,viewScratch[0],viewScratch[7],viewScratch[12],r.geo.morph || env.lut]);
+      r.textures = group(textures,[viewScratch[1],viewScratch[2],viewScratch[3],viewScratch[4],viewScratch[5],viewScratch[6],
+        viewScratch[8],viewScratch[9],viewScratch[10],viewScratch[11],shadowView,cube,pmremSampler,env.lut,linear,background]);
     }
   }
   function render(scene,camera,settings = renderer) {
@@ -742,7 +767,8 @@ async function initialize(device,ctx,options,gpu,onError) {
         programmable.draw(pass,target,f.transparentPrograms ?? f,settings,scene,camera);
       } finally { pass.end(); }
       programmable.targets.finish(enc,target); commands.submit(enc);
-      return renderer._record(Object.assign(info,{pmrem,ssao:false,fxaa:false,gpuMs:null,gpuTimingSupported:!!timer}));
+      return renderer._record(Object.assign(info,{pmrem,ssao:false,fxaa:false,
+        gpuMs:programmable.profiler.ms ?? null,gpuPasses:programmable.profiler.passes,gpuTimingSupported:!!timer || programmable.profiler.supported}));
     }
     function scenePass(alpha,final) {
       const loadOp = alpha ? 'load' : 'clear';
@@ -785,5 +811,16 @@ async function initialize(device,ctx,options,gpu,onError) {
     frameBuffer.destroy(); postBuffer.destroy(); projectionBuffer.destroy(); dummy.destroy();
     ctx.unconfigure(); device.destroy();
   }
+  renderer.pendingPipelines = () => programmable.pendingPipelines();
+  renderer.compileAsync = async (scene,camera) => {
+    if (renderer.isDisposed || !scene || !camera) return new Set();
+    scene.updateMatrixWorld?.(); camera.updateMatrixWorld?.();
+    const f = frameFor(scene,camera,false,-1,renderer,true);
+    const rt = renderer.getRenderTarget();
+    const targetDesc = rt ? {format:rt.format,depthFormat:rt.stencilBuffer ? 'depth24plus-stencil8' : rt.depthTexture?.format==='depth32float' ? 'depth32float' : (rt.depthBuffer || rt.depthTexture) ? 'depth24plus' : null,
+      samples:rt.samples,colors:rt.textures} : {format,depthFormat:'depth24plus-stencil8',samples:1};
+    await programmable.precompileAsync(targetDesc,f,renderer,scene,camera);
+    return new Set();
+  };
   return Object.assign(renderer,{backend:'webgpu',device,gpu,sampleCount,render,dispose});
 }

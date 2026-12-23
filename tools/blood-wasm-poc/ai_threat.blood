@@ -1,0 +1,174 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Improvement #3: Zero-Alloc Tactical AI Multi-Layer Threat Grid & Target Scorer
+// Accelerates `MultiLayerThreatCache.sync()` and tactical target priority scoring.
+// Zero `unsafe`, `@budget(max_heap_allocs: 0)`.
+// ============================================================================
+
+/// Stamps `count` enemies (7 floats each: `[cx, cy, reach_cells, w1, w2, w3, w_tot]`)
+/// into 4 pre-allocated `cols * rows` spatial Float32 threat layers using circular falloff.
+/// Matches `public/js/game/threat-cache.js` bit-for-bit within IEEE f32 tolerance.
+@overflow(wrap)
+pub fn ai_bake_threat_grid_impl(
+    units: [f32],
+    count: u32,
+    cols: u32,
+    rows: u32,
+    mut l1: [f32],
+    mut l2: [f32],
+    mut l3: [f32],
+    mut ltot: [f32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    let c: u64 = cols.to_u64()
+    let r: u64 = rows.to_u64()
+    let grid: u64 = c * r
+    if c == 0u64 || r == 0u64 || units.len() < n * 7u64 || l1.len() < grid || l2.len() < grid || l3.len() < grid || ltot.len() < grid {
+        return -1i32
+    }
+    let z: u64 = 0u64
+    loop {
+        if z >= grid { break }
+        l1[z] = 0.0f32
+        l2[z] = 0.0f32
+        l3[z] = 0.0f32
+        ltot[z] = 0.0f32
+        z = z + 1u64
+    }
+    let ci: i32 = cols.to_i32()
+    let ri: i32 = rows.to_i32()
+    let stamped: i32 = 0i32
+    let u: u64 = 0u64
+    loop {
+        if u >= n { break }
+        let b: u64 = u * 7u64
+        let cx: i32 = units[b].to_i32()
+        let cy: i32 = units[b + 1u64].to_i32()
+        let reach_i: i32 = units[b + 2u64].to_i32()
+        let w1: f32 = units[b + 3u64]
+        let w2: f32 = units[b + 4u64]
+        let w3: f32 = units[b + 5u64]
+        let wtot: f32 = units[b + 6u64]
+
+        if cx >= -2i32 && cy >= -2i32 && cx < ci + 2i32 && cy < ri + 2i32 && reach_i >= 0i32 {
+            let reach_f: f32 = reach_i.to_f32()
+            let max_d: f32 = reach_f + 0.35f32
+            let max_d2: f32 = max_d * max_d
+            let inv_den: f32 = 1.0f32 / (reach_f + 1.1f32)
+            let x0: i32 = if cx - reach_i < 0i32 { 0i32 } else { cx - reach_i }
+            let x1: i32 = if cx + reach_i >= ci { ci - 1i32 } else { cx + reach_i }
+            let y0: i32 = if cy - reach_i < 0i32 { 0i32 } else { cy - reach_i }
+            let y1: i32 = if cy + reach_i >= ri { ri - 1i32 } else { cy + reach_i }
+
+            let gy: i32 = y0
+            loop {
+                if gy > y1 { break }
+                let dy: f32 = (gy - cy).to_f32()
+                let dy2: f32 = dy * dy
+                let row_off: u64 = gy.to_u64() * c
+                let gx: i32 = x0
+                loop {
+                    if gx > x1 { break }
+                    let dx: f32 = (gx - cx).to_f32()
+                    let d2: f32 = dx * dx + dy2
+                    if d2 <= max_d2 {
+                        let d: f32 = std.f32.sqrt(d2)
+                        let falloff: f32 = 1.0f32 - d * inv_den
+                        let idx: u64 = row_off + gx.to_u64()
+                        l1[idx] = l1[idx] + w1 * falloff
+                        l2[idx] = l2[idx] + w2 * falloff
+                        l3[idx] = l3[idx] + w3 * falloff
+                        ltot[idx] = ltot[idx] + wtot * falloff
+                    }
+                    gx = gx + 1i32
+                }
+                gy = gy + 1i32
+            }
+            stamped = stamped + 1i32
+        }
+        u = u + 1u64
+    }
+    stamped
+}
+
+/// Deterministic batch tactical target scorer (`@budget(max_heap_allocs: 0)`).
+/// `targets`: 8 floats per target `[dist, max_range, hp_frac, shield_frac, power, role_bonus, local_threat, focus_bonus]`.
+/// `weights`: 8 floats `[w_dist, w_low_hp, w_low_shield, w_power, w_role, w_threat, w_focus, min_score]`.
+/// Writes score per target into `out_scores[0..count]` and returns best target index (`-1` if none).
+@overflow(wrap)
+pub fn ai_score_targets_impl(
+    targets: [f32],
+    count: u32,
+    weights: [f32],
+    mut out_scores: [f32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if weights.len() < 8u64 || targets.len() < n * 8u64 || out_scores.len() < n {
+        return -1i32
+    }
+    let w_dist: f32 = weights[0u64]
+    let w_hp: f32 = weights[1u64]
+    let w_sh: f32 = weights[2u64]
+    let w_pwr: f32 = weights[3u64]
+    let w_role: f32 = weights[4u64]
+    let w_thr: f32 = weights[5u64]
+    let w_foc: f32 = weights[6u64]
+    let min_sc: f32 = weights[7u64]
+
+    let best_idx: i32 = -1i32
+    let best_val: f32 = min_sc
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let b: u64 = i * 8u64
+        let dist: f32 = targets[b]
+        let max_r: f32 = if targets[b + 1u64] > 1.0f32 { targets[b + 1u64] } else { 1.0f32 }
+        let hp: f32 = atmo_clamp(targets[b + 2u64], 0.0f32, 1.0f32)
+        let sh: f32 = atmo_clamp(targets[b + 3u64], 0.0f32, 1.0f32)
+        let pwr: f32 = targets[b + 4u64]
+        let role: f32 = targets[b + 5u64]
+        let thr: f32 = targets[b + 6u64]
+        let foc: f32 = targets[b + 7u64]
+
+        let prox: f32 = 1.0f32 / (1.0f32 + dist / max_r)
+        let sc: f32 = prox * w_dist
+            + (1.0f32 - hp) * w_hp
+            + (1.0f32 - sh) * w_sh
+            + pwr * w_pwr
+            + role * w_role
+            - thr * w_thr
+            + foc * w_foc
+        out_scores[i] = sc
+        if sc > best_val {
+            best_val = sc
+            best_idx = i.to_i32()
+        }
+        i = i + 1u64
+    }
+    best_idx
+}
+
+@export("blood_ai_bake_threat_grid")
+pub fn blood_ai_bake_threat_grid(
+    units: [f32],
+    count: u32,
+    cols: u32,
+    rows: u32,
+    mut l1: [f32],
+    mut l2: [f32],
+    mut l3: [f32],
+    mut ltot: [f32],
+) -> i32 {
+    ai_bake_threat_grid_impl(units, count, cols, rows, mut l1, mut l2, mut l3, mut ltot)
+}
+
+@export("blood_ai_score_targets")
+pub fn blood_ai_score_targets(
+    targets: [f32],
+    count: u32,
+    weights: [f32],
+    mut out_scores: [f32],
+) -> i32 {
+    ai_score_targets_impl(targets, count, weights, mut out_scores)
+}

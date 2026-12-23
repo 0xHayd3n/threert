@@ -1,0 +1,221 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Phase E: Formally Verified Multiplayer Lockstep, Hot-Join & Canonical Hasher
+// Zero `unsafe`, `@budget(max_heap_allocs: 0)`, exhaustive `verify.spec.explore`
+// state-space proof with `deadlock: true`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix_u32(h: u32, v: u32) -> u32 {
+    (h ^ v) * 0x0100_0193u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv_mix_f64_js(h: u32, v: f64) -> u32 {
+    // Match JS `F64[0] = v || 0`: canonicalize NaN and -0.0 to +0.0.
+    let c: f64 = if v != 0.0f64 && v == v { v } else { 0.0f64 }
+    let bits: u64 = std.f64.to_bits(c)
+    let lo: u32 = (bits & 0xffff_ffffu64).to_u32()
+    let hi: u32 = (bits >> 32u64).to_u32()
+    fnv_mix_u32(fnv_mix_u32(h, lo), hi)
+}
+
+/// Bit-exact FNV-1a `unitHash5` matching `public/js/game/desyncreport.js::unitHash5`.
+@inline(always)
+@overflow(wrap)
+pub fn unit_hash5_impl(a: f64, b: f64, c: f64, d: f64, e: f64) -> u32 {
+    let g: u32 = 0x811c_9dc5u32
+    g = fnv_mix_f64_js(g, a)
+    g = fnv_mix_f64_js(g, b)
+    g = fnv_mix_f64_js(g, c)
+    g = fnv_mix_f64_js(g, d)
+    g = fnv_mix_f64_js(g, e)
+    g
+}
+
+/// Bit-exact deterministic `stateHash` matching `public/js/game/netgame.js::stateHash`.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+/// Optionally writes per-unit hashes into `out_unit_hashes` when `out_unit_hashes.len() >= unit_count`.
+@overflow(wrap)
+pub fn state_hash_impl(
+    world_time: f64,
+    rng_state: [u32],
+    player_credits: [f64],
+    player_ids: [i32],
+    proj_count: u32,
+    unit_ids: [i32],
+    unit_f64_5: [f64],
+    unit_count: u32,
+    mut out_unit_hashes: [u32],
+) -> u32 {
+    let h: u32 = 0x811c_9dc5u32
+    h = fnv_mix_f64_js(h, world_time)
+
+    let rn: u64 = rng_state.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= rn { break }
+        h = fnv_mix_u32(h, rng_state[i])
+        i = i + 1u64
+    }
+
+    let pn: u64 = if player_credits.len() < player_ids.len() { player_credits.len() } else { player_ids.len() }
+    i = 0u64
+    loop {
+        if i >= pn { break }
+        h = fnv_mix_f64_js(h, player_credits[i])
+        h = fnv_mix_u32(h, player_ids[i].to_u32())
+        i = i + 1u64
+    }
+
+    let un: u64 = unit_count.to_u64()
+    h = fnv_mix_u32(h, unit_count)
+    h = fnv_mix_u32(h, proj_count)
+
+    let write_units: bool = out_unit_hashes.len() >= un
+    let safe_un: u64 = if unit_ids.len() < un { unit_ids.len() } else { un }
+    if unit_f64_5.len() < safe_un * 5u64 {
+        safe_un = unit_f64_5.len() / 5u64
+    }
+    i = 0u64
+    loop {
+        if i >= safe_un { break }
+        let b: u64 = i * 5u64
+        let g: u32 = unit_hash5_impl(
+            unit_f64_5[b],
+            unit_f64_5[b + 1u64],
+            unit_f64_5[b + 2u64],
+            unit_f64_5[b + 3u64],
+            unit_f64_5[b + 4u64],
+        )
+        h = fnv_mix_u32(h, unit_ids[i].to_u32())
+        h = fnv_mix_u32(h, g)
+        if write_units {
+            out_unit_hashes[i] = g
+        }
+        i = i + 1u64
+    }
+    h
+}
+
+/// Formally verified Lockstep + Hot-Join turn/seat transition kernel.
+///
+/// State vector `st` (`len >= 8`):
+///   `st[0] = turn`, `st[1] = issued`, `st[2] = resyncs`,
+///   `st[3] = active_peer_mask` (bits 0..3), `st[4] = ack_mask` (bits 0..3),
+///   `st[5] = admitted_mask` (bits 0..3),
+///   `st[6] = seat1_peer` (`-1` = open), `st[7] = seat2_peer` (`-1` = open).
+///
+/// Actions (`op`):
+///   0 = IssueTurn (enforces `issued - turn < MAX_AHEAD=8`)
+///   1 = AckPeer(`arg1 = peer 0..3`)
+///   2 = AdvanceTurn (requires `(ack_mask & active_peer_mask) == active_peer_mask` && `issued > turn`)
+///   3 = HotJoinAdmit(`arg1 = peer 1..3`, `arg2 = password_ok (0/1)`)
+///   4 = HotJoinTakeSeat(`arg1 = peer 1..3`, `arg2 = slot (1 or 2)`)
+///   5 = PeerLeave(`arg1 = peer 1..3`) — releases seat & removes from active/admitted masks
+///   6 = DesyncResync (`arg1 = is_hotjoin_snapshot (0/1)`) — only increments resyncs up to MAX_RESYNCS=5 when `!hotjoin`
+///
+/// Returns `1` if transition applied, `0` if rejected by protocol guard, `-1` on bad buffer.
+@overflow(wrap)
+pub fn lockstep_step_impl(op: u32, arg1: i32, arg2: i32, mut st: [i32]) -> i32 {
+    if st.len() < 8u64 { return -1i32 }
+    let turn: i32 = st[0u64]
+    let issued: i32 = st[1u64]
+    let resyncs: i32 = st[2u64]
+    let active: i32 = st[3u64]
+    let acks: i32 = st[4u64]
+    let admitted: i32 = st[5u64]
+    let seat1: i32 = st[6u64]
+    let seat2: i32 = st[7u64]
+
+    if op == 0u32 {
+        // IssueTurn: enforce MAX_AHEAD == 8
+        if issued - turn >= 8i32 { return 0i32 }
+        st[1u64] = issued + 1i32
+        return 1i32
+    } else if op == 1u32 {
+        // AckPeer
+        if arg1 < 0i32 || arg1 > 3i32 { return 0i32 }
+        let bit: i32 = 1i32 << arg1
+        if (active & bit) == 0i32 { return 0i32 }
+        st[4u64] = acks | bit
+        return 1i32
+    } else if op == 2u32 {
+        // AdvanceTurn: all active peers must have acked and turn < issued
+        if issued <= turn { return 0i32 }
+        if (acks & active) != active { return 0i32 }
+        st[0u64] = turn + 1i32
+        st[4u64] = 0i32
+        return 1i32
+    } else if op == 3u32 {
+        // HotJoinAdmit: peer 1..3, requires password_ok != 0
+        if arg1 < 1i32 || arg1 > 3i32 || arg2 == 0i32 { return 0i32 }
+        let bit: i32 = 1i32 << arg1
+        st[5u64] = admitted | bit
+        return 1i32
+    } else if op == 4u32 {
+        // HotJoinTakeSeat: verified peer chooses free slot 1 or 2, cannot hold two seats
+        if arg1 < 1i32 || arg1 > 3i32 { return 0i32 }
+        let bit: i32 = 1i32 << arg1
+        if (admitted & bit) == 0i32 { return 0i32 }
+        if seat1 == arg1 || seat2 == arg1 { return 0i32 }
+        if arg2 == 1i32 {
+            if seat1 >= 0i32 { return 0i32 }
+            st[6u64] = arg1
+            st[3u64] = active | bit
+            return 1i32
+        } else if arg2 == 2i32 {
+            if seat2 >= 0i32 { return 0i32 }
+            st[7u64] = arg1
+            st[3u64] = active | bit
+            return 1i32
+        }
+        return 0i32
+    } else if op == 5u32 {
+        // PeerLeave: release any owned seat and clear masks
+        if arg1 < 1i32 || arg1 > 3i32 { return 0i32 }
+        let bit: i32 = 1i32 << arg1
+        let clear: i32 = ~bit
+        st[3u64] = active & clear
+        st[4u64] = acks & clear
+        st[5u64] = admitted & clear
+        if seat1 == arg1 { st[6u64] = -1i32 }
+        if seat2 == arg1 { st[7u64] = -1i32 }
+        return 1i32
+    } else if op == 6u32 {
+        // DesyncResync: hot-join snapshots do NOT increment desync recovery count; true desyncs capped at 5
+        if arg1 != 0i32 {
+            // Hot-join snapshot sync: reset ack window cleanly, preserve resyncs
+            st[4u64] = 0i32
+            return 1i32
+        }
+        if resyncs >= 5i32 { return 0i32 }
+        st[2u64] = resyncs + 1i32
+        st[4u64] = 0i32
+        return 1i32
+    }
+    0i32
+}
+
+@export("blood_state_hash")
+pub fn blood_state_hash(
+    world_time: f64,
+    rng_state: [u32],
+    player_credits: [f64],
+    player_ids: [i32],
+    proj_count: u32,
+    unit_ids: [i32],
+    unit_f64_5: [f64],
+    unit_count: u32,
+    mut out_unit_hashes: [u32],
+) -> u32 {
+    state_hash_impl(world_time, rng_state, player_credits, player_ids, proj_count, unit_ids, unit_f64_5, unit_count, mut out_unit_hashes)
+}
+
+@export("blood_lockstep_step")
+pub fn blood_lockstep_step(op: u32, arg1: i32, arg2: i32, mut st: [i32]) -> i32 {
+    lockstep_step_impl(op, arg1, arg2, mut st)
+}

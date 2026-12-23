@@ -205,3 +205,435 @@ test('Section 11: scratch ownership on failures and legacy engine diagnostics',a
   assert.throws(() => T.generateStarCatalog(2,3),/stars/);
   assert.deepEqual(frees,[[16384,100]]); assert.deepEqual(clears,['atmo','clouds','sky']);
 });
+
+test('Section 14: RattleSoaScene & RattleSphereCuller match JS parity across memory growth',async () => {
+  const w = await orbitalEngine();
+  const camera = new T.PerspectiveCamera(60, 16 / 9, 0.5, 100);
+  camera.position.set(0, 0, 10);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
+  const vp = new T.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  const frustum = new T.Frustum().setFromProjectionMatrix(vp, camera.depthClip);
+  const soa = new T.RattleSoaScene({ capacity: 8 });
+  const root = soa.spawn({ meshId: 0, materialId: 0, radius: 1 });
+  const child = soa.spawn({ parent: root, meshId: 0, materialId: 0, radius: 1 });
+  const behind = soa.spawn({ meshId: 1, materialId: 0, radius: 1 });
+  soa.setMeshes([{ indexCount: 36 }, { indexCount: 12, firstIndex: 36, baseVertex: 24 }]);
+  soa.setTransform(root, 1, 0, 0).setTransform(child, 2, 0, 0).setTransform(behind, 0, 0, 50);
+  assert.equal(soa.updateAndCull(frustum, 1), 2);
+  assert.deepEqual([...soa.visibleIndicesView()], [root, child]);
+  assert.deepEqual([...soa.worldMatricesView().subarray(child * 16 + 12, child * 16 + 15)], [3, 0, 0]);
+  const mesh = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshBasicMaterial(), 2);
+  soa.bindIndirectMesh(mesh);
+  assert.equal(mesh.count, 2);
+  assert.equal(mesh.indirect.commands.byteLength, 20);
+  // Grow WASM memory and verify applyDeltas + refreshed views remain valid.
+  w.memory.grow(1);
+  assert.equal(soa.applyDeltas([{ index: behind, px: 0, py: 0, pz: 0 }, { index: root, px: 1, py: 0, pz: 0, visible: false }]), 2);
+  assert.equal(soa.updateAndCull(frustum, 1), 2);
+  assert.deepEqual([...soa.visibleIndicesView()], [child, behind]);
+  // Verify WASM SIMD sphere culler matches JS fallback bit-for-bit across 77 spheres.
+  const spheres = new Float32Array(77 * 4);
+  for (let i = 0; i < 77; i++) {
+    spheres[i * 4] = ((i * 7) % 40) - 20;
+    spheres[i * 4 + 1] = ((i * 11) % 30) - 15;
+    spheres[i * 4 + 2] = 20 - i * 1.5;
+    spheres[i * 4 + 3] = i === 13 ? -1 : i === 29 ? NaN : 1.5;
+  }
+  const culler = new T.RattleSphereCuller();
+  const wasmRes = culler.cull(frustum, spheres);
+  const jsRes = T.cullSpheresBatch(frustum, spheres, undefined, null);
+  assert.equal(wasmRes.visibleCount, jsRes.visibleCount);
+  assert.deepEqual([...wasmRes.mask], [...jsRes.mask]);
+  culler.dispose(); soa.dispose();
+  assert.throws(() => soa.spawn(), /disposed/);
+});
+
+test('Section 15: RattleRig & evalSkinBatch match JS Skeleton.update and fill InstancedSkinAtlas',async () => {
+  await orbitalEngine();
+  const rig = new T.RattleRig(new Int32Array([-1, 0, 1]));
+  rig.setTRS(Float32Array.of(
+    0, 2, 0, 0, 0, 0, 1, 1, 1, 1,
+    1, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+    0, 0, 3, 0, 0, 0, 1, 1, 1, 1,
+  ), 0, 3);
+  assert.equal(rig.update(), 3);
+  const world = rig.worldMatricesView();
+  assert.deepEqual([...world.subarray(32 + 12, 32 + 15)], [1, 2, 3]);
+  const atlas = new T.InstancedSkinAtlas(2);
+  rig.writeAtlasRow(atlas, 1, [2, 0]);
+  assert.equal(atlas.data[384 + 12], 1);
+  assert.equal(atlas.data[384 + 13], 2);
+  assert.equal(atlas.data[384 + 14], 3);
+  assert.equal(atlas.data[384 + 16 + 13], 2);
+  assert.equal(atlas.data[384 + 2 * 16 + 15], 1, 'unused atlas slot padded with identity');
+  // Parity check: WASM evalSkinBatch vs JS fallback vs Skeleton.update with bindMatrix pair.
+  const b0 = new T.Bone(), b1 = new T.Bone();
+  b0.position.set(1, 2, 3); b0.rotation.set(0.2, 0.4, -0.3);
+  b1.position.set(-2, 0.5, 4); b1.scale.set(1, 2, 0.5);
+  b0.add(b1); b0.updateMatrixWorld(true);
+  const inv0 = b0.matrixWorld.clone().invert(), inv1 = b1.matrixWorld.clone().invert();
+  b0.position.x += 2.5; b1.rotation.y += 0.6; b0.updateMatrixWorld(true);
+  const bind = new T.Matrix4().makeTranslation(0.5, -1, 2);
+  const bindInv = bind.clone().invert();
+  const skel = new T.Skeleton([b0, b1], [inv0, inv1]);
+  skel.update(bind, bindInv);
+  const wasmOut = T.evalSkinBatch([b0, b1], [inv0, inv1], { bindMatrix: bind, bindMatrixInverse: bindInv });
+  const jsOut = T.evalSkinBatch([b0, b1], [inv0, inv1], { bindMatrix: bind, bindMatrixInverse: bindInv, engine: null });
+  for (let i = 0; i < 32; i++) {
+    assert.ok(Math.abs(wasmOut[i] - skel.boneMatrices[i]) < 1e-5, `wasm vs Skeleton at ${i}`);
+    assert.ok(Math.abs(jsOut[i] - skel.boneMatrices[i]) < 1e-5, `js vs Skeleton at ${i}`);
+  }
+  const mapped = T.evalSkinBatch([b0, b1], [inv0, inv1], { boneMap: [1], bindMatrix: bind, bindMatrixInverse: bindInv });
+  for (let i = 0; i < 16; i++) assert.ok(Math.abs(mapped[i] - wasmOut[16 + i]) < 1e-6);
+  rig.dispose(); atlas.dispose();
+});
+
+test('Zero-alloc math and InstancedMesh packing cache invalidation',async () => {
+  const { instancesFor } = await import('../src/renderer_common.mjs');
+  const m = new T.Matrix4().compose(new T.Vector3(3, -4, 5),
+    new T.Quaternion().setFromEuler(new T.Euler(0.3, -0.7, 0.5)), new T.Vector3(2, 0.5, 3));
+  assert.ok(Math.abs(m.getMaxScaleOnAxis() - 3) < 1e-12);
+  assert.ok(Math.abs(m.determinant() - 3) < 1e-12);
+  const n3 = new T.Matrix3().getNormalMatrix(m);
+  const ref = new T.Matrix3().setFromMatrix4(m).invert().transpose();
+  for (let i = 0; i < 9; i++) assert.ok(Math.abs(n3.elements[i] - ref.elements[i]) < 1e-6);
+  const inst = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshBasicMaterial(), 2);
+  inst.setMatrixAt(0, m);
+  inst.setColorAt(1, new T.Color(0.25, 0.5, 0.75));
+  const first = instancesFor(inst);
+  assert.equal(instancesFor(inst), first, 'unchanged InstancedMesh reuses cached packed view');
+  assert.equal(first[12], 3);
+  assert.equal(first[24 + 16], 0.25);
+  inst.setMatrixAt(0, new T.Matrix4().makeTranslation(9, 8, 7));
+  const updated = instancesFor(inst);
+  assert.equal(updated[12], 9);
+  assert.equal(updated[13], 8);
+});
+
+test('Phase B: QBVH, Meshlets, SoftBody and NavMesh/NavCrowd WASM parity with JS fallbacks', async () => {
+  const w = await orbitalEngine();
+  // 1. RattleSoaScene QBVH raycast, batch raycast, and box query.
+  const soa = new T.RattleSoaScene({ capacity: 8 });
+  const u0 = soa.spawn({ radius: 1 });
+  const u1 = soa.spawn({ radius: 1 });
+  const u2 = soa.spawn({ radius: 1 });
+  soa.setTransform(u0, 0, 0, -4).setTransform(u1, 0, 0, -10).setTransform(u2, 8, 0, -4);
+  assert.equal(soa.buildQbvh(), 3);
+  const hit = soa.raycast(new T.Vector3(0, 0, 0), new T.Vector3(0, 0, -1));
+  assert.equal(hit.index, u0);
+  assert.ok(Math.abs(hit.distance - 3) < 1e-5);
+  const batch = soa.raycastBatch(Float32Array.of(0,0,0, 0,0,-1, 8,0,0, 0,0,-1, 0,10,0, 0,0,-1));
+  assert.equal(batch.hitCount, 2);
+  assert.deepEqual([...batch.ids], [u0, u2, -1]);
+  const marquee = soa.queryBox(new T.Box3(new T.Vector3(-2, -2, -12), new T.Vector3(2, 2, -2)));
+  assert.deepEqual([...marquee].sort(), [u0, u1]);
+  soa.dispose();
+
+  // 2. MeshletBuilder WASM vs JS fallback + MeshletMesh cut.
+  const gridGeo = new T.PlaneGeometry(32, 32, 24, 24);
+  gridGeo.rotateX(-Math.PI / 2);
+  const wasmHier = T.MeshletBuilder.build(gridGeo, { maxVertices: 32, maxTriangles: 48 });
+  const jsHier = T.MeshletBuilder.build(gridGeo, { maxVertices: 32, maxTriangles: 48, engine: null });
+  assert.equal(w.rattle_meshlet_count(), 0, 'MeshletBuilder clears borrowed WASM slot');
+  assert.equal(wasmHier.indexCount, jsHier.indexCount);
+  assert.equal(wasmHier.lodCount, jsHier.lodCount);
+  assert.equal(wasmHier.patches.length, jsHier.patches.length);
+  assert.equal(wasmHier.meshlets.length, jsHier.meshlets.length);
+  const cam = new T.PerspectiveCamera(60, 16 / 9, 0.1, 500);
+  cam.position.set(0, 10, 0); cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+  const mWasm = new T.MeshletMesh(wasmHier).update(cam, 720, 1);
+  const mJs = new T.MeshletMesh(jsHier).update(cam, 720, 1);
+  assert.equal(mWasm.stats.visibleMeshlets, mJs.stats.visibleMeshlets);
+  assert.equal(mWasm.stats.visibleTriangles, mJs.stats.visibleTriangles);
+  mWasm.dispose(); mJs.dispose();
+
+  // 3. SoftBodyLattice WASM vs JS fallback parity (gravity, bounce, pin, tear, regrow).
+  const sbWasm = T.SoftBodyLattice.buildTetBox(2, 2, 2, 0.5, { origin: new T.Vector3(0, 0.2, 0) });
+  const sbJs = T.SoftBodyLattice.buildTetBox(2, 2, 2, 0.5, { origin: new T.Vector3(0, 0.2, 0), engine: null });
+  sbWasm.pin(0); sbJs.pin(0);
+  sbWasm.addSphere(new T.Vector3(0.5, -0.2, 0.5), 0.35);
+  sbJs.addSphere(new T.Vector3(0.5, -0.2, 0.5), 0.35);
+  for (let i = 0; i < 8; i++) { sbWasm.step(0.016); sbJs.step(0.016); }
+  for (let i = 0; i < sbWasm.positions.length; i++) {
+    assert.ok(sbWasm.positions[i].distanceTo(sbJs.positions[i]) < 1e-4, `softbody pos parity at ${i}`);
+  }
+  const last = sbWasm.positions.length - 1;
+  sbWasm.positions[last].x += 5; sbJs.positions[last].x += 5;
+  sbWasm.step(0.01); sbJs.step(0.01);
+  assert.equal(sbWasm.tets.filter(t => t.torn).length, sbJs.tets.filter(t => t.torn).length);
+  assert.ok(sbWasm.tets.some(t => t.torn));
+  sbWasm.regrowTornConstraints(); sbJs.regrowTornConstraints();
+  assert.equal(sbWasm.tets.filter(t => t.torn).length, 0);
+  sbWasm.dispose(); sbJs.dispose();
+
+  // 4. NavMeshBuilder, NavMesh pathfinding, and NavCrowd WASM vs JS fallback parity.
+  const navGeo = new T.BufferGeometry();
+  navGeo.setAttribute('position', new T.BufferAttribute(Float32Array.of(
+    0,0,0, 0,0,1, 2,0,0, 2,0,1, 3,0,0, 3,0,1, 2,0,3, 3,0,3, 2,-0,1,
+  ), 3));
+  navGeo.setIndex([0,1,2, 2,1,3, 2,3,4, 4,3,5, 8,6,5, 5,6,7]);
+  const navWasm = T.NavMeshBuilder.fromGeometry(navGeo);
+  const navJs = T.NavMeshBuilder.fromGeometry(navGeo, { engine: null });
+  assert.equal(navWasm.polys.length, navJs.polys.length);
+  const pathW = navWasm.findPath([0.25, 0, 0.5], [2.5, 0, 2.75]);
+  const pathJ = navJs.findPath([0.25, 0, 0.5], [2.5, 0, 2.75]);
+  assert.equal(pathW.length, pathJ.length);
+  for (let i = 0; i < pathW.length; i++) {
+    assert.ok(pathW[i].distanceTo(pathJ[i]) < 1e-5, `nav waypoint ${i}`);
+  }
+  const crowdW = new T.NavCrowd(navWasm), crowdJ = new T.NavCrowd(navJs);
+  const a0W = crowdW.addAgent([0.25, 0, 0.5], { radius: 0.2, maxSpeed: 1.5 });
+  const a1W = crowdW.addAgent([2.5, 0, 2.75], { radius: 0.2, maxSpeed: 1.5 });
+  const a0J = crowdJ.addAgent([0.25, 0, 0.5], { radius: 0.2, maxSpeed: 1.5 });
+  const a1J = crowdJ.addAgent([2.5, 0, 2.75], { radius: 0.2, maxSpeed: 1.5 });
+  crowdW.setAgentTarget(a0W, [2.5, 0, 2.75]); crowdW.setAgentTarget(a1W, [0.25, 0, 0.5]);
+  crowdJ.setAgentTarget(a0J, [2.5, 0, 2.75]); crowdJ.setAgentTarget(a1J, [0.25, 0, 0.5]);
+  for (let i = 0; i < 15; i++) { crowdW.update(0.05); crowdJ.update(0.05); }
+  assert.ok(crowdW.getAgent(a0W).position.distanceTo(crowdJ.getAgent(a0J).position) < 1e-3);
+  assert.ok(crowdW.getAgent(a1W).position.distanceTo(crowdJ.getAgent(a1J).position) < 1e-3);
+  navWasm.dispose(); navJs.dispose();
+});
+
+test('SIMD128 RattleSphereCuller resident mode, RattleMatrixBatch parity, and lazy Object3D Euler sync', async () => {
+  await orbitalEngine();
+  // 1. Resident sphere culling parity (SIMD 4-wide + tail + unbounded + non-finite).
+  const cam = new T.PerspectiveCamera(60, 16 / 9, 1, 100);
+  cam.position.set(0, 0, 10); cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+  const frustum = new T.Frustum().setFromProjectionMatrix(
+    new T.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse)
+  );
+  const spheres = Float32Array.of(
+    0, 0, 0, 1,           // visible
+    500, 0, 0, 1,         // culled
+    0, 0, -50, 2,         // visible
+    0, 0, 50, 1,          // behind camera
+    NaN, 0, 0, 1,         // non-finite -> 0
+    NaN, 0, 0, -1,        // negative radius -> always visible
+    0, Infinity, 0, 1,    // non-finite -> 0
+    1, 1, -5, 0.5,        // visible
+    0, 0, -2, 1           // tail (index 8, non-multiple of 4)
+  );
+  const cullerWasm = new T.RattleSphereCuller();
+  const cullerJs = new T.RattleSphereCuller(null);
+  cullerWasm.setSpheres(spheres);
+  cullerJs.setSpheres(spheres);
+  const resW = cullerWasm.cullResident(frustum);
+  const resJ = cullerJs.cullResident(frustum);
+  assert.equal(resW.visibleCount, resJ.visibleCount);
+  assert.deepEqual([...resW.mask], [...resJ.mask]);
+  assert.deepEqual([...resW.mask], [1, 0, 1, 0, 0, 1, 0, 1, 1]);
+  // Update single resident sphere in-place and re-cull without re-uploading full array.
+  cullerWasm.updateSphere(1, 0, 0, -3, 1);
+  cullerJs.updateSphere(1, 0, 0, -3, 1);
+  assert.deepEqual([...cullerWasm.cullResident(frustum).mask], [...cullerJs.cullResident(frustum).mask]);
+  assert.equal(cullerWasm.cullResident(frustum).mask[1], 1);
+  cullerWasm.dispose(); cullerJs.dispose();
+
+  // 2. RattleMatrixBatch SIMD128 vs JS fallback parity (identity copy + full 4x4 products + growth).
+  const batchW = new T.RattleMatrixBatch();
+  const batchJ = new T.RattleMatrixBatch(null);
+  const mA = new T.Matrix4().compose(new T.Vector3(10, -4, 7), new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 1, 0), 0.7), new T.Vector3(2, 1.5, 0.5));
+  const mB = new T.Matrix4().compose(new T.Vector3(-3, 2, 5), new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), -0.4), new T.Vector3(1, 2, 3));
+  const expected = new T.Matrix4().multiplyMatrices(mA, mB);
+  const sW = batchW.slot(), sJ = batchJ.slot();
+  batchW.setLocal(sW, mB.elements); batchJ.setLocal(sJ, mB.elements);
+  batchW.begin(); batchJ.begin();
+  const uW = batchW.addUnit(mA.elements), uJ = batchJ.addUnit(mA.elements);
+  batchW.add(uW, sW, 0); batchJ.add(uJ, sJ, 0);
+  batchW.add(uW, -1, 1); batchJ.add(uJ, -1, 1);
+  const outW = batchW.run(2), outJ = batchJ.run(2);
+  for (let i = 0; i < 16; i++) {
+    assert.ok(Math.abs(outW[i] - expected.elements[i]) < 1e-5, `mul[${i}]`);
+    assert.ok(Math.abs(outW[i] - outJ[i]) < 1e-5, `parity[${i}]`);
+    assert.ok(Math.abs(outW[16 + i] - mA.elements[i]) < 1e-5, `id[${i}]`);
+  }
+  batchW.dispose(); batchJ.dispose();
+
+  // 3. Lazy Euler <-> Quaternion sync on Object3D.
+  const node = new T.Object3D();
+  const qTarget = new T.Quaternion().setFromEuler(new T.Euler(0.3, -0.5, 0.8, 'XYZ'));
+  node.quaternion.copy(qTarget);
+  assert.equal(node.rotation._dirty, true);
+  assert.ok(Math.abs(node.rotation.x - 0.3) < 1e-6);
+  assert.equal(node.rotation._dirty, false);
+  assert.ok(Math.abs(node.rotation.y + 0.5) < 1e-6);
+  assert.ok(Math.abs(node.rotation.z - 0.8) < 1e-6);
+  // Mutate quaternion, then edit a single Euler axis: must refresh first so untouched axes stay intact.
+  node.quaternion.setFromEuler(new T.Euler(0.2, 0.4, -0.6, 'XYZ'));
+  assert.equal(node.rotation._dirty, true);
+  node.rotation.z = 0.1;
+  const roundTrip = new T.Euler().setFromQuaternion(node.quaternion, 'XYZ');
+  assert.ok(Math.abs(roundTrip.x - 0.2) < 1e-6);
+  assert.ok(Math.abs(roundTrip.y - 0.4) < 1e-6);
+  assert.ok(Math.abs(roundTrip.z - 0.1) < 1e-6);
+  // Custom _onChange on quaternion still fires.
+  let fired = 0;
+  node.quaternion._onChange(() => fired++);
+  node.quaternion.set(0, 0, 0, 1);
+  assert.equal(fired, 1);
+});
+
+test('RattleSkinEvaluator pooled SIMD128 skinning and zero-alloc decodeCompressedBlock(..., out)', async () => {
+  const w = await orbitalEngine();
+  // 1. Pooled RattleSkinEvaluator: parity with Skeleton.update across mapped bones, static invBind cache, identity bind fast path & growth.
+  const bones = [];
+  for (let i = 0; i < 6; i++) {
+    const b = new T.Bone();
+    b.position.set(i * 0.5 - 1, i * 0.25, -i * 0.3);
+    b.rotation.set(0.1 * i, -0.2 * i, 0.15 * i);
+    if (i > 0) bones[i - 1].add(b);
+    bones.push(b);
+  }
+  bones[0].updateMatrixWorld(true);
+  const invs = bones.map(b => b.matrixWorld.clone().invert());
+  bones[0].position.x += 1.75;
+  bones[3].rotation.y += 0.55;
+  bones[0].updateMatrixWorld(true);
+
+  const boneMap = new Uint32Array([5, 2, 0, 4]);
+  const bind = new T.Matrix4().makeTranslation(0.25, -0.5, 1.5);
+  const bindInv = bind.clone().invert();
+  const skel = new T.Skeleton(bones, invs);
+  skel.update(bind, bindInv);
+
+  const evalWasm = new T.RattleSkinEvaluator(w);
+  const evalAuto = new T.RattleSkinEvaluator();
+  const evalJs = new T.RattleSkinEvaluator(null);
+  const outW = new Float32Array(boneMap.length * 16);
+  const outA = new Float32Array(boneMap.length * 16);
+  const outJ = new Float32Array(boneMap.length * 16);
+
+  // Mapped + non-identity bind + staticInverseBind cache warm & reuse.
+  const rW1 = evalWasm.eval(bones, invs, { boneMap, bindMatrix: bind, bindMatrixInverse: bindInv, out: outW, staticInverseBind: true });
+  const rA1 = evalAuto.eval(bones, invs, { boneMap, bindMatrix: bind, bindMatrixInverse: bindInv, out: outA, staticInverseBind: true });
+  const rJ1 = evalJs.eval(bones, invs, { boneMap, bindMatrix: bind, bindMatrixInverse: bindInv, out: outJ, staticInverseBind: true });
+  assert.equal(rW1, outW, 'reuses caller output buffer');
+  assert.equal(rA1, outA, 'auto fast-path reuses caller output buffer');
+  assert.equal(rJ1, outJ, 'JS fallback reuses caller output buffer');
+  for (let s = 0; s < boneMap.length; s++) {
+    const bi = boneMap[s];
+    for (let k = 0; k < 16; k++) {
+      assert.ok(Math.abs(outW[s * 16 + k] - skel.boneMatrices[bi * 16 + k]) < 1e-5, `wasm mapped[${s}][${k}]`);
+      assert.ok(Math.abs(outA[s * 16 + k] - skel.boneMatrices[bi * 16 + k]) < 1e-5, `auto mapped[${s}][${k}]`);
+      assert.ok(Math.abs(outJ[s * 16 + k] - skel.boneMatrices[bi * 16 + k]) < 1e-5, `js mapped[${s}][${k}]`);
+    }
+  }
+  // Mutate bone pose + grow WASM memory, reuse cached inverseBindMatrices.
+  bones[2].rotation.x -= 0.4;
+  bones[0].updateMatrixWorld(true);
+  skel.update(bind, bindInv);
+  w.memory.grow(1);
+  evalWasm.eval(bones, invs, { boneMap, bindMatrix: bind, bindMatrixInverse: bindInv, out: outW, staticInverseBind: true });
+  evalAuto.eval(bones, invs, { boneMap, bindMatrix: bind, bindMatrixInverse: bindInv, out: outA, staticInverseBind: true });
+  for (let s = 0; s < boneMap.length; s++) {
+    const bi = boneMap[s];
+    for (let k = 0; k < 16; k++) {
+      assert.ok(Math.abs(outW[s * 16 + k] - skel.boneMatrices[bi * 16 + k]) < 1e-5, `post-grow[${s}][${k}]`);
+      assert.ok(Math.abs(outA[s * 16 + k] - skel.boneMatrices[bi * 16 + k]) < 1e-5, `auto post-grow[${s}][${k}]`);
+    }
+  }
+  // Identity bindMatrix fast path (skips 2 extra 4x4 multiplies).
+  const idMat = new T.Matrix4();
+  skel.update(idMat, idMat);
+  const idW = evalWasm.eval(bones, invs, { bindMatrix: idMat, bindMatrixInverse: idMat });
+  const idA = evalAuto.eval(bones, invs, { bindMatrix: idMat, bindMatrixInverse: idMat });
+  const idJ = evalJs.eval(bones, invs, { bindMatrix: idMat, bindMatrixInverse: idMat });
+  for (let i = 0; i < bones.length * 16; i++) {
+    assert.ok(Math.abs(idW[i] - skel.boneMatrices[i]) < 1e-5, `identity wasm[${i}]`);
+    assert.ok(Math.abs(idA[i] - skel.boneMatrices[i]) < 1e-5, `identity auto[${i}]`);
+    assert.ok(Math.abs(idJ[i] - skel.boneMatrices[i]) < 1e-5, `identity js[${i}]`);
+  }
+  evalWasm.dispose(); evalAuto.dispose(); evalJs.dispose();
+  assert.throws(() => evalWasm.eval(bones, invs), /disposed/);
+
+  // 2. Pooled decodeCompressedBlock(..., out) writes directly into caller buffer across repeated calls & formats.
+  const bc1Red = Uint8Array.from([0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0]);
+  const bc3Alpha = Uint8Array.from([180, 180, 0, 0, 0, 0, 0, 0, ...bc1Red]);
+  const dst16 = new Uint8Array(64);
+  const res1 = T.decodeCompressedBlock(T.BC1Format, bc1Red, 4, 4, dst16);
+  assert.equal(res1, dst16);
+  assert.deepEqual([...dst16.subarray(0, 4)], [255, 0, 0, 255]);
+  const res3 = T.decodeCompressedBlock(T.BC3Format, bc3Alpha, 4, 4, dst16);
+  assert.equal(res3, dst16);
+  assert.deepEqual([...dst16.subarray(0, 4)], [255, 0, 0, 180]);
+  const sub = new Uint8Array(32);
+  const resSub = T.decodeCompressedBlock('BC4', Uint8Array.from([91, 91, 0, 0, 0, 0, 0, 0]), 4, 4, sub);
+  assert.equal(resSub.length, 16);
+  assert.equal(resSub.buffer, sub.buffer);
+  assert.ok(resSub.every(v => v === 91));
+  assert.throws(() => T.decodeCompressedBlock(T.BC1Format, bc1Red, 4, 4, new Uint8Array(8)), RangeError);
+});
+
+test('Blood WASM primary backend accelerates culling, matrix batch, skinning and BC decode with exact parity', async t => {
+  const bloodBytes = await readFile(new URL('../wasm/threert_blood.wasm', import.meta.url));
+  const bloodMod = await WebAssembly.compile(bloodBytes);
+  assert.deepEqual(WebAssembly.Module.imports(bloodMod), [], 'threert_blood.wasm must have zero imports');
+  const bloodInst = await WebAssembly.instantiate(bloodMod, {});
+  const bw = await T.initBloodEngine(bloodInst.exports, { required: true });
+  t.after(async () => { await T.initBloodEngine(null); });
+  assert.equal(bw, bloodInst.exports);
+
+  // 1. RattleSphereCuller (non-resident + resident) on Blood SIMD128 vs JS parity
+  const planes = new Float32Array([
+    1, 0, 0, 10, -1, 0, 0, 10,
+    0, 1, 0, 10, 0, -1, 0, 10,
+    0, 0, 1, 10, 0, 0, -1, 10,
+  ]);
+  const spheres = new Float32Array([
+    0, 0, 0, 1, 25, 0, 0, 1, 999, 0, 0, -1, Number.NaN, 0, 0, 1, -9.5, 0, 0, 1,
+  ]);
+  const cBlood = new T.RattleSphereCuller();
+  const cJs = new T.RattleSphereCuller(null);
+  const rBlood = cBlood.cull(planes, spheres);
+  const rJs = cJs.cull(planes, spheres);
+  assert.equal(rBlood.visibleCount, rJs.visibleCount);
+  assert.deepEqual(rBlood.mask, rJs.mask);
+  cBlood.setSpheres(spheres);
+  bw.memory.grow(1);
+  const rRes = cBlood.cullResident(planes);
+  assert.equal(rRes.visibleCount, rJs.visibleCount);
+  assert.deepEqual(rRes.mask, rJs.mask);
+  cBlood.dispose(); cJs.dispose();
+
+  // 2. RattleMatrixBatch on Blood SIMD128 vs JS parity
+  const mBlood = new T.RattleMatrixBatch();
+  const mJs = new T.RattleMatrixBatch(null);
+  const uMat = new T.Matrix4().makeTranslation(3, -4, 5).elements;
+  const lMat = new T.Matrix4().makeScale(2, 3, 4).elements;
+  const sB = mBlood.slot(), sJ = mJs.slot();
+  mBlood.setLocal(sB, lMat); mJs.setLocal(sJ, lMat);
+  mBlood.begin(); mJs.begin();
+  const uB = mBlood.addUnit(uMat), uJ = mJs.addUnit(uMat);
+  mBlood.add(uB, -1, 0); mBlood.add(uB, sB, 1);
+  mJs.add(uJ, -1, 0); mJs.add(uJ, sJ, 1);
+  const outMB = mBlood.run(2), outMJ = mJs.run(2);
+  for (let i = 0; i < 32; i++) assert.ok(Math.abs(outMB[i] - outMJ[i]) < 1e-5, `mat4[${i}]`);
+  mBlood.dispose(); mJs.dispose();
+
+  // 3. RattleSkinEvaluator + evalSkinBatch on Blood SIMD128 vs JS parity
+  const b0 = new T.Bone(), b1 = new T.Bone();
+  b0.add(b1); b0.position.set(1, 2, -3); b0.rotation.y = 0.5; b1.position.set(0, 4, 1);
+  b0.updateMatrixWorld(true);
+  const invs = [new T.Matrix4().copy(b0.matrixWorld).invert(), new T.Matrix4().copy(b1.matrixWorld).invert()];
+  b0.rotation.y = 1.1; b1.rotation.z = -0.3; b0.updateMatrixWorld(true);
+  const evBlood = new T.RattleSkinEvaluator();
+  const evJs = new T.RattleSkinEvaluator(null);
+  const palB = evBlood.eval([b0, b1], invs, { staticInverseBind: true });
+  const palJ = evJs.eval([b0, b1], invs, { staticInverseBind: true });
+  const batchB = T.evalSkinBatch([b0, b1], invs);
+  for (let i = 0; i < 32; i++) {
+    assert.ok(Math.abs(palB[i] - palJ[i]) < 1e-5, `skin eval[${i}]`);
+    assert.ok(Math.abs(batchB[i] - palJ[i]) < 1e-5, `skin batch[${i}]`);
+  }
+  evBlood.dispose(); evJs.dispose();
+
+  // 4. decodeCompressedBlock works with Blood alone (even when Rust engine is detached)
+  await T.initRattleEngine(null);
+  await T.initBloodEngine(bloodInst.exports, { required: true });
+  const bc1Red = Uint8Array.from([0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0]);
+  const outRgba = new Uint8Array(64);
+  const dec = T.decodeCompressedBlock(T.BC1Format, bc1Red, 4, 4, outRgba);
+  assert.equal(dec, outRgba);
+  assert.deepEqual([...outRgba.subarray(0, 4)], [255, 0, 0, 255]);
+});

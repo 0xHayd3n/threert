@@ -1,0 +1,387 @@
+namespace threert_blood_poc;
+
+/// Evaluates whether a single sphere `(x, y, z, r)` is visible against 6 frustum planes.
+/// Exact parity with `rattle_cull_spheres` in `tools/rt2rs/wasm_engine.rs`:
+/// - `r < 0.0` (unbounded sentinel) -> visible (`1`)
+/// - any non-finite coordinate or radius -> culled (`0`)
+/// - otherwise visible iff `nx*x + ny*y + nz*z + d >= -r` for all 6 planes.
+@inline
+priv fn cull_one_scalar(
+    planes: [f32],
+    x: f32,
+    y: f32,
+    z: f32,
+    r: f32,
+) -> u8 {
+    if r < 0.0f32 {
+        return 1u8
+    }
+    if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z) && std.f32.is_finite(r)) {
+        return 0u8
+    }
+    let neg_r: f32 = -r
+    if planes[0u64] * x + planes[1u64] * y + planes[2u64] * z + planes[3u64] < neg_r { return 0u8 }
+    if planes[4u64] * x + planes[5u64] * y + planes[6u64] * z + planes[7u64] < neg_r { return 0u8 }
+    if planes[8u64] * x + planes[9u64] * y + planes[10u64] * z + planes[11u64] < neg_r { return 0u8 }
+    if planes[12u64] * x + planes[13u64] * y + planes[14u64] * z + planes[15u64] < neg_r { return 0u8 }
+    if planes[16u64] * x + planes[17u64] * y + planes[18u64] * z + planes[19u64] < neg_r { return 0u8 }
+    if planes[20u64] * x + planes[21u64] * y + planes[22u64] * z + planes[23u64] < neg_r { return 0u8 }
+    1u8
+}
+
+/// Validates that all 24 frustum plane floats are finite.
+@inline
+priv fn validate_planes(planes: [f32]) -> bool {
+    if planes.len() < 24u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= 24u64 { break }
+        if !std.f32.is_finite(planes[i]) {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+/// 4-wide SIMD128 frustum test on 4 spheres already in SoA `simd<f32, 4>` registers.
+/// Returns a 4-bit visibility mask (`bit k` = sphere `k` visible).
+@inline(always)
+priv fn test_4_spheres_simd(
+    vx0: simd<f32, 4>, vy0: simd<f32, 4>, vz0: simd<f32, 4>, vd0: simd<f32, 4>,
+    vx1: simd<f32, 4>, vy1: simd<f32, 4>, vz1: simd<f32, 4>, vd1: simd<f32, 4>,
+    vx2: simd<f32, 4>, vy2: simd<f32, 4>, vz2: simd<f32, 4>, vd2: simd<f32, 4>,
+    vx3: simd<f32, 4>, vy3: simd<f32, 4>, vz3: simd<f32, 4>, vd3: simd<f32, 4>,
+    vx4: simd<f32, 4>, vy4: simd<f32, 4>, vz4: simd<f32, 4>, vd4: simd<f32, 4>,
+    vx5: simd<f32, 4>, vy5: simd<f32, 4>, vz5: simd<f32, 4>, vd5: simd<f32, 4>,
+    vzero: simd<f32, 4>,
+    xs: simd<f32, 4>,
+    ys: simd<f32, 4>,
+    zs: simd<f32, 4>,
+    rs: simd<f32, 4>,
+) -> u32 {
+    let neg_r: simd<f32, 4> = std.simd.f32x4.neg(rs)
+    let unbounded: simd<bool, 4> = rs < vzero
+
+    // IEEE-754 exact finiteness of all 4 lanes simultaneously: v - v == 0.0 iff v is finite
+    // (NaN, +Inf, -Inf all yield NaN, and NaN + anything = NaN != 0.0).
+    let fin_sum: simd<f32, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.sub(xs, xs), std.simd.f32x4.sub(ys, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.sub(zs, zs), std.simd.f32x4.sub(rs, rs)),
+    )
+    let finite: simd<bool, 4> = fin_sum == vzero
+
+    let p0: simd<bool, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.mul(vx0, xs), std.simd.f32x4.mul(vy0, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.mul(vz0, zs), vd0),
+    ) >= neg_r
+    let p1: simd<bool, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.mul(vx1, xs), std.simd.f32x4.mul(vy1, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.mul(vz1, zs), vd1),
+    ) >= neg_r
+    let p2: simd<bool, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.mul(vx2, xs), std.simd.f32x4.mul(vy2, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.mul(vz2, zs), vd2),
+    ) >= neg_r
+    let p3: simd<bool, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.mul(vx3, xs), std.simd.f32x4.mul(vy3, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.mul(vz3, zs), vd3),
+    ) >= neg_r
+    let p4: simd<bool, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.mul(vx4, xs), std.simd.f32x4.mul(vy4, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.mul(vz4, zs), vd4),
+    ) >= neg_r
+    let p5: simd<bool, 4> = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.mul(vx5, xs), std.simd.f32x4.mul(vy5, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.mul(vz5, zs), vd5),
+    ) >= neg_r
+
+    let inside: simd<bool, 4> = ((p0 & p1) & (p2 & p3)) & (p4 & p5)
+    let vis: simd<bool, 4> = unbounded | (finite & inside)
+    std.simd.boolx4.bitmask(vis) & 15u32
+}
+
+/// Pure Blood AoS SIMD128 frustum sphere culler (zero `unsafe`, zero heap allocations).
+/// `planes`: 24 `f32` (`6 * [nx, ny, nz, d]`)
+/// `spheres`: `count * 4` `f32` (`[x, y, z, r]` per sphere)
+/// `out_mask`: `count` `u8` (`1` visible, `0` culled)
+/// Returns visible count (`>= 0`) or `-1` on invalid arguments / non-finite planes.
+@overflow(wrap)
+pub fn cull_spheres_impl(planes: [f32], spheres: [f32], mut out_mask: [u8]) -> i32 {
+    let n: u64 = out_mask.len()
+    if n == 0u64 {
+        return 0i32
+    }
+    if !validate_planes(planes) || spheres.len() < n * 4u64 {
+        return -1i32
+    }
+
+    let vx0: simd<f32, 4> = std.simd.f32x4.splat(planes[0u64])
+    let vy0: simd<f32, 4> = std.simd.f32x4.splat(planes[1u64])
+    let vz0: simd<f32, 4> = std.simd.f32x4.splat(planes[2u64])
+    let vd0: simd<f32, 4> = std.simd.f32x4.splat(planes[3u64])
+    let vx1: simd<f32, 4> = std.simd.f32x4.splat(planes[4u64])
+    let vy1: simd<f32, 4> = std.simd.f32x4.splat(planes[5u64])
+    let vz1: simd<f32, 4> = std.simd.f32x4.splat(planes[6u64])
+    let vd1: simd<f32, 4> = std.simd.f32x4.splat(planes[7u64])
+    let vx2: simd<f32, 4> = std.simd.f32x4.splat(planes[8u64])
+    let vy2: simd<f32, 4> = std.simd.f32x4.splat(planes[9u64])
+    let vz2: simd<f32, 4> = std.simd.f32x4.splat(planes[10u64])
+    let vd2: simd<f32, 4> = std.simd.f32x4.splat(planes[11u64])
+    let vx3: simd<f32, 4> = std.simd.f32x4.splat(planes[12u64])
+    let vy3: simd<f32, 4> = std.simd.f32x4.splat(planes[13u64])
+    let vz3: simd<f32, 4> = std.simd.f32x4.splat(planes[14u64])
+    let vd3: simd<f32, 4> = std.simd.f32x4.splat(planes[15u64])
+    let vx4: simd<f32, 4> = std.simd.f32x4.splat(planes[16u64])
+    let vy4: simd<f32, 4> = std.simd.f32x4.splat(planes[17u64])
+    let vz4: simd<f32, 4> = std.simd.f32x4.splat(planes[18u64])
+    let vd4: simd<f32, 4> = std.simd.f32x4.splat(planes[19u64])
+    let vx5: simd<f32, 4> = std.simd.f32x4.splat(planes[20u64])
+    let vy5: simd<f32, 4> = std.simd.f32x4.splat(planes[21u64])
+    let vz5: simd<f32, 4> = std.simd.f32x4.splat(planes[22u64])
+    let vd5: simd<f32, 4> = std.simd.f32x4.splat(planes[23u64])
+    let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    let n4: u64 = n & ~3u64
+    loop {
+        if i >= n4 { break }
+        let b: u64 = i * 4u64
+        let xs: simd<f32, 4> = std.simd.f32x4.from_array([
+            spheres[b],
+            spheres[b + 4u64],
+            spheres[b + 8u64],
+            spheres[b + 12u64],
+        ])
+        let ys: simd<f32, 4> = std.simd.f32x4.from_array([
+            spheres[b + 1u64],
+            spheres[b + 5u64],
+            spheres[b + 9u64],
+            spheres[b + 13u64],
+        ])
+        let zs: simd<f32, 4> = std.simd.f32x4.from_array([
+            spheres[b + 2u64],
+            spheres[b + 6u64],
+            spheres[b + 10u64],
+            spheres[b + 14u64],
+        ])
+        let rs: simd<f32, 4> = std.simd.f32x4.from_array([
+            spheres[b + 3u64],
+            spheres[b + 7u64],
+            spheres[b + 11u64],
+            spheres[b + 15u64],
+        ])
+        let bits: u32 = test_4_spheres_simd(
+            vx0, vy0, vz0, vd0,
+            vx1, vy1, vz1, vd1,
+            vx2, vy2, vz2, vd2,
+            vx3, vy3, vz3, vd3,
+            vx4, vy4, vz4, vd4,
+            vx5, vy5, vz5, vd5,
+            vzero, xs, ys, zs, rs,
+        )
+        let m0: u8 = (bits & 1u32).to_u8()
+        let m1: u8 = ((bits >> 1u32) & 1u32).to_u8()
+        let m2: u8 = ((bits >> 2u32) & 1u32).to_u8()
+        let m3: u8 = ((bits >> 3u32) & 1u32).to_u8()
+        out_mask[i] = m0
+        out_mask[i + 1u64] = m1
+        out_mask[i + 2u64] = m2
+        out_mask[i + 3u64] = m3
+        visible = visible + m0.to_u64() + m1.to_u64() + m2.to_u64() + m3.to_u64()
+        i = i + 4u64
+    }
+
+    loop {
+        if i >= n { break }
+        let b: u64 = i * 4u64
+        let v: u8 = cull_one_scalar(planes, spheres[b], spheres[b + 1u64], spheres[b + 2u64], spheres[b + 3u64])
+        out_mask[i] = v
+        visible = visible + v.to_u64()
+        i = i + 1u64
+    }
+
+    visible.to_i32()
+}
+
+/// Pure Blood SoA SIMD128 frustum sphere culler (direct contiguous `v128.load`, zero transpose).
+@overflow(wrap)
+pub fn cull_spheres_soa_impl(
+    planes: [f32],
+    xs_in: [f32],
+    ys_in: [f32],
+    zs_in: [f32],
+    rs_in: [f32],
+    mut out_mask: [u8],
+) -> i32 {
+    let n: u64 = out_mask.len()
+    if n == 0u64 {
+        return 0i32
+    }
+    if !validate_planes(planes)
+        || xs_in.len() < n
+        || ys_in.len() < n
+        || zs_in.len() < n
+        || rs_in.len() < n
+    {
+        return -1i32
+    }
+
+    let vx0: simd<f32, 4> = std.simd.f32x4.splat(planes[0u64])
+    let vy0: simd<f32, 4> = std.simd.f32x4.splat(planes[1u64])
+    let vz0: simd<f32, 4> = std.simd.f32x4.splat(planes[2u64])
+    let vd0: simd<f32, 4> = std.simd.f32x4.splat(planes[3u64])
+    let vx1: simd<f32, 4> = std.simd.f32x4.splat(planes[4u64])
+    let vy1: simd<f32, 4> = std.simd.f32x4.splat(planes[5u64])
+    let vz1: simd<f32, 4> = std.simd.f32x4.splat(planes[6u64])
+    let vd1: simd<f32, 4> = std.simd.f32x4.splat(planes[7u64])
+    let vx2: simd<f32, 4> = std.simd.f32x4.splat(planes[8u64])
+    let vy2: simd<f32, 4> = std.simd.f32x4.splat(planes[9u64])
+    let vz2: simd<f32, 4> = std.simd.f32x4.splat(planes[10u64])
+    let vd2: simd<f32, 4> = std.simd.f32x4.splat(planes[11u64])
+    let vx3: simd<f32, 4> = std.simd.f32x4.splat(planes[12u64])
+    let vy3: simd<f32, 4> = std.simd.f32x4.splat(planes[13u64])
+    let vz3: simd<f32, 4> = std.simd.f32x4.splat(planes[14u64])
+    let vd3: simd<f32, 4> = std.simd.f32x4.splat(planes[15u64])
+    let vx4: simd<f32, 4> = std.simd.f32x4.splat(planes[16u64])
+    let vy4: simd<f32, 4> = std.simd.f32x4.splat(planes[17u64])
+    let vz4: simd<f32, 4> = std.simd.f32x4.splat(planes[18u64])
+    let vd4: simd<f32, 4> = std.simd.f32x4.splat(planes[19u64])
+    let vx5: simd<f32, 4> = std.simd.f32x4.splat(planes[20u64])
+    let vy5: simd<f32, 4> = std.simd.f32x4.splat(planes[21u64])
+    let vz5: simd<f32, 4> = std.simd.f32x4.splat(planes[22u64])
+    let vd5: simd<f32, 4> = std.simd.f32x4.splat(planes[23u64])
+    let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    let n4: u64 = n & ~3u64
+    loop {
+        if i >= n4 { break }
+        let xs: simd<f32, 4> = std.simd.f32x4.load_slice(xs_in, i)
+        let ys: simd<f32, 4> = std.simd.f32x4.load_slice(ys_in, i)
+        let zs: simd<f32, 4> = std.simd.f32x4.load_slice(zs_in, i)
+        let rs: simd<f32, 4> = std.simd.f32x4.load_slice(rs_in, i)
+        let bits: u32 = test_4_spheres_simd(
+            vx0, vy0, vz0, vd0,
+            vx1, vy1, vz1, vd1,
+            vx2, vy2, vz2, vd2,
+            vx3, vy3, vz3, vd3,
+            vx4, vy4, vz4, vd4,
+            vx5, vy5, vz5, vd5,
+            vzero, xs, ys, zs, rs,
+        )
+        let m0: u8 = (bits & 1u32).to_u8()
+        let m1: u8 = ((bits >> 1u32) & 1u32).to_u8()
+        let m2: u8 = ((bits >> 2u32) & 1u32).to_u8()
+        let m3: u8 = ((bits >> 3u32) & 1u32).to_u8()
+        out_mask[i] = m0
+        out_mask[i + 1u64] = m1
+        out_mask[i + 2u64] = m2
+        out_mask[i + 3u64] = m3
+        visible = visible + m0.to_u64() + m1.to_u64() + m2.to_u64() + m3.to_u64()
+        i = i + 4u64
+    }
+
+    loop {
+        if i >= n { break }
+        let v: u8 = cull_one_scalar(planes, xs_in[i], ys_in[i], zs_in[i], rs_in[i])
+        out_mask[i] = v
+        visible = visible + v.to_u64()
+        i = i + 1u64
+    }
+
+    visible.to_i32()
+}
+
+@export("blood_cull_spheres")
+pub fn blood_cull_spheres(planes: [f32], spheres: [f32], mut out_mask: [u8]) -> i32 {
+    cull_spheres_impl(planes, spheres, mut out_mask)
+}
+
+@export("blood_cull_spheres_soa")
+pub fn blood_cull_spheres_soa(
+    planes: [f32],
+    xs_in: [f32],
+    ys_in: [f32],
+    zs_in: [f32],
+    rs_in: [f32],
+    mut out_mask: [u8],
+) -> i32 {
+    cull_spheres_soa_impl(planes, xs_in, ys_in, zs_in, rs_in, mut out_mask)
+}
+
+/// Pure Blood f64x2 SIMD128 frustum culler (zero `unsafe`, zero heap allocations).
+/// Exact bit-for-bit replacement for `wasm/threert-cull.rs`:
+/// - `planes`: 24 `f64` (`6 * [nx, ny, nz, d]`)
+/// - `spheres_soa`: `4 * n` `f64` (`xs[0..n]`, `ys[0..n]`, `zs[0..n]`, `rs[0..n]`, `n` even)
+/// - `out_bits`: `n / 2` `u8`, 2 bits per byte (`bit 0` = sphere `i` outside, `bit 1` = sphere `i+1` outside)
+/// Keeps exact IEEE-754 f64 operation order matching `THREE.Frustum.intersectsSphere`.
+/// Returns number of bytes written (`n / 2`), or `-1` on invalid arguments.
+@overflow(wrap)
+pub fn cull_spheres_f64_impl(planes: [f64], spheres_soa: [f64], count: u32, mut out_bits: [u8]) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 {
+        return 0i32
+    }
+    if (n & 1u64) != 0u64 || planes.len() < 24u64 || spheres_soa.len() < 4u64 * n || out_bits.len() < (n >> 1u64) {
+        return -1i32
+    }
+
+    let vx0: simd<f64, 2> = std.simd.f64x2.splat(planes[0u64])
+    let vy0: simd<f64, 2> = std.simd.f64x2.splat(planes[1u64])
+    let vz0: simd<f64, 2> = std.simd.f64x2.splat(planes[2u64])
+    let vd0: simd<f64, 2> = std.simd.f64x2.splat(planes[3u64])
+    let vx1: simd<f64, 2> = std.simd.f64x2.splat(planes[4u64])
+    let vy1: simd<f64, 2> = std.simd.f64x2.splat(planes[5u64])
+    let vz1: simd<f64, 2> = std.simd.f64x2.splat(planes[6u64])
+    let vd1: simd<f64, 2> = std.simd.f64x2.splat(planes[7u64])
+    let vx2: simd<f64, 2> = std.simd.f64x2.splat(planes[8u64])
+    let vy2: simd<f64, 2> = std.simd.f64x2.splat(planes[9u64])
+    let vz2: simd<f64, 2> = std.simd.f64x2.splat(planes[10u64])
+    let vd2: simd<f64, 2> = std.simd.f64x2.splat(planes[11u64])
+    let vx3: simd<f64, 2> = std.simd.f64x2.splat(planes[12u64])
+    let vy3: simd<f64, 2> = std.simd.f64x2.splat(planes[13u64])
+    let vz3: simd<f64, 2> = std.simd.f64x2.splat(planes[14u64])
+    let vd3: simd<f64, 2> = std.simd.f64x2.splat(planes[15u64])
+    let vx4: simd<f64, 2> = std.simd.f64x2.splat(planes[16u64])
+    let vy4: simd<f64, 2> = std.simd.f64x2.splat(planes[17u64])
+    let vz4: simd<f64, 2> = std.simd.f64x2.splat(planes[18u64])
+    let vd4: simd<f64, 2> = std.simd.f64x2.splat(planes[19u64])
+    let vx5: simd<f64, 2> = std.simd.f64x2.splat(planes[20u64])
+    let vy5: simd<f64, 2> = std.simd.f64x2.splat(planes[21u64])
+    let vz5: simd<f64, 2> = std.simd.f64x2.splat(planes[22u64])
+    let vd5: simd<f64, 2> = std.simd.f64x2.splat(planes[23u64])
+
+    let off_y: u64 = n
+    let off_z: u64 = n * 2u64
+    let off_r: u64 = n * 3u64
+
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let x: simd<f64, 2> = std.simd.f64x2.load_slice(spheres_soa, i)
+        let y: simd<f64, 2> = std.simd.f64x2.load_slice(spheres_soa, off_y + i)
+        let z: simd<f64, 2> = std.simd.f64x2.load_slice(spheres_soa, off_z + i)
+        let limit: simd<f64, 2> = std.simd.f64x2.neg(std.simd.f64x2.load_slice(spheres_soa, off_r + i))
+
+        let d0: simd<f64, 2> = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x, vx0), std.simd.f64x2.mul(y, vy0)), std.simd.f64x2.mul(z, vz0)), vd0)
+        let d1: simd<f64, 2> = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x, vx1), std.simd.f64x2.mul(y, vy1)), std.simd.f64x2.mul(z, vz1)), vd1)
+        let d2: simd<f64, 2> = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x, vx2), std.simd.f64x2.mul(y, vy2)), std.simd.f64x2.mul(z, vz2)), vd2)
+        let d3: simd<f64, 2> = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x, vx3), std.simd.f64x2.mul(y, vy3)), std.simd.f64x2.mul(z, vz3)), vd3)
+        let d4: simd<f64, 2> = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x, vx4), std.simd.f64x2.mul(y, vy4)), std.simd.f64x2.mul(z, vz4)), vd4)
+        let d5: simd<f64, 2> = std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.add(std.simd.f64x2.mul(x, vx5), std.simd.f64x2.mul(y, vy5)), std.simd.f64x2.mul(z, vz5)), vd5)
+
+        let outside: simd<bool, 2> = (((d0 < limit) | (d1 < limit)) | ((d2 < limit) | (d3 < limit))) | ((d4 < limit) | (d5 < limit))
+        out_bits[i >> 1u64] = (std.simd.boolx2.bitmask(outside) & 3u32).to_u8()
+        i = i + 2u64
+    }
+    (n >> 1u64).to_i32()
+}
+
+@export("blood_cull_spheres_f64")
+pub fn blood_cull_spheres_f64(planes: [f64], spheres_soa: [f64], count: u32, mut out_bits: [u8]) -> i32 {
+    cull_spheres_f64_impl(planes, spheres_soa, count, mut out_bits)
+}

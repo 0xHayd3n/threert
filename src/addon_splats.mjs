@@ -1,6 +1,6 @@
 import {BufferAttribute, CustomBlending, InstancedBufferAttribute, InstancedBufferGeometry,
   Matrix4, Mesh, OneFactor, OneMinusSrcAlphaFactor, ShaderMaterial, Vector2} from './scene.impl.mjs';
-import {asBytes, engine} from './engine_abi.mjs';
+import {asBytes, bloodEngine, engine} from './engine_abi.mjs';
 
 const f = Math.fround;
 
@@ -21,11 +21,23 @@ export class SplatSorter {
       this.order = new Uint32Array(n); this.temp = new Uint32Array(n);
       this.depth = new Float32Array(n); this.keys = new Uint32Array(this.depth.buffer);
     }
+    const bw = this.wasm === undefined ? bloodEngine : null;
     const w = this.wasm === undefined ? engine : this.wasm;
     const x = f(viewCol2[0]), y = f(viewCol2[1]), z = f(viewCol2[2]), bias = f(viewCol2[3]);
     const near = f(nearClip), far = f(farClip);
     let count = 0;
-    if (n && w?.rattle_sort_splats) {
+    if (n && bw?.blood_sort_splats) {
+      const total = n * 24;
+      const ptr = bw.blood_alloc(total, 16) >>> 0;
+      if (!ptr) throw new Error('Cannot allocate Blood splat sort scratch');
+      try {
+        const keysPtr = ptr + n * 12, tempPtr = keysPtr + n * 4, outPtr = tempPtr + n * 4;
+        new Float32Array(bw.memory.buffer, ptr, 3 * n).set(centers);
+        count = bw.blood_sort_splats(ptr, 3 * n, n >>> 0, x, y, z, bias, near, far, keysPtr, n, tempPtr, n, outPtr, n);
+        if (!Number.isInteger(count) || count < 0 || count > n) throw new RangeError('Invalid Blood splat count');
+        this.order.set(new Uint32Array(bw.memory.buffer, outPtr, count));
+      } finally { bw.blood_free(ptr, total); }
+    } else if (n && w?.rattle_sort_splats) {
       // Optional ABI: (xyzPtr, count, vx, vy, vz, vw, near, far, outPtr) -> visible.
       // Copy out before freeing the scratch block; WASM can grow during sort.
       const ptr = w.rattle_alloc(n*16), out = ptr+n*12;

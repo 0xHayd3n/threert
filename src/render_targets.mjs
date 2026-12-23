@@ -43,7 +43,14 @@ function uuid() {
 class EventSource {
   constructor() {
     Object.defineProperty(this,'id',{value:nextId++});
-    this.uuid = uuid();
+  }
+  get uuid() {
+    const value = uuid();
+    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
+    return value;
+  }
+  set uuid(value) {
+    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
   }
   addEventListener(type,listener) {
     this._listeners ??= Object.create(null);
@@ -83,23 +90,51 @@ export class Disposable extends EventSource {
   }
 }
 class TextureSource {
-  isSource = true; uuid = uuid(); dataReady = true; version = 0;
+  isSource = true; dataReady = true; version = 0;
   constructor(data) { this.data = data; }
+  get uuid() {
+    const value = uuid();
+    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
+    return value;
+  }
+  set uuid(value) {
+    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
+  }
   set needsUpdate(v) { if (v) this.version++; }
 }
 export class Texture extends Disposable {
   // The full entry point supplies the serializable Source class after scene initialization.
   static Source = TextureSource;
-  isTexture = true; version = 0; _needsUpdate = false; updateRanges = [];
+  static _staticTexRev = 1;
+  static _anySamplerVersion = 1;
+  isTexture = true; version = 0; _needsUpdate = false; _isDynamicTex = false; updateRanges = [];
   name = ''; userData = {}; mipmaps = []; mapping = 300; channel = 0; onUpdate = null;
   offset = new Vector2(); center = new Vector2(); rotation = 0; matrix = new Matrix3(); matrixAutoUpdate = true;
-  colorSpace = ''; flipY = true; anisotropy = 1; unpackAlignment = 4; premultiplyAlpha = false;
-  repeat = new Vector2(1,1); generateMipmaps = true;
-  wrapS = ClampToEdgeWrapping; wrapT = ClampToEdgeWrapping;
-  magFilter = LinearFilter; minFilter = LinearMipmapLinearFilter;
+  colorSpace = ''; flipY = true; unpackAlignment = 4; premultiplyAlpha = false;
+  repeat = new Vector2(1,1);
+  _samplerVersion = 0; _anisotropy = 1; _generateMipmaps = true;
+  _wrapS = ClampToEdgeWrapping; _wrapT = ClampToEdgeWrapping; _wrapR = undefined;
+  _magFilter = LinearFilter; _minFilter = LinearMipmapLinearFilter;
   constructor(image = null,format = RGBAFormat,type) { super(); this.source = new Texture.Source(image); this.format = format; this.type = type; }
+  get anisotropy() { return this._anisotropy; }
+  set anisotropy(v) { if (this._anisotropy !== v) { this._anisotropy = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
+  get generateMipmaps() { return this._generateMipmaps; }
+  set generateMipmaps(v) { if (this._generateMipmaps !== v) { this._generateMipmaps = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
+  get wrapS() { return this._wrapS; }
+  set wrapS(v) { if (this._wrapS !== v) { this._wrapS = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
+  get wrapT() { return this._wrapT; }
+  set wrapT(v) { if (this._wrapT !== v) { this._wrapT = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
+  get wrapR() { return this._wrapR; }
+  set wrapR(v) { if (this._wrapR !== v) { this._wrapR = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
+  get magFilter() { return this._magFilter; }
+  set magFilter(v) { if (this._magFilter !== v) { this._magFilter = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
+  get minFilter() { return this._minFilter; }
+  set minFilter(v) { if (this._minFilter !== v) { this._minFilter = v; this._samplerVersion++; Texture._anySamplerVersion++; } }
   get image() { return this.source.data; }
-  set image(image) { this.source.data = image; }
+  set image(image) {
+    if (this.source.data !== image && !this._isDynamicTex) Texture._staticTexRev++;
+    this.source.data = image;
+  }
   updateMatrix() {
     this.matrix.setUvTransform(this.offset.x,this.offset.y,this.repeat.x,this.repeat.y,this.rotation,this.center.x,this.center.y);
   }
@@ -126,13 +161,20 @@ export class Texture extends Disposable {
   get needsUpdate() { return this._needsUpdate; }
   set needsUpdate(v) {
     this._needsUpdate = !!v;
-    if (v) { this.isDisposed = false; this.version++; this.source.needsUpdate = true; }
+    if (v) {
+      this.isDisposed = false; this.version++; this.source.needsUpdate = true;
+      if (!this._isDynamicTex) {
+        if (this.version >= 3) this._isDynamicTex = true;
+        Texture._staticTexRev++;
+      }
+    }
   }
+  dispose() { super.dispose(); Texture._staticTexRev++; }
   addUpdateRange(start,count) { this.updateRanges.push({start,count}); return this; }
   clearUpdateRanges() { this.updateRanges.length = 0; return this; }
 }
 export class DepthTexture extends Texture {
-  isDepthTexture = true; generateMipmaps = false; magFilter = NearestFilter; minFilter = NearestFilter;
+  isDepthTexture = true;
   constructor(width = 1,height = 1,type,mapping = 300,wrapS = ClampToEdgeWrapping,wrapT = ClampToEdgeWrapping,
     magFilter = NearestFilter,minFilter = NearestFilter,anisotropy = 1,format = DepthFormat) {
     const types = [UnsignedShortType,UnsignedIntType,UnsignedInt248Type,FloatType];
@@ -142,6 +184,7 @@ export class DepthTexture extends Texture {
     type ??= format===DepthStencilFormat || format===Depth24PlusStencil8Format ? UnsignedInt248Type :
       format===Depth32FloatFormat ? FloatType : UnsignedIntType;
     super({width,height},format,type);
+    this.generateMipmaps = false;
     Object.assign(this,{mapping,wrapS,wrapT,magFilter,minFilter,anisotropy,flipY:false,compareFunction:null});
   }
   copy(src) {
@@ -151,9 +194,10 @@ export class DepthTexture extends Texture {
   }
 }
 export class CompressedTexture extends Texture {
-  isCompressedTexture = true; generateMipmaps = false;
+  isCompressedTexture = true;
   constructor(mipmaps = [],width = 1,height = 1,format = BC1Format) {
     super({width,height}); this.mipmaps = mipmaps; this.format = format;
+    this.generateMipmaps = false;
     if (mipmaps.length < 2) this.minFilter = LinearFilter;
   }
 }
@@ -161,7 +205,9 @@ const withLayers = Base => class extends Base {
   layerUpdates = new Set();
   addLayerUpdate(layer) {
     if (!Number.isInteger(layer) || layer < 0 || layer >= this.depth) throw new RangeError('Invalid array texture layer');
-    this.layerUpdates.add(layer); return this;
+    this.layerUpdates.add(layer);
+    if (!this._isDynamicTex) Texture._staticTexRev++;
+    return this;
   }
   clearLayerUpdates() { this.layerUpdates.clear(); return this; }
 };
@@ -170,19 +216,20 @@ export class CompressedArrayTexture extends withLayers(CompressedTexture) {
   constructor(mipmaps,width,height,depth = 1,format) { super(mipmaps,width,height,format); this.image.depth = depth; }
 }
 export class DataArrayTexture extends withLayers(Texture) {
-  isDataArrayTexture = true; generateMipmaps = false; minFilter = NearestFilter; magFilter = NearestFilter;
+  isDataArrayTexture = true;
   constructor(data = null,width = 1,height = 1,depth = 1,format = RGBAFormat,type) {
     super({data,width,height,depth},format,type);
+    this.generateMipmaps = false; this.minFilter = NearestFilter; this.magFilter = NearestFilter;
   }
   get data() { return this.image.data; }
   set data(data) { this.image.data = data; }
 }
 export class Data3DTexture extends Texture {
-  isData3DTexture = true; generateMipmaps = false; unpackAlignment = 1;
-  minFilter = LinearFilter; magFilter = LinearFilter;
-  wrapS = RepeatWrapping; wrapT = RepeatWrapping; wrapR = RepeatWrapping;
+  isData3DTexture = true; unpackAlignment = 1;
   constructor(data = null,width = 1,height = 1,depth = 1,format = RGBAFormat,type) {
     super({data,width,height,depth},format,type);
+    this.generateMipmaps = false; this.minFilter = LinearFilter; this.magFilter = LinearFilter;
+    this.wrapS = RepeatWrapping; this.wrapT = RepeatWrapping; this.wrapR = RepeatWrapping;
   }
   get data() { return this.image.data; }
   set data(data) { this.image.data = data; }
@@ -236,17 +283,19 @@ export class RenderTarget extends Disposable {
   constructor(width = 1,height = 1,options = {}) {
     super();
     if (typeof width === 'object') { options = width; ({width = 1,height = 1} = options); }
-    const {format = RGBAFormat,samples = 1,depthBuffer = true,stencilBuffer = false,depthTexture = null,
+    const {format = RGBAFormat,formats = null,samples = 1,depthBuffer = true,stencilBuffer = false,depthTexture = null,
       mipmaps = options.generateMipmaps ?? false,ownsDepthTexture = true,count = 1,depth = 1,kind} = options;
-    if (!Number.isInteger(count) || count<1 || count>4) throw new RangeError('Expected 1–4 color attachments');
-    Object.assign(this,{width,height,depth,count,format,samples,depthBuffer,stencilBuffer,depthTexture,mipmaps,ownsDepthTexture});
+    if (!Number.isInteger(count) || count<0 || count>4 || (count===0 && !depthBuffer && !stencilBuffer && !depthTexture)) {
+      throw new RangeError('Expected 1–4 color attachments (or 0 for depth-only targets)');
+    }
+    Object.assign(this,{width,height,depth,count,format,formats:formats ? [...formats] : null,samples,depthBuffer,stencilBuffer,depthTexture,mipmaps,ownsDepthTexture});
     this.viewport = new Vector4(0,0,width,height); this.scissor = this.viewport.clone(); this.scissorTest = false;
     this.resolveDepthBuffer = options.resolveDepthBuffer ?? true; this.resolveStencilBuffer = options.resolveStencilBuffer ?? true;
-    this.textures = Array.from({length:count},() => Object.assign(targetTexture(kind,width,height,depth),{
-      format,type:options.type,isRenderTargetTexture:true,generateMipmaps:mipmaps,flipY:false,colorSpace:options.colorSpace ?? '',
+    this.textures = Array.from({length:count},(_,i) => Object.assign(targetTexture(kind,width,height,depth),{
+      format:formats?.[i] ?? format,type:options.type,isRenderTargetTexture:true,generateMipmaps:mipmaps,flipY:false,colorSpace:options.colorSpace ?? '',
       minFilter:options.minFilter ?? (mipmaps ? LinearMipmapLinearFilter : LinearFilter),magFilter:options.magFilter ?? LinearFilter}));
     this.isWebGLMultipleRenderTargets = count>1 || !!options.multiple;
-    resize(depthTexture,width,height);
+    resize(depthTexture,width,height,kind==='array' ? depth : undefined);
   }
   setSize(width,height,depth = this.depth) {
     this.viewport.set(0,0,width,height); this.scissor.copy(this.viewport);
@@ -254,13 +303,13 @@ export class RenderTarget extends Disposable {
     if (this.width===width && this.height===height && this.depth===depth) return this;
     Object.assign(this,{width,height,depth}); this.version++;
     for (const t of this.textures) resize(t,width,height,t.isDataArrayTexture || t.isData3DTexture ? depth : undefined);
-    resize(this.depthTexture,width,height); return this;
+    resize(this.depthTexture,width,height,this.isWebGLArrayRenderTarget ? depth : undefined); return this;
   }
   clone() {
-    const {width,height,depth,count,format,samples,depthBuffer,stencilBuffer,depthTexture,mipmaps,textures:[t]} = this;
-    const options = {count,format,samples,depthBuffer,stencilBuffer,mipmaps,type:t.type,colorSpace:t.colorSpace,
+    const {width,height,depth,count,format,formats,samples,depthBuffer,stencilBuffer,depthTexture,mipmaps,textures:[t]} = this;
+    const options = {count,format,formats,samples,depthBuffer,stencilBuffer,mipmaps,type:t?.type,colorSpace:t?.colorSpace,
       resolveDepthBuffer:this.resolveDepthBuffer,resolveStencilBuffer:this.resolveStencilBuffer,
-      minFilter:t.minFilter,magFilter:t.magFilter,depthTexture:depthTexture?.clone()};
+      minFilter:t?.minFilter,magFilter:t?.magFilter,depthTexture:depthTexture?.clone()};
     const copy = this.isWebGLCubeRenderTarget ? new WebGLCubeRenderTarget(width,options) :
       this.isWebGL3DRenderTarget || this.isWebGLArrayRenderTarget ? new this.constructor(width,height,depth,options) :
       this instanceof WebGLMultipleRenderTargets ? new WebGLMultipleRenderTargets(width,height,count,options) :

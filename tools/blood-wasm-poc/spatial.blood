@@ -1,0 +1,302 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Phase D: Blood Zero-Alloc Splat Depth Sorter + SIMD128 4-Wide AABB Spatial Queries
+// Zero `unsafe`, `@budget(max_heap_allocs: 0)`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn splat_desc_key(depth: f32) -> u32 {
+    let bits: u32 = std.f32.to_bits(depth)
+    if (bits & 0x8000_0000u32) == 0u32 { bits ^ 0x7fff_ffffu32 } else { bits }
+}
+
+/// Stable far-to-near Gaussian splat & translucent depth sorter.
+/// Exact parity with `crates/core/src/splat_sort.rt` and `addon_splats.mjs`.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+/// Returns visible count (`>= 0`) or `-1` on invalid arguments.
+@overflow(wrap)
+pub fn sort_splats_impl(
+    centers_xyz: [f32],
+    count: u32,
+    vx: f32, vy: f32, vz: f32, vw: f32,
+    near_clip: f32, far_clip: f32,
+    mut keys: [u32],
+    mut temp: [u32],
+    mut out_order: [u32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if centers_xyz.len() < n * 3u64 || keys.len() < n || temp.len() < n || out_order.len() < n {
+        return -1i32
+    }
+
+    let hist: [u32; 1024] = [0u32; 1024]
+    let vis: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let j: u64 = i * 3u64
+        let d: f32 = -(centers_xyz[j] * vx + centers_xyz[j + 1u64] * vy + centers_xyz[j + 2u64] * vz + vw)
+        if d >= near_clip && d <= far_clip && std.f32.is_finite(d) {
+            let k: u32 = splat_desc_key(d)
+            keys[i] = k
+            out_order[vis] = i.to_u32()
+            vis = vis + 1u64
+            let b0: u64 = (k & 255u32).to_u64()
+            let b1: u64 = 256u64 + ((k >> 8u32) & 255u32).to_u64()
+            let b2: u64 = 512u64 + ((k >> 16u32) & 255u32).to_u64()
+            let b3: u64 = 768u64 + (k >> 24u32).to_u64()
+            hist[b0] = hist[b0] + 1u32
+            hist[b1] = hist[b1] + 1u32
+            hist[b2] = hist[b2] + 1u32
+            hist[b3] = hist[b3] + 1u32
+        }
+        i = i + 1u64
+    }
+    if vis <= 1u64 {
+        return vis.to_i32()
+    }
+
+    // 4-pass 8-bit LSD radix sort (even number of passes => final result lands in `out_order`)
+    let pass: u64 = 0u64
+    loop {
+        if pass >= 4u64 { break }
+        let off: u64 = pass * 256u64
+        let shift: u32 = (pass * 8u64).to_u32()
+        let sum: u32 = 0u32
+        let b: u64 = 0u64
+        loop {
+            if b >= 256u64 { break }
+            let c: u32 = hist[off + b]
+            hist[off + b] = sum
+            sum = sum + c
+            b = b + 1u64
+        }
+        let k: u64 = 0u64
+        if (pass & 1u64) == 0u64 {
+            loop {
+                if k >= vis { break }
+                let id: u32 = out_order[k]
+                let bkt: u64 = off + ((keys[id.to_u64()] >> shift) & 255u32).to_u64()
+                let dst: u64 = hist[bkt].to_u64()
+                hist[bkt] = (dst + 1u64).to_u32()
+                temp[dst] = id
+                k = k + 1u64
+            }
+        } else {
+            loop {
+                if k >= vis { break }
+                let id: u32 = temp[k]
+                let bkt: u64 = off + ((keys[id.to_u64()] >> shift) & 255u32).to_u64()
+                let dst: u64 = hist[bkt].to_u64()
+                hist[bkt] = (dst + 1u64).to_u32()
+                out_order[dst] = id
+                k = k + 1u64
+            }
+        }
+        pass = pass + 1u64
+    }
+    vis.to_i32()
+}
+
+/// 4-wide SIMD128 AABB batch raycaster (`@budget(max_heap_allocs: 0)`).
+/// - `boxes_soa`: `6 * box_count` f32 (`minX[0..n], minY[0..n], minZ[0..n], maxX[0..n], maxY[0..n], maxZ[0..n]`)
+/// - `rays`: `ray_count * 7` f32 (`[ox, oy, oz, dx, dy, dz, max_t]` per ray)
+/// - Writes closest hit box index (`-1` if miss) into `out_ids[r]` and hit distance `t` into `out_ts[r]`.
+/// Returns total number of rays that hit a box (or `-1` on invalid args).
+@overflow(wrap)
+pub fn aabb_raycast_batch_impl(
+    boxes_soa: [f32],
+    box_count: u32,
+    rays: [f32],
+    ray_count: u32,
+    mut out_ids: [i32],
+    mut out_ts: [f32],
+) -> i32 {
+    let nb: u64 = box_count.to_u64()
+    let nr: u64 = ray_count.to_u64()
+    if nr == 0u64 { return 0i32 }
+    if boxes_soa.len() < nb * 6u64 || rays.len() < nr * 7u64 || out_ids.len() < nr || out_ts.len() < nr {
+        return -1i32
+    }
+    let off_miny: u64 = nb
+    let off_minz: u64 = nb * 2u64
+    let off_maxx: u64 = nb * 3u64
+    let off_maxy: u64 = nb * 4u64
+    let off_maxz: u64 = nb * 5u64
+    let nb4: u64 = nb & ~3u64
+    let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+
+    let hit_rays: i32 = 0i32
+    let r: u64 = 0u64
+    loop {
+        if r >= nr { break }
+        let rb: u64 = r * 7u64
+        let ox: f32 = rays[rb]; let oy: f32 = rays[rb + 1u64]; let oz: f32 = rays[rb + 2u64]
+        let dx: f32 = rays[rb + 3u64]; let dy: f32 = rays[rb + 4u64]; let dz: f32 = rays[rb + 5u64]
+        let best_t: f32 = rays[rb + 6u64]
+        if !(best_t > 0.0f32) { best_t = std.f32.INFINITY }
+        let best_id: i32 = -1i32
+
+        let inv_x: f32 = if std.f32.abs(dx) > 1.0e-12f32 { 1.0f32 / dx } else { 1.0e20f32 }
+        let inv_y: f32 = if std.f32.abs(dy) > 1.0e-12f32 { 1.0f32 / dy } else { 1.0e20f32 }
+        let inv_z: f32 = if std.f32.abs(dz) > 1.0e-12f32 { 1.0f32 / dz } else { 1.0e20f32 }
+
+        let vox: simd<f32, 4> = std.simd.f32x4.splat(ox)
+        let voy: simd<f32, 4> = std.simd.f32x4.splat(oy)
+        let voz: simd<f32, 4> = std.simd.f32x4.splat(oz)
+        let vix: simd<f32, 4> = std.simd.f32x4.splat(inv_x)
+        let viy: simd<f32, 4> = std.simd.f32x4.splat(inv_y)
+        let viz: simd<f32, 4> = std.simd.f32x4.splat(inv_z)
+
+        let i: u64 = 0u64
+        loop {
+            if i >= nb4 { break }
+            let tx1: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(boxes_soa, i), vox), vix)
+            let tx2: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(boxes_soa, off_maxx + i), vox), vix)
+            let tmin: simd<f32, 4> = std.simd.f32x4.min(tx1, tx2)
+            let tmax: simd<f32, 4> = std.simd.f32x4.max(tx1, tx2)
+
+            let ty1: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(boxes_soa, off_miny + i), voy), viy)
+            let ty2: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(boxes_soa, off_maxy + i), voy), viy)
+            tmin = std.simd.f32x4.max(tmin, std.simd.f32x4.min(ty1, ty2))
+            tmax = std.simd.f32x4.min(tmax, std.simd.f32x4.max(ty1, ty2))
+
+            let tz1: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(boxes_soa, off_minz + i), voz), viz)
+            let tz2: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.load_slice(boxes_soa, off_maxz + i), voz), viz)
+            tmin = std.simd.f32x4.max(tmin, std.simd.f32x4.min(tz1, tz2))
+            tmax = std.simd.f32x4.min(tmax, std.simd.f32x4.max(tz1, tz2))
+
+            let t_hit: simd<f32, 4> = std.simd.f32x4.max(tmin, vzero)
+            let vbest: simd<f32, 4> = std.simd.f32x4.splat(best_t)
+            let hit_mask: u32 = std.simd.boolx4.bitmask((tmax >= t_hit) & (t_hit < vbest)) & 15u32
+            if hit_mask != 0u32 {
+                let lanes: [f32; 4] = std.simd.f32x4.to_array(t_hit)
+                let k: u64 = 0u64
+                loop {
+                    if k >= 4u64 { break }
+                    if ((hit_mask >> k.to_u32()) & 1u32) != 0u32 && lanes[k] < best_t {
+                        best_t = lanes[k]
+                        best_id = (i + k).to_i32()
+                    }
+                    k = k + 1u64
+                }
+            }
+            i = i + 4u64
+        }
+        loop {
+            if i >= nb { break }
+            let tx1: f32 = (boxes_soa[i] - ox) * inv_x
+            let tx2: f32 = (boxes_soa[off_maxx + i] - ox) * inv_x
+            let tmin: f32 = std.f32.min(tx1, tx2)
+            let tmax: f32 = std.f32.max(tx1, tx2)
+            let ty1: f32 = (boxes_soa[off_miny + i] - oy) * inv_y
+            let ty2: f32 = (boxes_soa[off_maxy + i] - oy) * inv_y
+            tmin = std.f32.max(tmin, std.f32.min(ty1, ty2))
+            tmax = std.f32.min(tmax, std.f32.max(ty1, ty2))
+            let tz1: f32 = (boxes_soa[off_minz + i] - oz) * inv_z
+            let tz2: f32 = (boxes_soa[off_maxz + i] - oz) * inv_z
+            tmin = std.f32.max(tmin, std.f32.min(tz1, tz2))
+            tmax = std.f32.min(tmax, std.f32.max(tz1, tz2))
+            let th: f32 = std.f32.max(tmin, 0.0f32)
+            if tmax >= th && th < best_t {
+                best_t = th
+                best_id = i.to_i32()
+            }
+            i = i + 1u64
+        }
+
+        out_ids[r] = best_id
+        out_ts[r] = if best_id >= 0i32 { best_t } else { -1.0f32 }
+        if best_id >= 0i32 { hit_rays = hit_rays + 1i32 }
+        r = r + 1u64
+    }
+    hit_rays
+}
+
+/// 4-wide SIMD128 AABB box-overlap query (`@budget(max_heap_allocs: 0)`).
+/// Returns number of overlapping box indices written to `out_hits`.
+@overflow(wrap)
+pub fn aabb_query_box_impl(
+    boxes_soa: [f32],
+    box_count: u32,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    mut out_hits: [u32],
+) -> i32 {
+    let nb: u64 = box_count.to_u64()
+    if nb == 0u64 { return 0i32 }
+    if boxes_soa.len() < nb * 6u64 || out_hits.len() == 0u64 { return -1i32 }
+    let off_miny: u64 = nb
+    let off_minz: u64 = nb * 2u64
+    let off_maxx: u64 = nb * 3u64
+    let off_maxy: u64 = nb * 4u64
+    let off_maxz: u64 = nb * 5u64
+    let nb4: u64 = nb & ~3u64
+    let cap: u64 = out_hits.len()
+
+    let vminx: simd<f32, 4> = std.simd.f32x4.splat(min_x)
+    let vminy: simd<f32, 4> = std.simd.f32x4.splat(min_y)
+    let vminz: simd<f32, 4> = std.simd.f32x4.splat(min_z)
+    let vmaxx: simd<f32, 4> = std.simd.f32x4.splat(max_x)
+    let vmaxy: simd<f32, 4> = std.simd.f32x4.splat(max_y)
+    let vmaxz: simd<f32, 4> = std.simd.f32x4.splat(max_z)
+
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        if i >= nb4 { break }
+        let ox: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, i) <= vmaxx) & (std.simd.f32x4.load_slice(boxes_soa, off_maxx + i) >= vminx)
+        let oy: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, off_miny + i) <= vmaxy) & (std.simd.f32x4.load_slice(boxes_soa, off_maxy + i) >= vminy)
+        let oz: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, off_minz + i) <= vmaxz) & (std.simd.f32x4.load_slice(boxes_soa, off_maxz + i) >= vminz)
+        let mask: u32 = std.simd.boolx4.bitmask((ox & oy) & oz) & 15u32
+        if mask != 0u32 {
+            if (mask & 1u32) != 0u32 && hits < cap { out_hits[hits] = i.to_u32(); hits = hits + 1u64 }
+            if (mask & 2u32) != 0u32 && hits < cap { out_hits[hits] = (i + 1u64).to_u32(); hits = hits + 1u64 }
+            if (mask & 4u32) != 0u32 && hits < cap { out_hits[hits] = (i + 2u64).to_u32(); hits = hits + 1u64 }
+            if (mask & 8u32) != 0u32 && hits < cap { out_hits[hits] = (i + 3u64).to_u32(); hits = hits + 1u64 }
+        }
+        i = i + 4u64
+    }
+    loop {
+        if i >= nb { break }
+        if boxes_soa[i] <= max_x && boxes_soa[off_maxx + i] >= min_x &&
+           boxes_soa[off_miny + i] <= max_y && boxes_soa[off_maxy + i] >= min_y &&
+           boxes_soa[off_minz + i] <= max_z && boxes_soa[off_maxz + i] >= min_z {
+            if hits < cap { out_hits[hits] = i.to_u32(); hits = hits + 1u64 }
+        }
+        i = i + 1u64
+    }
+    hits.to_i32()
+}
+
+@export("blood_sort_splats")
+pub fn blood_sort_splats(
+    centers_xyz: [f32], count: u32,
+    vx: f32, vy: f32, vz: f32, vw: f32,
+    near_clip: f32, far_clip: f32,
+    mut keys: [u32], mut temp: [u32], mut out_order: [u32],
+) -> i32 {
+    sort_splats_impl(centers_xyz, count, vx, vy, vz, vw, near_clip, far_clip, mut keys, mut temp, mut out_order)
+}
+
+@export("blood_aabb_raycast_batch")
+pub fn blood_aabb_raycast_batch(
+    boxes_soa: [f32], box_count: u32,
+    rays: [f32], ray_count: u32,
+    mut out_ids: [i32], mut out_ts: [f32],
+) -> i32 {
+    aabb_raycast_batch_impl(boxes_soa, box_count, rays, ray_count, mut out_ids, mut out_ts)
+}
+
+@export("blood_aabb_query_box")
+pub fn blood_aabb_query_box(
+    boxes_soa: [f32], box_count: u32,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    mut out_hits: [u32],
+) -> i32 {
+    aabb_query_box_impl(boxes_soa, box_count, min_x, min_y, min_z, max_x, max_y, max_z, mut out_hits)
+}

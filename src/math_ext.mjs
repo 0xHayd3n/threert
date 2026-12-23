@@ -88,7 +88,13 @@ export class Vector3 {
   copy(v) { return this.set(v.x, v.y, v.z); }
   clone() { return new Vector3().copy(this); }
   fromArray(a, i = 0) { return this.set(a[i], a[i + 1], a[i + 2]); }
-  toArray(a = [], i = 0) { a[i] = this.x; a[i + 1] = this.y; a[i + 2] = this.z; return a; }
+  toArray(a, i = 0) {
+    if (a===undefined) {
+      if (i===0) return [this.x,this.y,this.z];
+      a = [];
+    }
+    a[i] = this.x; a[i+1] = this.y; a[i+2] = this.z; return a;
+  }
   add(v) { return this.set(this.x + v.x, this.y + v.y, this.z + v.z); }
   sub(v) { return this.set(this.x - v.x, this.y - v.y, this.z - v.z); }
   subVectors(a, b) { return this.set(a.x - b.x, a.y - b.y, a.z - b.z); }
@@ -98,7 +104,12 @@ export class Vector3 {
   crossVectors(a, b) { return this.set(a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x); }
   length() { return Math.sqrt(this.dot(this)); }
   normalize() { return this.multiplyScalar(1 / (this.length() || 1)); }
-  distanceTo(v) { return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z); }
+  distanceTo(v) {
+    const x = this.x-v.x, y = this.y-v.y, z = this.z-v.z, d = x*x+y*y+z*z;
+    // Ordinary scene units need no rescaling. Keep hypot's overflow,
+    // subnormal and non-finite handling for extreme coordinates.
+    return d>=Number.MIN_VALUE/Number.EPSILON && d<Infinity ? Math.sqrt(d) : Math.hypot(x,y,z);
+  }
   setFromMatrixPosition(m) { return this.fromArray(m.elements, 12); }
   applyMatrix4(m) {
     const e = m.elements, { x, y, z } = this;
@@ -138,37 +149,45 @@ const mixed = {XYZ:[1,-1,1,-1], YXZ:[1,-1,-1,1], ZXY:[-1,1,1,-1],
   ZYX:[-1,1,-1,1], YZX:[1,1,-1,-1], XZY:[-1,-1,1,1]};
 export class Quaternion {
   isQuaternion = true;
-  constructor(x = 0,y = 0,z = 0,w = 1) { this.set(x,y,z,w); }
-  get x() { return this._x; } set x(x) { this._x = x; this.changed?.(); }
-  get y() { return this._y; } set y(y) { this._y = y; this.changed?.(); }
-  get z() { return this._z; } set z(z) { this._z = z; this.changed?.(); }
-  get w() { return this._w; } set w(w) { this._w = w; this.changed?.(); }
-  _onChange(fn) { this.changed = fn; return this; }
+  constructor(x = 0,y = 0,z = 0,w = 1) {
+    this._x = x; this._y = y; this._z = z; this._w = w;
+    this.changed = null; this._euler = null;
+  }
+  get x() { return this._x; } set x(x) { this._x = x; if (this._euler !== null) this._euler._dirty = true; else if (this.changed !== null) this.changed(); }
+  get y() { return this._y; } set y(y) { this._y = y; if (this._euler !== null) this._euler._dirty = true; else if (this.changed !== null) this.changed(); }
+  get z() { return this._z; } set z(z) { this._z = z; if (this._euler !== null) this._euler._dirty = true; else if (this.changed !== null) this.changed(); }
+  get w() { return this._w; } set w(w) { this._w = w; if (this._euler !== null) this._euler._dirty = true; else if (this.changed !== null) this.changed(); }
+  _onChange(fn) { this.changed = fn; this._euler = null; return this; }
   set(x,y,z,w,notify = true) {
     this._x = x; this._y = y; this._z = z; this._w = w;
-    if (notify) this.changed?.(); return this;
+    if (notify) {
+      if (this._euler !== null) this._euler._dirty = true;
+      else if (this.changed !== null) this.changed();
+    }
+    return this;
   }
   copy(q) { return this.set(q.x,q.y,q.z,q.w); }
   clone() { return new Quaternion().copy(this); }
   fromArray(a,i = 0) { return this.set(a[i],a[i+1],a[i+2],a[i+3]); }
-  toArray(a = [],i = 0) { a[i] = this.x; a[i+1] = this.y; a[i+2] = this.z; a[i+3] = this.w; return a; }
+  toArray(a = [],i = 0) { a[i] = this._x; a[i+1] = this._y; a[i+2] = this._z; a[i+3] = this._w; return a; }
   identity() { return this.set(0,0,0,1); }
-  equals(q) { return this.x===q.x && this.y===q.y && this.z===q.z && this.w===q.w; }
-  conjugate() { return this.set(-this.x,-this.y,-this.z,this.w); }
+  equals(q) { return this._x===q.x && this._y===q.y && this._z===q.z && this._w===q.w; }
+  conjugate() { return this.set(-this._x,-this._y,-this._z,this._w); }
   invert() { return this.conjugate(); }
-  lengthSq() { return this.dot(this); }
+  lengthSq() { const x=this._x,y=this._y,z=this._z,w=this._w; return x*x+y*y+z*z+w*w; }
   length() { return Math.sqrt(this.lengthSq()); }
-  dot(q) { return this.x*q.x+this.y*q.y+this.z*q.z+this.w*q.w; }
+  dot(q) { return this._x*q.x+this._y*q.y+this._z*q.z+this._w*q.w; }
   angleTo(q) { return 2*Math.acos(Math.min(1,Math.abs(this.dot(q)))); }
   normalize() {
-    const s = this.length();
-    return s===0 ? this.identity() : this.set(this.x/s,this.y/s,this.z/s,this.w/s);
+    const x=this._x,y=this._y,z=this._z,w=this._w,s = Math.sqrt(x*x+y*y+z*z+w*w);
+    return s===0 ? this.identity() : this.set(x/s,y/s,z/s,w/s);
   }
   multiply(q) { return this.multiplyQuaternions(this,q); }
   premultiply(q) { return this.multiplyQuaternions(q,this); }
-  multiplyQuaternions({x,y,z,w},q) {
-    return this.set(w*q.x+x*q.w+y*q.z-z*q.y,w*q.y-x*q.z+y*q.w+z*q.x,
-      w*q.z+x*q.y-y*q.x+z*q.w,w*q.w-x*q.x-y*q.y-z*q.z);
+  multiplyQuaternions(a,q) {
+    const x=a.x,y=a.y,z=a.z,w=a.w,qx=q.x,qy=q.y,qz=q.z,qw=q.w;
+    return this.set(w*qx+x*qw+y*qz-z*qy,w*qy-x*qz+y*qw+z*qx,
+      w*qz+x*qy-y*qx+z*qw,w*qw-x*qx-y*qy-z*qz);
   }
   setFromAxisAngle(axis,a) { const s = Math.sin(a/2); return this.set(axis.x*s,axis.y*s,axis.z*s,Math.cos(a/2)); }
   setFromEuler({x,y,z,order = 'XYZ'},notify = true) {
@@ -187,15 +206,21 @@ export class Quaternion {
   }
   slerp(q,t) { return this.slerpQuaternions(this,q,t); }
   slerpQuaternions(a,b,t) {
-    if (t===0) return this===a ? this : this.copy(a);
-    if (t===1) return this.copy(b);
-    const dot = a.dot(b), cos = Math.abs(dot), sinSq = 1-cos*cos;
-    if (cos>=1) return this===a ? this : this.copy(a);
-    const linear = sinSq<=Number.EPSILON, sin = Math.sqrt(sinSq), angle = Math.atan2(sin,cos);
-    const u = linear ? 1-t : Math.sin((1-t)*angle)/sin;
-    const v = (dot<0 ? -1 : 1)*(linear ? t : Math.sin(t*angle)/sin);
-    this.set(u*a.x+v*b.x,u*a.y+v*b.y,u*a.z+v*b.z,u*a.w+v*b.w,!linear);
-    return linear ? this.normalize() : this;
+    if (t===0) return this===a ? this : this.set(a.x,a.y,a.z,a.w);
+    if (t===1) return this.set(b.x,b.y,b.z,b.w);
+    const ax=a.x,ay=a.y,az=a.z,aw=a.w,bx=b.x,by=b.y,bz=b.z,bw=b.w;
+    const dot = ax*bx+ay*by+az*bz+aw*bw, cos = dot<0 ? -dot : dot, sinSq = 1-cos*cos;
+    if (cos>=1) return this===a ? this : this.set(ax,ay,az,aw);
+    if (sinSq<=1e-10) {
+      const u = 1-t, v = dot<0 ? -t : t;
+      const rx = u*ax+v*bx, ry = u*ay+v*by, rz = u*az+v*bz, rw = u*aw+v*bw;
+      const s = Math.sqrt(rx*rx+ry*ry+rz*rz+rw*rw);
+      return s===0 ? this.identity() : this.set(rx/s,ry/s,rz/s,rw/s);
+    }
+    const sin = Math.sqrt(sinSq), angle = Math.atan2(sin,cos);
+    const u = Math.sin((1-t)*angle)/sin;
+    const v = (dot<0 ? -1 : 1)*(Math.sin(t*angle)/sin);
+    return this.set(u*ax+v*bx,u*ay+v*by,u*az+v*bz,u*aw+v*bw);
   }
   setFromRotationMatrix(m) {
     const e = m.elements, t = e[0]+e[5]+e[10];
@@ -215,11 +240,23 @@ const rotation = new Quaternion();
 export class Matrix3 {
   isMatrix3 = true;
   elements = new Float32Array(9);
-  constructor(...args) { if (args.length) this.set(...args); else this.identity(); }
-  set(a,b,c,d,e,f,g,h,i) { this.elements.set([a,d,g,b,e,h,c,f,i]); return this; }
-  copy(m) { this.elements.set(m.elements); return this; }
+  constructor(a,b,c,d,e,f,g,h,i) {
+    if (arguments.length) this.set(a,b,c,d,e,f,g,h,i);
+    else { const t = this.elements; t[0] = t[4] = t[8] = 1; }
+  }
+  set(a,b,c,d,e,f,g,h,i) {
+    const t = this.elements;
+    t[0]=a; t[1]=d; t[2]=g; t[3]=b; t[4]=e; t[5]=h; t[6]=c; t[7]=f; t[8]=i;
+    return this;
+  }
+  copy(m) {
+    const t = this.elements, s = m.elements;
+    t[0]=s[0]; t[1]=s[1]; t[2]=s[2]; t[3]=s[3]; t[4]=s[4]; t[5]=s[5]; t[6]=s[6]; t[7]=s[7]; t[8]=s[8];
+    return this;
+  }
   determinant() {
-    const [a,b,c,d,e,f,g,h,i] = this.elements;
+    const t = this.elements;
+    const a=t[0], b=t[1], c=t[2], d=t[3], e=t[4], f=t[5], g=t[6], h=t[7], i=t[8];
     return a*(e*i-f*h)-d*(b*i-c*h)+g*(b*f-c*e);
   }
   multiplyScalar(s) { for (let i=0;i<9;i++) this.elements[i]*=s; return this; }
@@ -232,32 +269,53 @@ export class Matrix3 {
   multiply(m) { return this.multiplyMatrices(this,m); }
   premultiply(m) { return this.multiplyMatrices(m,this); }
   multiplyMatrices(a,b) {
-    const x = a===this ? a.elements.slice() : a.elements, y = b.elements;
-    for (let j=0;j<9;j+=3) {
-      const u = y[j], v = y[j+1], w = y[j+2];
-      for (let i=0;i<3;i++) this.elements[j+i] = u*x[i]+v*x[i+3]+w*x[i+6];
-    }
+    const x = a.elements, y = b.elements;
+    const a11=x[0], a21=x[1], a31=x[2], a12=x[3], a22=x[4], a32=x[5], a13=x[6], a23=x[7], a33=x[8];
+    const b11=y[0], b21=y[1], b31=y[2], b12=y[3], b22=y[4], b32=y[5], b13=y[6], b23=y[7], b33=y[8];
+    const t = this.elements;
+    t[0] = a11*b11+a12*b21+a13*b31; t[1] = a21*b11+a22*b21+a23*b31; t[2] = a31*b11+a32*b21+a33*b31;
+    t[3] = a11*b12+a12*b22+a13*b32; t[4] = a21*b12+a22*b22+a23*b32; t[5] = a31*b12+a32*b22+a33*b32;
+    t[6] = a11*b13+a12*b23+a13*b33; t[7] = a21*b13+a22*b23+a23*b33; t[8] = a31*b13+a32*b23+a33*b33;
     return this;
   }
-  identity() { this.elements.set([1,0,0, 0,1,0, 0,0,1]); return this; }
+  identity() { return this.set(1,0,0, 0,1,0, 0,0,1); }
   setFromMatrix4(m) {
-    const e = m.elements;
-    this.elements.set([e[0],e[1],e[2], e[4],e[5],e[6], e[8],e[9],e[10]]); return this;
+    const e = m.elements, t = this.elements;
+    t[0]=e[0]; t[1]=e[1]; t[2]=e[2];
+    t[3]=e[4]; t[4]=e[5]; t[5]=e[6];
+    t[6]=e[8]; t[7]=e[9]; t[8]=e[10];
+    return this;
   }
-  getNormalMatrix(m) { return this.setFromMatrix4(m).invert().transpose(); }
-  invert() {
-    const [a,b,c,d,e,f,g,h,i] = this.elements;
+  getNormalMatrix(m) {
+    const s = m.elements, t = this.elements;
+    const a=s[0], b=s[1], c=s[2], d=s[4], e=s[5], f=s[6], g=s[8], h=s[9], i=s[10];
     const A = e*i-f*h, B = c*h-b*i, C = b*f-c*e, det = a*A+d*B+g*C;
-    if (!det) this.elements.fill(0);
-    else this.elements.set([A/det,B/det,C/det, (g*f-d*i)/det,(a*i-g*c)/det,(d*c-a*f)/det,
-      (d*h-g*e)/det,(g*b-a*h)/det,(a*e-d*b)/det]);
+    if (!det) { t[0]=t[1]=t[2]=t[3]=t[4]=t[5]=t[6]=t[7]=t[8]=0; return this; }
+    const inv = 1/det;
+    t[0] = A*inv; t[1] = (g*f-d*i)*inv; t[2] = (d*h-g*e)*inv;
+    t[3] = B*inv; t[4] = (a*i-g*c)*inv; t[5] = (g*b-a*h)*inv;
+    t[6] = C*inv; t[7] = (d*c-a*f)*inv; t[8] = (a*e-d*b)*inv;
+    return this;
+  }
+  invert() {
+    const t = this.elements;
+    const a=t[0], b=t[1], c=t[2], d=t[3], e=t[4], f=t[5], g=t[6], h=t[7], i=t[8];
+    const A = e*i-f*h, B = c*h-b*i, C = b*f-c*e, det = a*A+d*B+g*C;
+    if (!det) { t[0]=t[1]=t[2]=t[3]=t[4]=t[5]=t[6]=t[7]=t[8]=0; return this; }
+    const inv = 1/det;
+    t[0] = A*inv; t[1] = B*inv; t[2] = C*inv;
+    t[3] = (g*f-d*i)*inv; t[4] = (a*i-g*c)*inv; t[5] = (d*c-a*f)*inv;
+    t[6] = (d*h-g*e)*inv; t[7] = (g*b-a*h)*inv; t[8] = (a*e-d*b)*inv;
     return this;
   }
   transpose() {
-    const e = this.elements;
-    [e[1],e[3],e[2],e[6],e[5],e[7]] = [e[3],e[1],e[6],e[2],e[7],e[5]]; return this;
+    const e = this.elements; let tmp;
+    tmp = e[1]; e[1] = e[3]; e[3] = tmp;
+    tmp = e[2]; e[2] = e[6]; e[6] = tmp;
+    tmp = e[5]; e[5] = e[7]; e[7] = tmp;
+    return this;
   }
-  clone() { const m = new Matrix3(); m.elements.set(this.elements); return m; }
+  clone() { return new Matrix3().copy(this); }
 }
 
 export class Layers {
@@ -296,8 +354,11 @@ export class Box3 {
     for (let i=0;i<a.count;i++) this.expandByPoint(v.fromBufferAttribute(a,i));
     return this;
   }
-  expandByScalar(s) { for (const k of axes) { this.min[k]-=s; this.max[k]+=s; } return this; }
-  containsBox(b) { return axes.every(k => this.min[k]<=b.min[k] && this.max[k]>=b.max[k]); }
+  expandByScalar(s) { this.min.x-=s; this.min.y-=s; this.min.z-=s; this.max.x+=s; this.max.y+=s; this.max.z+=s; return this; }
+  containsBox(b) {
+    const a=this.min, c=this.max, d=b.min, e=b.max;
+    return a.x<=d.x && c.x>=e.x && a.y<=d.y && c.y>=e.y && a.z<=d.z && c.z>=e.z;
+  }
   clampPoint(p,out = new Vector3()) { return out.copy(p).max(this.min).min(this.max); }
   distanceToPoint(p) { return this.clampPoint(p).distanceTo(p); }
   getBoundingSphere(out = new Sphere()) {
@@ -309,7 +370,7 @@ export class Box3 {
     this.min = min; this.max = max;
   }
   makeEmpty() { this.min.setScalar(Infinity); this.max.setScalar(-Infinity); return this; }
-  isEmpty() { return axes.some(k => this.min[k] > this.max[k]); }
+  isEmpty() { return this.min.x > this.max.x || this.min.y > this.max.y || this.min.z > this.max.z; }
   setFromPoints(points) { this.makeEmpty(); for (const p of points) this.expandByPoint(p); return this; }
   setFromCenterAndSize(center,size) {
     const half = size.clone().multiplyScalar(.5);
@@ -329,13 +390,21 @@ export class Box3 {
     return this;
   }
   expandByPoint(p) {
-    for (const k of axes) { this.min[k] = Math.min(this.min[k],p[k]); this.max[k] = Math.max(this.max[k],p[k]); }
+    const {min,max} = this;
+    min.x = Math.min(min.x,p.x); max.x = Math.max(max.x,p.x);
+    min.y = Math.min(min.y,p.y); max.y = Math.max(max.y,p.y);
+    min.z = Math.min(min.z,p.z); max.z = Math.max(max.z,p.z);
     return this;
   }
   expandByVector(v) { this.min.sub(v); this.max.add(v); return this; }
   union(b) { if (!b.isEmpty()) this.expandByPoint(b.min).expandByPoint(b.max); return this; }
-  intersectsBox(b) { return !this.isEmpty() && !b.isEmpty() && axes.every(k => this.min[k] <= b.max[k] && this.max[k] >= b.min[k]); }
-  containsPoint(p) { return axes.every(k => p[k] >= this.min[k] && p[k] <= this.max[k]); }
+  intersectsBox(b) {
+    if (this.isEmpty() || b.isEmpty()) return false;
+    return this.min.x<=b.max.x && this.max.x>=b.min.x && this.min.y<=b.max.y && this.max.y>=b.min.y && this.min.z<=b.max.z && this.max.z>=b.min.z;
+  }
+  containsPoint(p) {
+    return p.x>=this.min.x && p.x<=this.max.x && p.y>=this.min.y && p.y<=this.max.y && p.z>=this.min.z && p.z<=this.max.z;
+  }
   getCenter(out = new Vector3()) { return this.isEmpty() ? out.setScalar(0) : out.copy(this.min).add(this.max).multiplyScalar(.5); }
   getSize(out = new Vector3()) { return this.isEmpty() ? out.setScalar(0) : out.subVectors(this.max,this.min); }
   applyMatrix4(m) {
@@ -366,7 +435,9 @@ export class Sphere {
   copy(s) { return this.set(s.center,s.radius); }
   clone() { return new Sphere().copy(this); }
   applyMatrix4(m) {
-    this.center.applyMatrix4(m); this.radius *= Math.max(axisScale(m,0),axisScale(m,4),axisScale(m,8)); return this;
+    this.center.applyMatrix4(m);
+    this.radius *= m.getMaxScaleOnAxis ? m.getMaxScaleOnAxis() : Math.max(axisScale(m,0),axisScale(m,4),axisScale(m,8));
+    return this;
   }
   intersectsSphere(s) { return this.radius >= 0 && s.radius >= 0 && this.center.distanceTo(s.center) <= this.radius+s.radius; }
   containsPoint(p) { return this.center.distanceTo(p) <= this.radius; }
@@ -400,6 +471,7 @@ export class Plane {
   distanceToPoint(p) { return this.normal.dot(p)+this.constant; }
   clone() { return new Plane(this.normal.clone(),this.constant); }
 }
+const _frustumSphere = new Sphere(), _frustumBox = new Box3();
 export class Frustum {
   planes = Array.from({length:6},() => new Plane());
   setFromProjectionMatrix(m,depthClip = 'negative-one-to-one') {
@@ -411,23 +483,47 @@ export class Frustum {
     if (![2000,2001,'zero-to-one','minus-one-to-one','negative-one-to-one'].includes(depthClip)) throw new RangeError('Invalid coordinate system');
     plane(5,2,1,depthClip===2001 || depthClip==='zero-to-one' ? 0 : 1); return this;
   }
-  containsPoint(point) { return this.planes.every(p => p.distanceToPoint(point)>=0); }
-  intersectsSprite(sprite) { return this.intersectsSphere(new Sphere(new Vector3(),Math.SQRT1_2).applyMatrix4(sprite.matrixWorld)); }
-  intersectsSphere(s) { return s.radius >= 0 && this.planes.every(p => p.distanceToPoint(s.center) >= -s.radius); }
+  containsPoint(point) {
+    const planes = this.planes, x = point.x, y = point.y, z = point.z;
+    for (let i = 0; i < 6; i++) {
+      const p = planes[i], n = p.normal;
+      if (!(n.x*x + n.y*y + n.z*z + p.constant >= 0)) return false;
+    }
+    return true;
+  }
+  intersectsSprite(sprite) {
+    _frustumSphere.center.set(0,0,0); _frustumSphere.radius = Math.SQRT1_2;
+    return this.intersectsSphere(_frustumSphere.applyMatrix4(sprite.matrixWorld));
+  }
+  intersectsSphere(s) {
+    const r = s.radius;
+    if (!(r >= 0)) return false;
+    const planes = this.planes, c = s.center, x = c.x, y = c.y, z = c.z, nr = -r;
+    for (let i = 0; i < 6; i++) {
+      const p = planes[i], n = p.normal;
+      if (!(n.x*x + n.y*y + n.z*z + p.constant >= nr)) return false;
+    }
+    return true;
+  }
   intersectsBox(b) {
     if (b.isEmpty()) return false;
-    const point = new Vector3();
-    for (const p of this.planes) {
-      for (const k of axes) point[k] = p.normal[k] >= 0 ? b.max[k] : b.min[k];
-      if (p.distanceToPoint(point) < 0) return false;
+    const planes = this.planes, min = b.min, max = b.max;
+    for (let i = 0; i < 6; i++) {
+      const p = planes[i], n = p.normal;
+      const px = n.x >= 0 ? max.x : min.x;
+      const py = n.y >= 0 ? max.y : min.y;
+      const pz = n.z >= 0 ? max.z : min.z;
+      if (n.x*px + n.y*py + n.z*pz + p.constant < 0) return false;
     }
     return true;
   }
   intersectsObject(obj) {
     const owner = obj.boundingSphere === undefined ? obj.geometry : obj;
     if (owner?.boundingSphere === null) owner.computeBoundingSphere?.();
-    if (owner?.boundingSphere) return this.intersectsSphere(owner.boundingSphere.clone().applyMatrix4(obj.matrixWorld));
-    return this.intersectsBox(new Box3().setFromObject(obj));
+    if (owner?.boundingSphere) {
+      return this.intersectsSphere(_frustumSphere.copy(owner.boundingSphere).applyMatrix4(obj.matrixWorld));
+    }
+    return this.intersectsBox(_frustumBox.setFromObject(obj));
   }
 }
 

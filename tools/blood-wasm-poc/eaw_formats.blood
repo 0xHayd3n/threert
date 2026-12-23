@@ -1,0 +1,262 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Phase F: Shared Petroglyph Binary Format Inspectors (`.ALA`, `.TED`, `.MEG`)
+// Runs in browser `wasm32` (zero `unsafe`, `@budget(max_heap_allocs: 0)`).
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn ef_u16_le(b: [u8], o: u64) -> u16 {
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ef_u32_le(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32)
+}
+
+/// Bounds-checked Petroglyph `.ALA` animation chunk inspector (`@budget(max_heap_allocs: 0)`).
+/// Writes 9 `u32` fields into `out_meta`:
+///   `[frames, fps_f32_bits, track_count, rot_block, trans_block, shared_rot_off, shared_rot_len, shared_trans_off, shared_trans_len]`
+/// Returns `1` if valid `.ALA` (found `0x1000` root with `>= 1` frame), `0` if invalid/truncated, `-1` on bad buffer.
+@overflow(wrap)
+pub fn ala_inspect_impl(data: [u8], mut out_meta: [u32]) -> i32 {
+    if out_meta.len() < 9u64 { return -1i32 }
+    let n: u64 = data.len()
+    if n < 8u64 { return 0i32 }
+
+    let frames: u32 = 1u32
+    let fps_bits: u32 = std.f32.to_bits(30.0f32)
+    let tracks: u32 = 0u32
+    let rot_block: u32 = 0u32
+    let trans_block: u32 = 0u32
+    let s_rot_off: u32 = 0u32
+    let s_rot_len: u32 = 0u32
+    let s_trans_off: u32 = 0u32
+    let s_trans_len: u32 = 0u32
+    let saw_root: bool = false
+
+    let p: u64 = 0u64
+    loop {
+        if p + 8u64 > n { break }
+        let ctype: u32 = ef_u32_le(data, p)
+        let raw_sz: u32 = ef_u32_le(data, p + 4u64)
+        let sz: u64 = (raw_sz & 0x7fff_ffffu32).to_u64()
+        let start: u64 = p + 8u64
+        if start + sz > n { return 0i32 }
+        let end: u64 = start + sz
+        if ctype == 0x1000u32 {
+            saw_root = true
+            let cp: u64 = start
+            loop {
+                if cp + 8u64 > end { break }
+                let stype: u32 = ef_u32_le(data, cp)
+                let ssz: u64 = (ef_u32_le(data, cp + 4u64) & 0x7fff_ffffu32).to_u64()
+                let sstart: u64 = cp + 8u64
+                if sstart + ssz > end { return 0i32 }
+                let send: u64 = sstart + ssz
+                if stype == 0x1001u32 {
+                    let mp: u64 = sstart
+                    loop {
+                        if mp + 2u64 > send { break }
+                        let mt: u8 = data[mp]
+                        let ms: u64 = data[mp + 1u64].to_u64()
+                        let mstart: u64 = mp + 2u64
+                        if mstart + ms > send { break }
+                        if ms == 4u64 {
+                            if mt == 1u8 {
+                                let f: u32 = ef_u32_le(data, mstart)
+                                frames = if f > 0u32 { f } else { 1u32 }
+                            } else if mt == 2u8 {
+                                let fb: u32 = ef_u32_le(data, mstart)
+                                if std.f32.from_bits(fb) > 0.0f32 { fps_bits = fb }
+                            } else if mt == 11u8 {
+                                rot_block = ef_u32_le(data, mstart)
+                            } else if mt == 12u8 {
+                                trans_block = ef_u32_le(data, mstart)
+                            }
+                        }
+                        mp = mstart + ms
+                    }
+                } else if stype == 0x1002u32 {
+                    tracks = tracks + 1u32
+                } else if stype == 0x1009u32 {
+                    s_rot_off = sstart.to_u32()
+                    s_rot_len = ssz.to_u32()
+                } else if stype == 0x100au32 {
+                    s_trans_off = sstart.to_u32()
+                    s_trans_len = ssz.to_u32()
+                }
+                cp = send
+            }
+        }
+        p = end
+    }
+    if !saw_root { return 0i32 }
+    out_meta[0u64] = frames
+    out_meta[1u64] = fps_bits
+    out_meta[2u64] = tracks
+    out_meta[3u64] = rot_block
+    out_meta[4u64] = trans_block
+    out_meta[5u64] = s_rot_off
+    out_meta[6u64] = s_rot_len
+    out_meta[7u64] = s_trans_off
+    out_meta[8u64] = s_trans_len
+    1i32
+}
+
+/// Bounds-checked Petroglyph `.TED` map header + chunk inspector (`@budget(max_heap_allocs: 0)`).
+/// Writes 7 `i32` fields into `out_meta`:
+///   `[kind (0=land, 1=space, -1=unknown), players, f3, custom, marker_count, chunk_count, has_terrain]`
+/// Returns `1` if valid `.TED` header (`chunk0 == 0`), `0` if invalid/truncated, `-1` on bad buffer.
+@overflow(wrap)
+pub fn ted_inspect_impl(data: [u8], mut out_meta: [i32]) -> i32 {
+    if out_meta.len() < 7u64 { return -1i32 }
+    let n: u64 = data.len()
+    if n < 8u64 || ef_u32_le(data, 0u64) != 0u32 { return 0i32 }
+
+    let kind: i32 = -1i32
+    let players: i32 = 1i32
+    let f3: i32 = 0i32
+    let custom: i32 = 0i32
+    let markers: i32 = 0i32
+    let chunks: i32 = 0i32
+    let has_terrain: i32 = 0i32
+
+    let p: u64 = 0u64
+    loop {
+        if p + 8u64 > n { break }
+        let ctype: u32 = ef_u32_le(data, p)
+        let raw_sz: u32 = ef_u32_le(data, p + 4u64)
+        let is_container: bool = (raw_sz & 0x8000_0000u32) != 0u32
+        let sz: u64 = (raw_sz & 0x7fff_ffffu32).to_u64()
+        let start: u64 = p + 8u64
+        let end: u64 = if start + sz > n { n } else { start + sz }
+        chunks = chunks + 1i32
+
+        if ctype == 0u32 && !is_container {
+            let mp: u64 = start
+            loop {
+                if mp + 2u64 > end { break }
+                let mt: u8 = data[mp]
+                let ms: u64 = data[mp + 1u64].to_u64()
+                let at: u64 = mp + 2u64
+                if at + ms > end { break }
+                if ms == 4u64 {
+                    if mt == 1u8 { kind = ef_u32_le(data, at).to_i32() }
+                    else if mt == 2u8 { players = ef_u32_le(data, at).to_i32() }
+                    else if mt == 3u8 { f3 = ef_u32_le(data, at).to_i32() }
+                } else if mt == 11u8 && ms >= 1u64 {
+                    custom = data[at].to_i32()
+                }
+                mp = at + ms
+            }
+        } else if ctype == 2u32 && is_container {
+            let cp: u64 = start
+            loop {
+                if cp + 8u64 > end { break }
+                let sub_t: u32 = ef_u32_le(data, cp)
+                let sub_sz: u64 = (ef_u32_le(data, cp + 4u64) & 0x7fff_ffffu32).to_u64()
+                let s_end: u64 = cp + 8u64 + sub_sz
+                if s_end > end { break }
+                if sub_t == 0xbu32 { markers = markers + 1i32 }
+                cp = s_end
+            }
+        } else if ctype == 1u32 || ctype == 3u32 {
+            has_terrain = 1i32
+        }
+
+        if start + sz > n { break }
+        p = end
+    }
+
+    out_meta[0u64] = kind
+    out_meta[1u64] = players
+    out_meta[2u64] = f3
+    out_meta[3u64] = custom
+    out_meta[4u64] = markers
+    out_meta[5u64] = chunks
+    out_meta[6u64] = has_terrain
+    1i32
+}
+
+/// Bounds-checked Petroglyph `.MEG` archive header & entry-table validator (`@budget(max_heap_allocs: 0)`).
+/// Supports classic EaW/FoC `.MEG` (`[num_names: u32, num_files: u32]`) and v2/v3 (`0xFFFF_FFFF, 0x3F7D_70A4`).
+/// Writes 5 `u32` fields into `out_meta`:
+///   `[num_names, num_files, first_data_offset, valid_entries, invalid_entries]`
+/// Returns `1` if structurally valid, `0` if invalid/truncated, `-1` on bad buffer.
+@overflow(wrap)
+pub fn meg_inspect_impl(data: [u8], mut out_meta: [u32]) -> i32 {
+    if out_meta.len() < 5u64 { return -1i32 }
+    let n: u64 = data.len()
+    if n < 8u64 { return 0i32 }
+    let w0: u32 = ef_u32_le(data, 0u64)
+    let w1: u32 = ef_u32_le(data, 4u64)
+    let p: u64 = 8u64
+    let num_names: u32 = w0
+    let num_files: u32 = w1
+    if w0 == 0xffff_ffffu32 && w1 == 0x3f7d_70a4u32 {
+        // v2/v3 header: [magic0, magic1, data_start, num_names, num_files]
+        if n < 20u64 { return 0i32 }
+        num_names = ef_u32_le(data, 12u64)
+        num_files = ef_u32_le(data, 16u64)
+        p = 20u64
+    }
+    if num_names > 2_000_000u32 || num_files > 2_000_000u32 { return 0i32 }
+
+    // Walk length-prefixed filename table
+    let i: u32 = 0u32
+    loop {
+        if i >= num_names { break }
+        if p + 2u64 > n { return 0i32 }
+        let slen: u64 = ef_u16_le(data, p).to_u64()
+        p = p + 2u64 + slen
+        if p > n { return 0i32 }
+        i = i + 1u32
+    }
+
+    // Walk 20-byte file entry records: [crc, index, size, start, name_idx]
+    let min_off: u32 = 0xffff_ffffu32
+    let valid: u32 = 0u32
+    let invalid: u32 = 0u32
+    i = 0u32
+    loop {
+        if i >= num_files { break }
+        if p + 20u64 > n { return 0i32 }
+        let fsize: u64 = ef_u32_le(data, p + 8u64).to_u64()
+        let fstart: u64 = ef_u32_le(data, p + 12u64).to_u64()
+        let name_idx: u32 = ef_u32_le(data, p + 16u64)
+        if name_idx < num_names && fstart + fsize <= n {
+            valid = valid + 1u32
+            if fstart.to_u32() < min_off { min_off = fstart.to_u32() }
+        } else {
+            invalid = invalid + 1u32
+        }
+        p = p + 20u64
+        i = i + 1u32
+    }
+
+    out_meta[0u64] = num_names
+    out_meta[1u64] = num_files
+    out_meta[2u64] = if valid > 0u32 { min_off } else { p.to_u32() }
+    out_meta[3u64] = valid
+    out_meta[4u64] = invalid
+    if invalid == 0u32 { 1i32 } else { 0i32 }
+}
+
+@export("blood_ala_inspect")
+pub fn blood_ala_inspect(data: [u8], mut out_meta: [u32]) -> i32 {
+    ala_inspect_impl(data, mut out_meta)
+}
+
+@export("blood_ted_inspect")
+pub fn blood_ted_inspect(data: [u8], mut out_meta: [i32]) -> i32 {
+    ted_inspect_impl(data, mut out_meta)
+}
+
+@export("blood_meg_inspect")
+pub fn blood_meg_inspect(data: [u8], mut out_meta: [u32]) -> i32 {
+    meg_inspect_impl(data, mut out_meta)
+}

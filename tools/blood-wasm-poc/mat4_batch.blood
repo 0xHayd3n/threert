@@ -1,0 +1,122 @@
+namespace threert_blood_poc;
+
+/// Pure Blood SIMD128 batch 4x4 column-major matrix multiplier for `RattleMatrixBatch`.
+/// Matches `rattle_mat4_mul_batch_simd` in `tools/rt2rs/wasm_engine.rs`:
+/// - `jobs`: packed triples `[unit_idx, local_idx, out_idx]` (`3 * job_count` u32s)
+/// - `local_idx == 0xFFFFFFFF`: copies `units[unit_idx]` -> `out[out_idx]` via 4 SIMD128 stores
+/// - otherwise computes `out[out_idx] = units[unit_idx] * locals[local_idx]` in SIMD128
+/// - Pre-validates all job indices before writing any output; returns `job_count` or `-1`.
+@overflow(wrap)
+pub fn mat4_mul_batch_impl(
+    units: [f32],
+    locals: [f32],
+    jobs: [u32],
+    mut out: [f32],
+) -> i32 {
+    let job_count: u64 = jobs.len() / 3u64
+    if job_count == 0u64 {
+        return 0i32
+    }
+    let u_cap: u64 = units.len() >> 4u64
+    let l_cap: u64 = locals.len() >> 4u64
+    let o_cap: u64 = out.len() >> 4u64
+    if u_cap == 0u64 || o_cap == 0u64 {
+        return -1i32
+    }
+
+    // Pass 1: pre-validate every job index so invalid calls never partially mutate `out`.
+    loop (i: u64 = 0u64) {
+        if i >= job_count { break }
+        let j: u64 = i * 3u64
+        let ui: u64 = jobs[j].to_u64()
+        let li: u32 = jobs[j + 1u64]
+        let oi: u64 = jobs[j + 2u64].to_u64()
+        if ui >= u_cap || oi >= o_cap {
+            return -1i32
+        }
+        if li != 0xFFFF_FFFFu32 && li.to_u64() >= l_cap {
+            return -1i32
+        }
+        continue(i + 1u64)
+    }
+
+    // Pass 2: SIMD128 copy or column-major 4x4 multiply.
+    loop (i: u64 = 0u64) {
+        if i >= job_count { break }
+        let j: u64 = i * 3u64
+        let u_base: u64 = jobs[j].to_u64() << 4u64
+        let li: u32 = jobs[j + 1u64]
+        let o_base: u64 = jobs[j + 2u64].to_u64() << 4u64
+
+        let a0: simd<f32, 4> = std.simd.f32x4.load_slice(units, u_base)
+        let a1: simd<f32, 4> = std.simd.f32x4.load_slice(units, u_base + 4u64)
+        let a2: simd<f32, 4> = std.simd.f32x4.load_slice(units, u_base + 8u64)
+        let a3: simd<f32, 4> = std.simd.f32x4.load_slice(units, u_base + 12u64)
+
+        if li == 0xFFFF_FFFFu32 {
+            std.simd.f32x4.store_slice(a0, mut out, o_base)
+            std.simd.f32x4.store_slice(a1, mut out, o_base + 4u64)
+            std.simd.f32x4.store_slice(a2, mut out, o_base + 8u64)
+            std.simd.f32x4.store_slice(a3, mut out, o_base + 12u64)
+        } else {
+            let l_base: u64 = li.to_u64() << 4u64
+            let col0: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a0, std.simd.f32x4.splat(locals[l_base])),
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat(locals[l_base + 1u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat(locals[l_base + 2u64])),
+                    std.simd.f32x4.mul(a3, std.simd.f32x4.splat(locals[l_base + 3u64])),
+                ),
+            )
+            let col1: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a0, std.simd.f32x4.splat(locals[l_base + 4u64])),
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat(locals[l_base + 5u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat(locals[l_base + 6u64])),
+                    std.simd.f32x4.mul(a3, std.simd.f32x4.splat(locals[l_base + 7u64])),
+                ),
+            )
+            let col2: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a0, std.simd.f32x4.splat(locals[l_base + 8u64])),
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat(locals[l_base + 9u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat(locals[l_base + 10u64])),
+                    std.simd.f32x4.mul(a3, std.simd.f32x4.splat(locals[l_base + 11u64])),
+                ),
+            )
+            let col3: simd<f32, 4> = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a0, std.simd.f32x4.splat(locals[l_base + 12u64])),
+                    std.simd.f32x4.mul(a1, std.simd.f32x4.splat(locals[l_base + 13u64])),
+                ),
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(a2, std.simd.f32x4.splat(locals[l_base + 14u64])),
+                    std.simd.f32x4.mul(a3, std.simd.f32x4.splat(locals[l_base + 15u64])),
+                ),
+            )
+            std.simd.f32x4.store_slice(col0, mut out, o_base)
+            std.simd.f32x4.store_slice(col1, mut out, o_base + 4u64)
+            std.simd.f32x4.store_slice(col2, mut out, o_base + 8u64)
+            std.simd.f32x4.store_slice(col3, mut out, o_base + 12u64)
+        }
+        continue(i + 1u64)
+    }
+
+    job_count.to_i32()
+}
+
+@export("blood_mat4_mul_batch")
+pub fn blood_mat4_mul_batch(
+    units: [f32],
+    locals: [f32],
+    jobs: [u32],
+    mut out: [f32],
+) -> i32 {
+    mat4_mul_batch_impl(units, locals, jobs, mut out)
+}

@@ -2,6 +2,20 @@
 
 All notable changes to three.rt are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Blood-Native WASM SIMD128 Primary Backend (`wasm/threert_blood.wasm`):** 82 zero-`unsafe`, zero-import exports (282 KB, `-50.9%` vs `threert_engine.wasm`) with `bloodOnly: true` single-WASM boot covering `RattleSoaScene` + QBVH raycast/box query, `RattleRig`, `RattleSphereCuller`, `RattleMatrixBatch`, `RattleFramePrep`, `RattleSpatialQuery`, `PMREMGenerator` + BRDF LUT, `RGBELoader`, `Easing` + Oklab `ColorRamp`, Bruneton atmosphere LUTs, 3D cloud volumes, stars, curved terrain, `SplatSorter`, `SoftBodyLattice` XPBD, `NavMesh`/`NavCrowd`, and BC1–BC5 decompression.
+- **Compile-Once `WebAssembly.Module` Worker Sharing:** `initBloodEngine()` caches the compiled `WebAssembly.Module` (`getCompiledBloodModule()` / `ensureCompiledBloodModule()`) and coalesces concurrent startup calls so Web Workers instantiate with zero redundant HTTP fetches.
+- **New Modular Blood-Accelerated Addon Subpaths:**
+  - `three-rattle/blood` (`src/blood_runtime.mjs`, `types/blood.d.ts`) — Blood runtime helpers, worker module sharing, SIMD128 `float32ToFloat16Fast`, and `packTrsMatrices`.
+  - `three-rattle/grid-nav` (`src/addon_grid_nav.mjs`, `types/grid_nav.d.ts`) — `GridNavMap`, Jump Point Search (`findPathJPS`), any-angle `findPathLazyTheta`, exact Felzenszwalb-Huttenlocher 2D EDT (`computeDistanceField2D`), and supercover line-of-sight.
+  - `three-rattle/crowd2d` (`src/addon_crowd2d.mjs`, `types/crowd2d.d.ts`) — `Crowd2D`, RVO2 2D ORCA (`stepOrcaBatch`), Helbing Social Force (`stepSocialForceBatch`), fused single-pass crowd steering (`stepFusedCrowdBatch`), and PIBT cooperative grid unjamming (`stepPibtBatch`).
+  - `three-rattle/bpack` (`src/addon_bpack.mjs`, `types/bpack.d.ts`) — `BpackArchive` & `encodeBpack` (`BPK1` binary asset packs with zero-alloc Blood WASM validation and `O(log N)` FNV-1a-64 lookup).
+- **WebGPU Photoreal & Modern Rendering Modules:** `three-rattle/color-science`, `ibl`, `lighting`, `volumetrics`, `space-sky`, `anim-rig`, `energy-fx`, `nebula-fx`, `weather-fx`, and `water-fx`, plus `GPURenderBundle` replay, persistent writeBuffer staging ring, automatic static mesh interleaving, `precompileAsync`, and heterogeneous MRT support.
+- **Runtime & ABI Expansion:** 626/626 JS↔TS value exports across all four main entries; ABI Section 14–18 (`threert_engine.wasm` 207 exports) and Section 19 (`threert_blood.wasm` 82 exports).
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

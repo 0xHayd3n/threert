@@ -198,25 +198,198 @@ thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State { buffers: Vec::new(), battle: None }) };
 }
 
+fn find_range(buffers: &[Buffer], ptr: u32, len: u32) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    buffers.iter().enumerate().find_map(|(idx, b)| {
+        let start = ptr.checked_sub(b.words.as_ptr() as u32)?;
+        if len > b.bytes.checked_sub(start)? {
+            return None;
+        }
+        Some((idx, start as usize))
+    })
+}
+
 // The combined engine uses this same allocation registry for byte-oriented
 // parsers and aligned GLB outputs. Neither API accepts engine-owned pointers.
 pub fn parse_buffer<T>(ptr: u32, len: u32, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     STATE.with_borrow(|state| {
-        let bytes = state.buffers.iter().find_map(|b| {
-            let start = ptr.checked_sub(b.words.as_ptr() as u32)?;
-            if len == 0 || len > b.bytes.checked_sub(start)? {
-                return None;
+        let (idx, start) = find_range(&state.buffers, ptr, len)?;
+        // SAFETY: all words are initialized and padding-free. The checked
+        // range is inside this allocation, which stays borrowed during parse.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                state.buffers[idx].words.as_ptr().cast::<u8>().add(start),
+                len as usize,
+            )
+        };
+        parse(bytes)
+    })
+}
+
+pub fn with_read_ranges<const K: usize, T>(
+    reqs: [(u32, u32, bool); K],
+    f: impl FnOnce([Option<&[u8]>; K]) -> Option<T>,
+) -> Option<T> {
+    STATE.with_borrow(|state| {
+        let mut slices: [Option<&[u8]>; K] = [None; K];
+        for i in 0..K {
+            let (ptr, len, optional) = reqs[i];
+            if optional && ptr == 0 {
+                continue;
             }
-            // SAFETY: all words are initialized and padding-free. The checked
-            // range is inside this allocation, which stays borrowed during parse.
-            Some(unsafe {
+            let (idx, start) = find_range(&state.buffers, ptr, len)?;
+            // SAFETY: validated live subrange of an initialized Vec<u32> borrowed for this call.
+            slices[i] = Some(unsafe {
                 std::slice::from_raw_parts(
-                    b.words.as_ptr().cast::<u8>().add(start as usize),
+                    state.buffers[idx].words.as_ptr().cast::<u8>().add(start),
                     len as usize,
                 )
-            })
-        })?;
-        parse(bytes)
+            });
+        }
+        f(slices)
+    })
+}
+
+pub fn with_io_ranges<const R: usize, T>(
+    reads: [(u32, u32, bool); R],
+    out_ptr: u32,
+    out_len: u32,
+    f: impl FnOnce([Option<&[u8]>; R], &mut [u8]) -> Option<T>,
+) -> Option<T> {
+    STATE.with_borrow_mut(|state| {
+        let (out_idx, out_start) = find_range(&state.buffers, out_ptr, out_len)?;
+        let out_end = out_start + out_len as usize;
+        let mut resolved: [Option<(usize, usize, usize)>; R] = [None; R];
+        for i in 0..R {
+            let (ptr, len, optional) = reads[i];
+            if optional && ptr == 0 {
+                continue;
+            }
+            let (idx, start) = find_range(&state.buffers, ptr, len)?;
+            let end = start + len as usize;
+            if idx == out_idx && !(end <= out_start || start >= out_end) {
+                return None;
+            }
+            resolved[i] = Some((idx, start, len as usize));
+        }
+        // Derive every raw pointer for the output buffer from a single mutable
+        // base pointer so disjoint read/write slices inside one packed allocation
+        // retain valid provenance.
+        let out_base = state.buffers[out_idx].words.as_mut_ptr().cast::<u8>();
+        let mut read_ptrs: [Option<(*const u8, usize)>; R] = [None; R];
+        for i in 0..R {
+            if let Some((idx, start, len)) = resolved[i] {
+                let base: *const u8 = if idx == out_idx {
+                    out_base as *const u8
+                } else {
+                    state.buffers[idx].words.as_ptr().cast::<u8>()
+                };
+                // SAFETY: start + len <= b.bytes was checked above.
+                read_ptrs[i] = Some((unsafe { base.add(start) }, len));
+            }
+        }
+        // SAFETY: out_start + out_len <= b.bytes and strictly disjoint from every read range.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out_base.add(out_start), out_len as usize) };
+        let mut in_slices: [Option<&[u8]>; R] = [None; R];
+        for i in 0..R {
+            if let Some((p, len)) = read_ptrs[i] {
+                // SAFETY: validated live, initialized, and non-overlapping with out_slice.
+                in_slices[i] = Some(unsafe { std::slice::from_raw_parts(p, len) });
+            }
+        }
+        f(in_slices, out_slice)
+    })
+}
+
+pub fn with_mut_range<T>(
+    ptr: u32,
+    len: u32,
+    f: impl FnOnce(&mut [u8]) -> Option<T>,
+) -> Option<T> {
+    STATE.with_borrow_mut(|state| {
+        let (idx, start) = find_range(&state.buffers, ptr, len)?;
+        let base = state.buffers[idx].words.as_mut_ptr().cast::<u8>();
+        // SAFETY: start + len <= b.bytes was checked above; sole mutable borrow of this buffer.
+        let slice = unsafe { std::slice::from_raw_parts_mut(base.add(start), len as usize) };
+        f(slice)
+    })
+}
+
+pub fn with_io2_ranges<const R: usize, T>(
+    reads: [(u32, u32, bool); R],
+    out0: (u32, u32, bool),
+    out1: (u32, u32, bool),
+    f: impl FnOnce([Option<&[u8]>; R], Option<&mut [u8]>, Option<&mut [u8]>) -> Option<T>,
+) -> Option<T> {
+    STATE.with_borrow_mut(|state| {
+        let resolve = |req: (u32, u32, bool)| -> Option<Option<(usize, usize, usize)>> {
+            let (ptr, len, optional) = req;
+            if optional && ptr == 0 {
+                return Some(None);
+            }
+            let (idx, start) = find_range(&state.buffers, ptr, len)?;
+            Some(Some((idx, start, len as usize)))
+        };
+        let o0 = resolve(out0)?;
+        let o1 = resolve(out1)?;
+        let overlaps = |a: (usize, usize, usize), b: (usize, usize, usize)| {
+            a.0 == b.0 && !(a.1 + a.2 <= b.1 || a.1 >= b.1 + b.2)
+        };
+        if let (Some(a), Some(b)) = (o0, o1) {
+            if overlaps(a, b) {
+                return None;
+            }
+        }
+        let mut r_res: [Option<(usize, usize, usize)>; R] = [None; R];
+        for i in 0..R {
+            if let Some(r) = resolve(reads[i])? {
+                if o0.is_some_and(|a| overlaps(r, a)) || o1.is_some_and(|b| overlaps(r, b)) {
+                    return None;
+                }
+                r_res[i] = Some(r);
+            }
+        }
+        let base0 = o0.map(|(idx, _, _)| (idx, state.buffers[idx].words.as_mut_ptr().cast::<u8>()));
+        let base1 = o1.map(|(idx, _, _)| {
+            if let Some((b_idx, ptr)) = base0 {
+                if b_idx == idx {
+                    return (idx, ptr);
+                }
+            }
+            (idx, state.buffers[idx].words.as_mut_ptr().cast::<u8>())
+        });
+        let mut read_ptrs: [Option<(*const u8, usize)>; R] = [None; R];
+        for i in 0..R {
+            if let Some((idx, start, len)) = r_res[i] {
+                let base: *const u8 = if let Some((b_idx, ptr)) = base0.filter(|(b, _)| *b == idx) {
+                    let _ = b_idx;
+                    ptr as *const u8
+                } else if let Some((_, ptr)) = base1.filter(|(b, _)| *b == idx) {
+                    ptr as *const u8
+                } else {
+                    state.buffers[idx].words.as_ptr().cast::<u8>()
+                };
+                // SAFETY: start + len <= b.bytes was checked above.
+                read_ptrs[i] = Some((unsafe { base.add(start) }, len));
+            }
+        }
+        // SAFETY: validated live subranges that are mutually disjoint.
+        let s0 = o0.map(|(_, start, len)| unsafe {
+            std::slice::from_raw_parts_mut(base0.unwrap().1.add(start), len)
+        });
+        let s1 = o1.map(|(_, start, len)| unsafe {
+            std::slice::from_raw_parts_mut(base1.unwrap().1.add(start), len)
+        });
+        let mut in_slices: [Option<&[u8]>; R] = [None; R];
+        for i in 0..R {
+            if let Some((p, len)) = read_ptrs[i] {
+                // SAFETY: validated live, initialized, and non-overlapping with s0 and s1.
+                in_slices[i] = Some(unsafe { std::slice::from_raw_parts(p, len) });
+            }
+        }
+        f(in_slices, s0, s1)
     })
 }
 

@@ -83,13 +83,25 @@ export class Uint16BufferAttribute extends TypedAttribute { static ArrayType = U
 export class Uint32BufferAttribute extends TypedAttribute { static ArrayType = Uint32Array; }
 
 export class InterleavedBuffer {
-  isInterleavedBuffer = true; uuid = MathUtils.generateUUID(); usage = StaticDrawUsage; updateRanges = []; version = 0;
+  isInterleavedBuffer = true; uuid = MathUtils.generateUUID(); usage = StaticDrawUsage; updateRanges = []; version = 0; _isDynamic = false;
   constructor(array,stride) {
     if (!ArrayBuffer.isView(array) || !Number.isInteger(stride) || stride < 1 || array.length%stride) throw new RangeError('Invalid interleaved stride');
     this.array = array; this.stride = stride; this.count = array.length/stride;
   }
-  set needsUpdate(v) { if (v) this.version++; }
-  setUsage(usage) { this.usage = usage; return this; }
+  set needsUpdate(v) {
+    if (v) {
+      this.version++;
+      if (!this._isDynamic) {
+        if (this.usage === 35048 || this.version >= 3) this._isDynamic = true;
+        BufferAttribute._staticRev++;
+      }
+    }
+  }
+  setUsage(usage) {
+    this.usage = usage;
+    if (usage === 35048 && !this._isDynamic) { this._isDynamic = true; BufferAttribute._staticRev++; }
+    return this;
+  }
   set(array,offset = 0) { this.array.set(array,offset); return this; }
   copy(src) { this.array = src.array.slice(); this.stride = src.stride; this.count = src.count; this.usage = src.usage; return this; }
   copyAt(i,src,j) { return this.set(src.array.subarray(j*src.stride,j*src.stride+this.stride),i*this.stride); }

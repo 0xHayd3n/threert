@@ -1,0 +1,1976 @@
+namespace threert_blood_poc;
+
+/// Zero-allocation budget test wrappers: Blood traps immediately if any kernel allocates on heap.
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cull(planes: [f32], spheres: [f32], mut out_mask: [u8]) -> i32 {
+    cull_spheres_impl(planes, spheres, mut out_mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_skin(
+    world: [f32],
+    inv_bind: [f32],
+    bone_count: u32,
+    bone_map: [u32],
+    palette_count: u32,
+    bind_pair: [f32],
+    mut out: [f32],
+) -> u32 {
+    skin_eval_batch_impl(world, inv_bind, bone_count, bone_map, palette_count, bind_pair, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_decode_bc(fmt: u32, blocks: [u8], width: u32, height: u32, mut out: [u8]) -> u32 {
+    decode_bc_impl(fmt, blocks, width, height, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mat4_batch(units: [f32], locals: [f32], jobs: [u32], mut out: [f32]) -> i32 {
+    mat4_mul_batch_impl(units, locals, jobs, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_supplied(
+    planet_count: u32,
+    home_idx: i32,
+    depot_idx: i32,
+    depot_active: u32,
+    planet_avail: [u8],
+    adj_offsets: [u32],
+    adj_targets: [u32],
+    mut queue_scratch: [u32],
+    mut out_supplied: [u8],
+) -> i32 {
+    supplied_worlds_impl(
+        planet_count,
+        home_idx,
+        depot_idx,
+        depot_active,
+        planet_avail,
+        adj_offsets,
+        adj_targets,
+        mut queue_scratch,
+        mut out_supplied,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_alo_deinterleave(
+    raw_verts: [u8],
+    n_verts: u32,
+    stride: u32,
+    flags: u32,
+    mut out_pos: [f32],
+    mut out_nrm: [f32],
+    mut out_uv: [f32],
+    mut out_tan: [f32],
+    mut out_bin: [f32],
+    mut out_col: [f32],
+    mut out_skin_idx: [f32],
+    mut out_skin_w: [f32],
+) -> u32 {
+    alo_deinterleave_impl(
+        raw_verts,
+        n_verts,
+        stride,
+        flags,
+        mut out_pos,
+        mut out_nrm,
+        mut out_uv,
+        mut out_tan,
+        mut out_bin,
+        mut out_col,
+        mut out_skin_idx,
+        mut out_skin_w,
+    )
+}
+
+priv fn scalar_mat4_mul(a: [f32], a_base: u64, b: [f32], b_base: u64) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    loop (col: u64 = 0u64) {
+        if col >= 4u64 { break }
+        let b0: f32 = b[b_base + col * 4u64]
+        let b1: f32 = b[b_base + col * 4u64 + 1u64]
+        let b2: f32 = b[b_base + col * 4u64 + 2u64]
+        let b3: f32 = b[b_base + col * 4u64 + 3u64]
+        loop (row: u64 = 0u64) {
+            if row >= 4u64 { break }
+            out[col * 4u64 + row] = a[a_base + row] * b0
+                + a[a_base + 4u64 + row] * b1
+                + a[a_base + 8u64 + row] * b2
+                + a[a_base + 12u64 + row] * b3
+            continue(row + 1u64)
+        }
+        continue(col + 1u64)
+    }
+    out
+}
+
+priv fn draw_small_f32(mut t: std.Tape) -> f32 {
+    let n: i64 = t.int_span(-40i64, 40i64)
+    n.to_f32() * 0.25f32
+}
+
+test "zero_alloc_budgets_hold_for_all_three_kernels" {
+    // 6-plane box frustum: [-10, 10]^3
+    let planes: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 10.0f32,
+        0.0f32, 0.0f32, -1.0f32, 10.0f32,
+    ]
+    let spheres: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,       // inside -> 1
+        25.0f32, 0.0f32, 0.0f32, 1.0f32,      // outside -> 0
+        999.0f32, 0.0f32, 0.0f32, -1.0f32,    // unbounded (r < 0) -> 1
+        std.f32.NAN, 0.0f32, 0.0f32, 1.0f32,  // NaN -> 0
+        -9.5f32, 0.0f32, 0.0f32, 1.0f32,      // intersecting -> 1
+    ]
+    let mask: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8]
+    let vis: i32 = zero_alloc_cull(planes.view_of(), spheres.view_of(), mut mask.slice_mut(0u64, 5u64))
+    assert vis == 3i32
+    assert mask[0u64] == 1u8
+    assert mask[1u64] == 0u8
+    assert mask[2u64] == 1u8
+    assert mask[3u64] == 0u8
+    assert mask[4u64] == 1u8
+
+    // Skinning identity bind zero-alloc check
+    let world: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        5.0f32, -2.0f32, 3.0f32, 1.0f32,
+    ]
+    let inv: Vec<f32> = [
+        2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 2.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let empty_map: Vec<u32> = Vec.new()
+    let empty_bind: Vec<f32> = Vec.new()
+    let skin_out: Vec<f32> = [0.0f32; 16].to_vec()
+    let count: u32 = zero_alloc_skin(
+        world.view_of(),
+        inv.view_of(),
+        1u32,
+        empty_map.view_of(),
+        1u32,
+        empty_bind.view_of(),
+        mut skin_out.slice_mut(0u64, 16u64),
+    )
+    assert count == 1u32
+    assert skin_out[0u64] == 2.0f32
+    assert skin_out[12u64] == 5.0f32
+
+    // BC1 4x4 zero-alloc decode check
+    let bc1: Vec<u8> = [0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0xE4u8, 0xE4u8, 0xE4u8, 0xE4u8]
+    let rgba: Vec<u8> = [0u8; 64].to_vec()
+    let got: u32 = zero_alloc_decode_bc(1u32, bc1.view_of(), 4u32, 4u32, mut rgba.slice_mut(0u64, 64u64))
+    assert got == 64u32
+    assert rgba[0u64] == 255u8
+    assert rgba[1u64] == 0u8
+    assert rgba[2u64] == 0u8
+    assert rgba[3u64] == 255u8
+}
+
+test "prop_cull_aos_and_soa_match_scalar_oracle" {
+    verify.property(verify.TrialOptions { seed: 4242u64, trials: 150u64, name: "cull_parity" }) { mut t =>
+        let planes: Vec<f32> = Vec.with_capacity(24u64)
+        loop (i: u64 = 0u64) {
+            if i >= 24u64 { break }
+            planes.push(draw_small_f32(mut t))
+            continue(i + 1u64)
+        }
+        let count: u64 = t.uint_span(1u64, 25u64)
+        let spheres: Vec<f32> = Vec.with_capacity(count * 4u64)
+        let xs: Vec<f32> = Vec.with_capacity(count)
+        let ys: Vec<f32> = Vec.with_capacity(count)
+        let zs: Vec<f32> = Vec.with_capacity(count)
+        let rs: Vec<f32> = Vec.with_capacity(count)
+        loop (i: u64 = 0u64) {
+            if i >= count { break }
+            let x: f32 = draw_small_f32(mut t)
+            let y: f32 = draw_small_f32(mut t)
+            let z: f32 = draw_small_f32(mut t)
+            let r: f32 = draw_small_f32(mut t)
+            spheres.push(x)
+            spheres.push(y)
+            spheres.push(z)
+            spheres.push(r)
+            xs.push(x)
+            ys.push(y)
+            zs.push(z)
+            rs.push(r)
+            continue(i + 1u64)
+        }
+        let mask_aos: Vec<u8> = Vec.with_capacity(count)
+        let mask_soa: Vec<u8> = Vec.with_capacity(count)
+        loop (i: u64 = 0u64) {
+            if i >= count { break }
+            mask_aos.push(0u8)
+            mask_soa.push(0u8)
+            continue(i + 1u64)
+        }
+        let v_aos: i32 = cull_spheres_impl(planes.view_of(), spheres.view_of(), mut mask_aos.slice_mut(0u64, count))
+        let v_soa: i32 = cull_spheres_soa_impl(
+            planes.view_of(),
+            xs.view_of(),
+            ys.view_of(),
+            zs.view_of(),
+            rs.view_of(),
+            mut mask_soa.slice_mut(0u64, count),
+        )
+        let ok: bool = v_aos == v_soa
+        let expected_vis: i32 = 0i32
+        loop (i: u64 = 0u64) {
+            if i >= count || !ok { break }
+            let want: u8 = cull_one_scalar(planes.view_of(), xs[i], ys[i], zs[i], rs[i])
+            if mask_aos[i] != want || mask_soa[i] != want {
+                ok = false
+                break
+            }
+            expected_vis = expected_vis + want.to_i32()
+            continue(i + 1u64)
+        }
+        ok && v_aos == expected_vis
+    }
+}
+
+test "prop_skin_simd_matches_scalar_reference" {
+    verify.property(verify.TrialOptions { seed: 9001u64, trials: 120u64, name: "skin_parity" }) { mut t =>
+        let bones: u64 = t.uint_span(1u64, 6u64)
+        let pal: u64 = t.uint_span(1u64, 6u64)
+        let use_bind: bool = t.bool()
+
+        let world: Vec<f32> = Vec.with_capacity(bones * 16u64)
+        let inv: Vec<f32> = Vec.with_capacity(bones * 16u64)
+        loop (i: u64 = 0u64) {
+            if i >= bones * 16u64 { break }
+            world.push(draw_small_f32(mut t))
+            inv.push(draw_small_f32(mut t))
+            continue(i + 1u64)
+        }
+        let bmap: Vec<u32> = Vec.with_capacity(pal)
+        loop (s: u64 = 0u64) {
+            if s >= pal { break }
+            bmap.push(t.uint_span(0u64, bones - 1u64).to_u32())
+            continue(s + 1u64)
+        }
+        let bind_pair: Vec<f32> = Vec.new()
+        if use_bind {
+            loop (i: u64 = 0u64) {
+                if i >= 32u64 { break }
+                bind_pair.push(draw_small_f32(mut t))
+                continue(i + 1u64)
+            }
+        }
+        let out: Vec<f32> = Vec.with_capacity(pal * 16u64)
+        loop (i: u64 = 0u64) {
+            if i >= pal * 16u64 { break }
+            out.push(0.0f32)
+            continue(i + 1u64)
+        }
+
+        let got: u32 = skin_eval_batch_impl(
+            world.view_of(),
+            inv.view_of(),
+            bones.to_u32(),
+            bmap.view_of(),
+            pal.to_u32(),
+            bind_pair.view_of(),
+            mut out.slice_mut(0u64, pal * 16u64),
+        )
+        if got != pal.to_u32() {
+            return false
+        }
+
+        let ok: bool = true
+        loop (s: u64 = 0u64) {
+            if s >= pal || !ok { break }
+            let idx: u64 = bmap[s].to_u64()
+            let base: u64 = idx * 16u64
+            let want: [f32; 16] = if use_bind {
+                let t0: [f32; 16] = scalar_mat4_mul(bind_pair.view_of(), 0u64, world.view_of(), base)
+                let t0v: Vec<f32> = t0.to_vec()
+                let t1: [f32; 16] = scalar_mat4_mul(t0v.view_of(), 0u64, inv.view_of(), base)
+                let t1v: Vec<f32> = t1.to_vec()
+                scalar_mat4_mul(t1v.view_of(), 0u64, bind_pair.view_of(), 16u64)
+            } else {
+                scalar_mat4_mul(world.view_of(), base, inv.view_of(), base)
+            }
+            loop (k: u64 = 0u64) {
+                if k >= 16u64 { break }
+                let diff: f32 = out[s * 16u64 + k] - want[k]
+                let adiff: f32 = if diff < 0.0f32 { -diff } else { diff }
+                if adiff > 1e-4f32 {
+                    ok = false
+                    break
+                }
+                continue(k + 1u64)
+            }
+            continue(s + 1u64)
+        }
+        ok
+    }
+}
+
+test "prop_bc_decode_handles_all_formats_and_non_mul4_extents_safely" {
+    verify.property(verify.TrialOptions { seed: 5555u64, trials: 120u64, name: "bc_safety" }) { mut t =>
+        let fmt_pick: u64 = t.pick(4u64)
+        let fmt: u32 = if fmt_pick == 0u64 {
+            1u32
+        } else if fmt_pick == 1u64 {
+            3u32
+        } else if fmt_pick == 2u64 {
+            4u32
+        } else {
+            5u32
+        }
+        let w: u64 = t.uint_span(1u64, 13u64)
+        let h: u64 = t.uint_span(1u64, 13u64)
+        let bx: u64 = (w + 3u64) >> 2u64
+        let by: u64 = (h + 3u64) >> 2u64
+        let bsize: u64 = if fmt == 1u32 || fmt == 4u32 { 8u64 } else { 16u64 }
+        let bpp: u64 = if fmt == 4u32 { 1u64 } else if fmt == 5u32 { 2u64 } else { 4u64 }
+        let blocks: Vec<u8> = t.bytes(bx * by * bsize)
+        let out_len: u64 = w * h * bpp
+        let out: Vec<u8> = Vec.with_capacity(out_len)
+        loop (i: u64 = 0u64) {
+            if i >= out_len { break }
+            out.push(0u8)
+            continue(i + 1u64)
+        }
+        let got: u32 = decode_bc_impl(fmt, blocks.view_of(), w.to_u32(), h.to_u32(), mut out.slice_mut(0u64, out_len))
+        if blocks.len() < bx * by * bsize {
+            got == 0u32
+        } else {
+            got == out_len.to_u32()
+        }
+    }
+}
+
+test "zero_alloc_mat4_batch_alo_and_conquest_supply" {
+    // 1. Mat4 batch SIMD128 copy + multiply
+    let units: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        3.0f32, 4.0f32, 5.0f32, 1.0f32,
+    ]
+    let locals: Vec<f32> = [
+        2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 2.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let jobs: Vec<u32> = [0u32, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32, 1u32]
+    let out_m: Vec<f32> = [0.0f32; 32].to_vec()
+    let m_cnt: i32 = zero_alloc_mat4_batch(units.view_of(), locals.view_of(), jobs.view_of(), mut out_m.slice_mut(0u64, 32u64))
+    assert m_cnt == 2i32
+    assert out_m[12u64] == 3.0f32
+    assert out_m[16u64] == 2.0f32
+    assert out_m[28u64] == 3.0f32
+
+    // 2. ALO vertex de-interleave (144-byte skinned vertex, zero heap allocs)
+    let vbuf: Vec<u8> = [0u8; 144].to_vec()
+    let pos_o: Vec<f32> = [0.0f32; 3].to_vec()
+    let nrm_o: Vec<f32> = [0.0f32; 3].to_vec()
+    let uv_o: Vec<f32> = [0.0f32; 2].to_vec()
+    let tan_o: Vec<f32> = [0.0f32; 3].to_vec()
+    let bin_o: Vec<f32> = [0.0f32; 3].to_vec()
+    let col_o: Vec<f32> = [0.0f32; 4].to_vec()
+    let si_o: Vec<f32> = [0.0f32; 4].to_vec()
+    let sw_o: Vec<f32> = [0.0f32; 4].to_vec()
+    let v_got: u32 = zero_alloc_alo_deinterleave(
+        vbuf.view_of(),
+        1u32,
+        144u32,
+        14u32, // has_col | has_skin | rigid
+        mut pos_o.slice_mut(0u64, 3u64),
+        mut nrm_o.slice_mut(0u64, 3u64),
+        mut uv_o.slice_mut(0u64, 2u64),
+        mut tan_o.slice_mut(0u64, 3u64),
+        mut bin_o.slice_mut(0u64, 3u64),
+        mut col_o.slice_mut(0u64, 4u64),
+        mut si_o.slice_mut(0u64, 4u64),
+        mut sw_o.slice_mut(0u64, 4u64),
+    )
+    assert v_got == 1u32
+    assert sw_o[0u64] == 1.0f32
+    assert sw_o[1u64] == 0.0f32
+
+    // 3. Conquest supply BFS + Quartermaster depot (matches test-next-wave.mjs topology!)
+    // Planets 0-1-2, home=0. When planet 1 is cut, only 0 is supplied; depot at 2 reopens 2.
+    let avail: Vec<u8> = [1u8, 0u8, 1u8, 1u8]
+    let offsets: Vec<u32> = [0u32, 1u32, 3u32, 5u32, 6u32]
+    let targets: Vec<u32> = [1u32, 0u32, 2u32, 1u32, 3u32, 2u32]
+    let q_s: Vec<u32> = [0u32; 4].to_vec()
+    let sup: Vec<u8> = [0u8; 4].to_vec()
+    let c1: i32 = zero_alloc_supplied(
+        4u32, 0i32, -1i32, 0u32,
+        avail.view_of(), offsets.view_of(), targets.view_of(),
+        mut q_s.slice_mut(0u64, 4u64), mut sup.slice_mut(0u64, 4u64),
+    )
+    assert c1 == 1i32
+    assert sup[0u64] == 1u8 && sup[2u64] == 0u8 && sup[3u64] == 0u8
+
+    let c2: i32 = zero_alloc_supplied(
+        4u32, 0i32, 2i32, 1u32,
+        avail.view_of(), offsets.view_of(), targets.view_of(),
+        mut q_s.slice_mut(0u64, 4u64), mut sup.slice_mut(0u64, 4u64),
+    )
+    assert c2 == 3i32
+    assert sup[0u64] == 1u8 && sup[1u64] == 0u8 && sup[2u64] == 1u8 && sup[3u64] == 1u8
+}
+
+test "prop_alo_inspect_never_crashes_on_fuzzed_bytes" {
+    verify.property(verify.TrialOptions { seed: 31337u64, trials: 200u64, name: "alo_fuzz" }) { mut t =>
+        let raw: Vec<u8> = t.bytes(256u64)
+        let stats: Vec<u32> = [0u32; 8].to_vec()
+        let ok: u32 = alo_inspect_impl(raw.view_of(), mut stats.slice_mut(0u64, 8u64))
+        ok == 0u32 || ok == 1u32
+    }
+}
+
+test "prop_conquest_supply_bfs_invariants" {
+    verify.property(verify.TrialOptions { seed: 8080u64, trials: 200u64, name: "conquest_supply" }) { mut t =>
+        let n: u64 = t.uint_span(1u64, 8u64)
+        let avail: Vec<u8> = Vec.with_capacity(n)
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            avail.push(if t.bool() { 1u8 } else { 0u8 })
+            continue(i + 1u64)
+        }
+        let offsets: Vec<u32> = Vec.with_capacity(n + 1u64)
+        let targets: Vec<u32> = Vec.new()
+        offsets.push(0u32)
+        loop (u: u64 = 0u64) {
+            if u >= n { break }
+            let deg: u64 = t.uint_span(0u64, 4u64)
+            loop (k: u64 = 0u64) {
+                if k >= deg { break }
+                targets.push(t.uint_span(0u64, n - 1u64).to_u32())
+                continue(k + 1u64)
+            }
+            offsets.push(targets.len().to_u32())
+            continue(u + 1u64)
+        }
+        let home: i32 = t.uint_span(0u64, n - 1u64).to_i32()
+        let depot_on: u32 = if t.bool() { 1u32 } else { 0u32 }
+        let depot: i32 = t.uint_span(0u64, n - 1u64).to_i32()
+        let q: Vec<u32> = Vec.with_capacity(n)
+        let sup: Vec<u8> = Vec.with_capacity(n)
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            q.push(0u32)
+            sup.push(0u8)
+            continue(i + 1u64)
+        }
+        let cnt: i32 = supplied_worlds_impl(
+            n.to_u32(), home, depot, depot_on,
+            avail.view_of(), offsets.view_of(), targets.view_of(),
+            mut q.slice_mut(0u64, n), mut sup.slice_mut(0u64, n),
+        )
+        if cnt < 0i32 { return false }
+        let ones: i32 = 0i32
+        let valid: bool = true
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            if sup[i] != 0u8 {
+                ones = ones + 1i32
+                // No unavailable/contested world can EVER be marked supplied!
+                if avail[i] == 0u8 { valid = false }
+            }
+            continue(i + 1u64)
+        }
+        // Home must be supplied iff available; active depot must be supplied iff available.
+        let home_ok: bool = sup[home.to_u64()] == avail[home.to_u64()]
+        let depot_ok: bool = depot_on == 0u32 || avail[depot.to_u64()] == 0u8 || sup[depot.to_u64()] == 1u8
+        valid && ones == cnt && home_ok && depot_ok
+    }
+}
+
+/// Exhaustive formal verification model for `conquest-logistics.js` Orbital Recon state machine.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+priv struct OrbitReconState {
+    planet: i32,      // -1 (none), 0, or 1
+    recon: bool,
+    held0: bool,
+    held1: bool,
+    last_vision_granted: bool,
+    vision_was_illegal: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum OrbitReconAction {
+    ToggleHeld0,
+    ToggleHeld1,
+    OfferP0,
+    OfferP1,
+    ChooseReconP0,
+    ChooseReconP1,
+    Prune,
+    ConsumeLandP0,
+    ConsumeLandP1,
+    ConsumeRaidP0,
+}
+
+@derive(std.Eq, Copy)
+priv struct OrbitReconModel {}
+
+impl verify.Model<OrbitReconState, OrbitReconAction> for OrbitReconModel {
+    fn init(_m: Self, mut out: Vec<OrbitReconState>) {
+        out.push(OrbitReconState {
+            planet: -1i32,
+            recon: false,
+            held0: true,
+            held1: false,
+            last_vision_granted: false,
+            vision_was_illegal: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: OrbitReconState, mut out: Vec<OrbitReconAction>) {
+        out.push(OrbitReconAction.ToggleHeld0)
+        out.push(OrbitReconAction.ToggleHeld1)
+        out.push(OrbitReconAction.OfferP0)
+        out.push(OrbitReconAction.OfferP1)
+        out.push(OrbitReconAction.ChooseReconP0)
+        out.push(OrbitReconAction.ChooseReconP1)
+        out.push(OrbitReconAction.Prune)
+        out.push(OrbitReconAction.ConsumeLandP0)
+        out.push(OrbitReconAction.ConsumeLandP1)
+        out.push(OrbitReconAction.ConsumeRaidP0)
+    }
+
+    fn step(_m: Self, s: OrbitReconState, a: OrbitReconAction) -> Option<OrbitReconState> {
+        let next: OrbitReconState = s
+        next.last_vision_granted = false
+        next.vision_was_illegal = false
+        let st: Vec<i32> = [s.planet, if s.recon { 1i32 } else { 0i32 }]
+        let cur_r: u32 = if s.recon { 1u32 } else { 0u32 }
+
+        match a {
+            .ToggleHeld0 => {
+                next.held0 = !s.held0
+                // Mirrors conquest turn prune after fleet movement/combat loss
+                let cur_held: bool = (next.planet == 0i32 && next.held0) || (next.planet == 1i32 && next.held1)
+                let _r = orbit_step_impl(next.planet, cur_r, 2u32, -1i32, if cur_held { 16u32 } else { 0u32 }, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .ToggleHeld1 => {
+                next.held1 = !s.held1
+                let cur_held: bool = (next.planet == 0i32 && next.held0) || (next.planet == 1i32 && next.held1)
+                let _r = orbit_step_impl(next.planet, cur_r, 2u32, -1i32, if cur_held { 16u32 } else { 0u32 }, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .OfferP0 => {
+                let flags: u32 = 15u32 | (if s.held0 { 16u32 } else { 0u32 })
+                let _r = orbit_step_impl(s.planet, cur_r, 0u32, 0i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .OfferP1 => {
+                let flags: u32 = 15u32 | (if s.held1 { 16u32 } else { 0u32 })
+                let _r = orbit_step_impl(s.planet, cur_r, 0u32, 1i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .ChooseReconP0 => {
+                let flags: u32 = 1u32 | (if s.held0 { 16u32 } else { 0u32 })
+                let _r = orbit_step_impl(s.planet, cur_r, 1u32, 0i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .ChooseReconP1 => {
+                let flags: u32 = 1u32 | (if s.held1 { 16u32 } else { 0u32 })
+                let _r = orbit_step_impl(s.planet, cur_r, 1u32, 1i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .Prune => {
+                let cur_held: bool = (s.planet == 0i32 && s.held0) || (s.planet == 1i32 && s.held1)
+                let _r = orbit_step_impl(s.planet, cur_r, 2u32, -1i32, if cur_held { 16u32 } else { 0u32 }, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+            },
+            .ConsumeLandP0 => {
+                let flags: u32 = 15u32 | (if s.held0 { 16u32 } else { 0u32 })
+                let got: u32 = orbit_step_impl(s.planet, cur_r, 3u32, 0i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+                next.last_vision_granted = got != 0u32
+                if got != 0u32 && !(s.planet == 0i32 && s.recon && s.held0) {
+                    next.vision_was_illegal = true
+                }
+            },
+            .ConsumeLandP1 => {
+                let flags: u32 = 15u32 | (if s.held1 { 16u32 } else { 0u32 })
+                let got: u32 = orbit_step_impl(s.planet, cur_r, 3u32, 1i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+                next.last_vision_granted = got != 0u32
+                if got != 0u32 && !(s.planet == 1i32 && s.recon && s.held1) {
+                    next.vision_was_illegal = true
+                }
+            },
+            .ConsumeRaidP0 => {
+                // Raid clears bit 3 (not_raid == 0): must NEVER consume or grant vision!
+                let flags: u32 = 7u32 | (if s.held0 { 16u32 } else { 0u32 })
+                let got: u32 = orbit_step_impl(s.planet, cur_r, 3u32, 0i32, flags, mut st.slice_mut(0u64, 2u64))
+                next.planet = st[0u64]
+                next.recon = st[1u64] != 0i32
+                if got != 0u32 || next.planet != s.planet || next.recon != s.recon {
+                    next.vision_was_illegal = true
+                }
+            },
+        }
+        Option.Some(next)
+    }
+
+    fn check(_m: Self, s: OrbitReconState, mut broken: Vec<verify.FailureId>) {
+        if s.recon && s.planet < 0i32 {
+            broken.push(verify.FailureId.invariant("orbit_recon", verify.FailureKind.Custom("armed_without_planet")))
+        }
+        if s.planet == 0i32 && !s.held0 {
+            broken.push(verify.FailureId.invariant("orbit_held0", verify.FailureKind.Custom("unheld_orbit_retained")))
+        }
+        if s.planet == 1i32 && !s.held1 {
+            broken.push(verify.FailureId.invariant("orbit_held1", verify.FailureKind.Custom("unheld_orbit_retained")))
+        }
+        if s.vision_was_illegal {
+            broken.push(verify.FailureId.invariant("orbit_consume", verify.FailureKind.Custom("illegal_vision_grant")))
+        }
+    }
+}
+
+test "verify_conquest_orbit_recon_exhaustive_proof" {
+    let sp = verify.spec<OrbitReconModel, OrbitReconState, OrbitReconAction>(OrbitReconModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "eaw_conquest_orbit_recon",
+        max_states: Option.Some(10_000u64),
+        max_depth: Option.None,
+        deadlock: true,
+    })
+    assert space.is_exhausted()
+    assert space.states_len() >= 10u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_phase_a_zero_alloc(
+    planes64: [f64],
+    spheres64: [f64],
+    mut bits64: [u8],
+    planes32: [f32],
+    cam_lod: [f32],
+    trs: [f32],
+    mut out_mats: [f32],
+    mut out_idx: [u32],
+    mut out_lods: [u8],
+    keys: [u32],
+    mut order: [u32],
+    mut scratch: [u32],
+    mask: [u8],
+    mut compact_mats: [f32],
+    mut compact_idx: [u32],
+) -> i32 {
+    let r1: i32 = cull_spheres_f64_impl(planes64, spheres64, 4u32, mut bits64)
+    let r2: i32 = pack_instances_trs_impl(planes32, cam_lod, trs, 4u32, mut out_mats, mut out_idx, mut out_lods)
+    let r3: i32 = radix_sort_u32_impl(keys, 4u32, mut order, mut scratch)
+    let r4: i32 = pack_mat4_masked_impl(out_mats, mask, 4u32, mut compact_mats, mut compact_idx)
+    r1 + r2 + r3 + r4
+}
+
+test "phase_a_f64_cull_trs_pack_radix_sort_zero_alloc" {
+    // Box frustum [-10, 10]^3 in f64 & f32
+    let planes64: Vec<f64> = [
+        1.0f64, 0.0f64, 0.0f64, 10.0f64,
+        -1.0f64, 0.0f64, 0.0f64, 10.0f64,
+        0.0f64, 1.0f64, 0.0f64, 10.0f64,
+        0.0f64, -1.0f64, 0.0f64, 10.0f64,
+        0.0f64, 0.0f64, 1.0f64, 10.0f64,
+        0.0f64, 0.0f64, -1.0f64, 10.0f64,
+    ]
+    let spheres64: Vec<f64> = [
+        0.0f64, 25.0f64, 10.5f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, -30.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        1.0f64, 1.0f64, 1.0f64, 2.0f64,
+    ]
+    let bits64: Vec<u8> = [0u8; 2].to_vec()
+
+    let planes32: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 10.0f32,
+        0.0f32, 0.0f32, -1.0f32, 10.0f32,
+    ]
+    let cam_lod: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 4.0f32, 25.0f32, 100.0f32]
+    let trs: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 1.0f32, 1.0f32,
+        25.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.70710678f32, 0.70710678f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        12.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, -1.0f32, 1.0f32,
+    ]
+    let out_mats: Vec<f32> = [0.0f32; 64].to_vec()
+    let out_idx: Vec<u32> = [0u32; 4].to_vec()
+    let out_lods: Vec<u8> = [0u8; 4].to_vec()
+
+    let keys: Vec<u32> = [0x0200_0005u32, 0x0100_0001u32, 0x0200_0005u32, 0x0000_00ffu32]
+    let order: Vec<u32> = [0u32; 4].to_vec()
+    let scratch: Vec<u32> = [0u32; 4].to_vec()
+    let mask: Vec<u8> = [1u8, 0u8, 1u8, 0u8]
+    let compact_mats: Vec<f32> = [0.0f32; 64].to_vec()
+    let compact_idx: Vec<u32> = [0u32; 4].to_vec()
+
+    let sum: i32 = run_phase_a_zero_alloc(
+        planes64.view_of(),
+        spheres64.view_of(),
+        mut bits64.slice_mut(0u64, 2u64),
+        planes32.view_of(),
+        cam_lod.view_of(),
+        trs.view_of(),
+        mut out_mats.slice_mut(0u64, 64u64),
+        mut out_idx.slice_mut(0u64, 4u64),
+        mut out_lods.slice_mut(0u64, 4u64),
+        keys.view_of(),
+        mut order.slice_mut(0u64, 4u64),
+        mut scratch.slice_mut(0u64, 4u64),
+        mask.view_of(),
+        mut compact_mats.slice_mut(0u64, 64u64),
+        mut compact_idx.slice_mut(0u64, 4u64),
+    )
+    assert sum == 2i32 + 3i32 + 1i32 + 2i32
+    assert bits64[0u64] == 2u8
+    assert bits64[1u64] == 2u8
+    assert out_idx[0u64] == 0u32 && out_idx[1u64] == 2u32 && out_idx[2u64] == 3u32
+    assert out_lods[0u64] == 0u8 && out_lods[1u64] == 1u8 && out_lods[2u64] == 3u8
+    assert out_mats[0u64] == 2.0f32 && out_mats[5u64] == 3.0f32 && out_mats[10u64] == 4.0f32 && out_mats[12u64] == 1.0f32
+    assert order[0u64] == 3u32 && order[1u64] == 1u32 && order[2u64] == 0u32 && order[3u64] == 2u32
+    assert compact_idx[0u64] == 0u32 && compact_idx[1u64] == 2u32
+    assert compact_mats[0u64] == 2.0f32 && compact_mats[28u64] == 12.0f32
+}
+
+test "verify_radix_sort_stability_and_monotonicity" {
+    verify.property(verify.TrialOptions { seed: 0xA11CE5u64, trials: 100u64, name: "radix_sort_stable_u32" }) { mut t =>
+        let len_u64: u64 = t.int_span(1i64, 64i64).to_u64()
+        let keys: Vec<u32> = Vec.with_capacity(len_u64)
+        let order: Vec<u32> = [0u32; 64].to_vec()
+        let scratch: Vec<u32> = [0u32; 64].to_vec()
+        let i: u64 = 0u64
+        loop {
+            if i >= len_u64 { break }
+            let hi: u32 = t.int_span(0i64, 12i64).to_u32()
+            let lo: u32 = t.int_span(0i64, 6i64).to_u32()
+            keys.push((hi << 16u32) | lo)
+            i = i + 1u64
+        }
+        let rc: i32 = radix_sort_u32_impl(
+            keys.view_of(),
+            len_u64.to_u32(),
+            mut order.slice_mut(0u64, len_u64),
+            mut scratch.slice_mut(0u64, len_u64),
+        )
+        assert rc >= 0i32
+        let seen: Vec<u8> = [0u8; 64].to_vec()
+        let j: u64 = 0u64
+        loop {
+            if j >= len_u64 { break }
+            let idx: u64 = order[j].to_u64()
+            assert idx < len_u64
+            assert seen[idx] == 0u8
+            seen[idx] = 1u8
+            if j > 0u64 {
+                let pk: u32 = keys[order[j - 1u64].to_u64()]
+                let ck: u32 = keys[idx]
+                assert ck >= pk
+                if ck == pk {
+                    assert idx > order[j - 1u64].to_u64()
+                }
+            }
+            j = j + 1u64
+        }
+        true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_phase_b_zero_alloc(
+    parents: [i32], rest_inv: [f32], order: [i32], trs: [f32],
+    mut out_m: [f32], mut out_s: [f32],
+    idx: [i32], flags: [u8], xs: [f32], mut out_b: [f32], mut out_g: [f32],
+    pass: [u8],
+    mut g_score: [f32], mut pf_par: [i32], mut closed: [u8],
+    mut heap_id: [i32], mut heap_f: [f32], mut out_xy: [i32], mut stats: [u32],
+) -> i32 {
+    let r1: i32 = pose_live_impl(parents, rest_inv, order, trs, 2u32, mut out_m, mut out_s)
+    let r2: i32 = pose_blend_impl(out_m, out_s, 0.5f32, idx, 2u32, flags, xs, mut out_b)
+    let r3: i32 = pose_gather_impl(out_m, idx, 2u32, mut out_g)
+    let r4: i32 = jps_find_path_impl(pass, 8u32, 0i32, 0i32, 7i32, 7i32, 512u32, mut g_score, mut pf_par, mut closed, mut heap_id, mut heap_f, mut out_xy, mut stats)
+    let r5: i32 = lazy_theta_find_path_impl(pass, 8u32, 0i32, 0i32, 7i32, 7i32, 512u32, mut g_score, mut pf_par, mut closed, mut heap_id, mut heap_f, mut out_xy, mut stats)
+    r1 + r2 + r3 + r4 + r5
+}
+
+test "phase_b_landpose_and_jps_lazy_theta_zero_alloc" {
+    let parents: Vec<i32> = [-1i32, 0i32]
+    let order: Vec<i32> = [0i32, 1i32]
+    // Bone 0 at (10,0,0), Bone 1 child at (0,5,0) -> world Bone 1 should be at (10,5,0)
+    let trs: Vec<f32> = [
+        10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 5.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    ]
+    let rest_inv: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, -10.0f32, -5.0f32, 0.0f32, 1.0f32,
+    ]
+    let out_m: Vec<f32> = [0.0f32; 32].to_vec()
+    let out_s: Vec<f32> = [0.0f32; 32].to_vec()
+    let idx: Vec<i32> = [1i32, 0i32]
+    let flags: Vec<u8> = [0u8, 0u8]
+    let xs: Vec<f32> = [0.0f32; 16].to_vec()
+    let out_b: Vec<f32> = [0.0f32; 32].to_vec()
+    let out_g: Vec<f32> = [0.0f32; 32].to_vec()
+
+    // 8x8 grid with a vertical wall at x=3, y=0..5 (gap at y=6..7)
+    let pass: Vec<u8> = [1u8; 64].to_vec()
+    let y: u64 = 0u64
+    loop {
+        if y >= 6u64 { break }
+        pass[y * 8u64 + 3u64] = 0u8
+        y = y + 1u64
+    }
+    let g_score: Vec<f32> = [0.0f32; 64].to_vec()
+    let pf_par: Vec<i32> = [0i32; 64].to_vec()
+    let closed: Vec<u8> = [0u8; 64].to_vec()
+    let heap_id: Vec<i32> = [0i32; 256].to_vec()
+    let heap_f: Vec<f32> = [0.0f32; 256].to_vec()
+    let out_xy: Vec<i32> = [0i32; 128].to_vec()
+    let stats: Vec<u32> = [0u32; 2].to_vec()
+
+    let rc: i32 = run_phase_b_zero_alloc(
+        parents.view_of(), rest_inv.view_of(), order.view_of(), trs.view_of(),
+        mut out_m.slice_mut(0u64, 32u64), mut out_s.slice_mut(0u64, 32u64),
+        idx.view_of(), flags.view_of(), xs.view_of(),
+        mut out_b.slice_mut(0u64, 32u64), mut out_g.slice_mut(0u64, 32u64),
+        pass.view_of(),
+        mut g_score.slice_mut(0u64, 64u64), mut pf_par.slice_mut(0u64, 64u64),
+        mut closed.slice_mut(0u64, 64u64), mut heap_id.slice_mut(0u64, 256u64),
+        mut heap_f.slice_mut(0u64, 256u64), mut out_xy.slice_mut(0u64, 128u64),
+        mut stats.slice_mut(0u64, 2u64),
+    )
+    assert rc > 6i32
+    // Bone 1 world pos == (10, 5, 0) and skin mat * rest_inv cancels to (0, 0, 0)
+    assert out_m[28u64] == 10.0f32 && out_m[29u64] == 5.0f32
+    assert out_s[28u64] == 0.0f32 && out_s[29u64] == 0.0f32
+    // Gather swapped order [1, 0]
+    assert out_g[12u64] == 10.0f32 && out_g[13u64] == 5.0f32 && out_g[28u64] == 10.0f32 && out_g[29u64] == 0.0f32
+    // Lazy Theta* path starts at (0,0) and reaches (7,7) around wall
+    let n_pts: u64 = stats[1u64].to_u64()
+    assert n_pts >= 3u64
+    assert out_xy[0u64] == 0i32 && out_xy[1u64] == 0i32
+    assert out_xy[(n_pts - 1u64) * 2u64] == 7i32 && out_xy[(n_pts - 1u64) * 2u64 + 1u64] == 7i32
+}
+
+test "verify_jps_and_lazy_theta_strict_no_corner_cutting" {
+    verify.property(verify.TrialOptions { seed: 0xB00D5u64, trials: 100u64, name: "jps_no_corner_cut" }) { mut t =>
+        let n: u64 = 12u64
+        let pass: Vec<u8> = [1u8; 144].to_vec()
+        let i: u64 = 0u64
+        loop {
+            if i >= 144u64 { break }
+            // ~28% obstacles, keeping start (0,0) and goal (11,11) open
+            if i != 0u64 && i != 143u64 && t.int_span(0i64, 99i64) < 28i64 {
+                pass[i] = 0u8
+            }
+            i = i + 1u64
+        }
+        let g_score: Vec<f32> = [0.0f32; 144].to_vec()
+        let pf_par: Vec<i32> = [0i32; 144].to_vec()
+        let closed: Vec<u8> = [0u8; 144].to_vec()
+        let heap_id: Vec<i32> = [0i32; 512].to_vec()
+        let heap_f: Vec<f32> = [0.0f32; 512].to_vec()
+        let out_xy: Vec<i32> = [0i32; 288].to_vec()
+        let stats: Vec<u32> = [0u32; 2].to_vec()
+
+        let jps_n: i32 = jps_find_path_impl(
+            pass.view_of(), 12u32, 0i32, 0i32, 11i32, 11i32, 1024u32,
+            mut g_score.slice_mut(0u64, 144u64), mut pf_par.slice_mut(0u64, 144u64),
+            mut closed.slice_mut(0u64, 144u64), mut heap_id.slice_mut(0u64, 512u64),
+            mut heap_f.slice_mut(0u64, 512u64), mut out_xy.slice_mut(0u64, 288u64),
+            mut stats.slice_mut(0u64, 2u64),
+        )
+        assert jps_n >= 0i32
+        if jps_n > 0i32 {
+            assert out_xy[0u64] == 0i32 && out_xy[1u64] == 0i32
+            assert out_xy[(jps_n - 1i32).to_u64() * 2u64] == 11i32
+            assert out_xy[(jps_n - 1i32).to_u64() * 2u64 + 1u64] == 11i32
+            // Verify every segment has clear strict no-corner-cutting grid LOS!
+            let s: u64 = 1u64
+            loop {
+                if s >= jps_n.to_u64() { break }
+                let x0: i32 = out_xy[(s - 1u64) * 2u64]
+                let y0: i32 = out_xy[(s - 1u64) * 2u64 + 1u64]
+                let x1: i32 = out_xy[s * 2u64]
+                let y1: i32 = out_xy[s * 2u64 + 1u64]
+                assert grid_los_impl(pass.view_of(), 12u32, x0, y0, x1, y1) == 1i32
+                s = s + 1u64
+            }
+        }
+        // Lazy Theta* must agree on reachability and every segment must pass strict supercover LOS!
+        let lt_n: i32 = lazy_theta_find_path_impl(
+            pass.view_of(), 12u32, 0i32, 0i32, 11i32, 11i32, 1024u32,
+            mut g_score.slice_mut(0u64, 144u64), mut pf_par.slice_mut(0u64, 144u64),
+            mut closed.slice_mut(0u64, 144u64), mut heap_id.slice_mut(0u64, 512u64),
+            mut heap_f.slice_mut(0u64, 512u64), mut out_xy.slice_mut(0u64, 288u64),
+            mut stats.slice_mut(0u64, 2u64),
+        )
+        assert (jps_n > 0i32) == (lt_n > 0i32)
+        if lt_n > 0i32 {
+            let s: u64 = 1u64
+            loop {
+                if s >= lt_n.to_u64() { break }
+                let x0: i32 = out_xy[(s - 1u64) * 2u64]
+                let y0: i32 = out_xy[(s - 1u64) * 2u64 + 1u64]
+                let x1: i32 = out_xy[s * 2u64]
+                let y1: i32 = out_xy[s * 2u64 + 1u64]
+                assert grid_los_impl(pass.view_of(), 12u32, x0, y0, x1, y1) == 1i32
+                s = s + 1u64
+            }
+        }
+        true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_phase_c_zero_alloc(
+    src: [f32], mut dst16: [u16],
+    cell_src: [f32], mut cell_dst: [u16],
+    mut px: [f32], mut py: [f32], mut pz: [f32],
+    mut vx: [f32], mut vy: [f32], mut vz: [f32],
+    mut age: [f32], life: [f32],
+    mut alive: [u32],
+) -> i32 {
+    let r1: i32 = f32_to_f16_impl(src, mut dst16)
+    let r2: i32 = f32_to_f16_cell_impl(cell_src, mut cell_dst)
+    let r3: i32 = particle_step_soa_impl(mut px, mut py, mut pz, mut vx, mut vy, mut vz, mut age, life, 5u32, 0.5f32, 1.0f32, 0.0f32, -2.0f32, 0.0f32, mut alive)
+    r1 + r2 + r3
+}
+
+test "phase_c_f16_packers_and_particle_step_zero_alloc" {
+    // 0.0 -> 0x0000, 1.0 -> 0x3c00, -2.0 -> 0xc000, 100000.0 -> clamped 0x7bff (65504)
+    let src: Vec<f32> = [0.0f32, 1.0f32, -2.0f32, 100000.0f32, 0.5f32]
+    let dst16: Vec<u16> = [0u16; 5].to_vec()
+    let cell_src: Vec<f32> = [1.0f32, 2.0f32, 0.25f32, 6.283185307179586f32 * 3.0f32 + 1.0f32]
+    let cell_dst: Vec<u16> = [0u16; 4].to_vec()
+
+    let px: Vec<f32> = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let py: Vec<f32> = [10.0f32, 10.0f32, 10.0f32, 10.0f32, 10.0f32]
+    let pz: Vec<f32> = [0.0f32; 5].to_vec()
+    let vx: Vec<f32> = [2.0f32, 0.0f32, 0.0f32, 0.0f32, -2.0f32]
+    let vy: Vec<f32> = [0.0f32; 5].to_vec()
+    let vz: Vec<f32> = [0.0f32; 5].to_vec()
+    let age: Vec<f32> = [0.0f32, 0.6f32, 0.2f32, 1.0f32, 0.1f32]
+    let life: Vec<f32> = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let alive: Vec<u32> = [0u32; 5].to_vec()
+
+    let sum: i32 = run_phase_c_zero_alloc(
+        src.view_of(), mut dst16.slice_mut(0u64, 5u64),
+        cell_src.view_of(), mut cell_dst.slice_mut(0u64, 4u64),
+        mut px.slice_mut(0u64, 5u64), mut py.slice_mut(0u64, 5u64), mut pz.slice_mut(0u64, 5u64),
+        mut vx.slice_mut(0u64, 5u64), mut vy.slice_mut(0u64, 5u64), mut vz.slice_mut(0u64, 5u64),
+        mut age.slice_mut(0u64, 5u64), life.view_of(),
+        mut alive.slice_mut(0u64, 5u64),
+    )
+    // 5 + 4 + 3 alive (indices 0, 2, 4 survive; 1 -> 1.1 >= 1.0 dies; 3 -> 1.5 >= 1.0 dies)
+    assert sum == 12i32
+    assert dst16[0u64] == 0x0000u16
+    assert dst16[1u64] == 0x3c00u16
+    assert dst16[2u64] == 0xc000u16
+    assert dst16[3u64] == 0x7bffu16
+    assert dst16[4u64] == 0x3800u16
+    // cell angle 3*TAU + 1.0 wraps back to ~1.0 -> 0x3c00
+    assert cell_dst[3u64] == 0x3c00u16
+    assert alive[0u64] == 0u32 && alive[1u64] == 2u32 && alive[2u64] == 4u32
+    assert px[0u64] == 1.0f32 && py[0u64] == 9.5f32 && px[4u64] == 3.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_phase_d_spatial_zero_alloc(
+    centers: [f32], mut keys: [u32], mut temp: [u32], mut order: [u32],
+    boxes: [f32], rays: [f32], mut hit_ids: [i32], mut hit_ts: [f32], mut box_hits: [u32],
+) -> i32 {
+    let s: i32 = sort_splats_impl(centers, 4u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.1f32, 100.0f32, mut keys, mut temp, mut order)
+    let r: i32 = aabb_raycast_batch_impl(boxes, 5u32, rays, 2u32, mut hit_ids, mut hit_ts)
+    let b: i32 = aabb_query_box_impl(boxes, 5u32, -1.0f32, -1.0f32, -1.0f32, 3.0f32, 3.0f32, 3.0f32, mut box_hits)
+    s + r + b
+}
+
+test "phase_d_orbital_generators_and_simd_spatial_queries" {
+    // 1. Stars + curved terrain + 3D/2D cloud volumes
+    let stars: Vec<f32> = [0.0f32; 128].to_vec()
+    assert sky_generate_stars_impl(16u32, 19u32, mut stars.slice_mut(0u64, 128u64)) == 128i32
+    // Unit-length direction check on star 0
+    let len0: f32 = stars[0u64] * stars[0u64] + stars[1u64] * stars[1u64] + stars[2u64] * stars[2u64]
+    assert len0 > 0.99f32 && len0 < 1.01f32
+
+    let verts: Vec<f32> = [0.0f32; 200].to_vec()
+    let indices: Vec<u32> = [0u32; 96].to_vec()
+    assert terrain_build_curved_grid_impl(5u32, 600.0f32, 1000.0f32, 20.0f32, mut verts.slice_mut(0u64, 200u64), mut indices.slice_mut(0u64, 96u64)) == 25i32
+    // Center vertex (2,2) => idx 12 => y = -altitude = -20.0
+    assert verts[12u64 * 8u64 + 1u64] == -20.0f32
+
+    let shape: Vec<u8> = [0u8; 2048].to_vec()
+    let detail: Vec<u8> = [0u8; 2048].to_vec()
+    let curl: Vec<u8> = [0u8; 256].to_vec()
+    let weather: Vec<u8> = [0u8; 256].to_vec()
+    assert clouds_generate_shape_3d_impl(8u32, 7u32, mut shape.slice_mut(0u64, 2048u64)) == 2048i32
+    assert clouds_generate_detail_3d_impl(8u32, 7u32, mut detail.slice_mut(0u64, 2048u64)) == 2048i32
+    assert clouds_generate_curl_2d_impl(8u32, 7u32, mut curl.slice_mut(0u64, 256u64)) == 256i32
+    assert clouds_generate_weather_2d_impl(8u32, 7u32, 0.0f32, 0.0f32, mut weather.slice_mut(0u64, 256u64)) == 256i32
+    assert detail[3u64] == 255u8 && curl[3u64] == 255u8
+
+    // 2. Zero-alloc splat sort + SIMD128 4-wide AABB raycast & box overlap
+    // Depths = -z: splat0=5, splat1=20, splat2=10, splat3=-2 (clipped) -> far-to-near order [1, 2, 0]
+    let centers: Vec<f32> = [0.0f32, 0.0f32, -5.0f32, 0.0f32, 0.0f32, -20.0f32, 0.0f32, 0.0f32, -10.0f32, 0.0f32, 0.0f32, 2.0f32]
+    let keys: Vec<u32> = [0u32; 4].to_vec()
+    let temp: Vec<u32> = [0u32; 4].to_vec()
+    let order: Vec<u32> = [0u32; 4].to_vec()
+    // 5 boxes in SoA: minX[5], minY[5], minZ[5], maxX[5], maxY[5], maxZ[5]
+    let boxes: Vec<f32> = [
+        0.0f32, 10.0f32, 2.0f32, -5.0f32, 0.5f32,
+        0.0f32, 10.0f32, 2.0f32, -5.0f32, 0.5f32,
+        0.0f32, 10.0f32, 2.0f32, -5.0f32, 4.0f32,
+        1.0f32, 12.0f32, 4.0f32, -3.0f32, 1.5f32,
+        1.0f32, 12.0f32, 4.0f32, -3.0f32, 1.5f32,
+        1.0f32, 12.0f32, 4.0f32, -3.0f32, 6.0f32,
+    ]
+    // Ray 0: from (0.5, 0.5, -5) along +Z -> hits box 0 at t=5 (closer than box 4 at t=9)
+    // Ray 1: from (0, 50, 0) along +X -> misses all
+    let rays: Vec<f32> = [
+        0.5f32, 0.5f32, -5.0f32, 0.0f32, 0.0f32, 1.0f32, 100.0f32,
+        0.0f32, 50.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 100.0f32,
+    ]
+    let hit_ids: Vec<i32> = [-1i32; 2].to_vec()
+    let hit_ts: Vec<f32> = [0.0f32; 2].to_vec()
+    let box_hits: Vec<u32> = [0u32; 5].to_vec()
+
+    let sum: i32 = run_phase_d_spatial_zero_alloc(
+        centers.view_of(), mut keys.slice_mut(0u64, 4u64), mut temp.slice_mut(0u64, 4u64), mut order.slice_mut(0u64, 4u64),
+        boxes.view_of(), rays.view_of(), mut hit_ids.slice_mut(0u64, 2u64), mut hit_ts.slice_mut(0u64, 2u64),
+        mut box_hits.slice_mut(0u64, 5u64),
+    )
+    // 3 visible splats + 1 ray hit + 2 boxes overlapping [-1,3]^3 (box 0 and box 2)
+    assert sum == 6i32
+    assert order[0u64] == 1u32 && order[1u64] == 2u32 && order[2u64] == 0u32
+    assert hit_ids[0u64] == 0i32 && hit_ts[0u64] == 5.0f32 && hit_ids[1u64] == -1i32
+    assert box_hits[0u64] == 0u32 && box_hits[1u64] == 2u32
+}
+
+// ============================================================================
+// Phase E Formal Model-Checking Proofs (`verify.spec.explore` + `deadlock: true`)
+// ============================================================================
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+priv struct LockstepSpecState {
+    turn: i32,
+    issued: i32,
+    resyncs: i32,
+    active: i32,
+    acks: i32,
+    admitted: i32,
+    seat1: i32,
+    seat2: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum LockstepAction {
+    IssueTurn,
+    Ack0,
+    Ack1,
+    Ack2,
+    AdvanceTurn,
+    Admit1Bad,
+    Admit1Ok,
+    Admit2Ok,
+    Take1Slot1,
+    Take1Slot2,
+    Take2Slot1,
+    Take2Slot2,
+    Leave1,
+    Leave2,
+    ResyncDesync,
+    ResyncHotJoin,
+}
+
+@derive(std.Eq, Copy)
+priv struct LockstepModel {}
+
+impl verify.Model<LockstepSpecState, LockstepAction> for LockstepModel {
+    fn init(_m: Self, mut out: Vec<LockstepSpecState>) {
+        out.push(LockstepSpecState {
+            turn: 0i32, issued: 1i32, resyncs: 0i32,
+            active: 1i32, acks: 0i32, admitted: 1i32,
+            seat1: -1i32, seat2: -1i32,
+        })
+    }
+
+    fn actions(_m: Self, _s: LockstepSpecState, mut out: Vec<LockstepAction>) {
+        out.push(LockstepAction.IssueTurn)
+        out.push(LockstepAction.Ack0)
+        out.push(LockstepAction.Ack1)
+        out.push(LockstepAction.Ack2)
+        out.push(LockstepAction.AdvanceTurn)
+        out.push(LockstepAction.Admit1Bad)
+        out.push(LockstepAction.Admit1Ok)
+        out.push(LockstepAction.Admit2Ok)
+        out.push(LockstepAction.Take1Slot1)
+        out.push(LockstepAction.Take1Slot2)
+        out.push(LockstepAction.Take2Slot1)
+        out.push(LockstepAction.Take2Slot2)
+        out.push(LockstepAction.Leave1)
+        out.push(LockstepAction.Leave2)
+        out.push(LockstepAction.ResyncDesync)
+        out.push(LockstepAction.ResyncHotJoin)
+    }
+
+    fn step(_m: Self, s: LockstepSpecState, a: LockstepAction) -> Option<LockstepSpecState> {
+        let st: Vec<i32> = [s.turn, s.issued, s.resyncs, s.active, s.acks, s.admitted, s.seat1, s.seat2]
+        let rc: i32 = match a {
+            .IssueTurn => if s.issued - s.turn < 2i32 { lockstep_step_impl(0u32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)) } else { 0i32 },
+            .Ack0 => lockstep_step_impl(1u32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .Ack1 => lockstep_step_impl(1u32, 1i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .Ack2 => lockstep_step_impl(1u32, 2i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .AdvanceTurn => if s.turn < 2i32 { lockstep_step_impl(2u32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)) } else { 0i32 },
+            .Admit1Bad => lockstep_step_impl(3u32, 1i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .Admit1Ok => lockstep_step_impl(3u32, 1i32, 1i32, mut st.slice_mut(0u64, 8u64)),
+            .Admit2Ok => lockstep_step_impl(3u32, 2i32, 1i32, mut st.slice_mut(0u64, 8u64)),
+            .Take1Slot1 => lockstep_step_impl(4u32, 1i32, 1i32, mut st.slice_mut(0u64, 8u64)),
+            .Take1Slot2 => lockstep_step_impl(4u32, 1i32, 2i32, mut st.slice_mut(0u64, 8u64)),
+            .Take2Slot1 => lockstep_step_impl(4u32, 2i32, 1i32, mut st.slice_mut(0u64, 8u64)),
+            .Take2Slot2 => lockstep_step_impl(4u32, 2i32, 2i32, mut st.slice_mut(0u64, 8u64)),
+            .Leave1 => lockstep_step_impl(5u32, 1i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .Leave2 => lockstep_step_impl(5u32, 2i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .ResyncDesync => if s.resyncs < 2i32 { lockstep_step_impl(6u32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)) } else { 0i32 },
+            .ResyncHotJoin => lockstep_step_impl(6u32, 1i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+        }
+        if rc < 0i32 { return Option.None }
+        Option.Some(LockstepSpecState {
+            turn: st[0u64], issued: st[1u64], resyncs: st[2u64],
+            active: st[3u64], acks: st[4u64], admitted: st[5u64],
+            seat1: st[6u64], seat2: st[7u64],
+        })
+    }
+
+    fn check(_m: Self, s: LockstepSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.issued - s.turn > 8i32 || s.issued < s.turn {
+            broken.push(verify.FailureId.invariant("lockstep_window", verify.FailureKind.Custom("turn_window_violation")))
+        }
+        if s.resyncs < 0i32 || s.resyncs > 5i32 {
+            broken.push(verify.FailureId.invariant("lockstep_resyncs", verify.FailureKind.Custom("resync_cap_exceeded")))
+        }
+        if s.seat1 >= 0i32 && (s.admitted & (1i32 << s.seat1)) == 0i32 {
+            broken.push(verify.FailureId.invariant("hotjoin_auth1", verify.FailureKind.Custom("unverified_peer_seat1")))
+        }
+        if s.seat2 >= 0i32 && (s.admitted & (1i32 << s.seat2)) == 0i32 {
+            broken.push(verify.FailureId.invariant("hotjoin_auth2", verify.FailureKind.Custom("unverified_peer_seat2")))
+        }
+        if s.seat1 >= 0i32 && s.seat1 == s.seat2 {
+            broken.push(verify.FailureId.invariant("hotjoin_unique", verify.FailureKind.Custom("duplicate_peer_seats")))
+        }
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+priv struct ProdSpecState {
+    credits: i32,
+    used_pop: i32,
+    queued_pop: i32,
+    q_units: i32,
+    q_hero: i32,
+    own_hero: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum ProdAction {
+    QueueUnit,
+    QueueHero,
+    CancelUnit,
+    CancelHero,
+    CompleteUnit,
+    CompleteHero,
+    TickIncome,
+    LoseUnit,
+    LoseHero,
+}
+
+@derive(std.Eq, Copy)
+priv struct ProdModel {}
+
+impl verify.Model<ProdSpecState, ProdAction> for ProdModel {
+    fn init(_m: Self, mut out: Vec<ProdSpecState>) {
+        out.push(ProdSpecState { credits: 300i32, used_pop: 0i32, queued_pop: 0i32, q_units: 0i32, q_hero: 0i32, own_hero: 0i32 })
+    }
+
+    fn actions(_m: Self, _s: ProdSpecState, mut out: Vec<ProdAction>) {
+        out.push(ProdAction.QueueUnit)
+        out.push(ProdAction.QueueHero)
+        out.push(ProdAction.CancelUnit)
+        out.push(ProdAction.CancelHero)
+        out.push(ProdAction.CompleteUnit)
+        out.push(ProdAction.CompleteHero)
+        out.push(ProdAction.TickIncome)
+        out.push(ProdAction.LoseUnit)
+        out.push(ProdAction.LoseHero)
+    }
+
+    fn step(_m: Self, s: ProdSpecState, a: ProdAction) -> Option<ProdSpecState> {
+        // Bound credits to <= 400 so state space exhausts completely with zero deadlocks
+        let st: Vec<i32> = [s.credits, s.used_pop, s.queued_pop, 4i32, s.q_units, s.q_hero, s.own_hero, 2i32]
+        let _ = match a {
+            .QueueUnit => conquest_production_step_impl(0u32, 100i32, 1i32, 1i32, mut st.slice_mut(0u64, 8u64)),
+            .QueueHero => conquest_production_step_impl(1u32, 200i32, 2i32, 2i32, mut st.slice_mut(0u64, 8u64)),
+            .CancelUnit => conquest_production_step_impl(2u32, 100i32, 1i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .CancelHero => conquest_production_step_impl(3u32, 200i32, 2i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .CompleteUnit => conquest_production_step_impl(4u32, 1i32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .CompleteHero => conquest_production_step_impl(5u32, 2i32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .TickIncome => if s.credits <= 300i32 { conquest_production_step_impl(6u32, 100i32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)) } else { 0i32 },
+            .LoseUnit => conquest_production_step_impl(7u32, 1i32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+            .LoseHero => conquest_production_step_impl(8u32, 2i32, 0i32, 0i32, mut st.slice_mut(0u64, 8u64)),
+        }
+        Option.Some(ProdSpecState {
+            credits: st[0u64], used_pop: st[1u64], queued_pop: st[2u64],
+            q_units: st[4u64], q_hero: st[5u64], own_hero: st[6u64],
+        })
+    }
+
+    fn check(_m: Self, s: ProdSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.credits < 0i32 {
+            broken.push(verify.FailureId.invariant("prod_credits", verify.FailureKind.Custom("negative_credits")))
+        }
+        if s.used_pop < 0i32 || s.queued_pop < 0i32 || s.used_pop + s.queued_pop > 4i32 {
+            broken.push(verify.FailureId.invariant("prod_popcap", verify.FailureKind.Custom("pop_cap_exceeded")))
+        }
+        if s.own_hero + s.q_hero > 1i32 || s.own_hero < 0i32 || s.q_hero < 0i32 {
+            broken.push(verify.FailureId.invariant("prod_hero_unique", verify.FailureKind.Custom("hero_duplicated")))
+        }
+        if s.q_units + s.q_hero > 5i32 {
+            broken.push(verify.FailureId.invariant("prod_queue_cap", verify.FailureKind.Custom("queue_overflow")))
+        }
+    }
+}
+
+test "verify_phase_e_lockstep_and_production_exhaustive_proofs" {
+    let sp1 = verify.spec<LockstepModel, LockstepSpecState, LockstepAction>(LockstepModel {})
+    let space1 = sp1.explore(verify.ExploreOptions {
+        name: "eaw_lockstep_hotjoin",
+        max_states: Option.Some(50_000u64),
+        max_depth: Option.None,
+        deadlock: true,
+    })
+    assert space1.is_exhausted()
+    assert space1.states_len() >= 20u64
+
+    let sp2 = verify.spec<ProdModel, ProdSpecState, ProdAction>(ProdModel {})
+    let space2 = sp2.explore(verify.ExploreOptions {
+        name: "eaw_conquest_production",
+        max_states: Option.Some(20_000u64),
+        max_depth: Option.None,
+        deadlock: true,
+    })
+    assert space2.is_exhausted()
+    assert space2.states_len() >= 20u64
+
+    // Hyperlane route BFS + Lanchester auto-resolve + canonical FNV-1a stateHash checks
+    let allowed: Vec<u8> = [1u8, 0u8, 1u8, 1u8]
+    // Graph: 0-1-3 (blocked at 1) and 0-2-3 (open)
+    let offs: Vec<u32> = [0u32, 2u32, 4u32, 6u32, 8u32]
+    let tgts: Vec<u32> = [1u32, 2u32, 0u32, 3u32, 0u32, 3u32, 1u32, 2u32]
+    let q: Vec<u32> = [0u32; 4].to_vec()
+    let par: Vec<i32> = [0i32; 4].to_vec()
+    let path: Vec<u32> = [0u32; 4].to_vec()
+    let hops: i32 = conquest_hyperlane_route_impl(4u32, 0u32, 3u32, allowed.view_of(), offs.view_of(), tgts.view_of(), mut q.slice_mut(0u64, 4u64), mut par.slice_mut(0u64, 4u64), mut path.slice_mut(0u64, 4u64))
+    assert hops == 3i32 && path[0u64] == 0u32 && path[1u64] == 2u32 && path[2u64] == 3u32
+
+    let res: Vec<f32> = [0.0f32; 3].to_vec()
+    assert conquest_autoresolve_impl(1000.0f32, 200.0f32, 50.0f32, 42u32, mut res.slice_mut(0u64, 3u64)) == 1i32
+    assert res[0u64] == 0.0f32 && res[1u64] > 0.5f32 && res[1u64] <= 1.0f32 && res[2u64] == 0.0f32
+
+    // Canonical stateHash matches exact JS FNV-1a (-0.0 == +0.0)
+    let rng: Vec<u32> = [12345u32, 67890u32]
+    let pcred: Vec<f64> = [5000.0f64]
+    let pids: Vec<i32> = [0i32]
+    let uids: Vec<i32> = [1i32]
+    let uf1: Vec<f64> = [10.5f64, -0.0f64, 1.25f64, 100.0f64, 50.0f64]
+    let uf2: Vec<f64> = [10.5f64, 0.0f64, 1.25f64, 100.0f64, 50.0f64]
+    let uh1: Vec<u32> = [0u32; 1].to_vec()
+    let uh2: Vec<u32> = [0u32; 1].to_vec()
+    let h1: u32 = state_hash_impl(12.5f64, rng.view_of(), pcred.view_of(), pids.view_of(), 7u32, uids.view_of(), uf1.view_of(), 1u32, mut uh1.slice_mut(0u64, 1u64))
+    let h2: u32 = state_hash_impl(12.5f64, rng.view_of(), pcred.view_of(), pids.view_of(), 7u32, uids.view_of(), uf2.view_of(), 1u32, mut uh2.slice_mut(0u64, 1u64))
+    assert h1 == h2 && uh1[0u64] == uh2[0u64]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_phase_f_zero_alloc(
+    ala: [u8], mut ala_meta: [u32],
+    ted: [u8], mut ted_meta: [i32],
+    meg: [u8], mut meg_meta: [u32],
+) -> i32 {
+    ala_inspect_impl(ala, mut ala_meta) + ted_inspect_impl(ted, mut ted_meta) + meg_inspect_impl(meg, mut meg_meta)
+}
+
+test "phase_f_ala_ted_meg_binary_inspectors_zero_alloc" {
+    // Minimal valid .ALA: 0x1000 container (size=28) -> 0x1001 header (size=12: mini1 frames=45, mini2 fps=30.0) + 0x1002 track (size=0)
+    let ala: Vec<u8> = [
+        0x00u8, 0x10u8, 0x00u8, 0x00u8, 28u8, 0u8, 0u8, 0x80u8,
+        0x01u8, 0x10u8, 0x00u8, 0x00u8, 12u8, 0u8, 0u8, 0u8,
+        1u8, 4u8, 45u8, 0u8, 0u8, 0u8,
+        2u8, 4u8, 0x00u8, 0x00u8, 0xf0u8, 0x41u8, // 30.0f32 LE
+        0x02u8, 0x10u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0x80u8,
+    ]
+    // Minimal valid .TED: chunk 0 (size=12: mini1 kind=1 space, mini2 players=4) + chunk 2 container with 1 marker (0x0b)
+    let ted: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8,
+        1u8, 4u8, 1u8, 0u8, 0u8, 0u8,
+        2u8, 4u8, 4u8, 0u8, 0u8, 0u8,
+        2u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0x80u8,
+        0x0bu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    // Minimal valid classic .MEG: 1 name ("A.TXT", len=5), 1 file (size=4 at off=35, total=39)
+    let meg: Vec<u8> = [
+        1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        5u8, 0u8, 65u8, 46u8, 84u8, 88u8, 84u8, // "A.TXT" (offset 15)
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // crc=0, idx=0
+        4u8, 0u8, 0u8, 0u8, 35u8, 0u8, 0u8, 0u8, // size=4, start=35
+        0u8, 0u8, 0u8, 0u8, // name_idx=0 (end of table = 35)
+        1u8, 2u8, 3u8, 4u8, // 4 payload bytes (total=39)
+    ]
+    let ala_meta: Vec<u32> = [0u32; 9].to_vec()
+    let ted_meta: Vec<i32> = [0i32; 7].to_vec()
+    let meg_meta: Vec<u32> = [0u32; 5].to_vec()
+
+    let rc: i32 = run_phase_f_zero_alloc(
+        ala.view_of(), mut ala_meta.slice_mut(0u64, 9u64),
+        ted.view_of(), mut ted_meta.slice_mut(0u64, 7u64),
+        meg.view_of(), mut meg_meta.slice_mut(0u64, 5u64),
+    )
+    assert rc == 3i32
+    assert ala_meta[0u64] == 45u32 && ala_meta[2u64] == 1u32
+    assert ted_meta[0u64] == 1i32 && ted_meta[1u64] == 4i32 && ted_meta[4u64] == 1i32
+    assert meg_meta[0u64] == 1u32 && meg_meta[1u64] == 1u32 && meg_meta[3u64] == 1u32 && meg_meta[4u64] == 0u32
+}
+
+// ============================================================================
+// CPU Overhaul Tests: ALA Pose, syncSkins, ModelView/Motion, EDT, PIBT, Fog & Terrain
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn run_ala_pose_and_skins_zero_alloc(
+    p0: [f32], p1: [f32], r0: [f32], r1: [f32], mut out_trs: [f32],
+    worlds: [f32], rest_invs: [f32], flags: [u8], rel: [f32], mut out_mats: [f32],
+) -> i32 {
+    let a: i32 = ala_pose_frame_impl(p0, p1, r0, r1, 2u32, 0.5f32, mut out_trs)
+    let b: i32 = sync_skins_batch_impl(worlds, rest_invs, flags, rel, 3.0f32, 4.0f32, 5.0f32, 3u32, mut out_mats)
+    a + b
+}
+
+test "cpu_overhaul_ala_pose_and_sync_skins_zero_alloc" {
+    // Bone 0: small rot (nlerp path), Bone 1: 90-deg rot (slerp path)
+    let p0: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let p1: Vec<f32> = [10.0f32, 20.0f32, 30.0f32, 5.0f32, 6.0f32, 7.0f32]
+    let s45: f32 = 0.70710678f32
+    let r0: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let r1: Vec<f32> = [0.0f32, 0.0f32, 0.05f32, 0.9987492f32, 0.0f32, 0.0f32, s45, s45]
+    let out_trs: Vec<f32> = [0.0f32; 14].to_vec()
+
+    // 3 skin slots: normal, hidden(1), pinned(2)
+    let id16: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let worlds: Vec<f32> = [0.0f32; 48].to_vec()
+    let rest_invs: Vec<f32> = [0.0f32; 48].to_vec()
+    let k: u64 = 0u64
+    loop {
+        if k >= 16u64 { break }
+        worlds[k] = id16[k]; worlds[16u64 + k] = id16[k]; worlds[32u64 + k] = id16[k]
+        rest_invs[k] = id16[k]; rest_invs[16u64 + k] = id16[k]; rest_invs[32u64 + k] = id16[k]
+        k = k + 1u64
+    }
+    worlds[12u64] = 10.0f32
+    rest_invs[12u64] = -2.0f32
+    let rel: Vec<f32> = id16.to_vec()
+    rel[12u64] = -3.0f32
+    let flags: Vec<u8> = [0u8, 1u8, 2u8]
+    let out_mats: Vec<f32> = [0.0f32; 48].to_vec()
+
+    let rc: i32 = run_ala_pose_and_skins_zero_alloc(
+        p0.view_of(), p1.view_of(), r0.view_of(), r1.view_of(), mut out_trs.slice_mut(0u64, 14u64),
+        worlds.view_of(), rest_invs.view_of(), flags.view_of(), rel.view_of(), mut out_mats.slice_mut(0u64, 48u64),
+    )
+    assert rc == 5i32
+    assert std.f32.abs(out_trs[0u64] - 5.0f32) < 0.001f32
+    assert std.f32.abs(out_trs[7u64] - 3.0f32) < 0.001f32
+    // Slerp 0 -> 90 deg at k=0.5 => 45 deg => qz = sin(22.5 deg) = 0.382683, qw = cos(22.5 deg) = 0.923880
+    assert std.f32.abs(out_trs[12u64] - 0.382683f32) < 0.001f32
+    assert std.f32.abs(out_trs[13u64] - 0.923880f32) < 0.001f32
+    // Slot 0: (-3 + 10 - 2) = 5.0 translation
+    assert std.f32.abs(out_mats[12u64] - 5.0f32) < 0.001f32
+    // Slot 1: hidden -> 0 except [15] = 1
+    assert out_mats[16u64] == 0.0f32 && out_mats[31u64] == 1.0f32
+    // Slot 2: pinned -> (3, 4, 5, 1)
+    assert out_mats[44u64] == 3.0f32 && out_mats[45u64] == 4.0f32 && out_mats[46u64] == 5.0f32 && out_mats[47u64] == 1.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_edt_zero_alloc(
+    blocked: [u8], mut wg: [f64], mut wf: [f64], mut wd: [f64], mut wv: [i32], mut wz: [f64], mut out: [f32],
+) -> i32 {
+    edt_2d_impl(blocked, 16u32, 20.0f32, mut wg, mut wf, mut wd, mut wv, mut wz, mut out)
+}
+
+test "cpu_overhaul_edt_2d_exact_and_zero_alloc" {
+    let blocked: Vec<u8> = [0u8; 256].to_vec()
+    blocked[3u64 * 16u64 + 4u64] = 1u8
+    blocked[12u64 * 16u64 + 11u64] = 1u8
+    let wg: Vec<f64> = [0.0f64; 256].to_vec()
+    let wf: Vec<f64> = [0.0f64; 16].to_vec()
+    let wd: Vec<f64> = [0.0f64; 16].to_vec()
+    let wv: Vec<i32> = [0i32; 16].to_vec()
+    let wz: Vec<f64> = [0.0f64; 17].to_vec()
+    let out: Vec<f32> = [0.0f32; 256].to_vec()
+
+    let rc: i32 = run_edt_zero_alloc(
+        blocked.view_of(), mut wg.slice_mut(0u64, 256u64), mut wf.slice_mut(0u64, 16u64),
+        mut wd.slice_mut(0u64, 16u64), mut wv.slice_mut(0u64, 16u64), mut wz.slice_mut(0u64, 17u64),
+        mut out.slice_mut(0u64, 256u64),
+    )
+    assert rc == 1i32
+    // Verify against exact brute force for all 256 cells
+    let y: i32 = 0i32
+    loop {
+        if y >= 16i32 { break }
+        let x: i32 = 0i32
+        loop {
+            if x >= 16i32 { break }
+            let d1: i32 = (x - 4i32) * (x - 4i32) + (y - 3i32) * (y - 3i32)
+            let d2: i32 = (x - 11i32) * (x - 11i32) + (y - 12i32) * (y - 12i32)
+            let best: i32 = if d1 < d2 { d1 } else { d2 }
+            let expected: f32 = std.f32.sqrt(best.to_f32()) * 20.0f32
+            assert std.f32.abs(out[(y * 16i32 + x).to_u64()] - expected) < 0.001f32
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+test "cpu_overhaul_pibt_zero_collision_zero_swap_property" {
+    let pass: Vec<u8> = [1u8; 64].to_vec()
+    let occ_now: Vec<i32> = [-1i32; 64].to_vec()
+    let occ_next: Vec<i32> = [-1i32; 64].to_vec()
+    let agents: Vec<i32> = [0i32; 60].to_vec()
+    let out_next: Vec<i32> = [0i32; 36].to_vec()
+
+    verify.property(verify.TrialOptions { seed: 20261224u64, trials: 150u64, name: "pibt_collision_and_swap_free" }) { mut t =>
+        let used: Vec<u8> = [0u8; 64].to_vec()
+        let ci: u64 = 0u64
+        loop {
+            if ci >= 64u64 { break }
+            pass[ci] = if t.int_span(0i64, 9i64) == 0i64 { 0u8 } else { 1u8 }
+            ci = ci + 1u64
+        }
+        let na: u64 = 0u64
+        let attempts: u64 = 0u64
+        loop {
+            if na >= 12u64 || attempts >= 100u64 { break }
+            attempts = attempts + 1u64
+            let cx: i32 = t.int_span(0i64, 7i64).to_i32()
+            let cy: i32 = t.int_span(0i64, 7i64).to_i32()
+            let cell: u64 = (cy * 8i32 + cx).to_u64()
+            if pass[cell] == 0u8 || used[cell] != 0u8 { continue }
+            used[cell] = 1u8
+            let gx: i32 = t.int_span(0i64, 7i64).to_i32()
+            let gy: i32 = t.int_span(0i64, 7i64).to_i32()
+            let b: u64 = na * 5u64
+            agents[b] = cx; agents[b + 1u64] = cy; agents[b + 2u64] = gx; agents[b + 3u64] = gy; agents[b + 4u64] = 1i32
+            na = na + 1u64
+        }
+        if na == 0u64 { return true }
+        let rc: i32 = pibt_step_impl(
+            pass.view_of(), 8u32, agents.view_of(), na.to_u32(), 0u32,
+            mut occ_now.slice_mut(0u64, 64u64), mut occ_next.slice_mut(0u64, 64u64), mut out_next.slice_mut(0u64, 36u64),
+        )
+        if rc < 0i32 { return false }
+        // Invariant 1: Every agent lands on a passable adjacent/same tile; no two share a tile; no head-on edge swaps!
+        let i: u64 = 0u64
+        loop {
+            if i >= na { break }
+            let b1: u64 = i * 5u64
+            let o1: u64 = i * 3u64
+            let cx1: i32 = agents[b1]; let cy1: i32 = agents[b1 + 1u64]
+            let nx1: i32 = out_next[o1]; let ny1: i32 = out_next[o1 + 1u64]
+            if nx1 < 0i32 || ny1 < 0i32 || nx1 >= 8i32 || ny1 >= 8i32 { return false }
+            if pass[(ny1 * 8i32 + nx1).to_u64()] == 0u8 { return false }
+            let manh: i32 = (if nx1 > cx1 { nx1 - cx1 } else { cx1 - nx1 }) + (if ny1 > cy1 { ny1 - cy1 } else { cy1 - ny1 })
+            if manh > 1i32 { return false }
+            let j: u64 = i + 1u64
+            loop {
+                if j >= na { break }
+                let b2: u64 = j * 5u64
+                let o2: u64 = j * 3u64
+                let cx2: i32 = agents[b2]; let cy2: i32 = agents[b2 + 1u64]
+                let nx2: i32 = out_next[o2]; let ny2: i32 = out_next[o2 + 1u64]
+                // Vertex collision check
+                if nx1 == nx2 && ny1 == ny2 { return false }
+                // Edge-swap check
+                if nx1 == cx2 && ny1 == cy2 && nx2 == cx1 && ny2 == cy1 { return false }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        // Invariant 2: O(count) cleanup restored all occ_now & occ_next slots back to -1
+        let g: u64 = 0u64
+        loop {
+            if g >= 64u64 { break }
+            if occ_now[g] != -1i32 || occ_next[g] != -1i32 { return false }
+            g = g + 1u64
+        }
+        true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_fog_terrain_mv_zero_alloc(
+    mut seen: [u8], mut light: [f32], eyes: [f32], horizons: [f32], mut out_u8: [u8],
+    heights: [f32], coords: [f32], mut out_z: [f32], segs: [f32], mut out_t: [f32],
+    cam_inv: [f32], worlds: [f32], prev_w: [f32], mut out_mv: [f32], mut out_moved: [u8],
+) -> i32 {
+    let a: i32 = stamp_land_fog_impl(mut seen, mut light, 16u32, 20.0f32, eyes, horizons, 1u32, 0.1f32, 6.0f32, 2.0f32)
+    let b: i32 = pack_fog_u8_impl(seen, light, 256u32, mut out_u8)
+    let c: i32 = terrain_height_batch_impl(heights, 8u32, 8u32, 8u32, 20.0f32, 0u32, coords, 2u32, mut out_z)
+    let d: i32 = terrain_strike_batch_impl(heights, 8u32, 8u32, 8u32, 20.0f32, segs, 2u32, mut out_t)
+    let e: i32 = batch_modelview_and_motion_impl(cam_inv, worlds, prev_w, 1u32, mut out_mv, mut out_moved)
+    a + b + c + d + e
+}
+
+test "cpu_overhaul_fog_terrain_and_mv_zero_alloc" {
+    let seen: Vec<u8> = [0u8; 256].to_vec()
+    let light: Vec<f32> = [0.0f32; 256].to_vec()
+    let eyes: Vec<f32> = [160.0f32, 160.0f32, 100.0f32, -1.0f32]
+    let horizons: Vec<f32> = [0.0f32; 36].to_vec()
+    let out_u8: Vec<u8> = [0u8; 256].to_vec()
+    let heights: Vec<f32> = [10.0f32; 64].to_vec()
+    let coords: Vec<f32> = [40.0f32, 40.0f32, 60.0f32, 60.0f32]
+    let out_z: Vec<f32> = [0.0f32; 2].to_vec()
+    // Seg 0 descends through z=10 at t=0.5; Seg 1 stays above ground at z=50
+    let segs: Vec<f32> = [
+        20.0f32, 20.0f32, 30.0f32, 80.0f32, 80.0f32, -10.0f32, 1.0f32,
+        20.0f32, 20.0f32, 50.0f32, 80.0f32, 80.0f32, 50.0f32, 1.0f32,
+    ]
+    let out_t: Vec<f32> = [-1.0f32; 2].to_vec()
+    let cam_inv: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -5.0f32, 1.0f32,
+    ]
+    let worlds: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        2.0f32, 3.0f32, 10.0f32, 1.0f32,
+    ]
+    let prev_w: Vec<f32> = worlds.clone()
+    prev_w[12u64] = 1.0f32
+    let out_mv: Vec<f32> = [0.0f32; 16].to_vec()
+    let out_moved: Vec<u8> = [0u8; 1].to_vec()
+
+    let rc: i32 = run_fog_terrain_mv_zero_alloc(
+        mut seen.slice_mut(0u64, 256u64), mut light.slice_mut(0u64, 256u64),
+        eyes.view_of(), horizons.view_of(), mut out_u8.slice_mut(0u64, 256u64),
+        heights.view_of(), coords.view_of(), mut out_z.slice_mut(0u64, 2u64),
+        segs.view_of(), mut out_t.slice_mut(0u64, 2u64),
+        cam_inv.view_of(), worlds.view_of(), prev_w.view_of(),
+        mut out_mv.slice_mut(0u64, 16u64), mut out_moved.slice_mut(0u64, 1u64),
+    )
+    assert rc == 6i32 // 1 eye + 1 dirty + 2 heights + 1 strike hit + 1 moved
+    assert seen[8u64 * 16u64 + 8u64] == 1u8 && out_u8[8u64 * 16u64 + 8u64] == 255u8
+    assert std.f32.abs(out_z[0u64] - 10.0f32) < 0.001f32
+    assert std.f32.abs(out_t[0u64] - 0.5f32) < 0.001f32 && out_t[1u64] < 0.0f32
+    assert out_moved[0u64] == 1u8 && std.f32.abs(out_mv[14u64] - 5.0f32) < 0.001f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_bpack_and_strip_zero_alloc(
+    pack: [u8],
+    mut hdr: [u32],
+    q_hit: [u8],
+    q_miss: [u8],
+    mut meta: [u32],
+    paths_buf: [u8],
+    offsets: [u32],
+    lens: [u32],
+    mut status: [u8],
+    alo_src: [u8],
+    mut alo_dst: [u8],
+) -> i32 {
+    let v: i32 = bpack_validate_impl(pack, mut hdr)
+    let h1: i32 = bpack_lookup_path_impl(pack, q_hit, mut meta)
+    let h2: i32 = bpack_lookup_path_impl(pack, q_miss, mut meta)
+    let bc: i32 = bpack_batch_exists_impl(pack, paths_buf, offsets, lens, 2u32, mut status)
+    let slen: i32 = alo_strip_positions_impl(alo_src, mut alo_dst)
+    v + h1 * 10i32 + h2 * 100i32 + bc * 1000i32 + slen
+}
+
+@overflow(wrap)
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xffu32).to_u8())
+    v.push(((x >> 8u32) & 0xffu32).to_u8())
+    v.push(((x >> 16u32) & 0xffu32).to_u8())
+    v.push(((x >> 24u32) & 0xffu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn push_u64_le(mut v: Vec<u8>, x: u64) {
+    push_u32_le(mut v, (x & 0xffff_ffffu64).to_u32())
+    push_u32_le(mut v, ((x >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+test "bpack_validate_lookup_batch_and_alo_strip_zero_alloc" {
+    // Build a valid 2-entry BPK1 pack:
+    //   Entry A: "DATA\XML\A.XML" (embedded 4-byte payload "ABCD")
+    //   Entry B: "DATA\ART\MODELS\X.ALO" (index-only, payload_len=0)
+    let n1: Vec<u8> = [68u8, 65u8, 84u8, 65u8, 92u8, 88u8, 77u8, 76u8, 92u8, 65u8, 46u8, 88u8, 77u8, 76u8]
+    let n2: Vec<u8> = [68u8, 65u8, 84u8, 65u8, 92u8, 65u8, 82u8, 84u8, 92u8, 77u8, 79u8, 68u8, 69u8, 76u8, 83u8, 92u8, 88u8, 46u8, 65u8, 76u8, 79u8]
+    let h1: u64 = bp_hash_path_canonical(n1.view_of(), 0u64, n1.len())
+    let h2: u64 = bp_hash_path_canonical(n2.view_of(), 0u64, n2.len())
+    let swap: bool = h2 < h1
+    let first_h: u64 = if swap { h2 } else { h1 }
+    let second_h: u64 = if swap { h1 } else { h2 }
+
+    // Layout: header(64) | hashes(16) @ 64 | meta(32) @ 80 | names(35) @ 112 | payload(4) @ 147 | total=151
+    let pack: Vec<u8> = Vec.with_capacity(160u64)
+    push_u32_le(mut pack, 0x314B_5042u32) // magic BPK1
+    push_u32_le(mut pack, 1u32)           // version
+    push_u32_le(mut pack, 5u32)           // flags
+    push_u32_le(mut pack, 2u32)           // entry_count
+    push_u32_le(mut pack, 64u32)          // hash_off
+    push_u32_le(mut pack, 80u32)          // meta_off
+    push_u32_le(mut pack, 112u32)         // names_off
+    push_u32_le(mut pack, 35u32)          // names_len
+    push_u32_le(mut pack, 0u32)           // ted_count
+    push_u32_le(mut pack, 147u32)         // ted_off
+    push_u32_le(mut pack, 147u32)         // payload_off
+    push_u32_le(mut pack, 4u32)           // payload_len
+    push_u32_le(mut pack, 0x1234_5678u32) // fp_lo
+    push_u32_le(mut pack, 0u32)           // fp_hi
+    push_u32_le(mut pack, 151u32)         // total_bytes
+    let crc: u32 = bp_fnv1a_32_slice(pack.view_of(), 0u64, 60u64)
+    push_u32_le(mut pack, crc)
+
+    push_u64_le(mut pack, first_h)
+    push_u64_le(mut pack, second_h)
+    if swap {
+        // index 0 = n2 (index-only), index 1 = n1 (embedded @ 147, len 4)
+        push_u32_le(mut pack, 0u32); push_u32_le(mut pack, 0u32); push_u32_le(mut pack, 14u32); push_u32_le(mut pack, 21u32)
+        push_u32_le(mut pack, 147u32); push_u32_le(mut pack, 4u32); push_u32_le(mut pack, 0u32); push_u32_le(mut pack, 14u32)
+    } else {
+        push_u32_le(mut pack, 147u32); push_u32_le(mut pack, 4u32); push_u32_le(mut pack, 0u32); push_u32_le(mut pack, 14u32)
+        push_u32_le(mut pack, 0u32); push_u32_le(mut pack, 0u32); push_u32_le(mut pack, 14u32); push_u32_le(mut pack, 21u32)
+    }
+    let k: u64 = 0u64
+    loop { if k >= n1.len() { break }; pack.push(n1[k]); k = k + 1u64 }
+    k = 0u64
+    loop { if k >= n2.len() { break }; pack.push(n2[k]); k = k + 1u64 }
+    pack.push(65u8); pack.push(66u8); pack.push(67u8); pack.push(68u8) // "ABCD"
+
+    // Query with mixed case & forward slashes: "data/xml/a.xml"
+    let q_hit: Vec<u8> = [100u8, 97u8, 116u8, 97u8, 47u8, 120u8, 109u8, 108u8, 47u8, 97u8, 46u8, 120u8, 109u8, 108u8]
+    let q_miss: Vec<u8> = [100u8, 97u8, 116u8, 97u8, 47u8, 110u8, 111u8, 112u8, 101u8]
+    let paths_buf: Vec<u8> = q_hit.clone()
+    k = 0u64
+    loop { if k >= n2.len() { break }; paths_buf.push(n2[k]); k = k + 1u64 }
+    let offsets: Vec<u32> = [0u32, 14u32]
+    let lens: Vec<u32> = [14u32, 21u32]
+    let status: Vec<u8> = [0u8; 2].to_vec()
+    let hdr: Vec<u32> = [0u32; 12].to_vec()
+    let meta: Vec<u32> = [0u32; 5].to_vec()
+
+    // Synthetic ALO with 1 mesh (0x400) -> 1 geometry (0x10000) -> 0x10001 (2 verts, 1 prim) + 0x10007 (2 * 144B)
+    let alo_src: Vec<u8> = Vec.with_capacity(340u64)
+    // 0x400 header: body = 8 (0x10000 hdr) + 16 (0x10001) + 8 + 288 (0x10007) = 320
+    push_u32_le(mut alo_src, 0x400u32); push_u32_le(mut alo_src, 320u32 | 0x8000_0000u32)
+    // 0x10000 header: body = 312
+    push_u32_le(mut alo_src, 0x10000u32); push_u32_le(mut alo_src, 312u32 | 0x8000_0000u32)
+    // 0x10001: nVerts=2, nPrims=1
+    push_u32_le(mut alo_src, 0x10001u32); push_u32_le(mut alo_src, 8u32)
+    push_u32_le(mut alo_src, 2u32); push_u32_le(mut alo_src, 1u32)
+    // 0x10007: 2 verts * 144 bytes (pos0 = [1,2,3], pos1 = [4,5,6])
+    push_u32_le(mut alo_src, 0x10007u32); push_u32_le(mut alo_src, 288u32)
+    let v0: Vec<u8> = [0u8; 288].to_vec()
+    bp_write_u32_le(mut v0.slice_mut(0u64, 288u64), 0u64, std.f32.to_bits(1.0f32))
+    bp_write_u32_le(mut v0.slice_mut(0u64, 288u64), 4u64, std.f32.to_bits(2.0f32))
+    bp_write_u32_le(mut v0.slice_mut(0u64, 288u64), 8u64, std.f32.to_bits(3.0f32))
+    bp_write_u32_le(mut v0.slice_mut(0u64, 288u64), 144u64, std.f32.to_bits(4.0f32))
+    bp_write_u32_le(mut v0.slice_mut(0u64, 288u64), 148u64, std.f32.to_bits(5.0f32))
+    bp_write_u32_le(mut v0.slice_mut(0u64, 288u64), 152u64, std.f32.to_bits(6.0f32))
+    k = 0u64
+    loop { if k >= 288u64 { break }; alo_src.push(v0[k]); k = k + 1u64 }
+    let alo_dst: Vec<u8> = [0u8; 340].to_vec()
+
+    let rc: i32 = run_bpack_and_strip_zero_alloc(
+        pack.view_of(), mut hdr.slice_mut(0u64, 12u64),
+        q_hit.view_of(), q_miss.view_of(), mut meta.slice_mut(0u64, 5u64),
+        paths_buf.view_of(), offsets.view_of(), lens.view_of(), mut status.slice_mut(0u64, 2u64),
+        alo_src.view_of(), mut alo_dst.slice_mut(0u64, 340u64),
+    )
+    // Expected: v=1, h1=2 (embedded), h2=0 (miss), bc=2 (both hit), slen = 8+8+16+8+24 = 64
+    assert rc == 1i32 + 20i32 + 0i32 + 2000i32 + 64i32
+    assert hdr[2u64] == 2u32
+    assert status[0u64] == 2u8 && status[1u64] == 1u8
+    // Verify stripped ALO emitted chunk 0x10008 with exact 24B XYZ positions
+    assert bp_u32_le(alo_dst.view_of(), 32u64) == 0x10008u32
+    assert bp_u32_le(alo_dst.view_of(), 36u64) == 24u32
+    assert bp_u32_le(alo_dst.view_of(), 40u64) == std.f32.to_bits(1.0f32)
+    assert bp_u32_le(alo_dst.view_of(), 52u64) == std.f32.to_bits(4.0f32)
+    assert bp_u32_le(alo_dst.view_of(), 60u64) == std.f32.to_bits(6.0f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_ai_threat_and_score_zero_alloc(
+    units: [f32],
+    mut l1: [f32], mut l2: [f32], mut l3: [f32], mut ltot: [f32],
+    targets: [f32], weights: [f32], mut scores: [f32],
+) -> i32 {
+    let stamped: i32 = ai_bake_threat_grid_impl(units, 2u32, 8u32, 8u32, mut l1, mut l2, mut l3, mut ltot)
+    let best: i32 = ai_score_targets_impl(targets, 2u32, weights, mut scores)
+    stamped * 10i32 + best
+}
+
+test "improvement3_atmo_luts_and_ai_threat_zero_alloc" {
+    // 1. Validate Bruneton Atmosphere LUTs (Earth preset 0 + invalid preset rejection)
+    let dims: Vec<u32> = [16u32, 8u32, 8u32, 4u32, 4u32, 8u32, 8u32, 3u32]
+    let empty_p: Vec<f32> = Vec.new()
+    let out_t: Vec<u16> = [0u16; 512].to_vec()
+    let out_i: Vec<u16> = [0u16; 128].to_vec()
+    let out_s: Vec<u16> = [0u16; 3072].to_vec()
+    let ok: i32 = atmo_generate_luts_impl(
+        0u32, empty_p.view_of(), dims.view_of(),
+        mut out_t.slice_mut(0u64, 512u64),
+        mut out_i.slice_mut(0u64, 128u64),
+        mut out_s.slice_mut(0u64, 3072u64),
+    )
+    assert ok == 1i32
+    assert out_t[3u64] == 0x3c00u16 // alpha = 1.0 in f16
+    assert out_i[3u64] == 0x3c00u16
+    let any_pos: bool = false
+    let si: u64 = 0u64
+    loop {
+        if si >= 3072u64 { break }
+        if out_s[si] > 0u16 { any_pos = true; break }
+        si = si + 1u64
+    }
+    assert any_pos
+    // Reject invalid preset id 6
+    assert atmo_generate_luts_impl(
+        6u32, empty_p.view_of(), dims.view_of(),
+        mut out_t.slice_mut(0u64, 512u64),
+        mut out_i.slice_mut(0u64, 128u64),
+        mut out_s.slice_mut(0u64, 3072u64),
+    ) == 0i32
+
+    // 2. Zero-alloc AI threat grid bake + target scorer
+    let units: Vec<f32> = [
+        3.0f32, 3.0f32, 2.0f32, 2.0f32, 1.0f32, 0.5f32, 2.0f32,
+        6.0f32, 6.0f32, 1.0f32, 0.0f32, 3.0f32, 1.5f32, 3.0f32,
+    ]
+    let l1: Vec<f32> = [0.0f32; 64].to_vec()
+    let l2: Vec<f32> = [0.0f32; 64].to_vec()
+    let l3: Vec<f32> = [0.0f32; 64].to_vec()
+    let ltot: Vec<f32> = [0.0f32; 64].to_vec()
+    let targets: Vec<f32> = [
+        400.0f32, 600.0f32, 0.9f32, 0.8f32, 1.0f32, 0.5f32, 2.0f32, 0.0f32,
+        150.0f32, 600.0f32, 0.2f32, 0.1f32, 2.5f32, 1.5f32, 0.5f32, 1.0f32,
+    ]
+    let weights: Vec<f32> = [2.0f32, 3.0f32, 1.5f32, 1.0f32, 1.2f32, 0.5f32, 1.0f32, -1000.0f32]
+    let scores: Vec<f32> = [0.0f32; 2].to_vec()
+    let rc: i32 = run_ai_threat_and_score_zero_alloc(
+        units.view_of(),
+        mut l1.slice_mut(0u64, 64u64), mut l2.slice_mut(0u64, 64u64),
+        mut l3.slice_mut(0u64, 64u64), mut ltot.slice_mut(0u64, 64u64),
+        targets.view_of(), weights.view_of(), mut scores.slice_mut(0u64, 2u64),
+    )
+    assert rc == 21i32 // 2 stamped * 10 + best target index 1
+    assert std.f32.abs(l1[3u64 * 8u64 + 3u64] - 2.0f32) < 0.001f32
+    assert std.f32.abs(l2[6u64 * 8u64 + 6u64] - 3.0f32) < 0.001f32
+    assert scores[1u64] > scores[0u64]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_sim_soa_and_space_path_zero_alloc(
+    agents: [f32], hazards: [f32], sf_params: [f32], mut sf_out: [f32],
+    bolt_ep: [f32], bolt_dp: [f32], mut bolt_out: [f32],
+    mut p_pos: [f32], mut p_vel: [f32], mut p_aux: [u32], p_params: [f32], rot_trk: [f32],
+    mut sp_p: [f64], sp_sf: [f64], mut sp_si: [i32], sp_tf32: [f32], sp_tf64: [f64], mut sp_ti: [i32],
+    mut sp_nf: [f64], mut sp_ni: [i32], mut sp_hi: [i32], mut sp_hf: [f64],
+) -> i32 {
+    let n_sf: i32 = social_force_batch_impl(agents, 2u32, hazards, 1u32, sf_params, mut sf_out)
+    let n_bolt: i32 = bolt_build_strand_impl(bolt_ep, bolt_dp, 12345u32, mut bolt_out)
+    let n_part: i32 = particle_step_emitter_soa_impl(mut p_pos, mut p_vel, mut p_aux, p_params, rot_trk, 2u32, 8u32)
+    let found: i32 = space_path_search_impl(mut sp_p, sp_sf, mut sp_si, sp_tf32, sp_tf64, mut sp_ti, mut sp_nf, mut sp_ni, mut sp_hi, mut sp_hf)
+    n_sf * 1000i32 + n_bolt * 10i32 + n_part + (if found >= 0i32 { 10000i32 } else { 0i32 })
+}
+
+test "upgrade4_sim_soa_and_space_path_zero_alloc" {
+    let agents: Vec<f32> = [
+        0.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, 6.0f32, 5.0f32,
+        14.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, 24.0f32, 8.0f32,
+    ]
+    let hazards: Vec<f32> = [5.0f32, 10.0f32, 40.0f32]
+    let sf_params: Vec<f32> = [0.25f32, 1.65f32, 9.5f32, 2.8f32]
+    let sf_out: Vec<f32> = [0.0f32; 6].to_vec()
+
+    let bolt_ep: Vec<f32> = [0.0f32, 0.0f32, 5.0f32, 100.0f32, 0.0f32, 5.0f32]
+    let bolt_dp: Vec<f32> = [8.0f32, 0.55f32]
+    let bolt_out: Vec<f32> = [0.0f32; 51].to_vec()
+
+    let p_pos: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32, 0.1f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+        1.0f32, 2.0f32, 3.0f32, 0.95f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+    ]
+    let p_vel: Vec<f32> = [
+        10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let p_aux: Vec<u32> = [10u32, 20u32]
+    let p_params: Vec<f32> = [0.1f32, 0.0f32, 0.0f32, -9.8f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let rot_trk: Vec<f32> = [0.0f32; 32].to_vec()
+
+    // Space path search: straight flight from (0,0) -> (400,0) with 0 obstacles
+    let sp_p: Vec<f64> = [0.0f64; 80].to_vec()
+    sp_p[2u64] = 400.0f64; sp_p[5u64] = 30.0f64; sp_p[6u64] = 20.0f64; sp_p[7u64] = 30.0f64
+    sp_p[17u64] = -2000.0f64; sp_p[18u64] = -2000.0f64; sp_p[19u64] = 2000.0f64; sp_p[20u64] = 2000.0f64
+    sp_p[21u64] = 50.0f64; sp_p[22u64] = 0.5f64; sp_p[23u64] = 20.0f64; sp_p[24u64] = 30.0f64
+    sp_p[25u64] = 8.0f64; sp_p[26u64] = 0.7853981633974483f64; sp_p[27u64] = 100.0f64; sp_p[28u64] = 66.6666667f64
+    sp_p[29u64] = 100.0f64; sp_p[30u64] = 70.710678f64; sp_p[31u64] = 29.289322f64; sp_p[32u64] = 1.5707963f64
+    sp_p[33u64] = 10.0f64; sp_p[34u64] = 136.0f64; sp_p[35u64] = 100.0f64; sp_p[36u64] = 0.8f64
+    sp_p[37u64] = 200.0f64; sp_p[38u64] = 6.0f64; sp_p[39u64] = 10.0f64; sp_p[40u64] = 20.0f64
+    sp_p[41u64] = 1.0f64; sp_p[43u64] = 1.0f64; sp_p[44u64] = 50.0f64; sp_p[49u64] = 0.0333333f64
+    sp_p[50u64] = 400.0f64; sp_p[51u64] = 236.0f64; sp_p[52u64] = 20.0f64; sp_p[53u64] = 30.0f64
+    let sp_sf: Vec<f64> = [0.0f64; 8].to_vec()
+    let sp_si: Vec<i32> = [0i32; 4].to_vec()
+    let sp_tf32: Vec<f32> = [0.0f32; 4].to_vec()
+    let sp_tf64: Vec<f64> = [0.0f64; 4].to_vec()
+    let sp_ti: Vec<i32> = [0i32; 4].to_vec()
+    let sp_nf: Vec<f64> = [0.0f64; 1792].to_vec() // cap=256 * 7
+    let sp_ni: Vec<i32> = [0i32; 1024].to_vec() // cap=256 * 4
+    let sp_hi: Vec<i32> = [0i32; 1536].to_vec() // hs=512 * 3
+    let sp_hf: Vec<f64> = [0.0f64; 512].to_vec()
+
+    let rc: i32 = run_sim_soa_and_space_path_zero_alloc(
+        agents.view_of(), hazards.view_of(), sf_params.view_of(), mut sf_out.slice_mut(0u64, 6u64),
+        bolt_ep.view_of(), bolt_dp.view_of(), mut bolt_out.slice_mut(0u64, 51u64),
+        mut p_pos.slice_mut(0u64, 16u64), mut p_vel.slice_mut(0u64, 12u64), mut p_aux.slice_mut(0u64, 2u64),
+        p_params.view_of(), rot_trk.view_of(),
+        mut sp_p.slice_mut(0u64, 80u64), sp_sf.view_of(), mut sp_si.slice_mut(0u64, 4u64),
+        sp_tf32.view_of(), sp_tf64.view_of(), mut sp_ti.slice_mut(0u64, 4u64),
+        mut sp_nf.slice_mut(0u64, 1792u64), mut sp_ni.slice_mut(0u64, 1024u64),
+        mut sp_hi.slice_mut(0u64, 1536u64), mut sp_hf.slice_mut(0u64, 512u64),
+    )
+    // 2 social force agents (2000) + 17 bolt pts (170) + 1 surviving particle (1) + space path found (10000)
+    assert rc == 12171i32
+    assert sf_out[0u64] < 0.0f32 // pushed left away from walker at x=14
+    assert sf_out[2u64] == 3.0f32 // both walkerParting (1) and scatterActive (2)
+    assert bolt_out[0u64] == 0.0f32 && bolt_out[48u64] == 100.0f32
+    assert p_aux[0u64] == 10u32 && std.f32.abs(p_pos[0u64] - 1.0f32) < 0.01f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_crowd_bakes_and_upstream_zero_alloc(
+    orca_agents: [f32], orca_params: [f32], mut orca_out: [f32],
+    lc_agents: [f32], lc_haz: [f32], lc_params: [f32], mut lc_out: [f32],
+    fa_in: [u8], mut fa_out: [u8],
+    sun_h: [f32], sun_dir: [f32], mut sun_out: [f32],
+    mut oklab_out: [f32],
+    mut brdf_out: [u8],
+    mut pmrem_out: [u8],
+    trs_in: [f32], mut mats_out: [f32],
+    nav_v: [f32], nav_pv: [u32], nav_pn: [f32], mut nav_pt: [f32],
+) -> i32 {
+    let r1: i32 = orca_batch_impl(orca_agents, 2u32, orca_params, mut orca_out)
+    let r2: i32 = land_crowd_step_impl(lc_agents, 2u32, lc_haz, 1u32, lc_params, mut lc_out)
+    let r3: i32 = finish_atlas_filter_impl(fa_in, 4u32, mut fa_out)
+    let r4: i32 = surface_relief_sun_impl(sun_h, 4u32, 4u32, 4u32, sun_dir, mut sun_out)
+    let r5: i32 = oklab_lerp_rgb_impl(1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, mut oklab_out)
+    let r6: i32 = gen_brdf_lut_impl(8u32, mut brdf_out)
+    let r7: i32 = gen_pmrem_face_impl(4u32, 0u32, 0.5f32, 0u32, mut pmrem_out)
+    let r8: i32 = trs_to_mat4_batch_impl(trs_in, 1u32, mut mats_out)
+    let r9: i32 = nav_find_nearest_impl(nav_v, nav_pv, nav_pn, 1u32, 0.25f32, 2.0f32, 0.25f32, mut nav_pt)
+    if r1 == 2i32 && r2 == 2i32 && r3 == 1152i32 && r4 == 16i32 && r5 == 1i32 && r6 == 256i32 && r7 == 64i32 && r8 == 1i32 && r9 == 0i32 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+test "upgrade5_land_crowd_bakes_and_rattle_upstream_zero_alloc" {
+    // 1. Two head-on agents for ORCA & fused Land Crowd
+    let orca_agents: Vec<f32> = [
+        0.0f32, 0.0f32, 10.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, 12.0f32, 3.0f32, 1.0f32, 1.0f32,
+        16.0f32, 0.0f32, -10.0f32, 0.0f32, -10.0f32, 0.0f32, 5.0f32, 12.0f32, 3.0f32, 1.0f32, 2.0f32,
+    ].to_vec()
+    let orca_params: Vec<f32> = [1.65f32].to_vec()
+    let orca_out: Vec<f32> = [0.0f32; 6].to_vec()
+
+    let lc_agents: Vec<f32> = [
+        0.0f32, 0.0f32, 10.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, 5.0f32, 12.0f32, 3.0f32, 3.0f32, 1.0f32, 0.0f32,
+        14.0f32, 0.0f32, -10.0f32, 0.0f32, -10.0f32, 0.0f32, 3.14f32, 22.0f32, 12.0f32, 8.0f32, 3.0f32, 2.0f32, 0.0f32,
+    ].to_vec()
+    let lc_haz: Vec<f32> = [5.0f32, 10.0f32, 40.0f32].to_vec()
+    let lc_params: Vec<f32> = [0.25f32, 1.65f32, 9.5f32, 2.8f32, 1.35f32, 1.6f32].to_vec()
+    let lc_out: Vec<f32> = [0.0f32; 12].to_vec()
+
+    let fa_in: Vec<u8> = [180u8; 384].to_vec()
+    let fa_out: Vec<u8> = [0u8; 1152].to_vec()
+    let sun_h: Vec<f32> = [0.0f32; 16].to_vec()
+    let sun_dir: Vec<f32> = [0.5f32, 0.5f32, 0.7071f32].to_vec()
+    let sun_out: Vec<f32> = [0.0f32; 16].to_vec()
+    let oklab_out: Vec<f32> = [0.0f32; 3].to_vec()
+    let brdf_out: Vec<u8> = [0u8; 256].to_vec()
+    let pmrem_out: Vec<u8> = [0u8; 64].to_vec()
+    let trs_in: Vec<f32> = [3.0f32, 4.0f32, 5.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 2.0f32, 2.0f32].to_vec()
+    let mats_out: Vec<f32> = [0.0f32; 16].to_vec()
+    let nav_v: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32].to_vec()
+    let nav_pv: Vec<u32> = [0u32, 1u32, 2u32].to_vec()
+    let nav_pn: Vec<f32> = [0.0f32, 1.0f32, 0.0f32].to_vec()
+    let nav_pt: Vec<f32> = [0.0f32; 3].to_vec()
+
+    let ok: i32 = run_crowd_bakes_and_upstream_zero_alloc(
+        orca_agents.view_of(), orca_params.view_of(), mut orca_out.slice_mut(0u64, 6u64),
+        lc_agents.view_of(), lc_haz.view_of(), lc_params.view_of(), mut lc_out.slice_mut(0u64, 12u64),
+        fa_in.view_of(), mut fa_out.slice_mut(0u64, 1152u64),
+        sun_h.view_of(), sun_dir.view_of(), mut sun_out.slice_mut(0u64, 16u64),
+        mut oklab_out.slice_mut(0u64, 3u64),
+        mut brdf_out.slice_mut(0u64, 256u64),
+        mut pmrem_out.slice_mut(0u64, 64u64),
+        trs_in.view_of(), mut mats_out.slice_mut(0u64, 16u64),
+        nav_v.view_of(), nav_pv.view_of(), nav_pn.view_of(), mut nav_pt.slice_mut(0u64, 3u64),
+    )
+    assert ok == 1i32
+    assert orca_out[2u64] >= 1.0f32
+    assert lc_out[5u64] >= 1.0f32
+    assert fa_out[384u64] == 180u8 && fa_out[387u64] == 255u8
+    assert std.f32.abs(sun_out[5u64] - 0.7071f32) < 0.01f32
+    assert std.f32.abs(mats_out[0u64] - 2.0f32) < 1e-5f32 && std.f32.abs(mats_out[12u64] - 3.0f32) < 1e-5f32
+    assert std.f32.abs(nav_pt[1u64]) < 1e-5f32
+    assert std.f32.abs(eval_easing_impl(6u32, 0.5f32) - 0.5f32) < 1e-5f32
+}

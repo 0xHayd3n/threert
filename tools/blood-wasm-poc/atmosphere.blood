@@ -1,0 +1,728 @@
+namespace threert_blood_poc;
+
+// ============================================================================
+// Improvement #3: Single-WASM Unification — Bruneton Atmospheric Scattering LUTs
+// Exact Blood port of `three-rattle` `crates/core/src/atmosphere.rs`.
+// Fuses transmittance + single diffuse_field pass + irradiance + 4D scattering
+// (eliminating Rust's redundant second diffuse_field solve!).
+// Zero `unsafe`, zero host imports.
+// ============================================================================
+
+const ATMO_PI: f32 = 3.141592653589793f32;
+const ATMO_MIN_HALF: f32 = 5.96046448e-8f32;
+const ATMO_DIFF_W: u64 = 48u64;
+const ATMO_DIFF_H: u64 = 16u64;
+
+@derive(Copy)
+priv struct AtmoParams {
+    bottom: f32,
+    top: f32,
+    ray_x: f32, ray_y: f32, ray_z: f32,
+    ray_h: f32,
+    mie_sx: f32, mie_sy: f32, mie_sz: f32,
+    mie_ex: f32, mie_ey: f32, mie_ez: f32,
+    mie_h: f32,
+    mie_g: f32,
+    oz_x: f32, oz_y: f32, oz_z: f32,
+    oz_center: f32,
+    oz_width: f32,
+    alb_x: f32, alb_y: f32, alb_z: f32,
+    sun_x: f32, sun_y: f32, sun_z: f32,
+}
+
+@derive(Copy)
+priv struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+@inline(always)
+priv fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+@inline(always)
+priv fn v3_add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline(always)
+priv fn v3_mul(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+
+@inline(always)
+priv fn v3_scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline(always)
+priv fn v3_lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+@inline(always)
+priv fn atmo_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn atmo_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn atmo_unit(x: f32) -> f32 {
+    atmo_clamp(x, 0.0f32, 1.0f32)
+}
+
+@inline(always)
+priv fn atmo_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline(always)
+priv fn atmo_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t: f32 = atmo_unit((x - e0) / (e1 - e0))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Pure IEEE-754 `exp(-tau)` for `tau >= 0` (zero host imports, `< 1e-7` relative error).
+@inline
+@overflow(wrap)
+priv fn atmo_attenuate(tau: f32) -> f32 {
+    let x: f64 = -tau.to_f64()
+    if x <= -88.7f64 { return 0.0f32 }
+    if x >= 88.7f64 { return 3.4e38f32 }
+    // Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2
+    let inv_ln2: f64 = 1.4426950408889634f64
+    let ln2_hi: f64 = 0.6931471803691238f64
+    let ln2_lo: f64 = 1.9082149292705877e-10f64
+    let kf: f64 = if x >= 0.0f64 { (x * inv_ln2 + 0.5f64) } else { (x * inv_ln2 - 0.5f64) }
+    let k: i64 = kf.to_i64()
+    let kd: f64 = k.to_f64()
+    let r: f64 = (x - kd * ln2_hi) - kd * ln2_lo
+    // Degree-7 Taylor polynomial on |r| <= 0.3466 -> accuracy < 1e-12
+    let p: f64 = 1.0f64 + r * (1.0f64 + r * (0.5f64 + r * (0.16666666666666666f64 + r * (0.041666666666666664f64 + r * (0.008333333333333333f64 + r * (0.001388888888888889f64 + r * 0.0001984126984126984f64))))))
+    let exp_bits: u64 = ((k + 1023i64).to_u64()) << 52u64
+    let scale: f64 = std.f64.from_bits(exp_bits)
+    (p * scale).to_f32()
+}
+
+/// Exact IEEE-754 binary32 -> binary16 (round-to-nearest ties-to-even).
+@inline(always)
+@overflow(wrap)
+priv fn atmo_f32_to_f16(x: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(x)
+    let sign: u16 = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let mag: u32 = bits & 0x7fff_ffffu32
+    let e: u32 = mag >> 23u32
+    if e > 142u32 {
+        if mag > 0x7f80_0000u32 {
+            return sign | 0x7e00u16 | ((mag >> 13u32) & 0x03ffu32).to_u16()
+        }
+        return sign | 0x7c00u16
+    }
+    if e < 102u32 { return sign }
+    if e < 113u32 {
+        let m: u32 = (mag & 0x007f_ffffu32) | 0x0080_0000u32
+        let shift: u32 = 126u32 - e
+        let bias: u32 = (1u32 << (shift - 1u32)) - 1u32 + ((m >> shift) & 1u32)
+        return sign | ((m + bias) >> shift).to_u16()
+    }
+    sign | ((mag - 0x3800_0000u32 + 0x0fffu32 + ((mag >> 13u32) & 1u32)) >> 13u32).to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn atmo_f16_to_f32(bits: u16) -> f32 {
+    let sign: u32 = (bits.to_u32() & 0x8000u32) << 16u32
+    let mag: u32 = bits.to_u32() & 0x7fffu32
+    if mag < 1024u32 {
+        return std.f32.from_bits(sign | std.f32.to_bits(mag.to_f32() * ATMO_MIN_HALF))
+    }
+    let bias: u32 = if mag >= 0x7c00u32 { 0x7000_0000u32 } else { 0x3800_0000u32 }
+    std.f32.from_bits(sign | ((mag << 13u32) + bias))
+}
+
+priv fn atmo_preset(id: u32) -> AtmoParams {
+    let p: AtmoParams = AtmoParams {
+        bottom: 6360.0f32, top: 6420.0f32,
+        ray_x: 5.802e-3f32, ray_y: 1.3558e-2f32, ray_z: 3.31e-2f32, ray_h: 8.0f32,
+        mie_sx: 3.996e-3f32, mie_sy: 3.996e-3f32, mie_sz: 3.996e-3f32,
+        mie_ex: 4.44e-3f32, mie_ey: 4.44e-3f32, mie_ez: 4.44e-3f32,
+        mie_h: 1.2f32, mie_g: 0.8f32,
+        oz_x: 0.65e-3f32, oz_y: 1.881e-3f32, oz_z: 0.085e-3f32,
+        oz_center: 25.0f32, oz_width: 15.0f32,
+        alb_x: 0.12f32, alb_y: 0.14f32, alb_z: 0.18f32,
+        sun_x: 1.474f32, sun_y: 1.8504f32, sun_z: 1.91198f32,
+    }
+    let aerosol: f32 = 1.0f32
+    if id == 1u32 {
+        p.alb_x = 0.24f32; p.alb_y = 0.22f32; p.alb_z = 0.21f32
+        p.mie_h = 2.2f32
+        aerosol = 2.5f32
+    } else if id == 2u32 {
+        p.alb_x = 0.07f32; p.alb_y = 0.19f32; p.alb_z = 0.08f32
+        p.ray_h = 9.5f32
+        aerosol = 1.4f32
+    } else if id == 3u32 {
+        p.bottom = 2100.0f32; p.top = 2140.0f32
+        p.ray_x = 0.025f32; p.ray_y = 0.012f32; p.ray_z = 0.006f32
+        p.alb_x = 0.16f32; p.alb_y = 0.05f32; p.alb_z = 0.02f32
+        p.sun_x = 2.2f32; p.sun_y = 1.25f32; p.sun_z = 0.7f32
+        p.oz_x = 0.0f32; p.oz_y = 0.0f32; p.oz_z = 0.0f32
+        p.mie_h = 3.0f32
+        aerosol = 5.0f32
+    } else if id == 4u32 {
+        p.alb_x = 0.42f32; p.alb_y = 0.30f32; p.alb_z = 0.16f32
+        p.sun_x = 2.5f32; p.sun_y = 2.2f32; p.sun_z = 1.7f32
+        p.mie_g = 0.72f32
+        aerosol = 3.0f32
+    } else if id == 5u32 {
+        p.alb_x = 0.78f32; p.alb_y = 0.84f32; p.alb_z = 0.9f32
+        p.ray_h = 6.5f32
+        aerosol = 0.55f32
+    }
+    p.mie_sx = 3.996e-3f32 * aerosol; p.mie_sy = p.mie_sx; p.mie_sz = p.mie_sx
+    p.mie_ex = 4.44e-3f32 * aerosol; p.mie_ey = p.mie_ex; p.mie_ez = p.mie_ex
+    p
+}
+
+priv fn atmo_params_valid(p: AtmoParams) -> bool {
+    std.f32.is_finite(p.bottom)
+        && std.f32.is_finite(p.top)
+        && p.bottom > 0.0f32
+        && p.top > p.bottom
+        && std.f32.is_finite(p.ray_h) && p.ray_h > 0.0f32
+        && std.f32.is_finite(p.mie_h) && p.mie_h > 0.0f32
+        && std.f32.is_finite(p.oz_width) && p.oz_width > 0.0f32
+        && std.f32.is_finite(p.mie_g)
+        && std.f32.is_finite(p.sun_x) && std.f32.is_finite(p.sun_y) && std.f32.is_finite(p.sun_z)
+}
+
+@inline(always)
+priv fn atmo_fraction(i: u64, n: u64) -> f32 {
+    if n <= 1u64 { 0.5f32 } else { i.to_f32() / (n - 1u64).to_f32() }
+}
+
+@inline(always)
+priv fn atmo_center(x: f32, n: u64) -> f32 {
+    if n <= 1u64 { 0.5f32 } else { (0.5f32 + atmo_unit(x) * (n - 1u64).to_f32()) / n.to_f32() }
+}
+
+@inline(always)
+priv fn atmo_uncenter(u: f32, n: u64) -> f32 {
+    if n <= 1u64 { 0.5f32 } else { atmo_unit((u * n.to_f32() - 0.5f32) / (n - 1u64).to_f32()) }
+}
+
+@inline(always)
+priv fn atmo_rho(r: f32, bottom: f32) -> f32 {
+    std.f32.sqrt(atmo_max(0.0f32, (r - bottom) * (r + bottom)))
+}
+
+@inline(always)
+priv fn atmo_top_distance(q: f32, k: f32) -> f32 {
+    let root: f32 = std.f32.sqrt(atmo_max(0.0f32, q * q + k))
+    if q > 0.0f32 { k / (root + q) } else { root - q }
+}
+
+@inline(always)
+priv fn atmo_dist_top(p: AtmoParams, r: f32, mu: f32) -> f32 {
+    atmo_top_distance(r * mu, (p.top - r) * (p.top + r))
+}
+
+@inline(always)
+priv fn atmo_alt_radius(p: AtmoParams, y: f32) -> f32 {
+    let a: f32 = y * atmo_rho(p.top, p.bottom)
+    atmo_clamp(std.f32.sqrt(p.bottom * p.bottom + a * a), p.bottom, p.top)
+}
+
+@inline(always)
+priv fn atmo_outward_mu(p: AtmoParams, r: f32, d: f32) -> f32 {
+    if d == 0.0f32 { return 1.0f32 }
+    let k: f32 = (p.top - r) * (p.top + r)
+    atmo_clamp((k - d * d) / (2.0f32 * r * d), -1.0f32, 1.0f32)
+}
+
+@inline(always)
+priv fn atmo_densities(p: AtmoParams, h: f32) -> Vec3 {
+    v3(
+        atmo_attenuate(h / p.ray_h),
+        atmo_attenuate(h / p.mie_h),
+        atmo_max(0.0f32, 1.0f32 - std.f32.abs(h - p.oz_center) / p.oz_width),
+    )
+}
+
+@inline(always)
+priv fn atmo_extinction(p: AtmoParams, d: Vec3) -> Vec3 {
+    v3(
+        p.ray_x * d.x + p.mie_ex * d.y + p.oz_x * d.z,
+        p.ray_y * d.x + p.mie_ey * d.y + p.oz_y * d.z,
+        p.ray_z * d.x + p.mie_ez * d.y + p.oz_z * d.z,
+    )
+}
+
+@inline(always)
+priv fn atmo_rayleigh_phase(cos_theta: f32) -> f32 {
+    let c: f32 = atmo_clamp(cos_theta, -1.0f32, 1.0f32)
+    (3.0f32 / (16.0f32 * ATMO_PI)) * (1.0f32 + c * c)
+}
+
+@inline(always)
+priv fn atmo_mie_phase(cos_theta: f32, g_in: f32) -> f32 {
+    let g: f32 = atmo_clamp(g_in, -0.999f32, 0.999f32)
+    let c: f32 = atmo_clamp(cos_theta, -1.0f32, 1.0f32)
+    let d: f32 = 1.0f32 + g * g - 2.0f32 * g * c
+    (3.0f32 / (8.0f32 * ATMO_PI)) * (1.0f32 - g * g) * (1.0f32 + c * c) / ((2.0f32 + g * g) * d * std.f32.sqrt(d))
+}
+
+@inline(always)
+priv fn atmo_table_sample(data: [f32], w: u64, h: u64, u: f32, v: f32) -> Vec3 {
+    let x: f32 = atmo_unit(u) * (w - 1u64).to_f32()
+    let y: f32 = atmo_unit(v) * (h - 1u64).to_f32()
+    let i: u64 = orb_f32_to_u64_clamped(x, w - 1u64)
+    let j: u64 = orb_f32_to_u64_clamped(y, h - 1u64)
+    let a: u64 = (j * w + i) * 3u64
+    let b: u64 = if i + 1u64 < w { a + 3u64 } else { a }
+    let dy: u64 = if j + 1u64 < h { w * 3u64 } else { 0u64 }
+    let tx: f32 = x - i.to_f32()
+    let ty: f32 = y - j.to_f32()
+    let c00: Vec3 = v3(data[a], data[a + 1u64], data[a + 2u64])
+    let c10: Vec3 = v3(data[b], data[b + 1u64], data[b + 2u64])
+    let c01: Vec3 = v3(data[a + dy], data[a + dy + 1u64], data[a + dy + 2u64])
+    let c11: Vec3 = v3(data[b + dy], data[b + dy + 1u64], data[b + dy + 2u64])
+    v3_lerp(v3_lerp(c00, c10, tx), v3_lerp(c01, c11, tx), ty)
+}
+
+@derive(Copy)
+priv struct AtmoLayer {
+    r: f32,
+    horizon: f32,
+    v: f32,
+    k: f32,
+    d_min: f32,
+    inv_span: f32,
+}
+
+@inline
+priv fn make_layer(p: AtmoParams, r: f32) -> AtmoLayer {
+    let h: f32 = atmo_rho(p.top, p.bottom)
+    let horizon: f32 = atmo_rho(r, p.bottom)
+    let d_min: f32 = p.top - r
+    AtmoLayer {
+        r,
+        horizon,
+        v: horizon / h,
+        k: d_min * (p.top + r),
+        d_min,
+        inv_span: 1.0f32 / (h + horizon - d_min),
+    }
+}
+
+@inline
+priv fn layer_sunlight(ly: AtmoLayer, trans: [f32], tw: u64, th: u64, q: f32) -> Vec3 {
+    let edge: f32 = ly.r * 0.004675f32
+    if q + ly.horizon <= -edge { return v3(0.0f32, 0.0f32, 0.0f32) }
+    let u: f32 = (atmo_top_distance(q, ly.k) - ly.d_min) * ly.inv_span
+    let t: Vec3 = atmo_table_sample(trans, tw, th, u, ly.v)
+    if q + ly.horizon >= edge {
+        t
+    } else {
+        v3_scale(t, atmo_smoothstep(-edge, edge, q + ly.horizon))
+    }
+}
+
+@derive(Copy)
+priv struct AtmoStep {
+    layer: AtmoLayer,
+    distance: f32,
+    ray: Vec3,
+    mie: Vec3,
+}
+
+@inline(always)
+priv fn seg_weight(t: f32, ext: f32, ds: f32) -> f32 {
+    if ext * ds < 0.0001f32 { ds } else { (1.0f32 - t) / ext }
+}
+
+/// Evaluates up to 24 view-path segments into pre-allocated `steps` array; returns `(view_trans, step_count)`.
+priv fn eval_view_path(p: AtmoParams, r: f32, mu: f32, length: f32, mut steps: [AtmoStep]) -> (Vec3, u64) {
+    let view: Vec3 = v3(1.0f32, 1.0f32, 1.0f32)
+    if length <= 0.0f32 { return (view, 0u64) }
+    let start: f32 = 0.0f32
+    let i: u64 = 1u64
+    loop {
+        if i > 24u64 { break }
+        let x: f32 = i.to_f32() / 24.0f32
+        let end: f32 = length * if mu >= 0.0f32 { x * x } else if r * mu + length <= 0.0f32 { x * (2.0f32 - x) } else { x }
+        let d: f32 = (start + end) * 0.5f32
+        let ds: f32 = end - start
+        let radius: f32 = atmo_clamp(std.f32.sqrt(atmo_max(0.0f32, r * r + d * (2.0f32 * r * mu + d))), p.bottom, p.top)
+        let dens: Vec3 = atmo_densities(p, radius - p.bottom)
+        let k: Vec3 = atmo_extinction(p, dens)
+        let t: Vec3 = v3(atmo_attenuate(k.x * ds), atmo_attenuate(k.y * ds), atmo_attenuate(k.z * ds))
+        let w: Vec3 = v3_mul(view, v3(seg_weight(t.x, k.x, ds), seg_weight(t.y, k.y, ds), seg_weight(t.z, k.z, ds)))
+        let ray: Vec3 = v3_scale(v3_mul(w, v3(p.ray_x, p.ray_y, p.ray_z)), dens.x)
+        let mie: Vec3 = v3_scale(v3_mul(w, v3(p.mie_sx, p.mie_sy, p.mie_sz)), dens.y)
+        steps[i - 1u64] = AtmoStep { layer: make_layer(p, radius), distance: d, ray, mie }
+        view = v3_mul(view, t)
+        start = end
+        i = i + 1u64
+    }
+    (view, 24u64)
+}
+
+@inline(always)
+priv fn diffuse_u(mu_s: f32) -> f32 { (mu_s + 0.5f32) / 1.5f32 }
+
+@inline(always)
+priv fn atmo_amp(f: f32) -> f32 { 1.0f32 / (1.0f32 - atmo_clamp(f, 0.0f32, 0.999f32)) }
+
+priv fn atmo_sun_cosine(p: AtmoParams, x: f32) -> f32 {
+    let d_min: f32 = p.top - p.bottom
+    let span: f32 = atmo_rho(p.top, p.bottom) - d_min
+    let a: f32 = (atmo_dist_top(p, p.bottom, -0.5f32) - d_min) / span
+    let d: f32 = d_min + span * a * (1.0f32 - x) / (1.0f32 + a * x)
+    atmo_outward_mu(p, p.bottom, d)
+}
+
+priv fn atmo_view_ray(p: AtmoParams, r: f32, row: u64, rows: u64) -> (f32, f32) {
+    let mid: u64 = rows / 2u64
+    let horizon: f32 = atmo_rho(r, p.bottom)
+    if row < mid {
+        let d: f32 = atmo_lerp(horizon, r - p.bottom, atmo_fraction(row, mid))
+        if d == 0.0f32 { return (-1.0f32, 0.0f32) }
+        return (atmo_clamp(-(horizon * horizon + d * d) / (2.0f32 * r * d), -1.0f32, 0.0f32), d)
+    }
+    let d: f32 = atmo_lerp(p.top - r, horizon + atmo_rho(p.top, p.bottom), atmo_fraction(row - mid, rows - mid))
+    (atmo_outward_mu(p, r, d), d)
+}
+
+/// Fused Bruneton atmosphere LUT generator (`transmittance`, `irradiance`, `scattering` in RGBA16F).
+/// Returns `1` on success, `0` on invalid params/dims, `-1` on undersized output buffers.
+@overflow(wrap)
+pub fn atmo_generate_luts_impl(
+    planet_id: u32,
+    params: [f32],
+    dims: [u32],
+    mut out_trans: [u16],
+    mut out_irr: [u16],
+    mut out_scat: [u16],
+) -> i32 {
+    if dims.len() < 8u64 { return -1i32 }
+    let tw: u64 = dims[0u64].to_u64()
+    let th: u64 = dims[1u64].to_u64()
+    let iw: u64 = dims[2u64].to_u64()
+    let ih: u64 = dims[3u64].to_u64()
+    let rs: u64 = dims[4u64].to_u64()
+    let mh: u64 = dims[5u64].to_u64()
+    let msw: u64 = dims[6u64].to_u64()
+    let ns: u64 = dims[7u64].to_u64()
+
+    if tw == 0u64 || th == 0u64 || iw == 0u64 || ih == 0u64 || rs == 0u64 || mh == 0u64 || msw == 0u64 || ns == 0u64 {
+        return 0i32
+    }
+    if tw > 2048u64 || th > 2048u64 || iw > 2048u64 || ih > 2048u64 || rs > 2048u64 || mh > 2048u64 || msw > 2048u64 || ns > 2048u64 {
+        return 0i32
+    }
+    let trans_need: u64 = tw * th * 4u64
+    let irr_need: u64 = iw * ih * 4u64
+    let scat_need: u64 = rs * mh * msw * ns * 4u64
+    if out_trans.len() < trans_need || out_irr.len() < irr_need || out_scat.len() < scat_need {
+        return -1i32
+    }
+
+    let p: AtmoParams = if params.len() == 25u64 {
+        AtmoParams {
+            bottom: params[0u64], top: params[1u64],
+            ray_x: params[2u64], ray_y: params[3u64], ray_z: params[4u64], ray_h: params[5u64],
+            mie_sx: params[6u64], mie_sy: params[7u64], mie_sz: params[8u64],
+            mie_ex: params[9u64], mie_ey: params[10u64], mie_ez: params[11u64],
+            mie_h: params[12u64], mie_g: params[13u64],
+            oz_x: params[14u64], oz_y: params[15u64], oz_z: params[16u64],
+            oz_center: params[17u64], oz_width: params[18u64],
+            alb_x: params[19u64], alb_y: params[20u64], alb_z: params[21u64],
+            sun_x: params[22u64], sun_y: params[23u64], sun_z: params[24u64],
+        }
+    } else if params.len() == 0u64 && planet_id <= 5u32 {
+        atmo_preset(planet_id)
+    } else {
+        return 0i32
+    }
+    if !atmo_params_valid(p) { return 0i32 }
+
+    // 1. Transmittance LUT (RGBA16F) + decoded f32 RGB table for fast sampling
+    let trans_rgb: Vec<f32> = [0.0f32; 1].to_vec()
+    trans_rgb.clear()
+    let y: u64 = 0u64
+    let t_out_idx: u64 = 0u64
+    let one_h: u16 = atmo_f32_to_f16(1.0f32)
+    loop {
+        if y >= th { break }
+        let prev: Vec3 = v3(1.0f32, 1.0f32, 1.0f32)
+        let v_uv: f32 = atmo_center(atmo_fraction(y, th), th)
+        let y_alt: f32 = atmo_uncenter(v_uv, th)
+        let r: f32 = atmo_alt_radius(p, y_alt)
+        let d_max: f32 = (1.0f32 + y_alt) * atmo_rho(p.top, p.bottom)
+        let x: u64 = 0u64
+        loop {
+            if x >= tw { break }
+            let u_uv: f32 = atmo_center(atmo_fraction(x, tw), tw)
+            let d_ray: f32 = atmo_lerp(p.top - r, d_max, atmo_uncenter(u_uv, tw))
+            let mu: f32 = atmo_outward_mu(p, r, d_ray)
+            let ds: f32 = atmo_dist_top(p, r, mu) / 128.0f32
+            let optical: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+            let i: u64 = 0u64
+            loop {
+                if i > 128u64 { break }
+                let dd: f32 = i.to_f32() * ds
+                let h_km: f32 = std.f32.sqrt(atmo_max(0.0f32, r * r + dd * (2.0f32 * r * mu + dd))) - p.bottom
+                let w_s: f32 = if i == 0u64 || i == 128u64 { 1.0f32 } else if (i & 1u64) == 0u64 { 2.0f32 } else { 4.0f32 }
+                optical = v3_add(optical, v3_scale(atmo_densities(p, atmo_max(h_km, 0.0f32)), w_s))
+                i = i + 1u64
+            }
+            let tau: Vec3 = atmo_extinction(p, v3_scale(optical, ds / 3.0f32))
+            let tx: f32 = atmo_clamp(atmo_attenuate(tau.x), ATMO_MIN_HALF, prev.x)
+            let ty: f32 = atmo_clamp(atmo_attenuate(tau.y), ATMO_MIN_HALF, prev.y)
+            let tz: f32 = atmo_clamp(atmo_attenuate(tau.z), ATMO_MIN_HALF, prev.z)
+            prev = v3(tx, ty, tz)
+            let hx: u16 = atmo_f32_to_f16(tx)
+            let hy: u16 = atmo_f32_to_f16(ty)
+            let hz: u16 = atmo_f32_to_f16(tz)
+            out_trans[t_out_idx] = hx
+            out_trans[t_out_idx + 1u64] = hy
+            out_trans[t_out_idx + 2u64] = hz
+            out_trans[t_out_idx + 3u64] = one_h
+            t_out_idx = t_out_idx + 4u64
+            // Match Rust Table::decode(trans_rgba16) rounding identically!
+            trans_rgb.push(atmo_f16_to_f32(hx))
+            trans_rgb.push(atmo_f16_to_f32(hy))
+            trans_rgb.push(atmo_f16_to_f32(hz))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let trans_view: [f32] = trans_rgb.view_of()
+
+    // 2. Single fused diffuse_field pass (48 x 16) shared by BOTH irradiance & scattering!
+    let diff_cells: u64 = ATMO_DIFF_W * ATMO_DIFF_H * 3u64
+    let ambient: Vec<f32> = [0.0f32; 2304].to_vec() // 48 * 16 * 3
+    let sky: Vec<f32> = [0.0f32; 2304].to_vec()
+    let ground: AtmoLayer = make_layer(p, p.bottom)
+    let dummy_step: AtmoStep = AtmoStep { layer: ground, distance: 0.0f32, ray: v3(0.0f32, 0.0f32, 0.0f32), mie: v3(0.0f32, 0.0f32, 0.0f32) }
+    let steps_vec: Vec<AtmoStep> = [dummy_step; 24].to_vec()
+    let alb_v: Vec3 = v3(p.alb_x, p.alb_y, p.alb_z)
+    let sun_v: Vec3 = v3(p.sun_x, p.sun_y, p.sun_z)
+
+    // Precompute 6 azimuth cosines
+    let az_cos: Vec<f32> = [0.0f32; 6].to_vec()
+    let ai: u64 = 0u64
+    loop {
+        if ai >= 6u64 { break }
+        az_cos[ai] = std.f32.cos((ai.to_f32() + 0.5f32) * ATMO_PI / 6.0f32)
+        ai = ai + 1u64
+    }
+
+    let mean_x: Vec<f32> = [0.0f32; 48].to_vec()
+    let mean_y: Vec<f32> = [0.0f32; 48].to_vec()
+    let mean_z: Vec<f32> = [0.0f32; 48].to_vec()
+    let up_x: Vec<f32> = [0.0f32; 48].to_vec()
+    let up_y: Vec<f32> = [0.0f32; 48].to_vec()
+    let up_z: Vec<f32> = [0.0f32; 48].to_vec()
+
+    let dy_i: u64 = 0u64
+    loop {
+        if dy_i >= ATMO_DIFF_H { break }
+        let r: f32 = atmo_alt_radius(p, atmo_fraction(dy_i, ATMO_DIFF_H))
+        let horizon: f32 = atmo_rho(r, p.bottom)
+        let f_ms: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+        let f_up: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+        let clr: u64 = 0u64
+        loop {
+            if clr >= ATMO_DIFF_W { break }
+            mean_x[clr] = 0.0f32; mean_y[clr] = 0.0f32; mean_z[clr] = 0.0f32
+            up_x[clr] = 0.0f32; up_y[clr] = 0.0f32; up_z[clr] = 0.0f32
+            clr = clr + 1u64
+        }
+
+        let j: u64 = 0u64
+        loop {
+            if j >= 16u64 { break }
+            let t_q: f32 = (j.to_f32() - 7.5f32) / 8.0f32
+            let at_q: f32 = std.f32.abs(t_q)
+            let mu: f32 = t_q * at_q
+            let q: f32 = r * mu
+            let hit: bool = q < -horizon
+            let length: f32 = if hit {
+                -q - std.f32.sqrt(atmo_max(0.0f32, q * q - horizon * horizon))
+            } else {
+                atmo_dist_top(p, r, mu)
+            }
+            let (view, nsteps) = eval_view_path(p, r, mu, length, mut steps_vec.slice_mut(0u64, 24u64))
+            let reflect: Vec3 = if hit { v3_mul(view, alb_v) } else { v3(0.0f32, 0.0f32, 0.0f32) }
+            let transfer: Vec3 = reflect
+            let si: u64 = 0u64
+            loop {
+                if si >= nsteps { break }
+                let st: AtmoStep = steps_vec[si]
+                transfer = v3_add(transfer, v3_add(st.ray, st.mie))
+                si = si + 1u64
+            }
+            let weight: f32 = at_q / 8.0f32
+            let up_w: f32 = 4.0f32 * ATMO_PI * atmo_max(mu, 0.0f32) * weight
+            f_ms = v3_add(f_ms, v3_scale(transfer, weight))
+            f_up = v3_add(f_up, v3_scale(transfer, up_w))
+
+            let dx_i: u64 = 0u64
+            loop {
+                if dx_i >= ATMO_DIFF_W { break }
+                let sun: f32 = 1.5f32 * atmo_fraction(dx_i, ATMO_DIFF_W) - 0.5f32
+                let span: f32 = std.f32.sqrt(atmo_max(0.0f32, (1.0f32 - mu * mu) * (1.0f32 - sun * sun)))
+                let sum: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+                let a: u64 = 0u64
+                loop {
+                    if a >= 6u64 { break }
+                    let nu: f32 = mu * sun + span * az_cos[a]
+                    let pr: f32 = atmo_rayleigh_phase(nu)
+                    let pm: f32 = atmo_mie_phase(nu, p.mie_g)
+                    let k: u64 = 0u64
+                    loop {
+                        if k >= nsteps { break }
+                        let s: AtmoStep = steps_vec[k]
+                        let light: Vec3 = layer_sunlight(s.layer, trans_view, tw, th, r * sun + s.distance * nu)
+                        let sc: Vec3 = v3_add(v3_scale(s.ray, pr), v3_scale(s.mie, pm))
+                        sum = v3_add(sum, v3_mul(sc, light))
+                        k = k + 1u64
+                    }
+                    if hit {
+                        let q_sun: f32 = r * sun + length * nu
+                        let cosine: f32 = atmo_max(q_sun / ground.r, 0.0f32)
+                        let gl: Vec3 = layer_sunlight(ground, trans_view, tw, th, q_sun)
+                        sum = v3_add(sum, v3_scale(v3_mul(reflect, gl), cosine / ATMO_PI))
+                    }
+                    a = a + 1u64
+                }
+                let mw: f32 = weight / 6.0f32
+                let uw: f32 = up_w / 6.0f32
+                mean_x[dx_i] = mean_x[dx_i] + sum.x * mw
+                mean_y[dx_i] = mean_y[dx_i] + sum.y * mw
+                mean_z[dx_i] = mean_z[dx_i] + sum.z * mw
+                up_x[dx_i] = up_x[dx_i] + sum.x * uw
+                up_y[dx_i] = up_y[dx_i] + sum.y * uw
+                up_z[dx_i] = up_z[dx_i] + sum.z * uw
+                dx_i = dx_i + 1u64
+            }
+            j = j + 1u64
+        }
+
+        let gain: Vec3 = v3(atmo_amp(f_ms.x), atmo_amp(f_ms.y), atmo_amp(f_ms.z))
+        let dx_i: u64 = 0u64
+        loop {
+            if dx_i >= ATMO_DIFF_W { break }
+            let off: u64 = (dy_i * ATMO_DIFF_W + dx_i) * 3u64
+            let lx: f32 = mean_x[dx_i] * gain.x
+            let ly: f32 = mean_y[dx_i] * gain.y
+            let lz: f32 = mean_z[dx_i] * gain.z
+            ambient[off] = lx; ambient[off + 1u64] = ly; ambient[off + 2u64] = lz
+            sky[off] = up_x[dx_i] + f_up.x * lx
+            sky[off + 1u64] = up_y[dx_i] + f_up.y * ly
+            sky[off + 2u64] = up_z[dx_i] + f_up.z * lz
+            dx_i = dx_i + 1u64
+        }
+        dy_i = dy_i + 1u64
+    }
+    let amb_view: [f32] = ambient.view_of()
+    let sky_view: [f32] = sky.view_of()
+    let _dc: u64 = diff_cells
+
+    // 3. Irradiance LUT (RGBA16F)
+    let i_out_idx: u64 = 0u64
+    let iy: u64 = 0u64
+    loop {
+        if iy >= ih { break }
+        let r: f32 = atmo_lerp(p.bottom, p.top, atmo_fraction(iy, ih))
+        let layer: AtmoLayer = make_layer(p, r)
+        let ix: u64 = 0u64
+        loop {
+            if ix >= iw { break }
+            let sun: f32 = 2.0f32 * atmo_fraction(ix, iw) - 1.0f32
+            let direct: Vec3 = v3_scale(layer_sunlight(layer, trans_view, tw, th, r * sun), atmo_max(sun, 0.0f32))
+            let sk: Vec3 = atmo_table_sample(sky_view, ATMO_DIFF_W, ATMO_DIFF_H, diffuse_u(sun), layer.v)
+            let c: Vec3 = v3_mul(v3_add(direct, sk), sun_v)
+            out_irr[i_out_idx] = atmo_f32_to_f16(c.x)
+            out_irr[i_out_idx + 1u64] = atmo_f32_to_f16(c.y)
+            out_irr[i_out_idx + 2u64] = atmo_f32_to_f16(c.z)
+            out_irr[i_out_idx + 3u64] = one_h
+            i_out_idx = i_out_idx + 4u64
+            ix = ix + 1u64
+        }
+        iy = iy + 1u64
+    }
+
+    // 4. 4D Single + Multiple Scattering LUT (RGBA16F)
+    let suns: Vec<f32> = Vec.with_capacity(msw)
+    let sx: u64 = 0u64
+    loop {
+        if sx >= msw { break }
+        suns.push(atmo_sun_cosine(p, atmo_fraction(sx, msw)))
+        sx = sx + 1u64
+    }
+
+    let s_out_idx: u64 = 0u64
+    let z: u64 = 0u64
+    loop {
+        if z >= rs { break }
+        let r: f32 = atmo_alt_radius(p, atmo_fraction(z, rs))
+        let sy: u64 = 0u64
+        loop {
+            if sy >= mh { break }
+            let (mu, length) = atmo_view_ray(p, r, sy, mh)
+            let (_vw, nsteps) = eval_view_path(p, r, mu, length, mut steps_vec.slice_mut(0u64, 24u64))
+            let n_i: u64 = 0u64
+            loop {
+                if n_i >= ns { break }
+                let angle: f32 = 2.0f32 * atmo_fraction(n_i, ns) - 1.0f32
+                let mi: u64 = 0u64
+                loop {
+                    if mi >= msw { break }
+                    let sun: f32 = suns[mi]
+                    let span: f32 = std.f32.sqrt(atmo_max(0.0f32, (1.0f32 - mu * mu) * (1.0f32 - sun * sun)))
+                    let nu: f32 = atmo_clamp(angle, mu * sun - span, mu * sun + span)
+                    let ray_acc: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+                    let mie_acc: f32 = 0.0f32
+                    let multi_acc: Vec3 = v3(0.0f32, 0.0f32, 0.0f32)
+                    let k: u64 = 0u64
+                    loop {
+                        if k >= nsteps { break }
+                        let s: AtmoStep = steps_vec[k]
+                        let q: f32 = r * sun + s.distance * nu
+                        let light: Vec3 = layer_sunlight(s.layer, trans_view, tw, th, q)
+                        let amb: Vec3 = atmo_table_sample(amb_view, ATMO_DIFF_W, ATMO_DIFF_H, diffuse_u(q / s.layer.r), s.layer.v)
+                        ray_acc = v3_add(ray_acc, v3_mul(s.ray, light))
+                        mie_acc = mie_acc + s.mie.x * light.x
+                        multi_acc = v3_add(multi_acc, v3_mul(v3_add(s.ray, s.mie), amb))
+                        k = k + 1u64
+                    }
+                    let inv_pr: f32 = 1.0f32 / atmo_rayleigh_phase(nu)
+                    let c: Vec3 = v3_mul(v3_add(ray_acc, v3_scale(multi_acc, inv_pr)), sun_v)
+                    out_scat[s_out_idx] = atmo_f32_to_f16(c.x)
+                    out_scat[s_out_idx + 1u64] = atmo_f32_to_f16(c.y)
+                    out_scat[s_out_idx + 2u64] = atmo_f32_to_f16(c.z)
+                    out_scat[s_out_idx + 3u64] = atmo_f32_to_f16(mie_acc * p.sun_x)
+                    s_out_idx = s_out_idx + 4u64
+                    mi = mi + 1u64
+                }
+                n_i = n_i + 1u64
+            }
+            sy = sy + 1u64
+        }
+        z = z + 1u64
+    }
+    1i32
+}
+
+@export("blood_atmo_generate_luts")
+pub fn blood_atmo_generate_luts(
+    planet_id: u32,
+    params: [f32],
+    dims: [u32],
+    mut out_trans: [u16],
+    mut out_irr: [u16],
+    mut out_scat: [u16],
+) -> i32 {
+    atmo_generate_luts_impl(planet_id, params, dims, mut out_trans, mut out_irr, mut out_scat)
+}
