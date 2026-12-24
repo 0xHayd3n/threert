@@ -27,3 +27,35 @@ export declare function packTrsMatrices(
   count?: number,
   out?: Float32Array | null,
 ): Float32Array;
+export declare function radixSortU32(
+  keys: Uint32Array | ArrayLike<number>,
+  count?: number,
+  outOrder?: Uint32Array | null,
+): Uint32Array;
+export declare function mulMat4Batch(
+  a: Float32Array | ArrayLike<number>,
+  b: Float32Array | ArrayLike<number>,
+  count?: number,
+  out?: Float32Array | null,
+): Float32Array;
+export interface ParticleSoaStepResult {
+  aliveCount: number;
+  aliveIndices: Uint32Array;
+}
+export declare function stepParticlesSoA(
+  px: Float32Array,
+  py: Float32Array,
+  pz: Float32Array,
+  vx: Float32Array,
+  vy: Float32Array,
+  vz: Float32Array,
+  age: Float32Array,
+  life: Float32Array,
+  count: number,
+  dt: number,
+  dragMul: number,
+  gx: number,
+  gy: number,
+  gz: number,
+  outAlive?: Uint32Array | null,
+): ParticleSoaStepResult;

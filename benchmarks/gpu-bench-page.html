@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>three.rt Head-to-Head GPU Benchmark</title>
+<link rel="icon" href="data:,">
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#070b14;font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#eef6ff}
+  canvas{display:block;width:100%;height:100%}
+  #hud{position:fixed;top:14px;left:14px;padding:12px 15px;border-radius:12px;
+    background:rgba(7,12,24,0.82);border:1px solid rgba(130,210,255,0.28);
+    backdrop-filter:blur(10px);min-width:255px;pointer-events:none;box-shadow:0 8px 28px rgba(0,0,0,0.45)}
+  #hud.threejs{border-color:rgba(255,154,98,0.38)}
+  .tag{display:inline-flex;align-items:center;gap:7px;font:700 13px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.04em;text-transform:uppercase}
+  .dot{width:8px;height:8px;border-radius:50%;background:#38f5d7;box-shadow:0 0 10px #38f5d7}
+  #hud.threejs .dot{background:#ff8a4c;box-shadow:0 0 10px #ff8a4c}
+  .sub{font:500 11px/1.3 ui-monospace,Consolas,monospace;color:#93abc4;margin:3px 0 9px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;margin-bottom:8px}
+  .k{font:600 9.5px/1.2 ui-monospace,Consolas,monospace;text-transform:uppercase;letter-spacing:.09em;color:#8ba3bd}
+  .v{font:700 20px/1.15 ui-monospace,Consolas,monospace;color:#f5fbff}
+  .v.accent{color:#38f5d7}
+  #hud.threejs .v.accent{color:#ff9b63}
+  #spark{display:block;width:225px;height:36px;border-radius:6px;background:rgba(15,24,42,0.75);border:1px solid rgba(255,255,255,0.08)}
+  #hud[hidden]{display:none}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/vendor/three/three.module.js",
+    "three/webgpu": "/vendor/three/three.webgpu.js",
+    "three/tsl": "/vendor/three/three.tsl.js"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud" hidden>
+  <div class="tag"><span class="dot"></span><span id="h-title">three.rt</span></div>
+  <div class="sub" id="h-sub">WebGPU · Blood WASM SIMD128</div>
+  <div class="grid">
+    <div><div class="k">Throughput</div><div class="v accent" id="h-fps">—</div></div>
+    <div><div class="k">CPU Frame</div><div class="v" id="h-cpu">—</div></div>
+    <div><div class="k">Visible</div><div class="v" id="h-vis">—</div></div>
+    <div><div class="k">Scene</div><div class="v" id="h-scene">—</div></div>
+  </div>
+  <canvas id="spark" width="225" height="36"></canvas>
+</div>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const engineName = q.get('engine') || 'threert'; // 'threert' | 'threejs'
+const backend = q.get('backend') || 'webgpu';    // 'webgpu' | 'webgl2'
+const sceneKind = q.get('scene') || 'swarm';     // 'swarm' | 'meshes'
+const count = Math.max(100, Number(q.get('count') || (sceneKind === 'swarm' ? 15000 : 1500)));
+const width = Number(q.get('w') || 1280);
+const height = Number(q.get('h') || 720);
+const showHud = q.get('hud') === '1';
+
+const canvas = document.getElementById('c');
+canvas.width = width;
+canvas.height = height;
+canvas.style.width = width + 'px';
+canvas.style.height = height + 'px';
+
+const hud = document.getElementById('hud');
+if (showHud) {
+  hud.hidden = false;
+  if (engineName === 'threejs') hud.classList.add('threejs');
+  document.getElementById('h-title').textContent = engineName === 'threert' ? 'three.rt' : 'Three.js r182';
+  document.getElementById('h-sub').textContent =
+    engineName === 'threert'
+      ? `${backend.toUpperCase()} · Blood WASM SIMD128`
+      : `${backend.toUpperCase()} · Pure JS CPU`;
+  document.getElementById('h-scene').textContent =
+    sceneKind === 'meshes' ? `${count} draws` : `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k inst`;
+}
+
+const sparkCtx = document.getElementById('spark').getContext('2d');
+const sparkHist = [];
+function drawSpark(cpuMs, fps, visible) {
+  if (!showHud) return;
+  document.getElementById('h-fps').textContent = `${fps.toFixed(0)} FPS`;
+  document.getElementById('h-cpu').textContent = `${cpuMs.toFixed(2)} ms`;
+  document.getElementById('h-vis').textContent = visible.toLocaleString('en-US');
+  sparkHist.push(cpuMs);
+  if (sparkHist.length > 72) sparkHist.shift();
+  const w = 225, h = 36;
+  sparkCtx.clearRect(0, 0, w, h);
+  // 16.67ms (60 FPS budget) reference line
+  const maxMs = Math.max(20, ...sparkHist, 18);
+  const y60 = h - (16.67 / maxMs) * (h - 6) - 3;
+  sparkCtx.strokeStyle = 'rgba(255,255,255,0.22)';
+  sparkCtx.setLineDash([3, 3]);
+  sparkCtx.beginPath(); sparkCtx.moveTo(0, y60); sparkCtx.lineTo(w, y60); sparkCtx.stroke();
+  sparkCtx.setLineDash([]);
+  sparkCtx.strokeStyle = engineName === 'threert' ? '#38f5d7' : '#ff8a4c';
+  sparkCtx.lineWidth = 1.8;
+  sparkCtx.beginPath();
+  for (let i = 0; i < sparkHist.length; i++) {
+    const x = (i / 71) * (w - 4) + 2;
+    const y = h - (Math.min(sparkHist[i], maxMs) / maxMs) * (h - 6) - 3;
+    if (i === 0) sparkCtx.moveTo(x, y); else sparkCtx.lineTo(x, y);
+  }
+  sparkCtx.stroke();
+}
+
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+}
+
+const errors = [];
+window.addEventListener('error', e => errors.push(String(e.error || e.message)));
+window.addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+
+async function boot() {
+  const bootStart = performance.now();
+  let T, renderer, bloodWasm = null;
+
+  if (engineName === 'threert') {
+    T = await import('/src/threejs_shim.mjs');
+    bloodWasm = await T.initRattleEngine(undefined, { required: true, bloodOnly: true });
+    if (backend === 'webgpu') {
+      renderer = new T.WebGPURenderer({
+        canvas, antialias: false, shadows: false, ssao: false, bloom: false, fxaa: false, pmrem: false,
+      });
+      await renderer.init();
+      if (renderer.backend !== 'webgpu') throw new Error('Expected WebGPU backend, got ' + renderer.backend);
+    } else {
+      renderer = new T.WebGL2Renderer({
+        canvas, antialias: false, shadows: false, ssao: false, bloom: false, fxaa: false, pmrem: false,
+      });
+    }
+    renderer.setPixelRatio(1);
+    renderer.setSize(width, height, false);
+  } else {
+    if (backend === 'webgpu') {
+      T = await import('three/webgpu');
+      renderer = new T.WebGPURenderer({ canvas, antialias: false });
+      renderer.setPixelRatio(1);
+      renderer.setSize(width, height, false);
+      await renderer.init();
+    } else {
+      T = await import('three');
+      renderer = new T.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+      renderer.setPixelRatio(1);
+      renderer.setSize(width, height, false);
+    }
+  }
+
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x070d1a);
+  const camera = new T.PerspectiveCamera(48, width / height, 0.5, 420);
+
+  const sun = new T.DirectionalLight(0xffe6c8, 3.2);
+  sun.position.set(28, 42, 30);
+  const rim = new T.DirectionalLight(0x4cb8ff, 2.1);
+  rim.position.set(-34, -12, -26);
+  const hemi = new T.HemisphereLight(0xbbe0ff, 0x1a2238, 0.85);
+  scene.add(sun, rim, hemi);
+
+  // Central focal ring monument so both scenes look rich and spatial depth is unmistakable
+  const coreMat = new T.MeshStandardMaterial({ color: 0x3ad6f5, roughness: 0.25, metalness: 0.85 });
+  const ringMesh = new T.Mesh(new T.TorusGeometry(9.5, 0.42, 16, 72), coreMat);
+  ringMesh.rotation.x = Math.PI * 0.36;
+  scene.add(ringMesh);
+  const innerCore = new T.Mesh(
+    new T.IcosahedronGeometry(3.4, 2),
+    new T.MeshStandardMaterial({ color: 0xffa64d, roughness: 0.2, metalness: 0.88 }),
+  );
+  scene.add(innerCore);
+
+  const rng = makeRng(0x30702026);
+  let stepScene;
+
+  if (sceneKind === 'world') {
+    // Scene A: Large 3D World Frustum Cull + Transform Pack + GPU Instanced PBR
+    // three.rt uses RattleSoaScene (Blood WASM SIMD128) + InstancedMesh.indirect (zero-copy GPU indirect draw).
+    // Three.js r182 uses Frustum.intersectsSphere + Matrix4.compose + InstancedMesh.
+    const geo = new T.OctahedronGeometry(0.58, 0);
+    const mat = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3, metalness: 0.78 });
+    const inst = new T.InstancedMesh(geo, mat, count);
+    inst.frustumCulled = false;
+
+    const frustum = new T.Frustum();
+    const vp = new T.Matrix4();
+
+    if (engineName === 'threert') {
+      const soa = new T.RattleSoaScene({ capacity: count });
+      soa.setMeshes([{ indexCount: geo.index ? geo.index.count : geo.attributes.position.count, firstIndex: 0, baseVertex: 0 }]);
+      const tmpColor = new T.Color();
+      for (let i = 0; i < count; i++) {
+        const band = i % 3;
+        const rad = band === 0 ? (15 + rng() * 65) : band === 1 ? (24 + rng() * 110) : (12 + rng() * 160);
+        const ang = rng() * Math.PI * 2;
+        const y = (rng() - 0.5) * (band === 0 ? 22 : 85);
+        const sc = 0.55 + rng() * 1.15;
+        const h = band === 0 ? 0.53 + rng() * 0.08 : band === 1 ? 0.07 + rng() * 0.05 : 0.60 + rng() * 0.12;
+        tmpColor.setHSL(h, 0.72, 0.52 + rng() * 0.18);
+        const id = soa.spawn({ meshId: 0, radius: sc * 0.85 });
+        soa.setMeta(id, { visible: true, meshId: 0, radius: sc * 0.85, color: [tmpColor.r, tmpColor.g, tmpColor.b, 1] });
+        soa.setTransform(id, Math.cos(ang) * rad, y, Math.sin(ang) * rad, 0, Math.sin(ang * 0.5), 0, Math.cos(ang * 0.5), sc, sc, sc);
+      }
+      scene.add(inst);
+      stepScene = (t) => {
+        ringMesh.rotation.z = t * 0.35;
+        innerCore.rotation.set(t * 0.6, t * 0.9, t * 0.3);
+        const ca = t * 0.24;
+        camera.position.set(Math.cos(ca) * 56, 16 + Math.sin(t * 0.35) * 9, Math.sin(ca) * 56);
+        camera.lookAt(0, 0, 0);
+        camera.updateMatrixWorld(true);
+        vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(vp);
+        const vis = soa.updateAndCull(frustum);
+        soa.bindIndirectMesh(inst);
+        return vis;
+      };
+    } else {
+      const trs = new Float32Array(count * 8); // x,y,z,qy,qw,sc,radius,pad
+      const tmpColor = new T.Color();
+      for (let i = 0; i < count; i++) {
+        const band = i % 3;
+        const rad = band === 0 ? (15 + rng() * 65) : band === 1 ? (24 + rng() * 110) : (12 + rng() * 160);
+        const ang = rng() * Math.PI * 2;
+        const y = (rng() - 0.5) * (band === 0 ? 22 : 85);
+        const sc = 0.55 + rng() * 1.15;
+        const b = i * 8;
+        trs[b] = Math.cos(ang) * rad; trs[b + 1] = y; trs[b + 2] = Math.sin(ang) * rad;
+        trs[b + 3] = Math.sin(ang * 0.5); trs[b + 4] = Math.cos(ang * 0.5);
+        trs[b + 5] = sc; trs[b + 6] = sc * 0.85;
+        const h = band === 0 ? 0.53 + rng() * 0.08 : band === 1 ? 0.07 + rng() * 0.05 : 0.60 + rng() * 0.12;
+        tmpColor.setHSL(h, 0.72, 0.52 + rng() * 0.18);
+        inst.setColorAt(i, tmpColor);
+      }
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      scene.add(inst);
+      const pos = new T.Vector3(), quat = new T.Quaternion(), scl = new T.Vector3(), mat4 = new T.Matrix4(), sph = new T.Sphere();
+      stepScene = (t) => {
+        ringMesh.rotation.z = t * 0.35;
+        innerCore.rotation.set(t * 0.6, t * 0.9, t * 0.3);
+        const ca = t * 0.24;
+        camera.position.set(Math.cos(ca) * 56, 16 + Math.sin(t * 0.35) * 9, Math.sin(ca) * 56);
+        camera.lookAt(0, 0, 0);
+        camera.updateMatrixWorld(true);
+        vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(vp);
+        let vis = 0;
+        for (let i = 0; i < count; i++) {
+          const b = i * 8;
+          sph.center.set(trs[b], trs[b + 1], trs[b + 2]);
+          sph.radius = trs[b + 6];
+          if (!frustum.intersectsSphere(sph)) continue;
+          pos.set(trs[b], trs[b + 1], trs[b + 2]);
+          quat.set(0, trs[b + 3], 0, trs[b + 4]);
+          const sc = trs[b + 5];
+          scl.set(sc, sc, sc);
+          mat4.compose(pos, quat, scl);
+          inst.setMatrixAt(vis++, mat4);
+        }
+        inst.count = vis;
+        inst.instanceMatrix.needsUpdate = true;
+        return vis;
+      };
+    }
+  } else if (sceneKind === 'swarm') {
+    const geo = new T.OctahedronGeometry(0.58, 0);
+    const mat = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3, metalness: 0.78 });
+    const inst = new T.InstancedMesh(geo, mat, count);
+    inst.frustumCulled = false;
+
+    // Deterministic orbital ring + spherical halo distribution
+    const orbits = new Float32Array(count * 6); // radius, angle0, speed, yBase, bobAmp, scale
+    const tmpColor = new T.Color();
+    for (let i = 0; i < count; i++) {
+      const band = i % 3;
+      const rad = band === 0 ? (15 + rng() * 55) : band === 1 ? (24 + rng() * 90) : (12 + rng() * 130);
+      const ang = rng() * Math.PI * 2;
+      const spd = (0.18 + rng() * 0.42) * (i & 1 ? 1 : -1) * (24 / Math.max(14, rad));
+      const yBase = (rng() - 0.5) * (band === 0 ? 18 : 68);
+      const bob = 0.6 + rng() * 2.4;
+      const sc = 0.55 + rng() * 1.15;
+      orbits[i * 6] = rad; orbits[i * 6 + 1] = ang; orbits[i * 6 + 2] = spd;
+      orbits[i * 6 + 3] = yBase; orbits[i * 6 + 4] = bob; orbits[i * 6 + 5] = sc;
+      // Rich metallic sci-fi palette: cyan / cobalt / gold / ice
+      const h = band === 0 ? 0.53 + rng() * 0.08 : band === 1 ? 0.07 + rng() * 0.05 : 0.60 + rng() * 0.12;
+      tmpColor.setHSL(h, 0.72, 0.52 + rng() * 0.18);
+      inst.setColorAt(i, tmpColor);
+    }
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    scene.add(inst);
+
+    const frustum = new T.Frustum();
+    const vp = new T.Matrix4();
+
+    if (engineName === 'threert' && bloodWasm?.blood_pack_instances_trs) {
+      // Resident Blood WASM buffers (zero per-frame heap allocations!)
+      const pPlanes = bloodWasm.blood_alloc(96, 16) >>> 0;
+      const pCam = bloodWasm.blood_alloc(24, 16) >>> 0;
+      const pTrs = bloodWasm.blood_alloc(count * 48, 16) >>> 0;
+      const pMats = bloodWasm.blood_alloc(count * 64, 16) >>> 0;
+      const pIdx = bloodWasm.blood_alloc(count * 4, 16) >>> 0;
+      const pLod = bloodWasm.blood_alloc(count, 16) >>> 0;
+      const trsBuf = new Float32Array(bloodWasm.memory.buffer, pTrs, count * 12);
+      const planesBuf = new Float32Array(bloodWasm.memory.buffer, pPlanes, 24);
+      const camBuf = new Float32Array(bloodWasm.memory.buffer, pCam, 6);
+      camBuf[3] = 1e8; camBuf[4] = 2e8; camBuf[5] = 4e8;
+
+      stepScene = (t) => {
+        ringMesh.rotation.z = t * 0.35;
+        innerCore.rotation.set(t * 0.6, t * 0.9, t * 0.3);
+        const ca = t * 0.24;
+        camera.position.set(Math.cos(ca) * 52, 16 + Math.sin(t * 0.35) * 9, Math.sin(ca) * 52);
+        camera.lookAt(0, 0, 0);
+        camera.updateMatrixWorld(true);
+        vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(vp);
+        for (let k = 0; k < 6; k++) {
+          const pl = frustum.planes[k];
+          planesBuf[k * 4] = pl.normal.x; planesBuf[k * 4 + 1] = pl.normal.y;
+          planesBuf[k * 4 + 2] = pl.normal.z; planesBuf[k * 4 + 3] = pl.constant;
+        }
+        camBuf[0] = camera.position.x; camBuf[1] = camera.position.y; camBuf[2] = camera.position.z;
+
+        // Update orbital TRS tuples directly in WASM linear memory
+        for (let i = 0; i < count; i++) {
+          const o = i * 6, b = i * 12;
+          const rad = orbits[o], a = orbits[o + 1] + t * orbits[o + 2];
+          const sc = orbits[o + 5];
+          trsBuf[b] = Math.cos(a) * rad;
+          trsBuf[b + 1] = orbits[o + 3] + Math.sin(a * 2 + i) * orbits[o + 4];
+          trsBuf[b + 2] = Math.sin(a) * rad;
+          const half = a * 0.5;
+          trsBuf[b + 3] = 0; trsBuf[b + 4] = Math.sin(half); trsBuf[b + 5] = 0; trsBuf[b + 6] = Math.cos(half);
+          trsBuf[b + 7] = sc; trsBuf[b + 8] = sc; trsBuf[b + 9] = sc;
+          trsBuf[b + 10] = sc * 0.8; trsBuf[b + 11] = 1.0;
+        }
+        // Single Blood WASM SIMD128 call: frustum cull + TRS->mat4 + compaction!
+        const vis = bloodWasm.blood_pack_instances_trs(
+          pPlanes, 24, pCam, 6, pTrs, count * 12, count,
+          pMats, count * 16, pIdx, count, pLod, count,
+        );
+        const outMats = new Float32Array(bloodWasm.memory.buffer, pMats, vis * 16);
+        inst.instanceMatrix.array.set(outMats, 0);
+        inst.count = vis;
+        inst.instanceMatrix.needsUpdate = true;
+        return vis;
+      };
+    } else {
+      // Standard Three.js CPU frustum culling + Matrix4.compose + setMatrixAt
+      const pos = new T.Vector3();
+      const quat = new T.Quaternion();
+      const scl = new T.Vector3();
+      const mat4 = new T.Matrix4();
+      const sph = new T.Sphere();
+      stepScene = (t) => {
+        ringMesh.rotation.z = t * 0.35;
+        innerCore.rotation.set(t * 0.6, t * 0.9, t * 0.3);
+        const ca = t * 0.24;
+        camera.position.set(Math.cos(ca) * 52, 16 + Math.sin(t * 0.35) * 9, Math.sin(ca) * 52);
+        camera.lookAt(0, 0, 0);
+        camera.updateMatrixWorld(true);
+        vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(vp);
+
+        let vis = 0;
+        for (let i = 0; i < count; i++) {
+          const o = i * 6;
+          const rad = orbits[o], a = orbits[o + 1] + t * orbits[o + 2];
+          const sc = orbits[o + 5];
+          const x = Math.cos(a) * rad;
+          const y = orbits[o + 3] + Math.sin(a * 2 + i) * orbits[o + 4];
+          const z = Math.sin(a) * rad;
+          sph.center.set(x, y, z);
+          sph.radius = sc * 0.8;
+          if (!frustum.intersectsSphere(sph)) continue;
+          pos.set(x, y, z);
+          const half = a * 0.5;
+          quat.set(0, Math.sin(half), 0, Math.cos(half));
+          scl.set(sc, sc, sc);
+          mat4.compose(pos, quat, scl);
+          inst.setMatrixAt(vis++, mat4);
+        }
+        inst.count = vis;
+        inst.instanceMatrix.needsUpdate = true;
+        return vis;
+      };
+    }
+  } else {
+    // Scene B: High-Draw-Call Individual Scene Graph (count distinct Mesh nodes in a 3D lattice)
+    const geo = new T.BoxGeometry(1.1, 1.1, 1.1);
+    const palette = [0x38d8f5, 0x5c85ff, 0xffa64d, 0x9ab4d0, 0x3ef0b4, 0xd86cff].map(
+      c => new T.MeshStandardMaterial({ color: c, roughness: 0.35, metalness: 0.72 }),
+    );
+    const side = Math.ceil(Math.cbrt(count));
+    const spacing = 3.1;
+    const halfSpan = ((side - 1) * spacing) * 0.5;
+    let placed = 0;
+    for (let ix = 0; ix < side && placed < count; ix++) {
+      for (let iy = 0; iy < side && placed < count; iy++) {
+        for (let iz = 0; iz < side && placed < count; iz++) {
+          const m = new T.Mesh(geo, palette[placed % palette.length]);
+          m.position.set(ix * spacing - halfSpan, iy * spacing - halfSpan, iz * spacing - halfSpan);
+          m.rotation.set(ix * 0.2, iy * 0.3, iz * 0.15);
+          scene.add(m);
+          placed++;
+        }
+      }
+    }
+    stepScene = (t) => {
+      ringMesh.rotation.z = t * 0.4;
+      innerCore.rotation.set(t * 0.5, t * 0.8, 0);
+      const ca = t * 0.28;
+      const dist = halfSpan * 1.9 + 18;
+      camera.position.set(Math.cos(ca) * dist, dist * 0.32, Math.sin(ca) * dist);
+      camera.lookAt(0, 0, 0);
+      camera.updateMatrixWorld(true);
+      return count;
+    };
+  }
+
+  // First frame & cold startup timing
+  const firstVis = stepScene(0);
+  renderer.render(scene, camera);
+  if (renderer.impl?.device?.queue?.onSubmittedWorkDone) {
+    await renderer.impl.device.queue.onSubmittedWorkDone();
+  }
+  const coldStartupMs = performance.now() - bootStart;
+
+  const raf = () => new Promise(requestAnimationFrame);
+
+  async function runBenchmark({ warmup = 30, samples = 120 } = {}) {
+    const cpuTimes = [];
+    const frameTimes = [];
+    let lastStamp = performance.now();
+    let lastVis = firstVis;
+    let simT = 0;
+
+    for (let i = -warmup; i < samples; i++) {
+      simT = (i + warmup) / 60;
+      const t0 = performance.now();
+      lastVis = stepScene(simT);
+      renderer.render(scene, camera);
+      const cpuMs = performance.now() - t0;
+      const now = await raf();
+      const dtMs = now - lastStamp;
+      lastStamp = now;
+      if (i >= 0) {
+        cpuTimes.push(cpuMs);
+        frameTimes.push(dtMs);
+      }
+    }
+    const sortedCpu = [...cpuTimes].sort((a, b) => a - b);
+    const sortedFrame = [...frameTimes].sort((a, b) => a - b);
+    const pct = (arr, p) => arr[Math.min(arr.length - 1, Math.floor(arr.length * p))];
+    const avgFrame = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+    const avgCpu = cpuTimes.reduce((a, b) => a + b, 0) / cpuTimes.length;
+    const fps = 1000 / avgFrame;
+    const p99Frame = pct(sortedFrame, 0.99);
+    const low1Fps = 1000 / Math.max(0.01, p99Frame);
+
+    // Pixel verification: render one fresh frame and read BEFORE yielding so default framebuffer is intact
+    stepScene(1.25);
+    renderer.render(scene, camera);
+    const copy = document.createElement('canvas');
+    copy.width = 64; copy.height = 36;
+    const ctx = copy.getContext('2d');
+    ctx.drawImage(canvas, 0, 0, 64, 36);
+    const data = ctx.getImageData(0, 0, 64, 36).data;
+    let lit = 0;
+    for (let i = 0; i < data.length; i += 4) if (Math.max(data[i], data[i + 1], data[i + 2]) > 24) lit++;
+    const nonBlackRatio = +(lit / (64 * 36)).toFixed(3);
+
+    return {
+      engine: engineName,
+      backend,
+      scene: sceneKind,
+      count,
+      width,
+      height,
+      visible: lastVis,
+      coldStartupMs: +coldStartupMs.toFixed(2),
+      cpuMsP50: +pct(sortedCpu, 0.5).toFixed(3),
+      cpuMsAvg: +avgCpu.toFixed(3),
+      cpuMsP95: +pct(sortedCpu, 0.95).toFixed(3),
+      frameMsP50: +pct(sortedFrame, 0.5).toFixed(3),
+      frameMsAvg: +avgFrame.toFixed(3),
+      fps: +fps.toFixed(1),
+      low1Fps: +low1Fps.toFixed(1),
+      nonBlackRatio,
+      errors: [...errors],
+    };
+  }
+
+  // Deterministic capture helper for side-by-side comparison GIFs
+  async function renderFrameForCapture(tSec, measuredFps, measuredCpuMs) {
+    const t0 = performance.now();
+    const vis = stepScene(tSec);
+    renderer.render(scene, camera);
+    const liveCpu = performance.now() - t0;
+    drawSpark(measuredCpuMs ?? liveCpu, measuredFps ?? (1000 / Math.max(1, liveCpu)), vis);
+    if (renderer.impl?.device?.queue?.onSubmittedWorkDone) {
+      await renderer.impl.device.queue.onSubmittedWorkDone();
+    }
+    await raf();
+    return { vis, liveCpu };
+  }
+
+  window.__gpuBench = { runBenchmark, renderFrameForCapture, coldStartupMs, errors };
+}
+
+window.__gpuBenchReady = boot();
+</script>
+</body>
+</html>

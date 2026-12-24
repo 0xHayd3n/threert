@@ -345,14 +345,46 @@ export function webgpuTargets(renderer,ctx,canvasFormat,commands) {
         device.queue.writeTexture({texture,mipLevel:0},data,
           {bytesPerRow:w*pixelBytes[format],rowsPerImage:h},{width:w,height:h,depthOrArrayLayers:depth});
       }
-    } else for (const [mipLevel,{width:w,height:h,data,block}] of levels.entries()) {
-      const destination = {texture,mipLevel};
-      if (block) {
-        const cols = Math.ceil(w/4), rows = Math.ceil(h/4);
-        device.queue.writeTexture(destination,data,{bytesPerRow:cols*block,rowsPerImage:rows},[4*cols,4*rows,depth]);
-      } else if (data) device.queue.writeTexture(destination,data,{bytesPerRow:w*pixelBytes[format],rowsPerImage:h},
-        {width:w,height:h,depthOrArrayLayers:depth});
-      else if (external) device.queue.copyExternalImageToTexture({source:t.image},destination,[w,h]);
+    } else {
+      // Split large texture uploads (e.g. 4096x4096x6 RGBA8 = 384 MiB panorama arrays)
+      // into <= 16 MiB layer/row slices so queue.writeTexture never exceeds WebGPU's
+      // default 256 MiB maxBufferSize or Chromium's Dawn wire transfer ring.
+      const MAX_WRITE_BYTES = 16 * 1024 * 1024;
+      for (const [mipLevel,{width:w,height:h,data,block}] of levels.entries()) {
+        const destination = {texture,mipLevel};
+        if (block) {
+          const cols = Math.ceil(w/4), rows = Math.ceil(h/4), bpr = cols*block;
+          if (data.byteLength <= MAX_WRITE_BYTES) {
+            device.queue.writeTexture(destination,data,{bytesPerRow:bpr,rowsPerImage:rows},[4*cols,4*rows,depth]);
+          } else {
+            const layerBytes = bpr*rows, maxBlockRows = Math.max(1,Math.floor(MAX_WRITE_BYTES/Math.max(1,bpr)));
+            for (let z = 0; z < depth; z++) {
+              for (let br = 0; br < rows; br += maxBlockRows) {
+                const count = Math.min(maxBlockRows,rows - br);
+                const slice = new Uint8Array(data.buffer,data.byteOffset + z*layerBytes + br*bpr,count*bpr);
+                device.queue.writeTexture({texture,mipLevel,origin:[0,br*4,z]},slice,
+                  {bytesPerRow:bpr,rowsPerImage:count},[4*cols,4*count,1]);
+              }
+            }
+          }
+        } else if (data) {
+          const bpr = w*pixelBytes[format];
+          if (data.byteLength <= MAX_WRITE_BYTES) {
+            device.queue.writeTexture(destination,data,{bytesPerRow:bpr,rowsPerImage:h},
+              {width:w,height:h,depthOrArrayLayers:depth});
+          } else {
+            const layerBytes = bpr*h, maxRows = Math.max(1,Math.floor(MAX_WRITE_BYTES/Math.max(1,bpr)));
+            for (let z = 0; z < depth; z++) {
+              for (let y = 0; y < h; y += maxRows) {
+                const count = Math.min(maxRows,h - y);
+                const slice = new Uint8Array(data.buffer,data.byteOffset + z*layerBytes + y*bpr,count*bpr);
+                device.queue.writeTexture({texture,mipLevel,origin:[0,y,z]},slice,
+                  {bytesPerRow:bpr,rowsPerImage:count},{width:w,height:count,depthOrArrayLayers:1});
+              }
+            }
+          }
+        } else if (external) device.queue.copyExternalImageToTexture({source:t.image},destination,[w,h]);
+      }
     }
     item.version = t.version; item.image = t.image; item.frame = frame; item.populated = populated;
     t.clearLayerUpdates?.(); return item.view;

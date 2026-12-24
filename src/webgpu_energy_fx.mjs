@@ -3,8 +3,8 @@
 // Zero runtime allocations, deterministic, strict GLSL ES 3.00 / WGSL parity.
 
 /**
- * Pack a physically-attenuated dynamic energy point light (blaster bolt, turbolaser,
- * shield flare, capital engine cluster, lightsaber, or explosion) for ClusteredForwardSystem.
+ * Pack a physically-attenuated dynamic energy point light (plasma bolt, beam emitter,
+ * shield flare, thruster cluster, arc blade, or explosion) for ClusteredForwardSystem.
  */
 export function buildEnergyLightSpec(x, y, z, radius, r, g, b, intensity = 1.0, out = null) {
   const rec = out || { x: 0, y: 0, z: 0, radius: 1, r: 1, g: 1, b: 1, intensity: 1 };
@@ -22,7 +22,7 @@ export function buildEnergyLightSpec(x, y, z, radius, r, g, b, intensity = 1.0, 
 /**
  * Evaluate optical plasma bolt luminance & blackbody color (WGSL or GLSL).
  * Produces an incandescent white-hot plasma spearhead core (driving HDR AgX bloom &
- * anamorphic streaks), high-frequency ionized skin turbulence, and saturated Star Wars
+ * anamorphic streaks), high-frequency ionized skin turbulence, and a saturated
  * plasma jacket with zero rectangular quad edges.
  */
 export function energyPlasmaBoltShader(wg) {
@@ -36,7 +36,7 @@ export function energyPlasmaBoltShader(wg) {
   return `
 ${fnHead} {
   if (landMode > 0.5) {
-    // Land blaster / heavy cannon teardrop plasma spearhead with ionized wake shimmer
+    // Ground energy bolt / heavy cannon teardrop plasma spearhead with ionized wake shimmer
     ${f} headCap = 1.0 - smoothstep(0.70, 1.0, posAlong);
     ${f} tailFade = smoothstep(-1.0, 0.24, posAlong);
     ${f} taper = mix(0.22, 1.0, smoothstep(-1.0, 0.60, posAlong)) * (1.0 - smoothstep(0.75, 1.0, posAlong));
@@ -52,7 +52,7 @@ ${fnHead} {
     ${wg ? 'let' : 'vec3'} plasmaBody = tint * (jacket * 1.24 + outerHalo * 0.62);
     return ${v4}(hotCore + plasmaBody, 1.0);
   }
-  // Space turbolaser / laser cannon optical plasma lance with intense HDR core & plasma corona
+  // Long-range optical plasma lance with intense HDR core & plasma corona
   ${f} along = abs(posAlong);
   ${f} edge = 1.0 - smoothstep(0.80, 1.0, along);
   ${f} noseBoost = 1.0 + 0.32 * smoothstep(0.10, 0.72, posAlong) * (1.0 - smoothstep(0.76, 1.0, posAlong));
@@ -139,8 +139,8 @@ ${iridHead} {
 
 /**
  * Calibrated cinema anamorphic horizontal lens streak fragment body (WGSL or GLSL).
- * Triggers ONLY on ultra-bright HDR emitters (turbolasers, explosions, engines, suns)
- * with subtle Star Wars cool-cyan chromatic wing dispersion and zero matte washout.
+ * Triggers ONLY on ultra-bright HDR emitters (plasma beams, explosions, engines, suns)
+ * with subtle cool-cyan chromatic wing dispersion and zero matte washout.
  */
 export function anamorphicStreakFragment(wg) {
   if (wg) {

@@ -98,7 +98,7 @@ function state(gl,m,last) {
 
 export function webglProgrammable(renderer,link,aniso,timer) {
   const {gl,domElement:canvas} = renderer;
-  const targets = new Map(), images = new Map(), geometries = new Map(), programs = new Map(), depths = new Map();
+  const targets = new Map(), images = new Map(), geometries = new Map(), programs = new Map(), compiledPrograms = new Map(), depths = new Map();
   const s3 = gl.getExtension('WEBGL_compressed_texture_s3tc'), rg = gl.getExtension('EXT_texture_compression_rgtc');
   const bp = gl.getExtension('EXT_texture_compression_bptc');
   const compressed = {[BC1Format]:s3?.COMPRESSED_RGBA_S3TC_DXT1_EXT,[BC3Format]:s3?.COMPRESSED_RGBA_S3TC_DXT5_EXT,
@@ -128,6 +128,14 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     const magF = nearest || t.magFilter===NearestFilter ? gl.NEAREST : gl.LINEAR;
     gl.texParameteri(type,gl.TEXTURE_MIN_FILTER,minF);
     gl.texParameteri(type,gl.TEXTURE_MAG_FILTER,magF);
+    if (t.isDepthTexture) {
+      if (t.compareFunction) {
+        gl.texParameteri(type,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+        gl.texParameteri(type,gl.TEXTURE_COMPARE_FUNC,t.compareFunction);
+      } else {
+        gl.texParameteri(type,gl.TEXTURE_COMPARE_MODE,gl.NONE);
+      }
+    }
     if (aniso && type!==gl.TEXTURE_3D) {
       const want = (!nearest && minF!==gl.NEAREST && magF!==gl.NEAREST && t.anisotropy>1) ?
         Math.min(caps.maxAnisotropy, t.anisotropy) : 1;
@@ -370,28 +378,42 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     };
     material.onBeforeCompile?.(shader,renderer);
     if (!shader.vertexShader || !shader.fragmentShader) throw new Error('ShaderMaterial requires GLSL or a matching shader family');
-    const p = link(source(shader.vertexShader,true,material),source(shader.fragmentShader,false,material));
-    const attrs = [], uniforms = [];
-    for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);i++) {
-      const {name,type} = gl.getActiveAttrib(p,i), location = gl.getAttribLocation(p,name);
-      if (location>=0) attrs.push({name,location,integer:vectors.get(type)?.endsWith('iv'),
-        cols:type===gl.FLOAT_MAT4 ? 4 : type===gl.FLOAT_MAT3 ? 3 : 1});
-    }
-    for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++) {
-      const {name,type} = gl.getActiveUniform(p,i), loc = gl.getUniformLocation(p,name);
-      if (loc!==null) {
-        const key = name.replace(/\[0\]$/,'');
-        uniforms.push({name:key,type,loc,standard:standardNames.has(key),
-          sampler:[gl.SAMPLER_2D,gl.SAMPLER_CUBE,gl.SAMPLER_2D_ARRAY,gl.SAMPLER_2D_SHADOW,gl.SAMPLER_3D].includes(type)});
+    const vsSrc = source(shader.vertexShader,true,material), fsSrc = source(shader.fragmentShader,false,material);
+    const srcKey = `${vsSrc}\0${fsSrc}`;
+    let shared = compiledPrograms.get(srcKey);
+    if (!shared) {
+      const p = link(vsSrc,fsSrc);
+      const attrs = [], uniforms = [];
+      for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);i++) {
+        const {name,type} = gl.getActiveAttrib(p,i), location = gl.getAttribLocation(p,name);
+        if (location>=0) attrs.push({name,location,integer:vectors.get(type)?.endsWith('iv'),
+          cols:type===gl.FLOAT_MAT4 ? 4 : type===gl.FLOAT_MAT3 ? 3 : 1});
       }
+      for (let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++) {
+        const {name,type} = gl.getActiveUniform(p,i), loc = gl.getUniformLocation(p,name);
+        if (loc!==null) {
+          const key = name.replace(/\[0\]$/,'');
+          uniforms.push({name:key,type,loc,standard:standardNames.has(key),
+            sampler:[gl.SAMPLER_2D,gl.SAMPLER_CUBE,gl.SAMPLER_2D_ARRAY,gl.SAMPLER_2D_SHADOW,gl.SAMPLER_3D].includes(type)});
+        }
+      }
+      const outputs = new Set();
+      for (const [,i] of shader.fragmentShader.matchAll(/layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*out\b/g)) outputs.add(+i);
+      if (!outputs.size) outputs.add(0);
+      renderer.info.programs.push(p);
+      shared = {p,attrs,uniforms,outputs,refs:0};
+      compiledPrograms.set(srcKey,shared);
     }
-    renderer.info.programs.push(p);
-    const outputs = new Set();
-    for (const [,i] of shader.fragmentShader.matchAll(/layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*out\b/g)) outputs.add(+i);
-    if (!outputs.size) outputs.add(0);
+    shared.refs++;
+    const {p,attrs,uniforms,outputs} = shared;
     return track(renderer,programs,material,{p,attrs,uniforms,match,spec,outputs,colored,dashed,vaos:new Set(),version:material.version,map:!!material.map},r => {
       for (const geo of r.vaos) releaseVAO(geo,r);
-      gl.deleteProgram(p); renderer.info.programs.splice(renderer.info.programs.indexOf(p),1);
+      if (--shared.refs<=0) {
+        compiledPrograms.delete(srcKey);
+        gl.deleteProgram(p);
+        const idx = renderer.info.programs.indexOf(p);
+        if (idx>=0) renderer.info.programs.splice(idx,1);
+      }
     });
   }
   const vectors = new Map();
@@ -416,10 +438,24 @@ export function webglProgrammable(renderer,link,aniso,timer) {
       const value = unwrap(raw) ?? (type===gl.SAMPLER_3D ? emptyVolume : null);
       if (value==null) continue;
       if (u.sampler) {
+        const syncDepthCompare = v => {
+          if (!v?.isDepthTexture) return;
+          const tType = textureType(v);
+          if (type===gl.SAMPLER_2D_SHADOW) {
+            gl.texParameteri(tType,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+            gl.texParameteri(tType,gl.TEXTURE_COMPARE_FUNC,v.compareFunction || gl.LEQUAL);
+            gl.texParameteri(tType,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+            gl.texParameteri(tType,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+          } else {
+            gl.texParameteri(tType,gl.TEXTURE_COMPARE_MODE,gl.NONE);
+            gl.texParameteri(tType,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+            gl.texParameteri(tType,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+          }
+        };
         if (Array.isArray(value)) {
-          const indices = value.map(t => { image(t,unit); return unit++; });
+          const indices = value.map(t => { image(t,unit); syncDepthCompare(t); return unit++; });
           gl.uniform1iv(loc,indices);
-        } else { image(value,unit); gl.uniform1i(loc,unit++); }
+        } else { image(value,unit); syncDepthCompare(value); gl.uniform1i(loc,unit++); }
       } else if (type===gl.FLOAT_MAT4) gl.uniformMatrix4fv(loc,false,components(value));
       else if (type===gl.FLOAT_MAT3) gl.uniformMatrix3fv(loc,false,components(value));
       else if (vectors.has(type)) gl[vectors.get(type)](loc,components(value));

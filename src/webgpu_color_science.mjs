@@ -50,8 +50,8 @@ fn agxLookPunchy(val: vec3f, punch: f32) -> vec3f {
   let luma = dot(val, vec3f(0.2126, 0.7152, 0.0722));
   // Filmic ASC-CDL Punchy look: velvety deep shadow contrast, rich midtone chroma,
   // and clean neutral highlight rolloff for bright explosions, lasers & snow.
-  let power = mix(vec3f(1.0), vec3f(1.24), punch);
-  let sat = mix(1.0, 1.26, punch);
+  let power = mix(vec3f(1.0), vec3f(1.17), punch);
+  let sat = mix(1.0, 1.15, punch);
   let graded = pow(max(val, vec3f(0.0)), power);
   let gLuma = dot(graded, vec3f(0.2126, 0.7152, 0.0722));
   let hiProtect = 1.0 - 0.58 * smoothstep(0.66, 0.98, luma);
@@ -110,8 +110,8 @@ vec3 agxEotf(vec3 val) {
 
 vec3 agxLookPunchy(vec3 val, float punch) {
   float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
-  vec3 power = mix(vec3(1.0), vec3(1.24), punch);
-  float sat = mix(1.0, 1.26, punch);
+  vec3 power = mix(vec3(1.0), vec3(1.17), punch);
+  float sat = mix(1.0, 1.15, punch);
   vec3 graded = pow(max(val, vec3(0.0)), power);
   float gLuma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
   float hiProtect = 1.0 - 0.58 * smoothstep(0.66, 0.98, luma);
@@ -409,14 +409,14 @@ export function agxEvalCpu(r, g, b, punchy = 1.0) {
   if (punchy > 0) {
     const p = Math.max(0, Math.min(1, punchy));
     const luma = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
-    const powK = 1 + 0.24 * p;
+    const powK = 1 + 0.17 * p;
     const gr = Math.pow(Math.max(0, er), powK);
     const gg = Math.pow(Math.max(0, eg), powK);
     const gb = Math.pow(Math.max(0, eb), powK);
     const gLuma = 0.2126 * gr + 0.7152 * gg + 0.0722 * gb;
     const tHi = Math.max(0, Math.min(1, (luma - 0.66) / 0.32));
     const hiProtect = 1 - 0.58 * (tHi * tHi * (3 - 2 * tHi));
-    const sat = 1 + 0.26 * p * hiProtect;
+    const sat = 1 + 0.15 * p * hiProtect;
     er = Math.max(0, Math.min(1, gLuma + (gr - gLuma) * sat));
     eg = Math.max(0, Math.min(1, gLuma + (gg - gLuma) * sat));
     eb = Math.max(0, Math.min(1, gLuma + (gb - gLuma) * sat));

@@ -474,8 +474,8 @@ export class WalkerDynamicsRig {
   constructor({ heavy = false, legCount = 2 } = {}) {
     this.heavy = !!heavy;
     this.legCount = Math.max(2, legCount | 0);
-    // Heavy walkers (AT-AT, SPMA-T) have deep low-frequency damped mass;
-    // light scout walkers (AT-ST, Pod Walker) are snappier and springier.
+    // Heavy multi-leg walkers have deep low-frequency damped mass;
+    // light scout walkers are snappier and springier.
     this.heaveSpring = new SecondOrderDynamics(heavy ? 1.85 : 2.9, heavy ? 0.68 : 0.62, 0.15, 0);
     this.pitchSpring = new SecondOrderDynamics(heavy ? 1.6 : 2.6, heavy ? 0.72 : 0.65, 0.2, 0);
     this.rollSpring = new SecondOrderDynamics(heavy ? 1.7 : 2.8, heavy ? 0.72 : 0.64, 0.1, 0);

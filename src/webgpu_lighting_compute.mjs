@@ -101,8 +101,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // Screen-space radius scaled cleanly for RTS tactical camera altitude.
   let isSpace = U.flags.w > 0.5;
   let maxSpan = max(4.0, U.terrainMask.y);
-  let worldRadius = clamp(z0 * select(0.042, 0.032, isSpace), select(2.2, 6.0, isSpace), select(26.0, 95.0, isSpace));
-  let pxRadius = clamp(worldRadius / max(z0 * U.projParams.w * 2.0 / f32(fullDim.y), 1e-4), 4.0, maxSpan * 1.45);
+  let worldRadius = clamp(z0 * select(0.048, 0.032, isSpace), select(2.4, 6.0, isSpace), select(34.0, 95.0, isSpace));
+  let pxRadius = clamp(worldRadius / max(z0 * U.projParams.w * 2.0 / f32(fullDim.y), 1e-4), 4.0, maxSpan * 1.65);
 
   let seed = ignHash(vec2f(gid.xy), U.flags.x);
   let baseAngle = seed * 3.14159265;
@@ -164,11 +164,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let rawGtao = 1.0 - clamp((aoSum / f32(slices)) * select(1.42, 1.58, isSpace) * U.projOffset.w, 0.0, 0.80);
 
-  // Subtle 4-step sun-direction contact micro-shadow for crisp grounding under units & turrets.
+  // Wave 5A: 10-step IGN-jittered command-range sun contact micro-shadow (SSCS).
+  // Resolves sub-meter floor landforms, 5m sculpted terrain ridges, and rock skirts
+  // up to tactical command height without distant silhouette halos.
   var sunContact = 1.0;
-  if (U.sunView.w > 0.5 && U.sunView.z > -0.96) {
+  if (U.sunView.w > 0.5 && U.sunView.z > -0.96 && (isSpace || z0 < 1180.0)) {
     let sunDirV = normalize(U.sunView.xyz);
-    let sunTip = vp0 + sunDirV * (worldRadius * 0.48);
+    let sunReach = select(
+      min(U.sunView.w * mix(1.0, 1.85, smoothstep(220.0, 680.0, z0)), z0 * 0.036),
+      worldRadius * 0.55,
+      isSpace
+    );
+    let sunTip = vp0 + sunDirV * sunReach;
     if (sunTip.z < -U.projParams.x) {
       let tipNdc = vec2f(sunTip.x / (U.projParams.z * (-sunTip.z)) - U.projOffset.x,
                          sunTip.y / (U.projParams.w * (-sunTip.z)) - U.projOffset.y);
@@ -176,23 +183,32 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let sunDelta = tipPx - vec2f(p0);
       let sunLen = length(sunDelta);
       if (sunLen > 1.5) {
-        let sStep = (sunDelta / sunLen) * min(sunLen, maxSpan * 0.95) * 0.25;
-        let thickness = max(1.8, z0 * 0.022);
+        let maxRayPx = select(clamp(maxSpan * 2.0, 16.0, 26.0), maxSpan * 1.35, isSpace);
+        let rayPx = min(sunLen, maxRayPx);
+        let clipRatio = rayPx / sunLen;
+        let rayDirPx = sunDelta / sunLen;
+        let footprint = max(0.18, z0 * U.projParams.w * 2.0 / f32(fullDim.y));
+        let distFade = select(1.0 - smoothstep(580.0, 1180.0, z0), 1.0, isSpace);
         var hit = 0.0;
-        for (var k = 1; k <= 4; k++) {
-          let f = (f32(k) - 0.4 + 0.4 * stepJitter) * 0.25;
-          let cp = p0 + vec2i(round(sStep * f * 4.0));
+        for (var k = 1; k <= 10; k++) {
+          let f = (f32(k) - 0.15 - 0.70 * stepJitter) * 0.10;
+          let cp = p0 + vec2i(round(rayDirPx * (rayPx * f)));
           if (cp.x < 1 || cp.y < 1 || cp.x >= fullDim.x - 1 || cp.y >= fullDim.y - 1) { break; }
           let cd = loadDepthAt(cp, fullDim);
           if (cd >= 0.99995) { continue; }
           let cz = linearizeDepth(cd);
-          let rayZ = mix(z0, -sunTip.z, f);
+          let stepFrac = f * clipRatio;
+          let rayZ = mix(z0, -sunTip.z, stepFrac);
           let diff = rayZ - cz;
-          if (diff > thickness * 0.14 && diff < thickness) {
-            hit = max(hit, smoothstep(thickness * 0.14, thickness * 0.45, diff) * (1.0 - smoothstep(thickness * 0.65, thickness, diff)));
+          let stepWorld = sunReach * stepFrac;
+          let band = max(0.36 * stepWorld, 2.4 * footprint);
+          if (diff > max(0.14, 0.42 * footprint) && diff < 2.35 * band) {
+            let h = smoothstep(max(0.14, 0.42 * footprint), max(0.30, 1.15 * footprint), diff)
+                  * (1.0 - smoothstep(band, 2.35 * band, diff));
+            hit = max(hit, h * (1.0 - 0.50 * f));
           }
         }
-        sunContact = 1.0 - hit * 0.44 * clamp(U.projOffset.w, 0.0, 1.0);
+        sunContact = 1.0 - hit * 0.50 * distFade * clamp(U.projOffset.w, 0.0, 1.0);
       }
     }
   }

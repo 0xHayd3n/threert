@@ -1,0 +1,186 @@
+{
+  "environment": {
+    "node": "v22.17.0",
+    "platform": "win32/x64",
+    "cpu": "12th Gen Intel(R) Core(TM) i7-12700KF",
+    "logicalCores": 20,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "assemblyscript": "0.28.20",
+    "three": "r182"
+  },
+  "binaries": {
+    "bloodWasm": {
+      "kb": 282.1,
+      "imports": 0,
+      "exports": 82,
+      "coldInitMs": 0.2
+    },
+    "rattleWasm": {
+      "kb": 561.2,
+      "imports": 0,
+      "exports": 208,
+      "coldInitMs": 0.52
+    },
+    "rustWasm": {
+      "kb": 8,
+      "imports": 0,
+      "exports": 10,
+      "coldInitMs": 0.22
+    },
+    "asWasm": {
+      "kb": 3.8,
+      "imports": 0,
+      "exports": 10,
+      "coldInitMs": 0.22
+    }
+  },
+  "workloads": [
+    {
+      "id": "frustum_cull",
+      "name": "Frustum Sphere Culling (10k × 400)",
+      "unit": "ms",
+      "ops": 4000000,
+      "parity": "EXACT (3445/10000 visible)",
+      "timings": {
+        "bloodWasm": 5.833,
+        "bloodAosWasm": 7.059,
+        "rustWasm": 4.908,
+        "rattleWasm": 8.291,
+        "assemblyScript": 7.719,
+        "pureJs": 25.228,
+        "threeJs": 53.375,
+        "rustNative": 16.289
+      }
+    },
+    {
+      "id": "mat4_batch",
+      "name": "Batched 4×4 Matrix Multiply (8k × 100)",
+      "unit": "ms",
+      "ops": 819200,
+      "parity": "< 1e-4 float parity",
+      "timings": {
+        "bloodWasm": 7.374,
+        "rustWasm": 3.031,
+        "rattleWasm": 10.926,
+        "assemblyScript": 3.838,
+        "pureJs": 21.829,
+        "threeJs": 15.482,
+        "rustNative": 2.449
+      }
+    },
+    {
+      "id": "skin_palette",
+      "name": "64-Bone Skeletal Skin Palette (×4,000)",
+      "unit": "ms",
+      "ops": 256000,
+      "parity": "< 1e-4 float parity",
+      "timings": {
+        "bloodWasm": 2.669,
+        "rustWasm": 0.834,
+        "rattleWasm": 31.825,
+        "assemblyScript": 1.16,
+        "pureJs": 5.395,
+        "threeJs": 6.447,
+        "rustNative": 0.629
+      }
+    },
+    {
+      "id": "bc3_decode",
+      "name": "BC3/DXT5 Texture Decode (256² × 80)",
+      "unit": "ms",
+      "ops": 5242880,
+      "parity": "100% bit-exact RGBA8",
+      "timings": {
+        "bloodWasm": 11.456,
+        "rustWasm": 13.403,
+        "rattleWasm": 18.431,
+        "assemblyScript": 12.354,
+        "pureJs": 26.025,
+        "threeJs": null,
+        "rustNative": 12.104
+      }
+    },
+    {
+      "id": "f32_to_f16",
+      "name": "Float32 → FP16 Texture Pack (262k × 80)",
+      "unit": "ms",
+      "ops": 20971520,
+      "parity": "100% bit-exact uint16",
+      "timings": {
+        "bloodWasm": 54.562,
+        "rustWasm": 31.546,
+        "rattleWasm": null,
+        "assemblyScript": 24.207,
+        "pureJs": 77.113,
+        "threeJs": 67.644,
+        "rustNative": 7.742
+      }
+    },
+    {
+      "id": "radix_sort",
+      "name": "LSD Radix Sort (100k u32 keys × 20)",
+      "unit": "ms",
+      "ops": 2000000,
+      "parity": "100% exact stable permutation",
+      "timings": {
+        "bloodWasm": 15.77,
+        "rustWasm": 13.894,
+        "rattleWasm": null,
+        "assemblyScript": 15.564,
+        "pureJs": 30.226,
+        "jsBuiltinSort": 330.47,
+        "threeJs": null,
+        "rustNative": 14.402
+      }
+    },
+    {
+      "id": "particles_soa",
+      "name": "SoA Particle Physics Step (50k × 200)",
+      "unit": "ms",
+      "ops": 10000000,
+      "parity": "EXACT alive compaction + float32 parity",
+      "timings": {
+        "bloodWasm": 13.123,
+        "rustWasm": 11.467,
+        "rattleWasm": null,
+        "assemblyScript": 9.644,
+        "pureJs": 45.845,
+        "threeJs": null,
+        "rustNative": 58.435
+      }
+    },
+    {
+      "id": "nav_lazy_theta",
+      "name": "2D Any-Angle Lazy Theta* (128² maze × 80)",
+      "unit": "ms",
+      "ops": 80,
+      "parity": "EXACT endpoints (4 waypoints)",
+      "timings": {
+        "bloodWasm": 24.48,
+        "pureJs": 247.769
+      }
+    },
+    {
+      "id": "edt_2d",
+      "name": "Exact 2D Distance Field EDT (256² × 20)",
+      "unit": "ms",
+      "ops": 1310720,
+      "parity": "max diff 0.0e+0",
+      "timings": {
+        "bloodWasm": 31.011,
+        "pureJs": 50.567
+      }
+    },
+    {
+      "id": "crowd_fused",
+      "name": "64-Agent Fused ORCA + Social Force (×100)",
+      "unit": "ms",
+      "ops": 6400,
+      "parity": "Deterministic Blood ↔ JS parity",
+      "timings": {
+        "bloodWasm": 4.549,
+        "pureJs": 10.341
+      }
+    }
+  ]
+}

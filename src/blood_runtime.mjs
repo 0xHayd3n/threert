@@ -83,3 +83,136 @@ export function packTrsMatrices(trs, count = Math.floor((trs?.length || 0) / 10)
   }
   return dst;
 }
+
+/**
+ * Stable 8-bit 4-pass LSD radix sort returning sorted index permutation for `u32` keys.
+ * Uses Blood WASM `blood_radix_sort_u32` when attached, with exact stable JS fallback.
+ */
+export function radixSortU32(keys, count = keys?.length || 0, outOrder = null) {
+  const n = Math.max(0, Math.min(count | 0, keys?.length || 0));
+  const dst = outOrder && outOrder.length >= n ? outOrder : new Uint32Array(n);
+  if (!n) return dst;
+  const bw = bloodEngine;
+  if (bw?.blood_radix_sort_u32) {
+    const keysBytes = (n * 4 + 15) & ~15;
+    const outBytes = (n * 4 + 15) & ~15;
+    const scratchU32 = n * 2 + 512;
+    const scratchBytes = (scratchU32 * 4 + 15) & ~15;
+    const ok = bloodScratch(keysBytes + outBytes + scratchBytes, (ptr, w) => {
+      const kPtr = ptr, oPtr = ptr + keysBytes, sPtr = oPtr + outBytes;
+      new Uint32Array(w.memory.buffer, kPtr, n).set(keys.subarray ? keys.subarray(0, n) : keys.slice(0, n));
+      const rc = w.blood_radix_sort_u32(kPtr, n, n >>> 0, oPtr, n, sPtr, scratchU32);
+      if (rc < 0) return false;
+      dst.set(new Uint32Array(w.memory.buffer, oPtr, n), 0);
+      return true;
+    });
+    if (ok) return dst;
+  }
+  const idx = new Uint32Array(n);
+  for (let i = 0; i < n; i++) idx[i] = i;
+  idx.sort((a, b) => (keys[a] >>> 0) - (keys[b] >>> 0) || a - b);
+  dst.set(idx, 0);
+  return dst;
+}
+
+/**
+ * Batch SIMD128 column-major 4x4 matrix multiplication (`out[i] = a[i] * b[i]`).
+ * Uses Blood WASM `blood_mat4_mul_batch` when attached, with exact JS fallback.
+ */
+export function mulMat4Batch(a, b, count = Math.min((a?.length || 0) >> 4, (b?.length || 0) >> 4), out = null) {
+  const n = Math.max(0, count | 0);
+  const dst = out && out.length >= n * 16 ? out : new Float32Array(n * 16);
+  if (!n) return dst;
+  const bw = bloodEngine;
+  if (bw?.blood_mat4_mul_batch) {
+    const matBytes = (n * 64 + 15) & ~15;
+    const jobBytes = (n * 12 + 15) & ~15;
+    const ok = bloodScratch(matBytes * 3 + jobBytes, (ptr, w) => {
+      const aPtr = ptr, bPtr = ptr + matBytes, oPtr = bPtr + matBytes, jPtr = oPtr + matBytes;
+      new Float32Array(w.memory.buffer, aPtr, n * 16).set(a.subarray ? a.subarray(0, n * 16) : a.slice(0, n * 16));
+      new Float32Array(w.memory.buffer, bPtr, n * 16).set(b.subarray ? b.subarray(0, n * 16) : b.slice(0, n * 16));
+      const jobs = new Uint32Array(w.memory.buffer, jPtr, n * 3);
+      for (let i = 0; i < n; i++) {
+        const j = i * 3;
+        jobs[j] = i; jobs[j + 1] = i; jobs[j + 2] = i;
+      }
+      const rc = w.blood_mat4_mul_batch(aPtr, n * 16, bPtr, n * 16, jPtr, n * 3, oPtr, n * 16);
+      if (rc !== n) return false;
+      dst.set(new Float32Array(w.memory.buffer, oPtr, n * 16), 0);
+      return true;
+    });
+    if (ok) return dst;
+  }
+  for (let i = 0; i < n; i++) {
+    const o = i * 16;
+    const a00 = a[o], a10 = a[o + 1], a20 = a[o + 2], a30 = a[o + 3];
+    const a01 = a[o + 4], a11 = a[o + 5], a21 = a[o + 6], a31 = a[o + 7];
+    const a02 = a[o + 8], a12 = a[o + 9], a22 = a[o + 10], a32 = a[o + 11];
+    const a03 = a[o + 12], a13 = a[o + 13], a23 = a[o + 14], a33 = a[o + 15];
+    for (let c = 0; c < 16; c += 4) {
+      const b0 = b[o + c], b1 = b[o + c + 1], b2 = b[o + c + 2], b3 = b[o + c + 3];
+      dst[o + c] = a00 * b0 + a01 * b1 + a02 * b2 + a03 * b3;
+      dst[o + c + 1] = a10 * b0 + a11 * b1 + a12 * b2 + a13 * b3;
+      dst[o + c + 2] = a20 * b0 + a21 * b1 + a22 * b2 + a23 * b3;
+      dst[o + c + 3] = a30 * b0 + a31 * b1 + a32 * b2 + a33 * b3;
+    }
+  }
+  return dst;
+}
+
+/**
+ * SIMD128 SoA particle kinematics step (`v = (v + g * dt) * dragMul`, `p += v * dt`, `age += dt`)
+ * with alive-index compaction (`age < life`). Returns alive particle count.
+ */
+export function stepParticlesSoA(
+  px, py, pz, vx, vy, vz, age, life, count, dt, dragMul, gx, gy, gz, outAlive = null,
+) {
+  const n = Math.max(0, count | 0);
+  const aliveOut = outAlive && outAlive.length >= n ? outAlive : new Uint32Array(n);
+  if (!n) return { aliveCount: 0, aliveIndices: aliveOut };
+  const bw = bloodEngine;
+  if (bw?.blood_particle_step_soa) {
+    const arrBytes = (n * 4 + 15) & ~15;
+    const aliveCount = bloodScratch(arrBytes * 9, (ptr, w) => {
+      const p0 = ptr, p1 = p0 + arrBytes, p2 = p1 + arrBytes;
+      const v0 = p2 + arrBytes, v1 = v0 + arrBytes, v2 = v1 + arrBytes;
+      const a0 = v2 + arrBytes, l0 = a0 + arrBytes, o0 = l0 + arrBytes;
+      new Float32Array(w.memory.buffer, p0, n).set(px.subarray(0, n));
+      new Float32Array(w.memory.buffer, p1, n).set(py.subarray(0, n));
+      new Float32Array(w.memory.buffer, p2, n).set(pz.subarray(0, n));
+      new Float32Array(w.memory.buffer, v0, n).set(vx.subarray(0, n));
+      new Float32Array(w.memory.buffer, v1, n).set(vy.subarray(0, n));
+      new Float32Array(w.memory.buffer, v2, n).set(vz.subarray(0, n));
+      new Float32Array(w.memory.buffer, a0, n).set(age.subarray(0, n));
+      new Float32Array(w.memory.buffer, l0, n).set(life.subarray(0, n));
+      const rc = w.blood_particle_step_soa(
+        p0, n, p1, n, p2, n, v0, n, v1, n, v2, n, a0, n, l0, n,
+        n >>> 0, dt, dragMul, gx, gy, gz, o0, n,
+      );
+      if (rc < 0) return -1;
+      px.set(new Float32Array(w.memory.buffer, p0, n), 0);
+      py.set(new Float32Array(w.memory.buffer, p1, n), 0);
+      pz.set(new Float32Array(w.memory.buffer, p2, n), 0);
+      vx.set(new Float32Array(w.memory.buffer, v0, n), 0);
+      vy.set(new Float32Array(w.memory.buffer, v1, n), 0);
+      vz.set(new Float32Array(w.memory.buffer, v2, n), 0);
+      age.set(new Float32Array(w.memory.buffer, a0, n), 0);
+      aliveOut.set(new Uint32Array(w.memory.buffer, o0, rc), 0);
+      return rc;
+    });
+    if (aliveCount >= 0) return { aliveCount, aliveIndices: aliveOut };
+  }
+  const gxd = gx * dt, gyd = gy * dt, gzd = gz * dt;
+  let aliveCount = 0;
+  for (let i = 0; i < n; i++) {
+    const nvx = (vx[i] + gxd) * dragMul;
+    const nvy = (vy[i] + gyd) * dragMul;
+    const nvz = (vz[i] + gzd) * dragMul;
+    vx[i] = nvx; vy[i] = nvy; vz[i] = nvz;
+    px[i] += nvx * dt; py[i] += nvy * dt; pz[i] += nvz * dt;
+    const na = age[i] + dt;
+    age[i] = na;
+    if (na < life[i]) aliveOut[aliveCount++] = i;
+  }
+  return { aliveCount, aliveIndices: aliveOut };
+}

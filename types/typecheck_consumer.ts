@@ -33,10 +33,20 @@ import { NavMeshBuilder, NavCrowd } from 'three-rattle/nav';
 import { AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK } from 'three-rattle/animgraph';
 import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'three-rattle/vfx';
 import { SoftBodyLattice, XpbdSolver } from 'three-rattle/softbody';
-import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, packTrsMatrices } from 'three-rattle/blood';
+import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, mulMat4Batch, packTrsMatrices, radixSortU32, stepParticlesSoA } from 'three-rattle/blood';
 import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
 import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
 import { BpackArchive, encodeBpack, fnv1a64Path } from 'three-rattle/bpack';
+import { GPUCuller, cullSphereCPU, extractFrustumPlanes } from 'three-rattle/gpu-cull';
+import { HiZOcclusionSystem, computeHiZMipDims } from 'three-rattle/hiz';
+import { ClusteredForwardSystem, makeProjectedDecal } from 'three-rattle/clustered-lighting';
+import { WorldSdfLighting, bakeWorldSdf, patchWorldSdfCrater, sampleWorldSdfCPU } from 'three-rattle/world-sdf';
+import { NavierStokesSmokePlume, buildSmokeShaders } from 'three-rattle/smoke-ns';
+import { VgmMeshletEngine, buildMeshletClusters, packClusterMetaBuffer } from 'three-rattle/meshlet-gpu';
+import { GpuHdrProbeSystem } from 'three-rattle/gpu-pmrem';
+import { GpuComputeParticles, GpuSkinBlender } from 'three-rattle/gpu-skin-particles';
+import { GPUWeatherField, createSeededWeatherParticles } from 'three-rattle/weather-gpu';
+import { spatialFragment, spatialShader } from 'three-rattle/spatial-upscale';
 
 // Value-level equivalence in both directions, independent of erased interfaces.
 const entries: [typeof T, typeof GPU, typeof GL, typeof Graph] = [GPU, GL, Graph, T];
@@ -494,6 +504,36 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   const bloodOn: boolean = isBloodReady();
   const halfFast: Uint16Array = float32ToFloat16Fast(new Float32Array([1, 2, 3, 4]));
   const trsMats: Float32Array = packTrsMatrices(new Float32Array(10), 1);
+  const sortedOrder: Uint32Array = radixSortU32(new Uint32Array([9, 2, 5, 1]));
+  const mulMats: Float32Array = mulMat4Batch(new Float32Array(16), new Float32Array(16), 1);
+  const pStep = stepParticlesSoA(
+    new Float32Array(4), new Float32Array(4), new Float32Array(4),
+    new Float32Array(4), new Float32Array(4), new Float32Array(4),
+    new Float32Array(4), new Float32Array([1, 1, 1, 1]), 4, 0.016, 0.99, 0, -9.8, 0,
+  );
+  const cullPlanes: Float32Array = extractFrustumPlanes(camera);
+  const cullHit: boolean = cullSphereCPU(cullPlanes, 0, 0, -5, 1);
+  const gpuCuller = new GPUCuller(null); gpuCuller.dispose();
+  const hizDims = computeHiZMipDims(1280, 720);
+  const hiz = new HiZOcclusionSystem(null); hiz.dispose();
+  const decal = makeProjectedDecal({ x: 0, y: 0, z: 0, radius: 4 });
+  const clustered = new ClusteredForwardSystem(null); clustered.dispose();
+  const sdf = bakeWorldSdf({ width: 4, height: 4, heights: new Float32Array(16) }, [{ kind: 'sphere', x: 10, y: 10, z: 5, r: 4 }]);
+  patchWorldSdfCrater(sdf, 10, 10, 0, 5);
+  const sdfSample: number = sampleWorldSdfCPU(sdf, 10, 10, 5);
+  const sdfSys = new WorldSdfLighting(null); sdfSys.dispose();
+  const smokeShaders = buildSmokeShaders({ nx: 16, ny: 16, nz: 16 });
+  const smokePlume = new NavierStokesSmokePlume(null); smokePlume.dispose();
+  const meshletBuilt = buildMeshletClusters(new BoxGeometry());
+  const meshletMeta: Float32Array = packClusterMetaBuffer(meshletBuilt.clusters);
+  const meshletGpu = new VgmMeshletEngine(null); meshletGpu.dispose();
+  const hdrProbe = new GpuHdrProbeSystem(null); hdrProbe.dispose();
+  const skinBlender = new GpuSkinBlender(null); skinBlender.dispose();
+  const gpuParticles = new GpuComputeParticles(null); gpuParticles.dispose();
+  const weatherPts: Float32Array = createSeededWeatherParticles(64, 100, 100, 50);
+  const weatherField = new GPUWeatherField(null); weatherField.dispose();
+  const easuWgsl: string = spatialShader('wgsl', 'easu');
+  const rcasFrag: string = spatialFragment('rcas');
   const gridMap = new GridNavMap(8, { cellSize: 2 }).setBlocked(4, 4, true);
   const jpsPts = findPathJPS(gridMap.passable, 8, 0, 0, 7, 7);
   const thetaPts = findPathLazyTheta(gridMap.passable, 8, 0, 0, 7, 7);
@@ -510,7 +550,9 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   arc.dispose();
   return { indices, cloud, clusters, crowd, graph, timeline, weights, rig, rigPalette, hinge, reached, particles,
     volume: solver.volume, soaVis, qbvhCount, rayHit, batchHits, boxHits, culled, batchCulled, evalOut,
-    bloodModPromise, bloodOn, halfFast, trsMats, jpsPts, thetaPts, edt, crowd2, orcaOut, sfOut, fusedOut, pibtOut, hash64, txt };
+    bloodModPromise, bloodOn, halfFast, trsMats, sortedOrder, mulMats, pStep, cullHit, hizDims, decal, sdfSample,
+    smokeShaders, meshletMeta, weatherPts, easuWgsl, rcasFrag, jpsPts, thetaPts, edt, crowd2, orcaOut, sfOut,
+    fusedOut, pibtOut, hash64, txt };
 }
 
 // Negative checks prevent accidentally widening the public contracts to untyped objects.

@@ -1964,7 +1964,7 @@ export interface AtmosphereDimensions {
   rSlices: number; muH: number; muSW: number; nuSlices: number;
 }
 export interface AtmosphereOptions extends Partial<AtmosphereDimensions> {
-  /** 0 Earth, 1 Coruscant, 2 Endor, 3 Mustafar, 4 Tatooine, 5 Hoth. */
+  /** 0 Earth-like, 1 Urban Haze, 2 Temperate Forest, 3 Volcanic Ash, 4 Arid Desert, 5 Glacial Ice. */
   planetId?: number;
   /** Overrides planetId. Exactly 25 floats in Section 11 ABI order. */
   params?: readonly number[] | Float32Array;

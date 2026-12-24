@@ -39,6 +39,16 @@
     "./nebula-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_nebula_fx.mjs" },
     "./weather-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_weather_fx.mjs" },
     "./water-fx": { "types": "./types/index.d.ts", "import": "./src/webgpu_water_fx.mjs" },
+    "./gpu-cull": { "types": "./types/webgpu_cull.d.ts", "import": "./src/webgpu_cull.mjs" },
+    "./hiz": { "types": "./types/webgpu_hiz.d.ts", "import": "./src/webgpu_hiz.mjs" },
+    "./clustered-lighting": { "types": "./types/webgpu_clustered_lighting.d.ts", "import": "./src/webgpu_clustered_lighting.mjs" },
+    "./world-sdf": { "types": "./types/webgpu_world_sdf.d.ts", "import": "./src/webgpu_world_sdf.mjs" },
+    "./smoke-ns": { "types": "./types/webgpu_smoke_ns.d.ts", "import": "./src/webgpu_smoke_ns.mjs" },
+    "./meshlet-gpu": { "types": "./types/webgpu_meshlet_engine.d.ts", "import": "./src/webgpu_meshlet_engine.mjs" },
+    "./gpu-pmrem": { "types": "./types/webgpu_hdr_probe.d.ts", "import": "./src/webgpu_hdr_probe.mjs" },
+    "./gpu-skin-particles": { "types": "./types/webgpu_skin_particles.d.ts", "import": "./src/webgpu_skin_particles.mjs" },
+    "./weather-gpu": { "types": "./types/webgpu_weather_gpu.d.ts", "import": "./src/webgpu_weather_gpu.mjs" },
+    "./spatial-upscale": { "types": "./types/spatial_upscale.d.ts", "import": "./src/spatial_upscale.mjs" },
     "./wasm": "./wasm/threert_engine.wasm",
     "./blood-wasm": "./wasm/threert_blood.wasm",
     "./package.json": "./package.json"
@@ -54,6 +64,7 @@
     "test:blood": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/blood-wasm-poc/build-wsl.ps1 test",
     "test": "node --test tests/*.mjs",
     "test:abi": "node --test tests/test_engine_abi.mjs tests/test_wasm_engine.mjs",
+    "bench": "node benchmarks/run-compute-bench.mjs",
     "typecheck": "tsc -p types/tsconfig.json --noEmit"
   },
   "keywords": [

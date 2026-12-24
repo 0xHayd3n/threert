@@ -476,7 +476,23 @@ export class RattleSoaScene {
     return count ? new Uint8Array(w.memory.buffer, w.rattle_soa_commands_ptr(this.handle), count * 20) : EMPTY_U8;
   }
   bindIndirectMesh(mesh) {
-    return mesh.setIndirect(this.instancesBytesView(), this.commandsBytesView());
+    const cmds = this.commandsBytesView();
+    if (!this._isBlood) return mesh.setIndirect(this.instancesBytesView(), cmds);
+    const n = this._instLen;
+    if (!n) return mesh.setIndirect(EMPTY_U8, cmds);
+    const w = this._live();
+    const src = new Float32Array(w.memory.buffer, this._slab.ptr + this._slab.off.outInst, n * 20);
+    if (!this._inst96 || this._inst96.length < n * 24) this._inst96 = new Float32Array(Math.max(n, this._cap) * 24);
+    const dst = this._inst96;
+    for (let i = 0, s = 0, d = 0; i < n; i++, s += 20, d += 24) {
+      dst[d] = src[s]; dst[d + 1] = src[s + 1]; dst[d + 2] = src[s + 2]; dst[d + 3] = src[s + 3];
+      dst[d + 4] = src[s + 4]; dst[d + 5] = src[s + 5]; dst[d + 6] = src[s + 6]; dst[d + 7] = src[s + 7];
+      dst[d + 8] = src[s + 8]; dst[d + 9] = src[s + 9]; dst[d + 10] = src[s + 10]; dst[d + 11] = src[s + 11];
+      dst[d + 12] = src[s + 12]; dst[d + 13] = src[s + 13]; dst[d + 14] = src[s + 14]; dst[d + 15] = src[s + 15];
+      dst[d + 16] = src[s + 16]; dst[d + 17] = src[s + 17]; dst[d + 18] = src[s + 18]; dst[d + 19] = src[s + 19];
+      dst[d + 20] = 0; dst[d + 21] = 0; dst[d + 22] = 0; dst[d + 23] = 0;
+    }
+    return mesh.setIndirect(new Uint8Array(dst.buffer, 0, n * 96), cmds);
   }
   buildQbvh() {
     const w = this._live();

@@ -103,6 +103,10 @@ test('three-rattle 100% Blood-native upstream mode: zero threert_engine.wasm acr
   assert.equal(vis, 2, 'Parent + child inside frustum, far culled');
   assert.equal(soa.commandsBytesView().byteLength, 20);
   assert.equal(soa.instancesBytesView().byteLength, 160);
+  const indirectMesh = new RT.InstancedMesh(new RT.BoxGeometry(), new RT.MeshStandardMaterial(), 8);
+  soa.bindIndirectMesh(indirectMesh);
+  assert.equal(indirectMesh.count, 2);
+  assert.equal(indirectMesh.indirect.instances.byteLength, 192);
   assert.equal(soa.buildQbvh(), 3);
   const hit = soa.raycast([10, 5, 10], [0, 0, -1]);
   assert.equal(hit?.index, child);
@@ -164,6 +168,30 @@ test('three-rattle modular Blood addons: blood, grid-nav, crowd2d, and bpack par
   assert.equal(mats[12], 3);
   assert.equal(mats[13], 4);
   assert.equal(mats[14], 5);
+
+  // Radix sort, Mat4 batch, and SoA particles (Blood vs JS exact parity)
+  const keys = new Uint32Array([42, 7, 1000, 7, 0, 999999, 13, 42]);
+  const ordBlood = bloodRuntime.radixSortU32(keys).slice();
+  const mA = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 2,3,4,1,  2,0,0,0, 0,2,0,0, 0,0,2,0, 0,0,0,1]);
+  const mB = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 5,6,7,1,  1,0,0,0, 0,1,0,0, 0,0,1,0, 1,2,3,1]);
+  const mulBlood = bloodRuntime.mulMat4Batch(mA, mB, 2).slice();
+  const pxB = new Float32Array([0, 1, 2, 3, 4]), pyB = new Float32Array([0, 0, 0, 0, 0]), pzB = new Float32Array([10, 10, 10, 10, 10]);
+  const vxB = new Float32Array([1, 2, 3, 4, 5]), vyB = new Float32Array([0, 0, 0, 0, 0]), vzB = new Float32Array([0, 0, 0, 0, 0]);
+  const ageB = new Float32Array([0, 0.9, 0.2, 1.5, 0.4]), lifeB = new Float32Array([1, 1, 1, 1, 1]);
+  const stepBlood = bloodRuntime.stepParticlesSoA(pxB, pyB, pzB, vxB, vyB, vzB, ageB, lifeB, 5, 0.2, 0.95, 0, 0, -9.8);
+  await bloodRuntime.initBloodEngine(null);
+  const ordJs = bloodRuntime.radixSortU32(keys);
+  const mulJs = bloodRuntime.mulMat4Batch(mA, mB, 2);
+  const pxJ = new Float32Array([0, 1, 2, 3, 4]), pyJ = new Float32Array([0, 0, 0, 0, 0]), pzJ = new Float32Array([10, 10, 10, 10, 10]);
+  const vxJ = new Float32Array([1, 2, 3, 4, 5]), vyJ = new Float32Array([0, 0, 0, 0, 0]), vzJ = new Float32Array([0, 0, 0, 0, 0]);
+  const ageJ = new Float32Array([0, 0.9, 0.2, 1.5, 0.4]), lifeJ = new Float32Array([1, 1, 1, 1, 1]);
+  const stepJs = bloodRuntime.stepParticlesSoA(pxJ, pyJ, pzJ, vxJ, vyJ, vzJ, ageJ, lifeJ, 5, 0.2, 0.95, 0, 0, -9.8);
+  await bloodRuntime.initBloodEngine(mod, { required: true });
+  assert.deepEqual([...ordBlood], [...ordJs]);
+  for (let i = 0; i < mulBlood.length; i++) assert.ok(Math.abs(mulBlood[i] - mulJs[i]) < 1e-5);
+  assert.equal(stepBlood.aliveCount, stepJs.aliveCount);
+  assert.deepEqual([...stepBlood.aliveIndices.subarray(0, stepBlood.aliveCount)], [...stepJs.aliveIndices.subarray(0, stepJs.aliveCount)]);
+  for (let i = 0; i < 5; i++) assert.ok(Math.abs(pxB[i] - pxJ[i]) < 1e-5 && Math.abs(pzB[i] - pzJ[i]) < 1e-5);
 
   // 2. three-rattle/grid-nav (JPS, Lazy Theta*, 2D EDT clearance, GridNavMap)
   const map = new gridNav.GridNavMap(16, { cellSize: 2 });
