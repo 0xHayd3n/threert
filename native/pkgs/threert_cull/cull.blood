@@ -1,0 +1,382 @@
+/// Three-Rattle Native Culling & Spatial Queries (`threert_cull`):
+/// - 4-wide SIMD128 frustum sphere culling (AoS & SoA zero-gather fast path)
+/// - Multi-core parallel SoA frustum culling via `std.tasks.par_for_chunks_mut`
+/// - Distance-based LOD tier selector (4 LOD levels)
+/// - Zero-allocation O(N) 3-pass LSD radix sort for draw-key / depth ordering
+/// - Slab AABB raycast batch and RTS drag-box selection query
+namespace threert_cull
+
+@inline @budget(max_heap_allocs: 0)
+priv fn validate_planes(planes: [f32]) -> bool {
+    if planes.len() < 24u64 { return false }
+    let i: u64 = 0u64
+    while i < 24u64 {
+        if !std.f32.is_finite(planes[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cull_one_scalar(planes: [f32], x: f32, y: f32, z: f32, r: f32) -> u8 {
+    if r < 0.0f32 { return 1u8 }
+    if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z) && std.f32.is_finite(r)) {
+        return 0u8
+    }
+    let neg_r = -r
+    if planes[0u64] * x + planes[1u64] * y + planes[2u64] * z + planes[3u64] < neg_r { return 0u8 }
+    if planes[4u64] * x + planes[5u64] * y + planes[6u64] * z + planes[7u64] < neg_r { return 0u8 }
+    if planes[8u64] * x + planes[9u64] * y + planes[10u64] * z + planes[11u64] < neg_r { return 0u8 }
+    if planes[12u64] * x + planes[13u64] * y + planes[14u64] * z + planes[15u64] < neg_r { return 0u8 }
+    if planes[16u64] * x + planes[17u64] * y + planes[18u64] * z + planes[19u64] < neg_r { return 0u8 }
+    if planes[20u64] * x + planes[21u64] * y + planes[22u64] * z + planes[23u64] < neg_r { return 0u8 }
+    1u8
+}
+
+@inline(always) @budget(max_heap_allocs: 0)
+priv fn test_4_spheres_simd(
+    vx0: simd<f32, 4>, vy0: simd<f32, 4>, vz0: simd<f32, 4>, vd0: simd<f32, 4>,
+    vx1: simd<f32, 4>, vy1: simd<f32, 4>, vz1: simd<f32, 4>, vd1: simd<f32, 4>,
+    vx2: simd<f32, 4>, vy2: simd<f32, 4>, vz2: simd<f32, 4>, vd2: simd<f32, 4>,
+    vx3: simd<f32, 4>, vy3: simd<f32, 4>, vz3: simd<f32, 4>, vd3: simd<f32, 4>,
+    vx4: simd<f32, 4>, vy4: simd<f32, 4>, vz4: simd<f32, 4>, vd4: simd<f32, 4>,
+    vx5: simd<f32, 4>, vy5: simd<f32, 4>, vz5: simd<f32, 4>, vd5: simd<f32, 4>,
+    vzero: simd<f32, 4>,
+    xs: simd<f32, 4>,
+    ys: simd<f32, 4>,
+    zs: simd<f32, 4>,
+    rs: simd<f32, 4>,
+) -> u32 {
+    let neg_r = std.simd.f32x4.neg(rs)
+    let unbounded = rs < vzero
+    let fin_sum = std.simd.f32x4.add(
+        std.simd.f32x4.add(std.simd.f32x4.sub(xs, xs), std.simd.f32x4.sub(ys, ys)),
+        std.simd.f32x4.add(std.simd.f32x4.sub(zs, zs), std.simd.f32x4.sub(rs, rs)),
+    )
+    let finite = fin_sum == vzero
+
+    let p0 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(vx0, xs), std.simd.f32x4.mul(vy0, ys)), std.simd.f32x4.add(std.simd.f32x4.mul(vz0, zs), vd0)) >= neg_r
+    let p1 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(vx1, xs), std.simd.f32x4.mul(vy1, ys)), std.simd.f32x4.add(std.simd.f32x4.mul(vz1, zs), vd1)) >= neg_r
+    let p2 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(vx2, xs), std.simd.f32x4.mul(vy2, ys)), std.simd.f32x4.add(std.simd.f32x4.mul(vz2, zs), vd2)) >= neg_r
+    let p3 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(vx3, xs), std.simd.f32x4.mul(vy3, ys)), std.simd.f32x4.add(std.simd.f32x4.mul(vz3, zs), vd3)) >= neg_r
+    let p4 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(vx4, xs), std.simd.f32x4.mul(vy4, ys)), std.simd.f32x4.add(std.simd.f32x4.mul(vz4, zs), vd4)) >= neg_r
+    let p5 = std.simd.f32x4.add(std.simd.f32x4.add(std.simd.f32x4.mul(vx5, xs), std.simd.f32x4.mul(vy5, ys)), std.simd.f32x4.add(std.simd.f32x4.mul(vz5, zs), vd5)) >= neg_r
+
+    let inside = ((p0 & p1) & (p2 & p3)) & (p4 & p5)
+    let vis = unbounded | (finite & inside)
+    std.simd.boolx4.bitmask(vis) & 15u32
+}
+
+/// Zero-gather SoA SIMD4 frustum sphere culling over contiguous `[xs, ys, zs, rs]` slices.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn cull_spheres_soa_range(
+    planes: [f32],
+    xs: [f32],
+    ys: [f32],
+    zs: [f32],
+    rs: [f32],
+    start: u64,
+    mut out_mask: [u8],
+) -> u64 {
+    let n = out_mask.len()
+    let vx0 = std.simd.f32x4.splat(planes[0u64]);  let vy0 = std.simd.f32x4.splat(planes[1u64]);  let vz0 = std.simd.f32x4.splat(planes[2u64]);  let vd0 = std.simd.f32x4.splat(planes[3u64])
+    let vx1 = std.simd.f32x4.splat(planes[4u64]);  let vy1 = std.simd.f32x4.splat(planes[5u64]);  let vz1 = std.simd.f32x4.splat(planes[6u64]);  let vd1 = std.simd.f32x4.splat(planes[7u64])
+    let vx2 = std.simd.f32x4.splat(planes[8u64]);  let vy2 = std.simd.f32x4.splat(planes[9u64]);  let vz2 = std.simd.f32x4.splat(planes[10u64]); let vd2 = std.simd.f32x4.splat(planes[11u64])
+    let vx3 = std.simd.f32x4.splat(planes[12u64]); let vy3 = std.simd.f32x4.splat(planes[13u64]); let vz3 = std.simd.f32x4.splat(planes[14u64]); let vd3 = std.simd.f32x4.splat(planes[15u64])
+    let vx4 = std.simd.f32x4.splat(planes[16u64]); let vy4 = std.simd.f32x4.splat(planes[17u64]); let vz4 = std.simd.f32x4.splat(planes[18u64]); let vd4 = std.simd.f32x4.splat(planes[19u64])
+    let vx5 = std.simd.f32x4.splat(planes[20u64]); let vy5 = std.simd.f32x4.splat(planes[21u64]); let vz5 = std.simd.f32x4.splat(planes[22u64]); let vd5 = std.simd.f32x4.splat(planes[23u64])
+    let vzero = std.simd.f32x4.splat(0.0f32)
+
+    let vis: u64 = 0u64
+    let i: u64 = 0u64
+    let n4 = n & ~3u64
+    while i < n4 {
+        let s = start + i
+        let m = test_4_spheres_simd(
+            vx0, vy0, vz0, vd0, vx1, vy1, vz1, vd1, vx2, vy2, vz2, vd2,
+            vx3, vy3, vz3, vd3, vx4, vy4, vz4, vd4, vx5, vy5, vz5, vd5,
+            vzero,
+            std.simd.f32x4.load_slice(xs, s),
+            std.simd.f32x4.load_slice(ys, s),
+            std.simd.f32x4.load_slice(zs, s),
+            std.simd.f32x4.load_slice(rs, s),
+        )
+        let b0 = (m & 1u32).to_u8()
+        let b1 = ((m >> 1u32) & 1u32).to_u8()
+        let b2 = ((m >> 2u32) & 1u32).to_u8()
+        let b3 = ((m >> 3u32) & 1u32).to_u8()
+        out_mask[i] = b0
+        out_mask[i + 1u64] = b1
+        out_mask[i + 2u64] = b2
+        out_mask[i + 3u64] = b3
+        vis = vis + (b0 + b1 + b2 + b3).to_u64()
+        i = i + 4u64
+    }
+    while i < n {
+        let s = start + i
+        let v = cull_one_scalar(planes, xs[s], ys[s], zs[s], rs[s])
+        out_mask[i] = v
+        vis = vis + v.to_u64()
+        i = i + 1u64
+    }
+    vis
+}
+
+/// Single-threaded SoA SIMD4 frustum culling (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn cull_spheres_soa_simd(
+    planes: [f32],
+    xs: [f32],
+    ys: [f32],
+    zs: [f32],
+    rs: [f32],
+    mut out_mask: [u8],
+) -> i32 {
+    let n = out_mask.len()
+    if n == 0u64 { return 0i32 }
+    if !validate_planes(planes) || xs.len() < n || ys.len() < n || zs.len() < n || rs.len() < n {
+        return -1i32
+    }
+    cull_spheres_soa_range(planes, xs, ys, zs, rs, 0u64, mut out_mask).to_i32()
+}
+
+/// Multi-core parallel SoA SIMD4 frustum culling via `std.tasks.par_for_chunks_mut`.
+/// Automatically runs inline for small batches (`< 2048`) to avoid task dispatch overhead.
+pub fn cull_spheres_soa_parallel(
+    planes: [f32],
+    xs: [f32],
+    ys: [f32],
+    zs: [f32],
+    rs: [f32],
+    mut out_mask: [u8],
+) -> i32 needs { std.tasks.Tasks } {
+    let n = out_mask.len()
+    if n == 0u64 { return 0i32 }
+    if !validate_planes(planes) || xs.len() < n || ys.len() < n || zs.len() < n || rs.len() < n {
+        return -1i32
+    }
+    if n < 2048u64 {
+        return cull_spheres_soa_range(planes, xs, ys, zs, rs, 0u64, mut out_mask).to_i32()
+    }
+    let chunk: u64 = 1024u64
+    let vis_total = std.sync.Atomic.new<u64>(0u64)
+    std.tasks.par_for_chunks_mut(mut out_mask, chunk) { ci, mut sub =>
+        let start = ci * chunk
+        let local_vis = cull_spheres_soa_range(planes, xs, ys, zs, rs, start, mut sub)
+        let _ = vis_total.fetch_add(local_vis, .Relaxed)
+    }
+    std.sync.Atomic.into_inner(move vis_total).to_i32()
+}
+
+/// Assigns LOD tiers `0..=3` for visible objects based on squared camera distance thresholds `d0 < d1 < d2`.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn select_lod_tiers(
+    cam: threert_math.Vec3,
+    xs: [f32],
+    ys: [f32],
+    zs: [f32],
+    vis_mask: [u8],
+    d0: f32,
+    d1: f32,
+    d2: f32,
+    mut out_lod: [u8],
+) {
+    let n = out_lod.len()
+    let d0_sq = d0 * d0
+    let d1_sq = d1 * d1
+    let d2_sq = d2 * d2
+    let i: u64 = 0u64
+    while i < n {
+        if vis_mask[i] == 0u8 {
+            out_lod[i] = 255u8
+        } else {
+            let dx = xs[i] - cam.x
+            let dy = ys[i] - cam.y
+            let dz = zs[i] - cam.z
+            let dist_sq = dx * dx + dy * dy + dz * dz
+            if dist_sq < d0_sq { out_lod[i] = 0u8 }
+            else if dist_sq < d1_sq { out_lod[i] = 1u8 }
+            else if dist_sq < d2_sq { out_lod[i] = 2u8 }
+            else { out_lod[i] = 3u8 }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Zero-allocation O(N) 3-pass 11+11+10-bit LSD radix sort on `u32` draw/depth keys.
+/// Produces sorted indices in `out_order[0..n]`. Caller supplies scratch buffers (`>= n` and `hist >= 2048`).
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn radix_sort_u32(
+    keys: [u32],
+    mut out_order: [u32],
+    mut tmp_keys_a: [u32],
+    mut tmp_keys_b: [u32],
+    mut tmp_order: [u32],
+    mut hist: [u32],
+) -> bool {
+    let n = keys.len()
+    if out_order.len() < n || tmp_keys_a.len() < n || tmp_keys_b.len() < n || tmp_order.len() < n || hist.len() < 2048u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        tmp_keys_a[i] = keys[i]
+        out_order[i] = i.to_u32()
+        i = i + 1u64
+    }
+    if n <= 1u64 { return true }
+
+    // Pass 0: bits 0..10 (2048 buckets), tmp_keys_a/out_order -> tmp_keys_b/tmp_order
+    let b: u64 = 0u64
+    while b < 2048u64 { hist[b] = 0u32; b = b + 1u64 }
+    let p0: u64 = 0u64
+    while p0 < n {
+        let bucket = (tmp_keys_a[p0] & 2047u32).to_u64()
+        hist[bucket] = hist[bucket] + 1u32
+        p0 = p0 + 1u64
+    }
+    let sum: u32 = 0u32
+    b = 0u64
+    while b < 2048u64 {
+        let c = hist[b]
+        hist[b] = sum
+        sum = sum + c
+        b = b + 1u64
+    }
+    p0 = 0u64
+    while p0 < n {
+        let k = tmp_keys_a[p0]
+        let bucket = (k & 2047u32).to_u64()
+        let dst = hist[bucket].to_u64()
+        hist[bucket] = hist[bucket] + 1u32
+        tmp_keys_b[dst] = k
+        tmp_order[dst] = out_order[p0]
+        p0 = p0 + 1u64
+    }
+
+    // Pass 1: bits 11..21 (2048 buckets), tmp_keys_b/tmp_order -> tmp_keys_a/out_order
+    b = 0u64
+    while b < 2048u64 { hist[b] = 0u32; b = b + 1u64 }
+    let p1: u64 = 0u64
+    while p1 < n {
+        let bucket = ((tmp_keys_b[p1] >> 11u32) & 2047u32).to_u64()
+        hist[bucket] = hist[bucket] + 1u32
+        p1 = p1 + 1u64
+    }
+    sum = 0u32
+    b = 0u64
+    while b < 2048u64 {
+        let c = hist[b]
+        hist[b] = sum
+        sum = sum + c
+        b = b + 1u64
+    }
+    p1 = 0u64
+    while p1 < n {
+        let k = tmp_keys_b[p1]
+        let bucket = ((k >> 11u32) & 2047u32).to_u64()
+        let dst = hist[bucket].to_u64()
+        hist[bucket] = hist[bucket] + 1u32
+        tmp_keys_a[dst] = k
+        out_order[dst] = tmp_order[p1]
+        p1 = p1 + 1u64
+    }
+
+    // Pass 2: bits 22..31 (1024 buckets), tmp_keys_a/out_order -> tmp_order -> out_order
+    b = 0u64
+    while b < 1024u64 { hist[b] = 0u32; b = b + 1u64 }
+    let p2: u64 = 0u64
+    while p2 < n {
+        let bucket = ((tmp_keys_a[p2] >> 22u32) & 1023u32).to_u64()
+        hist[bucket] = hist[bucket] + 1u32
+        p2 = p2 + 1u64
+    }
+    sum = 0u32
+    b = 0u64
+    while b < 1024u64 {
+        let c = hist[b]
+        hist[b] = sum
+        sum = sum + c
+        b = b + 1u64
+    }
+    p2 = 0u64
+    while p2 < n {
+        let k = tmp_keys_a[p2]
+        let bucket = ((k >> 22u32) & 1023u32).to_u64()
+        let dst = hist[bucket].to_u64()
+        hist[bucket] = hist[bucket] + 1u32
+        tmp_order[dst] = out_order[p2]
+        p2 = p2 + 1u64
+    }
+    let cp: u64 = 0u64
+    while cp < n {
+        out_order[cp] = tmp_order[cp]
+        cp = cp + 1u64
+    }
+    true
+}
+
+/// Slab-method AABB raycast batch over packed `[min_x, min_y, min_z, max_x, max_y, max_z]` boxes.
+/// Writes hit indices & entry `t` distances, returning total hits found.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn aabb_raycast_batch(
+    ray: threert_math.Ray,
+    max_t: f32,
+    boxes: [f32],
+    mut out_indices: [u32],
+    mut out_t: [f32],
+) -> u32 {
+    let count = boxes.len() / 6u64
+    let cap = std.num.min<u64>(out_indices.len(), out_t.len())
+    let inv_dx = if std.f32.abs(ray.dx) > 1.0e-8f32 { 1.0f32 / ray.dx } else { 1.0e20f32 }
+    let inv_dy = if std.f32.abs(ray.dy) > 1.0e-8f32 { 1.0f32 / ray.dy } else { 1.0e20f32 }
+    let inv_dz = if std.f32.abs(ray.dz) > 1.0e-8f32 { 1.0f32 / ray.dz } else { 1.0e20f32 }
+
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count && hits < cap {
+        let b = i * 6u64
+        let tx1 = (boxes[b] - ray.ox) * inv_dx
+        let tx2 = (boxes[b + 3u64] - ray.ox) * inv_dx
+        let tmin = std.f32.min(tx1, tx2)
+        let tmax = std.f32.max(tx1, tx2)
+
+        let ty1 = (boxes[b + 1u64] - ray.oy) * inv_dy
+        let ty2 = (boxes[b + 4u64] - ray.oy) * inv_dy
+        tmin = std.f32.max(tmin, std.f32.min(ty1, ty2))
+        tmax = std.f32.min(tmax, std.f32.max(ty1, ty2))
+
+        let tz1 = (boxes[b + 2u64] - ray.oz) * inv_dz
+        let tz2 = (boxes[b + 5u64] - ray.oz) * inv_dz
+        tmin = std.f32.max(tmin, std.f32.min(tz1, tz2))
+        tmax = std.f32.min(tmax, std.f32.max(tz1, tz2))
+
+        if tmax >= std.f32.max(tmin, 0.0f32) && tmin <= max_t {
+            out_indices[hits] = i.to_u32()
+            out_t[hits] = std.f32.max(tmin, 0.0f32)
+            hits = hits + 1u64
+        }
+        i = i + 1u64
+    }
+    hits.to_u32()
+}
+
+/// Axis-aligned box overlap query over packed 6-float AABBs (used for RTS marquee selection & broadphase).
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn aabb_query_box(query: threert_math.Aabb, boxes: [f32], mut out_indices: [u32]) -> u32 {
+    let count = boxes.len() / 6u64
+    let cap = out_indices.len()
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count && hits < cap {
+        let b = i * 6u64
+        if boxes[b + 3u64] >= query.min_x && boxes[b] <= query.max_x
+            && boxes[b + 4u64] >= query.min_y && boxes[b + 1u64] <= query.max_y
+            && boxes[b + 5u64] >= query.min_z && boxes[b + 2u64] <= query.max_z {
+            out_indices[hits] = i.to_u32()
+            hits = hits + 1u64
+        }
+        i = i + 1u64
+    }
+    hits.to_u32()
+}

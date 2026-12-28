@@ -1,0 +1,360 @@
+/// Pure-Blood Tactical Navigation Engine (`threert_nav`):
+/// - Slope-weighted terrain cost grids baked directly from `.TED` heightfields
+/// - Binary-heap 8-connected A* pathfinding with octile heuristic & no diagonal corner cutting
+/// - Line-of-sight string-pull path smoothing
+/// - 2D squad separation & formation steering
+namespace threert_nav
+
+pub struct NavGrid {
+    pub width: u32
+    pub height: u32
+    pub world_size: f32
+    pub costs: Vec<u8> // 0 = blocked, 1..255 = passable traversal weight
+}
+
+pub fn NavGrid.new(width: u32, height: u32, world_size: f32) -> NavGrid {
+    let w = if width < 2u32 { 2u32 } else { width }
+    let h = if height < 2u32 { 2u32 } else { height }
+    let n = w.to_u64() * h.to_u64()
+    let costs = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n { costs.push(1u8); i = i + 1u64 }
+    NavGrid { width: w, height: h, world_size: if world_size > 1.0f32 { world_size } else { 64.0f32 }, costs: move costs }
+}
+
+/// Bakes a slope-weighted passability grid directly from a parsed `.TED` heightfield.
+/// Cells whose local terrain gradient exceeds `max_slope` are marked impassable (`0`).
+pub fn NavGrid.from_ted(
+    map: threert_assets.TedMap,
+    grid_size: u32,
+    world_size: f32,
+    height_scale: f32,
+    max_slope: f32,
+) -> NavGrid {
+    let g = if grid_size < 4u32 { 4u32 } else if grid_size > 256u32 { 256u32 } else { grid_size }
+    let nav = NavGrid.new(g, g, world_size)
+    if map.size < 2u32 || map.heights.len() < map.size.to_u64() * map.size.to_u64() {
+        return nav
+    }
+    let mh = map.mean_height()
+    let step = world_size / g.to_f32()
+    let half = world_size * 0.5f32
+    let cz: u32 = 0u32
+    while cz < g {
+        let wz = -half + (cz.to_f32() + 0.5f32) * step
+        let cx: u32 = 0u32
+        while cx < g {
+            let wx = -half + (cx.to_f32() + 0.5f32) * step
+            let hl = map.sample_height(wx - step * 0.5f32, wz, world_size, height_scale, mh)
+            let hr = map.sample_height(wx + step * 0.5f32, wz, world_size, height_scale, mh)
+            let hd = map.sample_height(wx, wz - step * 0.5f32, world_size, height_scale, mh)
+            let hu = map.sample_height(wx, wz + step * 0.5f32, world_size, height_scale, mh)
+            let gx = (hr - hl) / step
+            let gz = (hu - hd) / step
+            let slope = std.f32.sqrt(gx * gx + gz * gz)
+            let idx = cz.to_u64() * g.to_u64() + cx.to_u64()
+            if slope > max_slope {
+                nav.costs[idx] = 0u8
+            } else {
+                let pen = (slope / std.f32.max(max_slope, 0.05f32) * 12.0f32).to_u32()
+                let c = 1u32 + pen
+                nav.costs[idx] = if c > 250u32 { 250u8 } else { c.to_u8() }
+            }
+            cx = cx + 1u32
+        }
+        cz = cz + 1u32
+    }
+    nav
+}
+
+pub fn NavGrid.set_blocked(mut g: NavGrid, cx: u32, cz: u32, blocked: bool) {
+    if cx < g.width && cz < g.height {
+        g.costs[cz.to_u64() * g.width.to_u64() + cx.to_u64()] = if blocked { 0u8 } else { 1u8 }
+    }
+}
+
+pub fn NavGrid.is_passable(g: NavGrid, cx: i32, cz: i32) -> bool {
+    if cx < 0i32 || cz < 0i32 || cx >= g.width.to_i32() || cz >= g.height.to_i32() { return false }
+    g.costs[cz.to_u64() * g.width.to_u64() + cx.to_u64()] != 0u8
+}
+
+pub fn NavGrid.world_to_cell(g: NavGrid, wx: f32, wz: f32) -> (u32, u32) {
+    let half = g.world_size * 0.5f32
+    let fx = std.f32.clamp((wx + half) / g.world_size, 0.0f32, 0.9999f32) * g.width.to_f32()
+    let fz = std.f32.clamp((wz + half) / g.world_size, 0.0f32, 0.9999f32) * g.height.to_f32()
+    (fx.to_u32(), fz.to_u32())
+}
+
+pub fn NavGrid.cell_to_world(g: NavGrid, cx: u32, cz: u32) -> (f32, f32) {
+    let half = g.world_size * 0.5f32
+    let sx = g.world_size / g.width.to_f32()
+    let sz = g.world_size / g.height.to_f32()
+    (-half + (cx.to_f32() + 0.5f32) * sx, -half + (cz.to_f32() + 0.5f32) * sz)
+}
+
+/// Finds nearest passable cell around `(cx, cz)` within expanding rings up to radius 8.
+priv fn snap_passable(g: NavGrid, cx: i32, cz: i32) -> (i32, i32) {
+    if g.is_passable(cx, cz) { return (cx, cz) }
+    let r: i32 = 1i32
+    while r <= 8i32 {
+        let dz = -r
+        while dz <= r {
+            let dx = -r
+            while dx <= r {
+                if g.is_passable(cx + dx, cz + dz) { return (cx + dx, cz + dz) }
+                dx = dx + 1i32
+            }
+            dz = dz + 1i32
+        }
+        r = r + 1i32
+    }
+    (cx, cz)
+}
+
+/// Grid Bresenham line-of-sight check between cells `(x0, z0)` and `(x1, z1)`.
+pub fn NavGrid.has_los(g: NavGrid, x0_in: i32, z0_in: i32, x1: i32, z1: i32) -> bool {
+    let x0 = x0_in
+    let z0 = z0_in
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+    let dz = if z1 > z0 { z1 - z0 } else { z0 - z1 }
+    let sx: i32 = if x0 < x1 { 1i32 } else { -1i32 }
+    let sz: i32 = if z0 < z1 { 1i32 } else { -1i32 }
+    let err = dx - dz
+    loop {
+        if !g.is_passable(x0, z0) { return false }
+        if x0 == x1 && z0 == z1 { return true }
+        let e2 = err * 2i32
+        if e2 > -dz { err = err - dz; x0 = x0 + sx }
+        if e2 < dx { err = err + dx; z0 = z0 + sz }
+    }
+}
+
+priv fn octile_h(ax: i32, az: i32, bx: i32, bz: i32) -> f32 {
+    let dx = (if bx > ax { bx - ax } else { ax - bx }).to_f32()
+    let dz = (if bz > az { bz - az } else { az - bz }).to_f32()
+    let mn = std.f32.min(dx, dz)
+    let mx = std.f32.max(dx, dz)
+    mx + 0.41421356f32 * mn
+}
+
+priv fn heap_push(mut h_node: Vec<u32>, mut h_f: Vec<f32>, node: u32, f: f32) {
+    let i = h_node.len()
+    h_node.push(node)
+    h_f.push(f)
+    while i > 0u64 {
+        let p = (i - 1u64) >> 1u64
+        if h_f[i] < h_f[p] {
+            let tn = h_node[i]; h_node[i] = h_node[p]; h_node[p] = tn
+            let tf = h_f[i]; h_f[i] = h_f[p]; h_f[p] = tf
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h_node: Vec<u32>, mut h_f: Vec<f32>) -> u32 {
+    let top = h_node[0u64]
+    let last_i = h_node.len() - 1u64
+    h_node[0u64] = h_node[last_i]
+    h_f[0u64] = h_f[last_i]
+    let _ = try { h_node.pop()? } catch { std.NotFound { .. } => 0u32 }
+    let _ = try { h_f.pop()? } catch { std.NotFound { .. } => 0.0f32 }
+    let n = h_node.len()
+    let i: u64 = 0u64
+    loop {
+        let l = (i << 1u64) + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let sm = if r < n && h_f[r] < h_f[l] { r } else { l }
+        if h_f[sm] < h_f[i] {
+            let tn = h_node[i]; h_node[i] = h_node[sm]; h_node[sm] = tn
+            let tf = h_f[i]; h_f[i] = h_f[sm]; h_f[sm] = tf
+            i = sm
+        } else {
+            break
+        }
+    }
+    top
+}
+
+/// Computes a smooth LOS-string-pulled world-space path `(x, 0, z)` from `(start_x, start_z)` to `(goal_x, goal_z)`.
+pub fn NavGrid.find_path(g: NavGrid, start_x: f32, start_z: f32, goal_x: f32, goal_z: f32) -> Vec<threert_math.Vec3> {
+    let out = Vec.new<threert_math.Vec3>()
+    let (scx0, scz0) = g.world_to_cell(start_x, start_z)
+    let (gcx0, gcz0) = g.world_to_cell(goal_x, goal_z)
+    let (sx, sz) = snap_passable(g, scx0.to_i32(), scz0.to_i32())
+    let (gx, gz) = snap_passable(g, gcx0.to_i32(), gcz0.to_i32())
+    if !g.is_passable(sx, sz) || !g.is_passable(gx, gz) {
+        out.push(threert_math.Vec3.new(goal_x, 0.0f32, goal_z))
+        return out
+    }
+    if sx == gx && sz == gz {
+        out.push(threert_math.Vec3.new(goal_x, 0.0f32, goal_z))
+        return out
+    }
+    // Fast-path: direct unobstructed line of sight!
+    if g.has_los(sx, sz, gx, gz) {
+        out.push(threert_math.Vec3.new(goal_x, 0.0f32, goal_z))
+        return out
+    }
+
+    let w = g.width.to_u64()
+    let total = w * g.height.to_u64()
+    let g_score = Vec.with_capacity<f32>(total)
+    let parent = Vec.with_capacity<i32>(total)
+    let closed = Vec.with_capacity<u8>(total)
+    let z: u64 = 0u64
+    while z < total {
+        g_score.push(1.0e18f32)
+        parent.push(-1i32)
+        closed.push(0u8)
+        z = z + 1u64
+    }
+
+    let start_id = (sz.to_u64() * w + sx.to_u64()).to_u32()
+    let goal_id = (gz.to_u64() * w + gx.to_u64()).to_u32()
+    g_score[start_id.to_u64()] = 0.0f32
+
+    let open_n = Vec.with_capacity<u32>(256u64)
+    let open_f = Vec.with_capacity<f32>(256u64)
+    heap_push(mut open_n, mut open_f, start_id, octile_h(sx, sz, gx, gz))
+
+    let dirs_x: [i32; 8] = [1i32, -1i32, 0i32, 0i32, 1i32, -1i32, 1i32, -1i32]
+    let dirs_z: [i32; 8] = [0i32, 0i32, 1i32, -1i32, 1i32, 1i32, -1i32, -1i32]
+    let dirs_c: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.41421356f32, 1.41421356f32, 1.41421356f32, 1.41421356f32]
+
+    let found = false
+    let expanded: u32 = 0u32
+    while open_n.len() > 0u64 && expanded < 16384u32 {
+        let cur = heap_pop(mut open_n, mut open_f)
+        let cu = cur.to_u64()
+        if closed[cu] != 0u8 { continue }
+        closed[cu] = 1u8
+        if cur == goal_id { found = true; break }
+        expanded = expanded + 1u32
+
+        let cx = (cu % w).to_i32()
+        let cz = (cu / w).to_i32()
+        let cg = g_score[cu]
+
+        let d: u64 = 0u64
+        while d < 8u64 {
+            let nx = cx + dirs_x[d]
+            let nz = cz + dirs_z[d]
+            if g.is_passable(nx, nz) {
+                // Prevent cutting corners diagonally around blocked cells
+                let corner_ok = if d >= 4u64 {
+                    g.is_passable(cx + dirs_x[d], cz) && g.is_passable(cx, cz + dirs_z[d])
+                } else {
+                    true
+                }
+                if corner_ok {
+                    let nu = nz.to_u64() * w + nx.to_u64()
+                    if closed[nu] == 0u8 {
+                        let weight = 1.0f32 + (g.costs[nu].to_f32() - 1.0f32) * 0.15f32
+                        let ng = cg + dirs_c[d] * weight
+                        if ng < g_score[nu] {
+                            g_score[nu] = ng
+                            parent[nu] = cur.to_i32()
+                            heap_push(mut open_n, mut open_f, nu.to_u32(), ng + octile_h(nx, nz, gx, gz))
+                        }
+                    }
+                }
+            }
+            d = d + 1u64
+        }
+    }
+
+    if !found {
+        out.push(threert_math.Vec3.new(goal_x, 0.0f32, goal_z))
+        return out
+    }
+
+    // Reconstruct cell chain from goal -> start, then reverse
+    let rev_x = Vec.new<i32>()
+    let rev_z = Vec.new<i32>()
+    let walk = goal_id.to_i32()
+    while walk >= 0i32 {
+        let wu = walk.to_u64()
+        rev_x.push((wu % w).to_i32())
+        rev_z.push((wu / w).to_i32())
+        if wu == start_id.to_u64() { break }
+        walk = parent[wu]
+    }
+    let cnt = rev_x.len()
+    let chain_x = Vec.with_capacity<i32>(cnt)
+    let chain_z = Vec.with_capacity<i32>(cnt)
+    let k = cnt
+    while k > 0u64 {
+        k = k - 1u64
+        chain_x.push(rev_x[k])
+        chain_z.push(rev_z[k])
+    }
+
+    // String-pull via LOS to emit crisp minimal turning waypoints
+    let anchor: u64 = 0u64
+    while anchor + 1u64 < cnt {
+        let far = cnt - 1u64
+        while far > anchor + 1u64 {
+            if g.has_los(chain_x[anchor], chain_z[anchor], chain_x[far], chain_z[far]) {
+                break
+            }
+            far = far - 1u64
+        }
+        if far == cnt - 1u64 {
+            out.push(threert_math.Vec3.new(goal_x, 0.0f32, goal_z))
+        } else {
+            let (wx, wz) = g.cell_to_world(chain_x[far].to_u32(), chain_z[far].to_u32())
+            out.push(threert_math.Vec3.new(wx, 0.0f32, wz))
+        }
+        anchor = far
+    }
+    out
+}
+
+/// Computes smooth 2D pairwise separation steering forces `(out_fx, out_fz)` for `n` agents.
+@budget(max_heap_allocs: 0)
+pub fn steer_crowd_separation_2d(
+    px: [f32],
+    pz: [f32],
+    rad: [f32],
+    alive: [u8],
+    strength: f32,
+    mut out_fx: [f32],
+    mut out_fz: [f32],
+) {
+    let n = px.len()
+    let i: u64 = 0u64
+    while i < n {
+        out_fx[i] = 0.0f32
+        out_fz[i] = 0.0f32
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        if alive[i] != 0u8 {
+            let j = i + 1u64
+            while j < n {
+                if alive[j] != 0u8 {
+                    let dx = px[i] - px[j]
+                    let dz = pz[i] - pz[j]
+                    let min_d = rad[i] + rad[j]
+                    let d2 = dx * dx + dz * dz
+                    if d2 < min_d * min_d {
+                        let d = std.f32.sqrt(std.f32.max(d2, 1.0e-5f32))
+                        let push = ((min_d - d) / std.f32.max(min_d, 0.01f32)) * strength
+                        let nx = if d > 1.0e-3f32 { dx / d } else { 1.0f32 }
+                        let nz = if d > 1.0e-3f32 { dz / d } else { 0.0f32 }
+                        out_fx[i] = out_fx[i] + nx * push
+                        out_fz[i] = out_fz[i] + nz * push
+                        out_fx[j] = out_fx[j] - nx * push
+                        out_fz[j] = out_fz[j] - nz * push
+                    }
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+}

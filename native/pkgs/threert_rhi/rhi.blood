@@ -1,0 +1,1093 @@
+/// Typed Blood bindings over NVIDIA NVRHI DirectX 12 + DirectComposition + meshoptimizer (`threert_rhi`).
+/// Full Phase 0 probe + Phase 1 7-pass HDR PBR/CSM/PMREM/GTAO/Bloom/VFX scene renderer parity.
+namespace threert_rhi
+
+pub const BACKEND_NONE: u32 = 0u32
+pub const BACKEND_D3D12: u32 = 4u32
+pub const BACKEND_VULKAN: u32 = 6u32
+
+pub const DLL_AGILITY_SDK: u32 = 1u32
+pub const DLL_STREAMLINE: u32 = 2u32
+pub const DLL_FIDELITYFX: u32 = 4u32
+pub const DLL_XESS: u32 = 8u32
+pub const DLL_DSTORAGE: u32 = 16u32
+
+pub const HDR_OFF: u32 = 0u32
+pub const HDR_HDR10: u32 = 1u32
+pub const HDR_SCRGB: u32 = 2u32
+
+pub const SURFACE_NONE: u32 = 0u32
+pub const SURFACE_HWND: u32 = 1u32
+pub const SURFACE_DCOMP: u32 = 2u32
+
+// Phase 1 + Phase 2 scene resource capacities & flags (uncapped SM 6.6 bindless + mega-buffers)
+pub const MAX_MESHES: u32 = 16384u32
+pub const MAX_BINDLESS_TEXTURES: u32 = 16384u32
+pub const BINDLESS_WHITE: u32 = 0u32
+pub const BINDLESS_FLAT_NORMAL: u32 = 1u32
+pub const BINDLESS_NEUTRAL_ORM: u32 = 2u32
+pub const MAX_TEXTURES: u32 = 256u32
+pub const PBR_LAYERS: u32 = 80u32
+pub const PBR_BANK_ALBEDO: u32 = 0u32
+pub const PBR_BANK_NORMAL: u32 = 1u32
+pub const PBR_BANK_AUX: u32 = 2u32
+
+// Native GPU texture formats for `upload_compressed_bindless`
+pub const FMT_RGBA8_UNORM: u32 = 1u32
+pub const FMT_SRGBA8_UNORM: u32 = 2u32
+pub const FMT_BC1_UNORM: u32 = 3u32
+pub const FMT_BC1_SRGB: u32 = 4u32
+pub const FMT_BC2_UNORM: u32 = 5u32
+pub const FMT_BC2_SRGB: u32 = 6u32
+pub const FMT_BC3_UNORM: u32 = 7u32
+pub const FMT_BC3_SRGB: u32 = 8u32
+pub const FMT_BC4_UNORM: u32 = 9u32
+pub const FMT_BC5_UNORM: u32 = 10u32
+pub const FMT_BC6H_UF16: u32 = 11u32
+pub const FMT_BC7_UNORM: u32 = 12u32
+pub const FMT_BC7_SRGB: u32 = 13u32
+pub const FMT_RGBA16_FLOAT: u32 = 14u32
+
+pub const PBR_FLAG_VCOLOR: u32 = 1u32
+pub const PBR_FLAG_WEAR: u32 = 2u32
+pub const PBR_FLAG_ORM: u32 = 4u32
+pub const PBR_FLAG_GLASS: u32 = 8u32
+pub const PBR_FLAG_THRUSTER: u32 = 16u32
+pub const PBR_FLAG_BARE_METAL: u32 = 32u32
+pub const PBR_FLAG_HIRES_PBR: u32 = 64u32
+pub const PBR_FLAG_TERRAIN_SPLAT: u32 = 128u32
+pub const PBR_FLAG_WATER: u32 = 256u32
+pub const PBR_FLAG_FOLIAGE: u32 = 512u32
+pub const PBR_FLAG_PLANET_ORBITAL: u32 = 1024u32
+pub const PBR_FLAG_LIGHTMAP: u32 = 2048u32
+pub const PBR_FLAG_OBSIDIAN_FLOOR: u32 = 4096u32
+pub const PBR_FLAG_UNLIT_EMISSIVE: u32 = 8192u32
+pub const PBR_FLAG_BINDLESS: u32 = 16384u32
+pub const PBR_FLAG_NORMAL_BC5: u32 = 32768u32
+pub const MAX_LIGHTS: u32 = 4096u32
+pub const MAX_VFX: u32 = 4096u32
+pub const MAX_BONES: u32 = 128u32
+pub const MAX_SKIN_SLOTS: u32 = 32u32
+
+pub const FEAT_SHADOWS: u32 = 1u32
+pub const FEAT_BLOOM: u32 = 2u32
+pub const FEAT_GPU_CULL: u32 = 4u32
+pub const FEAT_LIGHTS: u32 = 8u32
+pub const FEAT_GRID: u32 = 16u32
+pub const FEAT_SPACE_SKY: u32 = 32u32
+pub const FEAT_STUDIO_SKY: u32 = 64u32
+pub const FEAT_ATMO_SKY: u32 = 128u32
+pub const FEAT_LOW_ORBIT: u32 = 256u32
+pub const FEAT_GTAO: u32 = 512u32
+pub const FEAT_GALAXY_SKY: u32 = 1024u32
+pub const FEAT_HIZ_OCCLUSION: u32 = 2048u32
+pub const FEAT_MESHLETS: u32 = 4096u32
+pub const FEAT_TEMPORAL: u32 = 8192u32
+pub const FEAT_REFLEX: u32 = 16384u32
+pub const FEAT_VSM: u32 = 32768u32
+pub const FEAT_CLUSTERED_LIGHTS: u32 = 65536u32
+pub const FEAT_GI: u32 = 131072u32
+pub const FEAT_VOLUMETRICS: u32 = 262144u32
+pub const FEAT_RT_REFLECTIONS: u32 = 524288u32
+pub const FEAT_RT_SHADOWS: u32 = 1048576u32
+pub const FEAT_RT_GI: u32 = 2097152u32
+
+// Phase 3 Upscaler Backend IDs
+pub const UPSCALER_OFF: u32 = 0u32
+pub const UPSCALER_AUTO: u32 = 1u32
+pub const UPSCALER_TAAU: u32 = 2u32
+pub const UPSCALER_FSR: u32 = 3u32
+pub const UPSCALER_DLSS: u32 = 4u32
+pub const UPSCALER_XESS: u32 = 5u32
+
+// Phase 3 Quality Modes
+pub const QUALITY_NATIVE: u32 = 0u32
+pub const QUALITY_QUALITY: u32 = 1u32
+pub const QUALITY_BALANCED: u32 = 2u32
+pub const QUALITY_PERFORMANCE: u32 = 3u32
+pub const QUALITY_ULTRA_PERF: u32 = 4u32
+
+// Phase 3 & Phase 4 Debug Views
+pub const DEBUG_NONE: u32 = 0u32
+pub const DEBUG_MOTION_VECTORS: u32 = 1u32
+pub const DEBUG_LINEAR_DEPTH: u32 = 2u32
+pub const DEBUG_REACTIVE_MASK: u32 = 3u32
+pub const DEBUG_VSM_PAGES: u32 = 4u32
+pub const DEBUG_LIGHT_HEATMAP: u32 = 5u32
+pub const DEBUG_GI_RADIANCE: u32 = 6u32
+pub const DEBUG_VOLUMETRICS: u32 = 7u32
+pub const DEBUG_RT_REFLECTIONS: u32 = 8u32
+pub const DEBUG_RT_SHADOWS: u32 = 9u32
+
+// Phase 5 DirectStorage Compression Formats
+pub const COMPRESS_NONE: u32 = 0u32
+pub const COMPRESS_GDEFLATE: u32 = 1u32
+
+pub const VFX_BEAM: f32 = 0.0f32
+pub const VFX_GLOW: f32 = 1.0f32
+pub const VFX_RING: f32 = 2.0f32
+pub const VFX_SHIELD_RIPPLE: f32 = 3.0f32
+pub const VFX_EXPLOSION: f32 = 4.0f32
+pub const VFX_SCORCH_DECAL: f32 = 5.0f32
+
+/// Exact 64-byte hardware capability descriptor matching `TrRhiCaps`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct RhiCaps {
+    pub backend_id: u32 = 0u32
+    pub shader_model: u32 = 0u32
+    pub mesh_shader_tier: u32 = 0u32
+    pub raytracing_tier: u32 = 0u32
+    pub enhanced_barriers: u32 = 0u32
+    pub bindless_tier: u32 = 0u32
+    pub tearing_supported: u32 = 0u32
+    pub hdr_supported: u32 = 0u32
+    pub hdr_max_nits: f32 = 0.0f32
+    pub dedicated_vram_mb: u32 = 0u32
+    pub agility_sdk_ver: u32 = 0u32
+    pub vendor_dll_flags: u32 = 0u32
+    pub dcomp_supported: u32 = 0u32
+    pub nvrhi_header_ver: u32 = 0u32
+    pub surface_mode: u32 = 0u32
+    pub reserved0: u32 = 0u32
+}
+
+/// Exact 40-byte smoke/frame telemetry matching `TrRhiSmokeStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct SmokeStats {
+    pub gpu_us: u64 = 0u64
+    pub readback_us: u64 = 0u64
+    pub total_us: u64 = 0u64
+    pub draw_calls: u32 = 0u32
+    pub compute_dispatches: u32 = 0u32
+    pub swapchain_format: u32 = 0u32
+    pub status: u32 = 0u32
+}
+
+/// Exact 16-byte meshlet build telemetry matching `TrRhiMeshletStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct MeshletStats {
+    pub meshlet_count: u32 = 0u32
+    pub total_vertices: u32 = 0u32
+    pub total_triangles: u32 = 0u32
+    pub status: u32 = 0u32
+}
+
+/// Exact 16-byte Win32 thread window probe matching `TrRhiWindowProbe`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct WindowProbe {
+    pub hwnd: u64 = 0u64
+    pub style: u32 = 0u32
+    pub ex_style: u32 = 0u32
+}
+
+/// 48-byte additive HDR VFX primitive matching `TrRhiVfxInstance`.
+@repr(C, nopad) @derive(Copy)
+pub struct VfxInstanceGpu {
+    pub p0_rad: [f32; 4]
+    pub p1_kind: [f32; 4]
+    pub color_intensity: [f32; 4]
+}
+
+/// 40-byte C-ABI frame telemetry matching `TrRhiFrameStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct FrameStats {
+    pub compute_render_us: u64 = 0u64
+    pub readback_us: u64 = 0u64
+    pub total_us: u64 = 0u64
+    pub instance_count: u32 = 0u32
+    pub draw_calls: u32 = 0u32
+    pub backend_id: u32 = 0u32
+    pub status: u32 = 0u32
+}
+
+/// 32-byte rigid vertex layout matching `TrRhiVertex`.
+@repr(C, nopad) @derive(Copy)
+pub struct VertexGpu {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+}
+
+/// 64-byte GPU-skinned vertex layout matching `TrRhiSkinnedVertex`.
+@repr(C, nopad) @derive(Copy)
+pub struct SkinnedVertexGpu {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub joints: [u32; 4]
+    pub weights: [f32; 4]
+}
+
+/// 48-byte extended PBR vertex layout matching `TrRhiPbrVertex`.
+@repr(C, nopad) @derive(Copy)
+pub struct PbrVertexGpu {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub uv2: [f32; 2]
+    pub color: u32
+    pub pad: u32
+}
+
+/// 64-byte per-mesh PBR material descriptor matching `TrRhiMeshMaterial`.
+@repr(C, nopad) @derive(Copy)
+pub struct MeshMaterialGpu {
+    pub pbr_albedo_slot: u32 = 0u32
+    pub pbr_normal_slot: u32 = 0u32
+    pub pbr_orm_slot: u32 = 0u32
+    pub pbr_wear_slot: u32 = 0u32
+    pub pbr_flags: u32 = 0u32
+    pub uv_scale: f32 = 1.0f32
+    pub metallic_override: f32 = -1.0f32
+    pub roughness_override: f32 = -1.0f32
+    pub base_color: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    pub emissive_rgb: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+/// 464-byte frame parameters matching `TrRhiSceneParams`.
+@repr(C, nopad) @derive(Copy)
+pub struct SceneParamsGpu {
+    pub view_proj: [f32; 16]
+    pub inv_view_proj: [f32; 16]
+    pub light_vp: [f32; 16]
+    pub cam_pos: [f32; 4]
+    pub sun_dir_intensity: [f32; 4]
+    pub fog_color_density: [f32; 4]
+    pub post_params: [f32; 4]
+    pub feature_flags: u32 = 31u32
+    pub light_count: u32 = 0u32
+    pub total_instances: u32 = 0u32
+    pub time_sec: f32 = 0.0f32
+    pub light_vp1: [f32; 16] = [0.0f32; 16]
+    pub light_vp2: [f32; 16] = [0.0f32; 16]
+    pub csm_splits: [f32; 4] = [0.0f32; 4]
+    pub atmo_rayleigh: [f32; 4] = [0.0f32; 4]
+    pub atmo_mie_clouds: [f32; 4] = [0.0f32; 4]
+    pub atmo_ground_tint: [f32; 4] = [0.0f32; 4]
+}
+
+/// Exact 48-byte SM 6.6 bindless texture heap telemetry matching `TrRhiBindlessStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct BindlessStats {
+    pub vram_bytes: u64 = 0u64
+    pub live_textures: u32 = 0u32
+    pub heap_capacity: u32 = 0u32
+    pub max_capacity: u32 = 0u32
+    pub bc7_count: u32 = 0u32
+    pub bc6h_count: u32 = 0u32
+    pub bc5_count: u32 = 0u32
+    pub bc3_count: u32 = 0u32
+    pub bc1_count: u32 = 0u32
+    pub bc4_count: u32 = 0u32
+    pub rgba_count: u32 = 0u32
+}
+
+/// Exact 48-byte unified mega-buffer & meshlet geometry telemetry matching `TrRhiMegaMeshStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct MegaMeshStats {
+    pub mega_vram_bytes: u64 = 0u64
+    pub mesh_slots_used: u32 = 0u32
+    pub total_meshlets: u32 = 0u32
+    pub rigid_vertices: u32 = 0u32
+    pub skinned_vertices: u32 = 0u32
+    pub pbr_vertices: u32 = 0u32
+    pub total_indices: u32 = 0u32
+    pub mesh_shader_active: u32 = 0u32
+    pub hiz_mips: u32 = 0u32
+    pub hiz_pass2_enabled: u32 = 0u32
+    pub reserved0: u32 = 0u32
+}
+
+/// Exact 40-byte RTX-Remix style runtime asset override entry matching `TrRhiAssetOverride`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct AssetOverride {
+    pub key_hash: u64 = 0u64
+    pub scope: u32 = 0u32
+    pub priority: u32 = 0u32
+    pub mesh_slot: u32 = 0xFFFF_FFFFu32
+    pub bindless_albedo: u32 = 0u32
+    pub bindless_normal: u32 = 0u32
+    pub bindless_orm: u32 = 0u32
+    pub bindless_wear: u32 = 0u32
+    pub pbr_flags: u32 = 0u32
+}
+
+/// Exact 64-byte Phase 3 temporal upscaler & HDR configuration matching `TrRhiTemporalConfig`.
+@repr(C, nopad) @derive(Copy)
+pub struct TemporalConfig {
+    pub upscaler_mode: u32 = 0u32
+    pub quality_mode: u32 = 1u32
+    pub display_width: u32 = 0u32
+    pub display_height: u32 = 0u32
+    pub hdr_mode: u32 = 0u32
+    pub debug_view: u32 = 0u32
+    pub reflex_mode: u32 = 0u32
+    pub reset_history: u32 = 0u32
+    pub sharpness: f32 = 0.35f32
+    pub hdr_peak_nits: f32 = 1000.0f32
+    pub hdr_paper_white: f32 = 250.0f32
+    pub camera_near: f32 = 0.25f32
+    pub camera_far: f32 = 360.0f32
+    pub camera_fov_y: f32 = 0.86f32
+    pub frame_delta_ms: f32 = 16.67f32
+    pub exposure_bias: f32 = 1.0f32
+}
+
+/// Exact 64-byte Phase 3 temporal upscaler telemetry matching `TrRhiTemporalStats`.
+@repr(C, nopad) @derive(Copy, Show)
+pub struct TemporalStats {
+    pub frame_index: u64 = 0u64
+    pub upscale_us: u64 = 0u64
+    pub requested_upscaler: u32 = 0u32
+    pub active_upscaler: u32 = 0u32
+    pub quality_mode: u32 = 0u32
+    pub render_width: u32 = 0u32
+    pub render_height: u32 = 0u32
+    pub display_width: u32 = 0u32
+    pub display_height: u32 = 0u32
+    pub available_backends: u32 = 0u32
+    pub reflex_active: u32 = 0u32
+    pub tracked_entities: u32 = 0u32
+    pub jitter_x: f32 = 0.0f32
+    pub jitter_y: f32 = 0.0f32
+}
+
+/// Exact 64-byte Phase 4 lighting & atmosphere configuration matching `TrRhiLightingConfig`.
+@repr(C, nopad) @derive(Copy)
+pub struct LightingConfig {
+    pub enable_vsm: u32 = 0u32
+    pub enable_clustered: u32 = 0u32
+    pub enable_gi: u32 = 0u32
+    pub enable_volumetrics: u32 = 0u32
+    pub vsm_bias: f32 = 1.0f32
+    pub vsm_softness: f32 = 1.0f32
+    pub gi_intensity: f32 = 1.0f32
+    pub gi_ao_strength: f32 = 0.65f32
+    pub vol_density: f32 = 1.0f32
+    pub vol_height_falloff: f32 = 0.045f32
+    pub vol_scattering_g: f32 = 0.65f32
+    pub vol_smoke_intensity: f32 = 1.0f32
+    pub vol_nebula_intensity: f32 = 0.45f32
+    pub vol_color_r: f32 = 0.0f32
+    pub vol_color_g: f32 = 0.0f32
+    pub vol_color_b: f32 = 0.0f32
+}
+
+/// Exact 64-byte Phase 4 live lighting telemetry matching `TrRhiLightingStats`.
+@repr(C, nopad) @derive(Copy, Show)
+pub struct LightingStats {
+    pub vsm_active: u32 = 0u32
+    pub vsm_virtual_res: u32 = 0u32
+    pub vsm_phys_pages_total: u32 = 0u32
+    pub vsm_pages_requested: u32 = 0u32
+    pub vsm_pages_cached: u32 = 0u32
+    pub vsm_pages_dirty: u32 = 0u32
+    pub clustered_active: u32 = 0u32
+    pub active_lights: u32 = 0u32
+    pub total_clusters: u32 = 0u32
+    pub gi_active: u32 = 0u32
+    pub gi_voxels_total: u32 = 0u32
+    pub volumetrics_active: u32 = 0u32
+    pub froxels_total: u32 = 0u32
+    pub vsm_draws: u32 = 0u32
+    pub lighting_pass_us: u64 = 0u64
+}
+
+/// Exact 64-byte Phase 5 hardware ray tracing configuration matching `TrRhiRayTracingConfig`.
+@repr(C, nopad) @derive(Copy)
+pub struct RayTracingConfig {
+    pub enable_rt_reflections: u32 = 0u32
+    pub enable_rt_shadows: u32 = 0u32
+    pub enable_rt_gi: u32 = 0u32
+    pub half_res: u32 = 1u32
+    pub max_tlas_instances: u32 = 4096u32
+    pub blas_build_budget: u32 = 128u32
+    pub denoise_passes: u32 = 2u32
+    pub reset_history: u32 = 0u32
+    pub reflection_intensity: f32 = 1.0f32
+    pub roughness_cutoff: f32 = 0.72f32
+    pub max_ray_distance: f32 = 180.0f32
+    pub shadow_sun_radius: f32 = 0.018f32
+    pub shadow_blend: f32 = 0.85f32
+    pub rt_gi_intensity: f32 = 0.75f32
+    pub temporal_alpha: f32 = 0.14f32
+    pub normal_bias: f32 = 0.06f32
+}
+
+/// Exact 64-byte Phase 5 live hardware ray tracing telemetry matching `TrRhiRayTracingStats`.
+@repr(C, nopad) @derive(Copy, Show)
+pub struct RayTracingStats {
+    pub hw_supported: u32 = 0u32
+    pub rt_reflections_active: u32 = 0u32
+    pub rt_shadows_active: u32 = 0u32
+    pub rt_gi_active: u32 = 0u32
+    pub blas_built_total: u32 = 0u32
+    pub blas_compacted: u32 = 0u32
+    pub blas_skinned_refits: u32 = 0u32
+    pub tlas_instances: u32 = 0u32
+    pub trace_width: u32 = 0u32
+    pub trace_height: u32 = 0u32
+    pub denoise_passes: u32 = 0u32
+    pub fallback_active: u32 = 0u32
+    pub blas_tlas_us: u64 = 0u64
+    pub rt_pass_us: u64 = 0u64
+}
+
+/// Exact 64-byte Phase 5 DirectStorage / async IStreamQueue telemetry matching `TrRhiStreamStats`.
+@repr(C, nopad) @derive(Copy, Show)
+pub struct StreamStats {
+    pub dstorage_active: u32 = 0u32
+    pub gpu_decompression: u32 = 0u32
+    pub requests_submitted: u32 = 0u32
+    pub requests_completed: u32 = 0u32
+    pub pending_requests: u32 = 0u32
+    pub gdeflate_requests: u32 = 0u32
+    pub bytes_streamed: u64 = 0u64
+    pub gdeflate_bytes_in: u64 = 0u64
+    pub gdeflate_bytes_out: u64 = 0u64
+    pub last_submit_us: u64 = 0u64
+    pub peak_submit_us: u64 = 0u64
+}
+
+/// Raw `threert_rhi` C-ABI service capability.
+pub extern service RhiHost {
+    // Phase 0 Device & Probes
+    fn create(width: u32, height: u32, enable_validation: u32) -> u64 = "tr_rhi_create"
+    fn create_vulkan(width: u32, height: u32, enable_validation: u32) -> u64 = "tr_rhi_create_vulkan"
+    fn vulkan_available() -> u32 = "tr_rhi_vulkan_available"
+    fn create_scene(width: u32, height: u32, instance_cap: u32, enable_validation: u32) -> u64 = "tr_rhi_create_scene"
+    fn create_scene_vulkan(width: u32, height: u32, instance_cap: u32, enable_validation: u32) -> u64 = "tr_rhi_create_scene_vulkan"
+    fn destroy(handle: u64) = "tr_rhi_destroy"
+    fn query_caps(handle: u64, mut caps_out: RhiCaps) -> u32 = "tr_rhi_query_caps"
+    fn adapter_info(handle: u64, mut out: [u8]) -> u64 = "tr_rhi_adapter_info"
+    fn backend_id(handle: u64) -> u32 = "tr_rhi_backend_id"
+    fn has_bc_compression(handle: u64) -> u32 = "tr_rhi_has_bc_compression"
+    fn surface_format(handle: u64) -> u32 = "tr_rhi_surface_format"
+    fn render_smoke_rgba8(
+        handle: u64,
+        time_sec: f32,
+        mut rgba_out: [u8],
+        mut stats_out: SmokeStats,
+    ) -> u32 = "tr_rhi_render_smoke_rgba8"
+    fn attach_hwnd(
+        handle: u64,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        hdr_mode: u32,
+        vsync: u32,
+    ) -> u32 = "tr_rhi_attach_hwnd"
+    fn attach_dcomp_hwnd(
+        handle: u64,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        hdr_mode: u32,
+    ) -> u32 = "tr_rhi_attach_dcomp_hwnd"
+    fn attach_dcomp_underlay_hwnd(
+        handle: u64,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        hdr_mode: u32,
+    ) -> u32 = "tr_rhi_attach_dcomp_underlay_hwnd"
+    fn resize_surface(handle: u64, width: u32, height: u32, vsync: u32) -> u32 = "tr_rhi_resize_surface"
+    fn detach_surface(handle: u64) = "tr_rhi_detach_surface"
+    fn present_smoke(handle: u64, time_sec: f32, mut stats_out: SmokeStats) -> u32 = "tr_rhi_present_smoke"
+    fn create_test_hwnd(width: u32, height: u32, layered_dcomp: u32) -> u64 = "tr_rhi_create_test_hwnd"
+    fn destroy_test_hwnd(hwnd: u64) = "tr_rhi_destroy_test_hwnd"
+    fn build_meshlets_probe(
+        positions_xyz: [f32],
+        indices: [u32],
+        mut stats_out: MeshletStats,
+    ) -> u32 = "tr_rhi_build_meshlets_probe"
+    fn probe_vendor_dlls() -> u32 = "tr_rhi_probe_vendor_dlls"
+    fn probe_thread_window(mut out: WindowProbe) -> u32 = "tr_rhi_probe_thread_window"
+    fn probe_hwnd_dcomp(hwnd: u64) -> u32 = "tr_rhi_probe_hwnd_dcomp"
+
+    // Phase 1 Full Scene Renderer Parity
+    fn upload_mesh(handle: u64, slot: u32, vertices: [VertexGpu], indices: [u32]) -> u32 = "tr_rhi_upload_mesh"
+    fn upload_skinned_mesh(
+        handle: u64,
+        slot: u32,
+        skin_slot: u32,
+        bound_radius: f32,
+        vertices: [SkinnedVertexGpu],
+        indices: [u32],
+    ) -> u32 = "tr_rhi_upload_skinned_mesh"
+    fn update_skin_palette(handle: u64, skin_slot: u32, mat_floats: [f32]) -> u32 = "tr_rhi_update_skin_palette"
+    fn upload_pbr_mesh(handle: u64, slot: u32, vertices: [PbrVertexGpu], indices: [u32]) -> u32 = "tr_rhi_upload_pbr_mesh"
+    fn set_mesh_material(handle: u64, slot: u32, mat: MeshMaterialGpu) -> u32 = "tr_rhi_set_mesh_material"
+    fn upload_texture(handle: u64, slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "tr_rhi_upload_texture"
+    fn upload_normal_texture(handle: u64, slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "tr_rhi_upload_normal_texture"
+    fn upload_dds_texture(handle: u64, slot: u32, is_normal: u32, dds_bytes: [u8]) -> u32 = "tr_rhi_upload_dds_texture"
+    fn upload_pbr_bc3_mips(handle: u64, bank: u32, slot: u32, mip_count: u32, bc3_bytes: [u8]) -> u32 = "tr_rhi_upload_pbr_bc3_mips"
+    fn upload_pbr_rgba(handle: u64, bank: u32, slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "tr_rhi_upload_pbr_rgba"
+    fn set_vfx(handle: u64, vfx: [VfxInstanceGpu]) -> u32 = "tr_rhi_set_vfx"
+    fn render_scene_rgba8(
+        handle: u64,
+        params: SceneParamsGpu,
+        frustum_planes: [f32],
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+        lights: [threert_scene.PointLightGpu],
+        mut rgba_out: [u8],
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_rhi_render_scene_rgba8"
+    fn render_scene_present(
+        handle: u64,
+        params: SceneParamsGpu,
+        frustum_planes: [f32],
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+        lights: [threert_scene.PointLightGpu],
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_rhi_render_scene_present"
+    fn bench_scene_gpu(
+        handle: u64,
+        frames: u32,
+        params: SceneParamsGpu,
+        frustum_planes: [f32],
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+        lights: [threert_scene.PointLightGpu],
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_rhi_bench_scene_gpu"
+
+    // Phase 2 Uncapped SM 6.6 Bindless Heap, Mega-Buffer Telemetry & Asset Override Table
+    fn upload_dds_bindless(handle: u64, dds_bytes: [u8], is_srgb: u32) -> u32 = "tr_rhi_upload_dds_bindless"
+    fn upload_compressed_bindless(
+        handle: u64,
+        format_id: u32,
+        width: u32,
+        height: u32,
+        mip_count: u32,
+        data: [u8],
+    ) -> u32 = "tr_rhi_upload_compressed_bindless"
+    fn upload_rgba_bindless(
+        handle: u64,
+        width: u32,
+        height: u32,
+        is_srgb: u32,
+        gen_mips: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_rhi_upload_rgba_bindless"
+    fn release_bindless_texture(handle: u64, tex_id: u32) -> u32 = "tr_rhi_release_bindless_texture"
+    fn bindless_stats(handle: u64, mut stats_out: BindlessStats) -> u32 = "tr_rhi_bindless_stats"
+    fn mega_mesh_stats(handle: u64, mut stats_out: MegaMeshStats) -> u32 = "tr_rhi_mega_mesh_stats"
+    fn hash_asset_key(key: [u8]) -> u64 = "tr_rhi_hash_asset_key"
+    fn register_asset_override(handle: u64, ov: AssetOverride) -> u32 = "tr_rhi_register_asset_override"
+    fn resolve_asset_override(handle: u64, key_hash: u64, max_scope: u32, mut ov_out: AssetOverride) -> u32 = "tr_rhi_resolve_asset_override"
+    fn clear_asset_overrides(handle: u64) = "tr_rhi_clear_asset_overrides"
+
+    // Phase 3 Temporal Upscaling (DLSS / FSR / XeSS / TAAU), Motion Vectors, Reflex & True HDR
+    fn configure_temporal(handle: u64, cfg: TemporalConfig) -> u32 = "tr_rhi_configure_temporal"
+    fn set_instance_ids(handle: u64, entity_ids: [u64]) -> u32 = "tr_rhi_set_instance_ids"
+    fn reset_temporal_history(handle: u64) -> u32 = "tr_rhi_reset_temporal_history"
+    fn temporal_stats(handle: u64, mut stats_out: TemporalStats) -> u32 = "tr_rhi_temporal_stats"
+    fn reflex_sleep(handle: u64) -> u32 = "tr_rhi_reflex_sleep"
+
+    // Phase 4 16K VSM, 4,096+ Clustered Lights, Brixel GI & 160x90x64 Froxel Volumetrics
+    fn configure_lighting(handle: u64, cfg: LightingConfig) -> u32 = "tr_rhi_configure_lighting"
+    fn lighting_stats(handle: u64, mut stats_out: LightingStats) -> u32 = "tr_rhi_lighting_stats"
+
+    // Phase 5 Hardware Ray Tracing (DXR 1.1 / Vulkan 1.3 RayQuery) & DirectStorage 1.4.0 GPU Streaming
+    fn configure_raytracing(handle: u64, cfg: RayTracingConfig) -> u32 = "tr_rhi_configure_raytracing"
+    fn raytracing_stats(handle: u64, mut stats_out: RayTracingStats) -> u32 = "tr_rhi_raytracing_stats"
+    fn stream_submit_file_dds(
+        handle: u64,
+        path_utf8: [u8],
+        file_offset: u64,
+        file_bytes: u32,
+        is_srgb: u32,
+    ) -> u32 = "tr_rhi_stream_submit_file_dds"
+    fn stream_submit_memory_texture(
+        handle: u64,
+        format_id: u32,
+        width: u32,
+        height: u32,
+        mip_count: u32,
+        compression_fmt: u32,
+        uncompressed_bytes: u32,
+        data: [u8],
+    ) -> u32 = "tr_rhi_stream_submit_memory_texture"
+    fn stream_gdeflate_compress(
+        handle: u64,
+        src: [u8],
+        mut dst_out: [u8],
+        mut out_len: u64,
+    ) -> u32 = "tr_rhi_stream_gdeflate_compress"
+    fn stream_poll(handle: u64) -> u32 = "tr_rhi_stream_poll"
+    fn stream_flush(handle: u64) -> u32 = "tr_rhi_stream_flush"
+    fn stream_stats(handle: u64, mut stats_out: StreamStats) -> u32 = "tr_rhi_stream_stats"
+}
+
+pub fn upscaler_name(id: u32) -> str {
+    match id {
+        0u32 => "Off"
+        1u32 => "Auto"
+        2u32 => "TAAU"
+        3u32 => "FSR"
+        4u32 => "DLSS"
+        5u32 => "XeSS"
+        _ => "Off"
+    }
+}
+
+pub fn quality_name(id: u32) -> str {
+    match id {
+        0u32 => "Native"
+        1u32 => "Quality"
+        2u32 => "Balanced"
+        3u32 => "Perf"
+        4u32 => "UltraPerf"
+        _ => "Quality"
+    }
+}
+
+pub fn backend_name(id: u32) -> str {
+    match id {
+        4u32 => "NVRHI-D3D12"
+        6u32 => "NVRHI-Vulkan"
+        _ => "Unknown"
+    }
+}
+
+/// Owned lightweight Phase 0 NVRHI DX12 device handle (smoke & capability probes).
+pub struct RhiDevice {
+    priv handle: u64
+    pub width: u32
+    pub height: u32
+}
+
+pub fn vulkan_available() -> bool needs { RhiHost } {
+    RhiHost.vulkan_available() != 0u32
+}
+
+pub fn RhiDevice.open(width: u32, height: u32, validation: bool) -> RhiDevice needs { RhiHost } {
+    let h = RhiHost.create(width, height, if validation { 1u32 } else { 0u32 })
+    RhiDevice { handle: h, width, height }
+}
+
+pub fn RhiDevice.open_vulkan(width: u32, height: u32, validation: bool) -> RhiDevice needs { RhiHost } {
+    let h = RhiHost.create_vulkan(width, height, if validation { 1u32 } else { 0u32 })
+    RhiDevice { handle: h, width, height }
+}
+
+pub fn RhiDevice.is_open(d: RhiDevice) -> bool { d.handle != 0u64 }
+
+pub fn RhiDevice.close(mut d: RhiDevice) needs { RhiHost } {
+    if d.handle != 0u64 {
+        RhiHost.destroy(d.handle)
+        d.handle = 0u64
+    }
+}
+
+pub fn RhiDevice.caps(d: RhiDevice) -> RhiCaps needs { RhiHost } {
+    let out = RhiCaps {}
+    if d.handle != 0u64 {
+        let _ = RhiHost.query_caps(d.handle, mut out)
+    }
+    out
+}
+
+pub fn RhiDevice.adapter_info(d: RhiDevice) -> str needs { RhiHost } {
+    if d.handle == 0u64 { return "Unavailable" }
+    let buf = Vec.with_capacity<u8>(256u64)
+    for _i in 0u64..256u64 { buf.push(0u8) }
+    let n = RhiHost.adapter_info(d.handle, mut buf.items.slice_mut(0u64, 256u64))
+    if n == 0u64 { return "Unknown GPU" }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => "Unknown GPU" }
+}
+
+pub fn RhiDevice.render_smoke_rgba8(
+    d: RhiDevice,
+    time_sec: f32,
+    mut rgba_out: [u8],
+    mut stats_out: SmokeStats,
+) -> bool needs { RhiHost } {
+    d.handle != 0u64 && RhiHost.render_smoke_rgba8(d.handle, time_sec, mut rgba_out, mut stats_out) != 0u32
+}
+
+pub fn RhiDevice.attach_hwnd(d: RhiDevice, hwnd: u64, width: u32, height: u32, hdr_mode: u32, vsync: bool) -> bool needs { RhiHost } {
+    d.handle != 0u64 && RhiHost.attach_hwnd(d.handle, hwnd, width, height, hdr_mode, if vsync { 1u32 } else { 0u32 }) != 0u32
+}
+
+pub fn RhiDevice.attach_dcomp_hwnd(d: RhiDevice, hwnd: u64, width: u32, height: u32, hdr_mode: u32) -> bool needs { RhiHost } {
+    d.handle != 0u64 && RhiHost.attach_dcomp_hwnd(d.handle, hwnd, width, height, hdr_mode) != 0u32
+}
+
+pub fn RhiDevice.attach_dcomp_underlay_hwnd(d: RhiDevice, hwnd: u64, width: u32, height: u32, hdr_mode: u32) -> bool needs { RhiHost } {
+    d.handle != 0u64 && RhiHost.attach_dcomp_underlay_hwnd(d.handle, hwnd, width, height, hdr_mode) != 0u32
+}
+
+pub fn RhiDevice.resize_surface(d: RhiDevice, width: u32, height: u32, vsync: bool) -> bool needs { RhiHost } {
+    d.handle != 0u64 && RhiHost.resize_surface(d.handle, width, height, if vsync { 1u32 } else { 0u32 }) != 0u32
+}
+
+pub fn RhiDevice.detach_surface(d: RhiDevice) needs { RhiHost } {
+    if d.handle != 0u64 { RhiHost.detach_surface(d.handle) }
+}
+
+pub fn RhiDevice.present_smoke(d: RhiDevice, time_sec: f32, mut stats_out: SmokeStats) -> bool needs { RhiHost } {
+    d.handle != 0u64 && RhiHost.present_smoke(d.handle, time_sec, mut stats_out) != 0u32
+}
+
+/// Owned Phase 1 NVRHI DX12 full-scene renderer handle (1:1 parity with `threert_wgpu.Renderer` + HDR/DComp).
+pub struct Renderer {
+    priv handle: u64
+    pub width: u32
+    pub height: u32
+    pub instance_cap: u32
+}
+
+pub fn Renderer.open(width: u32, height: u32, instance_cap: u32) -> Renderer needs { RhiHost } {
+    let handle = RhiHost.create_scene(width, height, instance_cap, 0u32)
+    Renderer { handle, width, height, instance_cap }
+}
+
+pub fn Renderer.open_vulkan(width: u32, height: u32, instance_cap: u32) -> Renderer needs { RhiHost } {
+    let handle = RhiHost.create_scene_vulkan(width, height, instance_cap, 0u32)
+    Renderer { handle, width, height, instance_cap }
+}
+
+pub fn Renderer.open_vulkan_validated(width: u32, height: u32, instance_cap: u32) -> Renderer needs { RhiHost } {
+    let handle = RhiHost.create_scene_vulkan(width, height, instance_cap, 1u32)
+    Renderer { handle, width, height, instance_cap }
+}
+
+pub fn Renderer.closed() -> Renderer {
+    Renderer { handle: 0u64, width: 0u32, height: 0u32, instance_cap: 0u32 }
+}
+
+pub fn Renderer.open_validated(width: u32, height: u32, instance_cap: u32) -> Renderer needs { RhiHost } {
+    let handle = RhiHost.create_scene(width, height, instance_cap, 1u32)
+    Renderer { handle, width, height, instance_cap }
+}
+
+pub fn Renderer.is_open(r: Renderer) -> bool { r.handle != 0u64 }
+
+pub fn Renderer.caps(r: Renderer) -> RhiCaps needs { RhiHost } {
+    let out = RhiCaps {}
+    if r.handle != 0u64 { let _ = RhiHost.query_caps(r.handle, mut out) }
+    out
+}
+
+pub fn Renderer.adapter_info(r: Renderer) -> str needs { RhiHost } {
+    if r.handle == 0u64 { return "Unavailable" }
+    let buf = Vec.with_capacity<u8>(256u64)
+    for _i in 0u64..256u64 { buf.push(0u8) }
+    let n = RhiHost.adapter_info(r.handle, mut buf.items.slice_mut(0u64, 256u64))
+    if n == 0u64 { return "Unknown GPU" }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => "Unknown GPU" }
+}
+
+pub fn Renderer.backend_id(r: Renderer) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { 0u32 } else { RhiHost.backend_id(r.handle) }
+}
+
+pub fn Renderer.has_bc_compression(r: Renderer) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.has_bc_compression(r.handle) != 0u32
+}
+
+pub fn Renderer.upload_mesh(r: Renderer, slot: u32, vertices: [VertexGpu], indices: [u32]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.upload_mesh(r.handle, slot, vertices, indices) == 1u32
+}
+
+pub fn Renderer.upload_skinned_mesh(
+    r: Renderer,
+    slot: u32,
+    skin_slot: u32,
+    bound_radius: f32,
+    vertices: [SkinnedVertexGpu],
+    indices: [u32],
+) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.upload_skinned_mesh(r.handle, slot, skin_slot, bound_radius, vertices, indices) == 1u32
+}
+
+pub fn Renderer.update_skin_palette(r: Renderer, skin_slot: u32, mat_floats: [f32]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.update_skin_palette(r.handle, skin_slot, mat_floats) == 1u32
+}
+
+pub fn Renderer.upload_pbr_mesh(r: Renderer, slot: u32, vertices: [PbrVertexGpu], indices: [u32]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.upload_pbr_mesh(r.handle, slot, vertices, indices) == 1u32
+}
+
+pub fn Renderer.set_mesh_material(r: Renderer, slot: u32, mat: MeshMaterialGpu) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.set_mesh_material(r.handle, slot, mat) == 1u32
+}
+
+pub fn Renderer.upload_texture(r: Renderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.upload_texture(r.handle, slot, width, height, rgba) == 1u32
+}
+
+pub fn Renderer.upload_normal_texture(r: Renderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.upload_normal_texture(r.handle, slot, width, height, rgba) == 1u32
+}
+
+pub fn Renderer.upload_dds_texture(r: Renderer, slot: u32, is_normal: bool, dds_bytes: [u8]) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.upload_dds_texture(r.handle, slot, if is_normal { 1u32 } else { 0u32 }, dds_bytes)
+}
+
+pub fn Renderer.upload_pbr_bc3_mips(r: Renderer, bank: u32, slot: u32, mip_count: u32, bc3_bytes: [u8]) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.upload_pbr_bc3_mips(r.handle, bank, slot, mip_count, bc3_bytes)
+}
+
+pub fn Renderer.upload_pbr_rgba(r: Renderer, bank: u32, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.upload_pbr_rgba(r.handle, bank, slot, width, height, rgba) == 1u32
+}
+
+pub fn Renderer.set_vfx(r: Renderer, vfx: [VfxInstanceGpu]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.set_vfx(r.handle, vfx) == 1u32
+}
+
+pub fn Renderer.attach_surface_hwnd(r: Renderer, hwnd: u64, width: u32, height: u32, hdr_mode: u32, vsync: bool) -> bool needs { RhiHost } {
+    r.handle != 0u64 && hwnd != 0u64 && RhiHost.attach_hwnd(r.handle, hwnd, width, height, hdr_mode, if vsync { 1u32 } else { 0u32 }) == 1u32
+}
+
+pub fn Renderer.attach_dcomp_hwnd(r: Renderer, hwnd: u64, width: u32, height: u32, hdr_mode: u32) -> bool needs { RhiHost } {
+    r.handle != 0u64 && hwnd != 0u64 && RhiHost.attach_dcomp_hwnd(r.handle, hwnd, width, height, hdr_mode) == 1u32
+}
+
+pub fn Renderer.attach_dcomp_underlay_hwnd(r: Renderer, hwnd: u64, width: u32, height: u32, hdr_mode: u32) -> bool needs { RhiHost } {
+    r.handle != 0u64 && hwnd != 0u64 && RhiHost.attach_dcomp_underlay_hwnd(r.handle, hwnd, width, height, hdr_mode) == 1u32
+}
+
+pub fn Renderer.resize_surface(r: Renderer, width: u32, height: u32, vsync: bool) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.resize_surface(r.handle, width, height, if vsync { 1u32 } else { 0u32 }) == 1u32
+}
+
+pub fn Renderer.detach_surface(r: Renderer) needs { RhiHost } {
+    if r.handle != 0u64 { RhiHost.detach_surface(r.handle) }
+}
+
+pub fn Renderer.surface_format(r: Renderer) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { 0u32 } else { RhiHost.surface_format(r.handle) }
+}
+
+pub fn Renderer.render_scene_rgba8(
+    r: Renderer,
+    params: SceneParamsGpu,
+    frustum_planes: [f32],
+    instances: [threert_scene.InstanceGpu],
+    mesh_offsets: [u32],
+    mesh_counts: [u32],
+    lights: [threert_scene.PointLightGpu],
+    mut rgba_out: [u8],
+    mut stats_out: FrameStats,
+) -> bool needs { RhiHost } {
+    if r.handle == 0u64 { return false }
+    RhiHost.render_scene_rgba8(
+        r.handle, params, frustum_planes, instances,
+        mesh_offsets, mesh_counts, lights, mut rgba_out, mut stats_out,
+    ) == 1u32
+}
+
+pub fn Renderer.render_scene_present(
+    r: Renderer,
+    params: SceneParamsGpu,
+    frustum_planes: [f32],
+    instances: [threert_scene.InstanceGpu],
+    mesh_offsets: [u32],
+    mesh_counts: [u32],
+    lights: [threert_scene.PointLightGpu],
+    mut stats_out: FrameStats,
+) -> bool needs { RhiHost } {
+    if r.handle == 0u64 { return false }
+    RhiHost.render_scene_present(
+        r.handle, params, frustum_planes, instances,
+        mesh_offsets, mesh_counts, lights, mut stats_out,
+    ) == 1u32
+}
+
+pub fn Renderer.bench_scene_gpu(
+    r: Renderer,
+    frames: u32,
+    params: SceneParamsGpu,
+    frustum_planes: [f32],
+    instances: [threert_scene.InstanceGpu],
+    mesh_offsets: [u32],
+    mesh_counts: [u32],
+    lights: [threert_scene.PointLightGpu],
+    mut stats_out: FrameStats,
+) -> bool needs { RhiHost } {
+    if r.handle == 0u64 { return false }
+    RhiHost.bench_scene_gpu(
+        r.handle, frames, params, frustum_planes, instances,
+        mesh_offsets, mesh_counts, lights, mut stats_out,
+    ) == 1u32
+}
+
+pub fn Renderer.upload_dds_bindless(r: Renderer, dds_bytes: [u8], is_srgb: bool) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.upload_dds_bindless(r.handle, dds_bytes, if is_srgb { 1u32 } else { 0u32 })
+}
+
+pub fn Renderer.upload_compressed_bindless(
+    r: Renderer,
+    format_id: u32,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    data: [u8],
+) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.upload_compressed_bindless(r.handle, format_id, width, height, mip_count, data)
+}
+
+pub fn Renderer.upload_rgba_bindless(
+    r: Renderer,
+    width: u32,
+    height: u32,
+    is_srgb: bool,
+    gen_mips: bool,
+    rgba: [u8],
+) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.upload_rgba_bindless(
+        r.handle, width, height,
+        if is_srgb { 1u32 } else { 0u32 },
+        if gen_mips { 1u32 } else { 0u32 },
+        rgba,
+    )
+}
+
+pub fn Renderer.release_bindless_texture(r: Renderer, tex_id: u32) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.release_bindless_texture(r.handle, tex_id) == 1u32
+}
+
+pub fn Renderer.bindless_stats(r: Renderer) -> BindlessStats needs { RhiHost } {
+    let out = BindlessStats {}
+    if r.handle != 0u64 { let _ = RhiHost.bindless_stats(r.handle, mut out) }
+    out
+}
+
+pub fn Renderer.mega_mesh_stats(r: Renderer) -> MegaMeshStats needs { RhiHost } {
+    let out = MegaMeshStats {}
+    if r.handle != 0u64 { let _ = RhiHost.mega_mesh_stats(r.handle, mut out) }
+    out
+}
+
+pub fn hash_asset_key(key: str) -> u64 needs { RhiHost } {
+    let kb = std.bytes.of_str(key)
+    RhiHost.hash_asset_key(kb.view_of())
+}
+
+pub fn Renderer.register_asset_override(r: Renderer, ov: AssetOverride) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.register_asset_override(r.handle, ov) == 1u32
+}
+
+pub fn Renderer.resolve_asset_override(r: Renderer, key_hash: u64, max_scope: u32, mut ov_out: AssetOverride) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.resolve_asset_override(r.handle, key_hash, max_scope, mut ov_out) == 1u32
+}
+
+pub fn Renderer.clear_asset_overrides(r: Renderer) needs { RhiHost } {
+    if r.handle != 0u64 { RhiHost.clear_asset_overrides(r.handle) }
+}
+
+pub fn Renderer.configure_temporal(r: Renderer, cfg: TemporalConfig) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.configure_temporal(r.handle, cfg) == 1u32
+}
+
+pub fn Renderer.set_instance_ids(r: Renderer, entity_ids: [u64]) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.set_instance_ids(r.handle, entity_ids) == 1u32
+}
+
+pub fn Renderer.reset_temporal_history(r: Renderer) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.reset_temporal_history(r.handle) == 1u32
+}
+
+pub fn Renderer.temporal_stats(r: Renderer) -> TemporalStats needs { RhiHost } {
+    let out = TemporalStats {}
+    if r.handle != 0u64 { let _ = RhiHost.temporal_stats(r.handle, mut out) }
+    out
+}
+
+pub fn Renderer.reflex_sleep(r: Renderer) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.reflex_sleep(r.handle) == 1u32
+}
+
+pub fn Renderer.configure_lighting(r: Renderer, cfg: LightingConfig) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.configure_lighting(r.handle, cfg) == 1u32
+}
+
+pub fn Renderer.lighting_stats(r: Renderer) -> LightingStats needs { RhiHost } {
+    let out = LightingStats {}
+    if r.handle != 0u64 { let _ = RhiHost.lighting_stats(r.handle, mut out) }
+    out
+}
+
+pub fn Renderer.configure_raytracing(r: Renderer, cfg: RayTracingConfig) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.configure_raytracing(r.handle, cfg) == 1u32
+}
+
+pub fn Renderer.raytracing_stats(r: Renderer) -> RayTracingStats needs { RhiHost } {
+    let out = RayTracingStats {}
+    if r.handle != 0u64 { let _ = RhiHost.raytracing_stats(r.handle, mut out) }
+    out
+}
+
+pub fn Renderer.stream_submit_file_dds(
+    r: Renderer,
+    path: str,
+    file_offset: u64,
+    file_bytes: u32,
+    is_srgb: bool,
+) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    let pb = std.bytes.of_str(path)
+    RhiHost.stream_submit_file_dds(r.handle, pb.view_of(), file_offset, file_bytes, if is_srgb { 1u32 } else { 0u32 })
+}
+
+pub fn Renderer.stream_submit_memory_texture(
+    r: Renderer,
+    format_id: u32,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    compression_fmt: u32,
+    uncompressed_bytes: u32,
+    data: [u8],
+) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.stream_submit_memory_texture(
+        r.handle, format_id, width, height, mip_count, compression_fmt, uncompressed_bytes, data,
+    )
+}
+
+pub fn Renderer.stream_gdeflate_compress(
+    r: Renderer,
+    src: [u8],
+    mut dst_out: [u8],
+    mut out_len: u64,
+) -> bool needs { RhiHost } {
+    r.handle != 0u64 && RhiHost.stream_gdeflate_compress(r.handle, src, mut dst_out, mut out_len) == 1u32
+}
+
+pub fn Renderer.stream_poll(r: Renderer) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.stream_poll(r.handle)
+}
+
+pub fn Renderer.stream_flush(r: Renderer) -> u32 needs { RhiHost } {
+    if r.handle == 0u64 { return 0u32 }
+    RhiHost.stream_flush(r.handle)
+}
+
+pub fn Renderer.stream_stats(r: Renderer) -> StreamStats needs { RhiHost } {
+    let out = StreamStats {}
+    if r.handle != 0u64 { let _ = RhiHost.stream_stats(r.handle, mut out) }
+    out
+}
+
+pub fn Renderer.close(mut r: Renderer) needs { RhiHost } {
+    if r.handle != 0u64 {
+        RhiHost.destroy(r.handle)
+        r.handle = 0u64
+    }
+}

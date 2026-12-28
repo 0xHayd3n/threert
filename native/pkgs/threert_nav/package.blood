@@ -1,0 +1,8 @@
+/// Pure-Blood A* Grid Pathfinding, Terrain Slope Cost Map, and 2D Crowd Steering (`threert_nav`).
+Package {
+    name: "threert_nav"
+    deps: [
+        Dep { name: "threert_math" }
+        Dep { name: "threert_assets" }
+    ]
+}

@@ -1,0 +1,262 @@
+/// Three-Rattle Native Skeletal Rig, IK & Skinning Engine (`threert_rig`):
+/// - Topological `Skeleton` with automatic inverse bind matrices
+/// - `Pose` sampling & linear/slerp blending + C2 velocity-preserving `PoseInertializer`
+/// - Exact rigid-length analytic 2-bone IK solver (`solve_two_bone_ik`)
+/// - SIMD4 single-rig skinning + multi-core `PoolTasks` batch rig atlas evaluator
+namespace threert_rig
+
+pub struct Skeleton {
+    pub bone_count: u32
+    pub parents: Vec<i32>
+    pub bind_pos: Vec<threert_math.Vec3>
+    pub bind_rot: Vec<threert_math.Quat>
+    pub bind_scale: Vec<threert_math.Vec3>
+    pub inv_bind: Vec<f32> // bone_count * 16 column-major Mat4s
+}
+
+pub struct Pose {
+    pub pos: Vec<threert_math.Vec3>
+    pub rot: Vec<threert_math.Quat>
+    pub scale: Vec<threert_math.Vec3>
+}
+
+pub fn Skeleton.new(
+    move parents: Vec<i32>,
+    move bind_pos: Vec<threert_math.Vec3>,
+    move bind_rot: Vec<threert_math.Quat>,
+    move bind_scale: Vec<threert_math.Vec3>,
+) -> Skeleton {
+    let n = parents.len()
+    let world = Vec.with_capacity<f32>(n * 16u64)
+    let inv_bind = Vec.with_capacity<f32>(n * 16u64)
+    let z: u64 = 0u64
+    while z < n * 16u64 {
+        world.push(0.0f32)
+        inv_bind.push(0.0f32)
+        z = z + 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let local = threert_math.Mat4.compose_trs(bind_pos[i], bind_rot[i], bind_scale[i])
+        let mb = i * 16u64
+        let p = parents[i]
+        let wm = if p >= 0i32 && p.to_u64() < i {
+            let pb = p.to_u64() * 16u64
+            let pm = threert_math.Mat4 {
+                m: [
+                    world[pb], world[pb+1u64], world[pb+2u64], world[pb+3u64],
+                    world[pb+4u64], world[pb+5u64], world[pb+6u64], world[pb+7u64],
+                    world[pb+8u64], world[pb+9u64], world[pb+10u64], world[pb+11u64],
+                    world[pb+12u64], world[pb+13u64], world[pb+14u64], world[pb+15u64],
+                ]
+            }
+            pm.mul(local)
+        } else {
+            local
+        }
+        let inv = match wm.invert() {
+            .Some(v) => v
+            .None => threert_math.Mat4.identity()
+        }
+        let k: u64 = 0u64
+        while k < 16u64 {
+            world[mb + k] = wm.m[k]
+            inv_bind[mb + k] = inv.m[k]
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+
+    Skeleton {
+        bone_count: n.to_u32()
+        parents
+        bind_pos
+        bind_rot
+        bind_scale
+        inv_bind
+    }
+}
+
+pub fn Pose.from_bind(skel: Skeleton) -> Pose {
+    let n = skel.bone_count.to_u64()
+    let pos = Vec.with_capacity<threert_math.Vec3>(n)
+    let rot = Vec.with_capacity<threert_math.Quat>(n)
+    let scale = Vec.with_capacity<threert_math.Vec3>(n)
+    let i: u64 = 0u64
+    while i < n {
+        pos.push(skel.bind_pos[i])
+        rot.push(skel.bind_rot[i])
+        scale.push(skel.bind_scale[i])
+        i = i + 1u64
+    }
+    Pose { pos, rot, scale }
+}
+
+/// Blends `a` and `b` by factor `t` in `[0, 1]` into `out` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn Pose.blend_into(a: Pose, b: Pose, t_in: f32, mut out: Pose) {
+    let t = std.f32.clamp(t_in, 0.0f32, 1.0f32)
+    let n = out.pos.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.pos[i] = a.pos[i].lerp(b.pos[i], t)
+        out.rot[i] = a.rot[i].slerp(b.rot[i], t)
+        out.scale[i] = a.scale[i].lerp(b.scale[i], t)
+        i = i + 1u64
+    }
+}
+
+/// Analytic 2-bone rigid IK solver (hip -> knee -> ankle) with pole-vector plane control.
+/// Strictly preserves original thigh `|knee - hip|` and shin `|ankle - knee|` lengths.
+@budget(max_heap_allocs: 0)
+pub fn solve_two_bone_ik(
+    hip: threert_math.Vec3,
+    knee: threert_math.Vec3,
+    ankle: threert_math.Vec3,
+    target: threert_math.Vec3,
+    pole: threert_math.Vec3,
+) -> (threert_math.Vec3, threert_math.Vec3) {
+    let len1 = knee.sub(hip).len()
+    let len2 = ankle.sub(knee).len()
+    if len1 < 1.0e-5f32 || len2 < 1.0e-5f32 {
+        return (knee, ankle)
+    }
+
+    let to_target = target.sub(hip)
+    let raw_dist = to_target.len()
+    let min_dist = std.f32.abs(len1 - len2) + 1.0e-4f32
+    let max_dist = (len1 + len2) - 1.0e-4f32
+    let dist = std.f32.clamp(raw_dist, min_dist, max_dist)
+    let dir = if raw_dist > 1.0e-6f32 { to_target.scale(1.0f32 / raw_dist) } else { threert_math.Vec3.new(0.0f32, -1.0f32, 0.0f32) }
+
+    // Law of cosines for hip-to-knee projection along `dir` and perpendicular offset toward `pole`
+    let cos_a = std.f32.clamp((len1 * len1 + dist * dist - len2 * len2) / (2.0f32 * len1 * dist), -1.0f32, 1.0f32)
+    let sin_a = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - cos_a * cos_a))
+
+    // Construct orthonormal bend axis pointing toward pole vector
+    let pole_vec = pole.sub(hip)
+    let perp_raw = pole_vec.sub(dir.scale(pole_vec.dot(dir)))
+    let perp = if perp_raw.len_sq() > 1.0e-8f32 {
+        perp_raw.normalize()
+    } else {
+        let fallback = if std.f32.abs(dir.y) < 0.9f32 {
+            threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        } else {
+            threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+        }
+        fallback.cross(dir).normalize()
+    }
+
+    let new_knee = hip.add(dir.scale(len1 * cos_a)).add(perp.scale(len1 * sin_a))
+    let new_ankle = hip.add(dir.scale(dist))
+    (new_knee, new_ankle)
+}
+
+/// Evaluates forward kinematics + SIMD4 `world[b] * inv_bind[b]` skin palette for one rig.
+/// `world_scratch` and `out_skin` must each have at least `skel.bone_count * 16` floats.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn eval_skin_palette_simd(
+    skel: Skeleton,
+    pose: Pose,
+    mut world_scratch: [f32],
+    mut out_skin: [f32],
+) -> u32 {
+    let n = skel.bone_count.to_u64()
+    if n == 0u64 || world_scratch.len() < n * 16u64 || out_skin.len() < n * 16u64 {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let local = threert_math.Mat4.compose_trs(pose.pos[i], pose.rot[i], pose.scale[i])
+        let mb = i * 16u64
+        let p = skel.parents[i]
+        if p >= 0i32 && p.to_u64() < i {
+            let pb = p.to_u64() * 16u64
+            let pm: [f32; 16] = [
+                world_scratch[pb],        world_scratch[pb + 1u64],  world_scratch[pb + 2u64],  world_scratch[pb + 3u64],
+                world_scratch[pb + 4u64], world_scratch[pb + 5u64],  world_scratch[pb + 6u64],  world_scratch[pb + 7u64],
+                world_scratch[pb + 8u64], world_scratch[pb + 9u64],  world_scratch[pb + 10u64], world_scratch[pb + 11u64],
+                world_scratch[pb + 12u64], world_scratch[pb + 13u64], world_scratch[pb + 14u64], world_scratch[pb + 15u64],
+            ]
+            threert_math.mat4_mul_slice_simd(pm, 0u64, local.m, 0u64, mut world_scratch, mb)
+        } else {
+            let k: u64 = 0u64
+            while k < 16u64 { world_scratch[mb + k] = local.m[k]; k = k + 1u64 }
+        }
+        threert_math.mat4_mul_slice_simd(world_scratch, mb, skel.inv_bind.view_of(), mb, mut out_skin, mb)
+        i = i + 1u64
+    }
+    skel.bone_count
+}
+
+/// Evaluates `rig_count` packed TRS rig poses (`rig_count * bone_count * 10` floats) into a flat GPU
+/// joint atlas (`rig_count * bone_count * 16` floats) across all CPU cores via `PoolTasks`.
+pub fn eval_skin_batch_parallel(
+    parents: [i32],
+    inv_bind: [f32],
+    bone_count: u32,
+    poses_trs: [f32],
+    rig_count: u32,
+    mut out_atlas: [f32],
+) -> u32 needs { std.tasks.Tasks } {
+    let bones = bone_count.to_u64()
+    let rigs = rig_count.to_u64()
+    if bones == 0u64 || rigs == 0u64 || parents.len() < bones || inv_bind.len() < bones * 16u64 {
+        return 0u32
+    }
+    let rig_mat_floats = bones * 16u64
+    let rig_trs_floats = bones * 10u64
+    if poses_trs.len() < rigs * rig_trs_floats || out_atlas.len() < rigs * rig_mat_floats {
+        return 0u32
+    }
+
+    // Chunk by 16 rigs per worker task -> disjoint output slices in `out_atlas`!
+    let chunk_rigs: u64 = 16u64
+    let chunk_floats = chunk_rigs * rig_mat_floats
+    let out_used = out_atlas[0u64..(rigs * rig_mat_floats)]
+    let _ = out_used
+
+    std.tasks.par_for_chunks_mut(mut out_atlas, chunk_floats) { ci, mut sub_out =>
+        let local_rigs = sub_out.len() / rig_mat_floats
+        let world_buf = Vec.with_capacity<f32>(rig_mat_floats)
+        let z: u64 = 0u64
+        while z < rig_mat_floats { world_buf.push(0.0f32); z = z + 1u64 }
+
+        let r: u64 = 0u64
+        while r < local_rigs {
+            let global_rig = ci * chunk_rigs + r
+            if global_rig >= rigs { break }
+            let trs_base = global_rig * rig_trs_floats
+            let out_base = r * rig_mat_floats
+            let b: u64 = 0u64
+            while b < bones {
+                let tb = trs_base + b * 10u64
+                let mb = b * 16u64
+                let local = threert_math.Mat4.compose_trs(
+                    threert_math.Vec3 { x: poses_trs[tb], y: poses_trs[tb + 1u64], z: poses_trs[tb + 2u64] },
+                    threert_math.Quat { x: poses_trs[tb + 3u64], y: poses_trs[tb + 4u64], z: poses_trs[tb + 5u64], w: poses_trs[tb + 6u64] },
+                    threert_math.Vec3 { x: poses_trs[tb + 7u64], y: poses_trs[tb + 8u64], z: poses_trs[tb + 9u64] },
+                )
+                let p = parents[b]
+                if p >= 0i32 && p.to_u64() < b {
+                    let pb = p.to_u64() * 16u64
+                    let pm: [f32; 16] = [
+                        world_buf[pb],        world_buf[pb + 1u64],  world_buf[pb + 2u64],  world_buf[pb + 3u64],
+                        world_buf[pb + 4u64], world_buf[pb + 5u64],  world_buf[pb + 6u64],  world_buf[pb + 7u64],
+                        world_buf[pb + 8u64], world_buf[pb + 9u64],  world_buf[pb + 10u64], world_buf[pb + 11u64],
+                        world_buf[pb + 12u64], world_buf[pb + 13u64], world_buf[pb + 14u64], world_buf[pb + 15u64],
+                    ]
+                    threert_math.mat4_mul_slice_simd(pm, 0u64, local.m, 0u64, mut world_buf.items.slice_mut(mb, mb + 16u64), 0u64)
+                } else {
+                    let k: u64 = 0u64
+                    while k < 16u64 { world_buf[mb + k] = local.m[k]; k = k + 1u64 }
+                }
+                threert_math.mat4_mul_slice_simd(world_buf.view_of(), mb, inv_bind, mb, mut sub_out, out_base + mb)
+                b = b + 1u64
+            }
+            r = r + 1u64
+        }
+    }
+    rig_count
+}

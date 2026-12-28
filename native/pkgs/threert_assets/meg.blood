@@ -1,0 +1,392 @@
+/// Pure-Blood `.MEG` Archive Indexer (v1 / v2 / v3) & Layered Virtual Filesystem (`Vfs`).
+/// Uses positional `std.sys.Fs.read_exact_at` (`pread`) so mounting multi-hundred-megabyte
+/// archives only reads the compact directory index into memory and streams individual assets on demand.
+namespace threert_assets
+
+pub struct MegEntry {
+    pub path: str
+    pub canonical: str
+    pub hash: u64
+    pub crc: u32
+    pub start: u64
+    pub size: u64
+}
+
+pub struct MegArchive {
+    pub file_path: str
+    pub file_size: u64
+    pub entries: Vec<MegEntry>
+    pub sorted_idx: Vec<u64> // indices into `entries`, sorted by `(hash, canonical)`
+}
+
+/// Compares entry `a` and `b` for sorting by `(hash, canonical)`.
+priv fn meg_entry_less(entries: Vec<MegEntry>, ia: u64, ib: u64) -> bool {
+    let ha = entries[ia].hash
+    let hb = entries[ib].hash
+    if ha != hb { return ha < hb }
+    entries[ia].canonical < entries[ib].canonical
+}
+
+/// Iterative in-place heapsort of `sorted_idx` (zero recursion, O(N log N) worst-case).
+priv fn sort_meg_index(entries: Vec<MegEntry>, mut idx: Vec<u64>) {
+    let n = idx.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    let end = n
+    while end > 1u64 {
+        if start > 0u64 {
+            start = start - 1u64
+        } else {
+            end = end - 1u64
+            let tmp = idx[end]
+            idx[end] = idx[0u64]
+            idx[0u64] = tmp
+        }
+        let root = start
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            if child + 1u64 < end && meg_entry_less(entries, idx[child], idx[child + 1u64]) {
+                child = child + 1u64
+            }
+            if meg_entry_less(entries, idx[root], idx[child]) {
+                let tmp = idx[root]
+                idx[root] = idx[child]
+                idx[child] = tmp
+                root = child
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Parses `.MEG` header & directory table from an in-memory byte slice (either a full `.MEG` or its header prefix).
+@overflow(wrap)
+pub fn MegArchive.parse_index_bytes(file_path: str, file_size: u64, hdr: [u8]) -> Option<MegArchive> {
+    let n = hdr.len()
+    if n < 8u64 { return .None }
+    let w0 = read_u32_le(hdr, 0u64)
+    let w1 = read_u32_le(hdr, 4u64)
+    let p: u64 = 8u64
+    let num_names = w0
+    let num_files = w1
+    if w0 == 0xffff_ffffu32 && w1 == 0x3f7d_70a4u32 {
+        if n < 20u64 { return .None }
+        num_names = read_u32_le(hdr, 12u64)
+        num_files = read_u32_le(hdr, 16u64)
+        p = 20u64
+    }
+    if num_names > 2_000_000u32 || num_files > 2_000_000u32 { return .None }
+
+    let names = Vec.with_capacity<str>(num_names.to_u64())
+    let i: u32 = 0u32
+    while i < num_names {
+        if p + 2u64 > n { return .None }
+        let slen = read_u16_le(hdr, p).to_u64()
+        p = p + 2u64
+        if p + slen > n { return .None }
+        names.push(read_cstr(hdr, p, p + slen))
+        p = p + slen
+        i = i + 1u32
+    }
+
+    let entries = Vec.with_capacity<MegEntry>(num_files.to_u64())
+    let sorted_idx = Vec.with_capacity<u64>(num_files.to_u64())
+    let f: u32 = 0u32
+    while f < num_files {
+        if p + 20u64 > n { return .None }
+        let crc = read_u32_le(hdr, p)
+        let fsize = read_u32_le(hdr, p + 8u64).to_u64()
+        let fstart = read_u32_le(hdr, p + 12u64).to_u64()
+        let name_idx = read_u32_le(hdr, p + 16u64).to_u64()
+        p = p + 20u64
+        if name_idx < names.len() && fstart + fsize <= file_size {
+            let raw_path = names[name_idx].clone()
+            let canon = canonical_vfs_path(raw_path)
+            let hash = fnv1a_64_canonical_str(canon)
+            let ei = entries.len()
+            entries.push(MegEntry { path: move raw_path, canonical: move canon, hash, crc, start: fstart, size: fsize })
+            sorted_idx.push(ei)
+        }
+        f = f + 1u32
+    }
+
+    sort_meg_index(entries, mut sorted_idx)
+    .Some(MegArchive { file_path: file_path.clone(), file_size, entries: move entries, sorted_idx: move sorted_idx })
+}
+
+/// Opens a `.MEG` archive on disk and indexes ONLY its header + directory table using positional `pread`
+/// (never loading the archive payload into RAM).
+pub fn MegArchive.open_indexed(path: str) -> Option<MegArchive> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let file_size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return .None } }
+    if file_size < 8u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    // Read first 20 bytes to inspect header and estimate index table size
+    let head_len: u64 = if file_size < 20u64 { file_size } else { 20u64 }
+    let head = try { std.sys.Fs.read_exact_at(fd, 0u64, head_len)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return .None } }
+    let w0 = read_u32_le(head.view_of(), 0u64)
+    let w1 = read_u32_le(head.view_of(), 4u64)
+    let num_names = w0
+    let num_files = w1
+    let known_data_start: u64 = 0u64
+    if w0 == 0xffff_ffffu32 && w1 == 0x3f7d_70a4u32 && head_len >= 20u64 {
+        known_data_start = read_u32_le(head.view_of(), 8u64).to_u64()
+        num_names = read_u32_le(head.view_of(), 12u64)
+        num_files = read_u32_le(head.view_of(), 16u64)
+    }
+    if num_names > 2_000_000u32 || num_files > 2_000_000u32 {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    // Start with generous upper bound (avg 96B/name + 20B/file + 4KB), clamped to file_size; double if needed
+    let est: u64 = if known_data_start >= 20u64 && known_data_start <= file_size {
+        known_data_start
+    } else {
+        let e = 4096u64 + num_names.to_u64() * 96u64 + num_files.to_u64() * 20u64
+        if e > file_size { file_size } else { e }
+    }
+    let prefix_len = est
+    let res: Option<MegArchive> = .None
+    let attempt: u32 = 0u32
+    while attempt < 4u32 {
+        let buf = try { std.sys.Fs.read_exact_at(fd, 0u64, prefix_len)? } catch { std.sys.IoError { .. } => break }
+        match MegArchive.parse_index_bytes(path, file_size, buf.view_of()) {
+            .Some(arch) => {
+                res = .Some(move arch)
+                break
+            }
+            .None => {
+                if prefix_len >= file_size { break }
+                prefix_len = prefix_len * 2u64
+                if prefix_len > file_size { prefix_len = file_size }
+            }
+        }
+        attempt = attempt + 1u32
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+/// O(log N) binary-search lookup in an indexed `.MEG` archive.
+pub fn MegArchive.find_entry(a: MegArchive, vfs_path: str) -> Option<MegEntry> {
+    let n = a.sorted_idx.len()
+    if n == 0u64 { return .None }
+    let canon = canonical_vfs_path(vfs_path)
+    let target = fnv1a_64_canonical_str(canon)
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let mh = a.entries[a.sorted_idx[mid]].hash
+        if mh < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = lo
+    while idx < n {
+        let ei = a.sorted_idx[idx]
+        if a.entries[ei].hash != target { break }
+        if a.entries[ei].canonical == canon {
+            return .Some(MegEntry {
+                path: a.entries[ei].path.clone()
+                canonical: a.entries[ei].canonical.clone()
+                hash: a.entries[ei].hash
+                crc: a.entries[ei].crc
+                start: a.entries[ei].start
+                size: a.entries[ei].size
+            })
+        }
+        idx = idx + 1u64
+    }
+    .None
+}
+
+/// Reads a single entry's raw bytes from a `.MEG` file on disk via positional `pread`.
+pub fn MegArchive.read_entry_bytes(a: MegArchive, entry: MegEntry) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if entry.size == 0u64 { return .Some(Vec.new<u8>()) }
+    let fd = try { std.sys.Fs.open(a.file_path, .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let data = try { std.sys.Fs.read_exact_at(fd, entry.start, entry.size)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return .None } }
+    std.sys.Fs.close_quiet(move fd)
+    .Some(move data)
+}
+
+/// Builds a valid v1 `.MEG` binary archive in memory from `(path, payload)` pairs (useful for tests & pack tools).
+pub fn build_meg_v1(paths: [str], payloads: [Vec<u8>]) -> Vec<u8> {
+    let count = if paths.len() < payloads.len() { paths.len() } else { payloads.len() }
+    let hdr_len: u64 = 8u64
+    let i: u64 = 0u64
+    while i < count {
+        hdr_len = hdr_len + 2u64 + paths[i].len()
+        i = i + 1u64
+    }
+    let data_base = hdr_len + count * 20u64
+    let total = data_base
+    i = 0u64
+    while i < count { total = total + payloads[i].len(); i = i + 1u64 }
+
+    let out = Vec.with_capacity<u8>(total)
+    write_u32_le(mut out, count.to_u32())
+    write_u32_le(mut out, count.to_u32())
+    i = 0u64
+    while i < count {
+        let plen = paths[i].len()
+        write_u16_le(mut out, plen.to_u16())
+        let k: u64 = 0u64
+        while k < plen { out.push(paths[i].byte(k)); k = k + 1u64 }
+        i = i + 1u64
+    }
+    let cur = data_base
+    i = 0u64
+    while i < count {
+        let pb = std.bytes.of_str(paths[i])
+        let crc = fnv1a_32(pb.view_of(), 0u64, pb.len())
+        let sz = payloads[i].len()
+        write_u32_le(mut out, crc)
+        write_u32_le(mut out, i.to_u32())
+        write_u32_le(mut out, sz.to_u32())
+        write_u32_le(mut out, cur.to_u32())
+        write_u32_le(mut out, i.to_u32())
+        cur = cur + sz
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < count {
+        let pl = payloads[i].view_of()
+        let k: u64 = 0u64
+        while k < pl.len() { out.push(pl[k]); k = k + 1u64 }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Multi-layer Virtual Filesystem mounting loose override directories + priority-ordered `.MEG` archives.
+pub struct Vfs {
+    pub loose_roots: Vec<str>
+    pub archives: Vec<MegArchive>
+}
+
+pub fn Vfs.new() -> Vfs {
+    Vfs { loose_roots: Vec.new<str>(), archives: Vec.new<MegArchive>() }
+}
+
+pub fn Vfs.add_loose_root(mut v: Vfs, root_dir: str) {
+    v.loose_roots.push(root_dir.clone())
+}
+
+pub fn Vfs.mount_meg(mut v: Vfs, path: str) -> bool needs { std.sys.Fs } {
+    match MegArchive.open_indexed(path) {
+        .Some(arch) => {
+            v.archives.push(move arch)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn Vfs.total_entries(v: Vfs) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < v.archives.len() {
+        sum = sum + v.archives[i].entries.len()
+        i = i + 1u64
+    }
+    sum
+}
+
+priv fn join_win_path(root: str, rel: str) -> str {
+    let rn = root.len()
+    if rn == 0u64 { return rel.clone() }
+    let last = root.byte(rn - 1u64)
+    let sep = if last == 92u8 || last == 47u8 { "" } else { "\\" }
+    "${root}${sep}${rel}"
+}
+
+priv fn try_read_loose(roots: Vec<str>, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < roots.len() {
+        let full = join_win_path(roots[i], rel)
+        let ok = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            if bytes.len() > 0u64 { return .Some(move bytes) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn try_read_archives(archives: Vec<MegArchive>, vfs_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < archives.len() {
+        match archives[i].find_entry(vfs_path) {
+            .Some(entry) => {
+                match archives[i].read_entry_bytes(entry) {
+                    .Some(bytes) => return .Some(move bytes)
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Reads an asset by VFS path (checks loose override directories first, then mounted `.MEG` archives in order).
+/// Automatically tries `DATA\<path>` fallback if `path` doesn't already start with `DATA\`.
+pub fn Vfs.read_file(v: Vfs, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let canon = canonical_vfs_path(path)
+    match try_read_loose(v.loose_roots, canon) {
+        .Some(b) => return .Some(move b)
+        .None => {}
+    }
+    match try_read_archives(v.archives, canon) {
+        .Some(b) => return .Some(move b)
+        .None => {}
+    }
+    let with_data = "DATA\\${canon}"
+    match try_read_loose(v.loose_roots, with_data) {
+        .Some(b) => return .Some(move b)
+        .None => {}
+    }
+    try_read_archives(v.archives, with_data)
+}
+
+/// Searches mounted `.MEG` archives for entries matching `suffix` (case-insensitive, e.g. `".ALO"`, `".TED"`, `".DDS"`).
+pub fn Vfs.list_by_suffix(v: Vfs, suffix: str, limit: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ai: u64 = 0u64
+    while ai < v.archives.len() && out.len() < limit {
+        let arch = v.archives[ai]
+        let ei: u64 = 0u64
+        while ei < arch.entries.len() && out.len() < limit {
+            let p = arch.entries[ei].canonical
+            if ascii_ends_with_ci(p, suffix) {
+                out.push(p.clone())
+            }
+            ei = ei + 1u64
+        }
+        ai = ai + 1u64
+    }
+    out
+}
+
+/// Searches mounted `.MEG` archives for an entry whose basename matches `filename` (case-insensitive).
+pub fn Vfs.find_by_basename(v: Vfs, filename: str) -> Option<str> {
+    let target = path_basename(filename)
+    let ai: u64 = 0u64
+    while ai < v.archives.len() {
+        let arch = v.archives[ai]
+        let ei: u64 = 0u64
+        while ei < arch.entries.len() {
+            let bn = path_basename(arch.entries[ei].canonical)
+            if ascii_eq_ci(bn, target) {
+                return .Some(arch.entries[ei].canonical.clone())
+            }
+            ei = ei + 1u64
+        }
+        ai = ai + 1u64
+    }
+    .None
+}

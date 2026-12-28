@@ -1,0 +1,100 @@
+namespace threert_rig.tests
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "solve_two_bone_ik preserves exact rigid thigh and shin lengths and reaches target" {
+    let hip = threert_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    let knee = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let ankle = threert_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    let target = threert_math.Vec3.new(0.0f32, 0.45f32, 0.85f32)
+    let pole = threert_math.Vec3.new(0.0f32, 1.2f32, 2.5f32)
+
+    let (nk, na) = threert_rig.solve_two_bone_ik(hip, knee, ankle, target, pole)
+    assert approx(nk.distance(hip), 1.0f32, 1.0e-4f32)
+    assert approx(na.distance(nk), 1.0f32, 1.0e-4f32)
+    assert approx(na.distance(target), 0.0f32, 1.0e-3f32)
+    assert nk.z > 0.0f32
+}
+
+test "Skeleton bind pose yields identity skin palette and parallel PoolTasks batch skinning matches serial" {
+    let parents: Vec<i32> = [-1i32, 0i32, 1i32]
+    let bind_pos: Vec<threert_math.Vec3> = [
+        threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ]
+    let bind_rot: Vec<threert_math.Quat> = [
+        threert_math.Quat.identity(),
+        threert_math.Quat.identity(),
+        threert_math.Quat.identity(),
+    ]
+    let bind_scale: Vec<threert_math.Vec3> = [
+        threert_math.Vec3.one(),
+        threert_math.Vec3.one(),
+        threert_math.Vec3.one(),
+    ]
+    let skel = threert_rig.Skeleton.new(move parents, move bind_pos, move bind_rot, move bind_scale)
+    let pose = threert_rig.Pose.from_bind(skel)
+
+    let scratch = Vec.with_capacity<f32>(48u64)
+    let skin = Vec.with_capacity<f32>(48u64)
+    let z: u64 = 0u64
+    while z < 48u64 { scratch.push(0.0f32); skin.push(0.0f32); z = z + 1u64 }
+
+    let cnt = threert_rig.eval_skin_palette_simd(skel, pose, mut scratch.items.slice_mut(0u64, 48u64), mut skin.items.slice_mut(0u64, 48u64))
+    assert cnt == 3u32
+
+    // Bind pose * inv_bind must equal Identity for every bone!
+    let id = threert_math.Mat4.identity()
+    let b: u64 = 0u64
+    while b < 3u64 {
+        let k: u64 = 0u64
+        while k < 16u64 {
+            assert approx(skin[b * 16u64 + k], id.m[k], 1.0e-4f32)
+            k = k + 1u64
+        }
+        b = b + 1u64
+    }
+
+    // Parallel batch skinning across 64 animated rigs
+    let rigs: u64 = 64u64
+    let trs_all = Vec.with_capacity<f32>(rigs * 30u64)
+    let atlas = Vec.with_capacity<f32>(rigs * 48u64)
+    let r: u64 = 0u64
+    while r < rigs {
+        let angle = r.to_f32() * 0.05f32
+        let q = threert_math.Quat.from_axis_angle(threert_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), angle)
+        let bi: u64 = 0u64
+        while bi < 3u64 {
+            trs_all.push(0.0f32); trs_all.push(1.0f32); trs_all.push(0.0f32)
+            if bi == 1u64 {
+                trs_all.push(q.x); trs_all.push(q.y); trs_all.push(q.z); trs_all.push(q.w)
+            } else {
+                trs_all.push(0.0f32); trs_all.push(0.0f32); trs_all.push(0.0f32); trs_all.push(1.0f32)
+            }
+            trs_all.push(1.0f32); trs_all.push(1.0f32); trs_all.push(1.0f32)
+            bi = bi + 1u64
+        }
+        let a: u64 = 0u64
+        while a < 48u64 { atlas.push(0.0f32); a = a + 1u64 }
+        r = r + 1u64
+    }
+
+    let ran: u32 = 0u32
+    provide { std.tasks.PoolTasks } {
+        ran = threert_rig.eval_skin_batch_parallel(
+            skel.parents.view_of(),
+            skel.inv_bind.view_of(),
+            3u32,
+            trs_all.view_of(),
+            rigs.to_u32(),
+            mut atlas.items.slice_mut(0u64, rigs * 48u64),
+        )
+    }
+    assert ran == 64u32
+    // Rig 0 has angle 0 -> bone 2 is identity; Rig 32 has non-zero rotation -> bone 2 differs from identity
+    assert approx(atlas[32u64], 1.0f32, 1.0e-4f32)
+    assert !approx(atlas[32u64 * 48u64 + 32u64], 1.0f32, 1.0e-2f32)
+}

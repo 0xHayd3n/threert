@@ -1,0 +1,505 @@
+/// Deterministic Pure-Blood 3D Physics & Collision Engine (`threert_physics`):
+/// - Dynamic / Kinematic / Static rigid bodies with Sphere, AABB/Box, and Capsule colliders
+/// - Direct Heightfield collider (bilinear elevation + analytic normal + swept raycast)
+/// - O(N) Uniform Spatial Hash Grid broadphase + impulse contact resolution
+/// - Exact Ray-Sphere, Ray-AABB, Ray-Heightfield, Swept Projectile Segment, Sphere AoE, and Box-Select queries
+namespace threert_physics
+
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    Static
+    Kinematic
+    Dynamic
+}
+
+@derive(Copy)
+pub enum ColliderShape {
+    Sphere { radius: f32 }
+    Box { half: threert_math.Vec3 }
+    Capsule { radius: f32, half_height: f32 }
+}
+
+@derive(Copy)
+pub struct RigidBody {
+    pub id: u32
+    pub kind: BodyKind
+    pub shape: ColliderShape
+    pub pos: threert_math.Vec3
+    pub vel: threert_math.Vec3
+    pub mass: f32
+    pub inv_mass: f32
+    pub restitution: f32
+    pub friction: f32
+    pub layer_mask: u32
+    pub alive: bool
+    pub grounded: bool
+}
+
+@derive(Copy)
+pub struct RaycastHit {
+    pub body_id: i32 // -1 when hitting terrain heightfield
+    pub distance: f32
+    pub point: threert_math.Vec3
+    pub normal: threert_math.Vec3
+    pub hit_terrain: bool
+}
+
+pub struct HeightfieldCollider {
+    pub enabled: bool
+    pub size: u32
+    pub world_size: f32
+    pub height_scale: f32
+    pub mean_h: f32
+    pub y_offset: f32
+    pub heights: Vec<f32>
+}
+
+pub fn HeightfieldCollider.empty() -> HeightfieldCollider {
+    HeightfieldCollider {
+        enabled: false
+        size: 0u32
+        world_size: 1.0f32
+        height_scale: 1.0f32
+        mean_h: 0.0f32
+        y_offset: 0.0f32
+        heights: Vec.new<f32>()
+    }
+}
+
+pub fn HeightfieldCollider.from_ted(map: threert_assets.TedMap, world_size: f32, height_scale: f32, y_offset: f32) -> HeightfieldCollider {
+    let mean_h = map.mean_height()
+    let hs = Vec.with_capacity<f32>(map.heights.len())
+    let i: u64 = 0u64
+    while i < map.heights.len() { hs.push(map.heights[i]); i = i + 1u64 }
+    HeightfieldCollider {
+        enabled: map.size >= 2u32 && hs.len() >= map.size.to_u64() * map.size.to_u64()
+        size: map.size
+        world_size
+        height_scale
+        mean_h
+        y_offset
+        heights: move hs
+    }
+}
+
+pub fn HeightfieldCollider.sample_y(hf: HeightfieldCollider, x: f32, z: f32) -> f32 {
+    if !hf.enabled || hf.size < 2u32 { return hf.y_offset }
+    let half = hf.world_size * 0.5f32
+    let u = std.f32.clamp((x + half) / hf.world_size, 0.0f32, 1.0f32) * (hf.size - 1u32).to_f32()
+    let v = std.f32.clamp((z + half) / hf.world_size, 0.0f32, 1.0f32) * (hf.size - 1u32).to_f32()
+    let x0 = std.f32.floor(u).to_u64()
+    let z0 = std.f32.floor(v).to_u64()
+    let s64 = hf.size.to_u64()
+    let x1 = if x0 + 1u64 < s64 { x0 + 1u64 } else { s64 - 1u64 }
+    let z1 = if z0 + 1u64 < s64 { z0 + 1u64 } else { s64 - 1u64 }
+    let fx = u - x0.to_f32()
+    let fz = v - z0.to_f32()
+    let h00 = hf.heights[z0 * s64 + x0]
+    let h10 = hf.heights[z0 * s64 + x1]
+    let h01 = hf.heights[z1 * s64 + x0]
+    let h11 = hf.heights[z1 * s64 + x1]
+    let h0 = h00 + (h10 - h00) * fx
+    let h1 = h01 + (h11 - h01) * fx
+    hf.y_offset + ((h0 + (h1 - h0) * fz) - hf.mean_h) * hf.height_scale
+}
+
+pub fn HeightfieldCollider.sample_normal(hf: HeightfieldCollider, x: f32, z: f32) -> threert_math.Vec3 {
+    if !hf.enabled { return threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    let eps = hf.world_size / std.f32.max(hf.size.to_f32(), 4.0f32)
+    let hl = hf.sample_y(x - eps, z)
+    let hr = hf.sample_y(x + eps, z)
+    let hd = hf.sample_y(x, z - eps)
+    let hu = hf.sample_y(x, z + eps)
+    threert_math.Vec3.new(-(hr - hl) / (2.0f32 * eps), 1.0f32, -(hu - hd) / (2.0f32 * eps)).normalize()
+}
+
+pub fn ColliderShape.bound_radius(shape: ColliderShape) -> f32 {
+    match shape {
+        .Sphere { radius } => radius
+        .Box { half } => half.len()
+        .Capsule { radius, half_height } => radius + half_height
+    }
+}
+
+pub fn ColliderShape.bottom_extent(shape: ColliderShape) -> f32 {
+    match shape {
+        .Sphere { radius } => radius
+        .Box { half } => half.y
+        .Capsule { radius, half_height } => radius + half_height
+    }
+}
+
+const HASH_BUCKETS: u64 = 1024u64
+
+@inline @overflow(wrap)
+priv fn cell_hash(cx: i32, cz: i32) -> u64 {
+    let h = (cx.to_u32() * 73856093u32) ^ (cz.to_u32() * 19349663u32)
+    (h.to_u64()) & (HASH_BUCKETS - 1u64)
+}
+
+pub struct PhysicsWorld {
+    pub gravity: threert_math.Vec3
+    pub cell_size: f32
+    pub bodies: Vec<RigidBody>
+    pub terrain: HeightfieldCollider
+    pub contact_count: u32
+    // Persistent broadphase spatial hash buckets (zero steady-state alloc after warmup)
+    priv bucket_heads: Vec<i32>
+    priv body_next: Vec<i32>
+}
+
+pub fn PhysicsWorld.new(gravity_y: f32, cell_size: f32) -> PhysicsWorld {
+    let heads = Vec.with_capacity<i32>(HASH_BUCKETS)
+    let i: u64 = 0u64
+    while i < HASH_BUCKETS { heads.push(-1i32); i = i + 1u64 }
+    PhysicsWorld {
+        gravity: threert_math.Vec3.new(0.0f32, gravity_y, 0.0f32)
+        cell_size: if cell_size > 0.5f32 { cell_size } else { 8.0f32 }
+        bodies: Vec.new<RigidBody>()
+        terrain: HeightfieldCollider.empty()
+        contact_count: 0u32
+        bucket_heads: move heads
+        body_next: Vec.new<i32>()
+    }
+}
+
+pub fn PhysicsWorld.set_terrain(mut w: PhysicsWorld, move hf: HeightfieldCollider) {
+    w.terrain = move hf
+}
+
+pub fn PhysicsWorld.add_body(
+    mut w: PhysicsWorld,
+    kind: BodyKind,
+    shape: ColliderShape,
+    pos: threert_math.Vec3,
+    mass: f32,
+    restitution: f32,
+    friction: f32,
+    layer_mask: u32,
+) -> u32 {
+    let id = w.bodies.len().to_u32()
+    let inv_m = match kind {
+        .Dynamic => if mass > 1.0e-5f32 { 1.0f32 / mass } else { 1.0f32 }
+        _ => 0.0f32
+    }
+    w.bodies.push(RigidBody {
+        id, kind, shape, pos
+        vel: threert_math.Vec3.zero()
+        mass, inv_mass: inv_m
+        restitution, friction, layer_mask
+        alive: true, grounded: false
+    })
+    w.body_next.push(-1i32)
+    id
+}
+
+pub fn PhysicsWorld.set_velocity(mut w: PhysicsWorld, id: u32, vel: threert_math.Vec3) {
+    let i = id.to_u64()
+    if i < w.bodies.len() { w.bodies[i].vel = vel }
+}
+
+pub fn PhysicsWorld.set_position(mut w: PhysicsWorld, id: u32, pos: threert_math.Vec3) {
+    let i = id.to_u64()
+    if i < w.bodies.len() { w.bodies[i].pos = pos }
+}
+
+/// Steps simulation by `dt` seconds: gravity integration, heightfield ground contact + bounce/friction,
+/// and spatial-hash broadphase sphere/bounding-radius pairwise collision response.
+@overflow(wrap)
+pub fn PhysicsWorld.step(mut w: PhysicsWorld, dt: f32) {
+    let n = w.bodies.len()
+    w.contact_count = 0u32
+    if n == 0u64 || dt <= 0.0f32 { return }
+
+    // 1. Integrate dynamic bodies & resolve heightfield ground contact
+    let i: u64 = 0u64
+    while i < n {
+        if w.bodies[i].alive && w.bodies[i].kind == .Dynamic {
+            w.bodies[i].vel = w.bodies[i].vel.add(w.gravity.scale(dt))
+            w.bodies[i].pos = w.bodies[i].pos.add(w.bodies[i].vel.scale(dt))
+            w.bodies[i].grounded = false
+
+            if w.terrain.enabled {
+                let gy = w.terrain.sample_y(w.bodies[i].pos.x, w.bodies[i].pos.z)
+                let bot = w.bodies[i].shape.bottom_extent()
+                let min_y = gy + bot
+                if w.bodies[i].pos.y <= min_y {
+                    w.bodies[i].pos.y = min_y
+                    w.bodies[i].grounded = true
+                    w.contact_count = w.contact_count + 1u32
+                    let gn = w.terrain.sample_normal(w.bodies[i].pos.x, w.bodies[i].pos.z)
+                    let vn = w.bodies[i].vel.dot(gn)
+                    if vn < 0.0f32 {
+                        let e = w.bodies[i].restitution
+                        w.bodies[i].vel = w.bodies[i].vel.sub(gn.scale((1.0f32 + e) * vn))
+                        // Tangential ground friction
+                        let damp = std.f32.clamp(1.0f32 - w.bodies[i].friction * dt * 6.0f32, 0.0f32, 1.0f32)
+                        w.bodies[i].vel.x = w.bodies[i].vel.x * damp
+                        w.bodies[i].vel.z = w.bodies[i].vel.z * damp
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    // 2. Rebuild O(N) spatial hash grid broadphase
+    let h_idx: u64 = 0u64
+    while h_idx < HASH_BUCKETS { w.bucket_heads[h_idx] = -1i32; h_idx = h_idx + 1u64 }
+    let inv_cell = 1.0f32 / w.cell_size
+    i = 0u64
+    while i < n {
+        w.body_next[i] = -1i32
+        if w.bodies[i].alive {
+            let cx = std.f32.floor(w.bodies[i].pos.x * inv_cell).to_i32()
+            let cz = std.f32.floor(w.bodies[i].pos.z * inv_cell).to_i32()
+            let b = cell_hash(cx, cz)
+            w.body_next[i] = w.bucket_heads[b]
+            w.bucket_heads[b] = i.to_i32()
+        }
+        i = i + 1u64
+    }
+
+    // 3. Narrowphase pairwise impulse & separation over 3x3 neighbor cells
+    i = 0u64
+    while i < n {
+        if w.bodies[i].alive {
+            let cx0 = std.f32.floor(w.bodies[i].pos.x * inv_cell).to_i32()
+            let cz0 = std.f32.floor(w.bodies[i].pos.z * inv_cell).to_i32()
+            let dz: i32 = -1i32
+            while dz <= 1i32 {
+                let dx: i32 = -1i32
+                while dx <= 1i32 {
+                    let b = cell_hash(cx0 + dx, cz0 + dz)
+                    let cur = w.bucket_heads[b]
+                    while cur >= 0i32 {
+                        let j = cur.to_u64()
+                        cur = w.body_next[j]
+                        if j <= i || !w.bodies[j].alive { continue }
+                        let inv_sum = w.bodies[i].inv_mass + w.bodies[j].inv_mass
+                        if inv_sum <= 0.0f32 { continue }
+
+                        let ra = w.bodies[i].shape.bound_radius()
+                        let rb = w.bodies[j].shape.bound_radius()
+                        let delta = w.bodies[j].pos.sub(w.bodies[i].pos)
+                        let d2 = delta.len_sq()
+                        let rsum = ra + rb
+                        if d2 < rsum * rsum {
+                            let dist = std.f32.sqrt(d2)
+                            let nrm = if dist > 1.0e-5f32 {
+                                delta.scale(1.0f32 / dist)
+                            } else {
+                                threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+                            }
+                            let pen = rsum - dist
+                            let corr = nrm.scale(pen / inv_sum)
+                            w.bodies[i].pos = w.bodies[i].pos.sub(corr.scale(w.bodies[i].inv_mass))
+                            w.bodies[j].pos = w.bodies[j].pos.add(corr.scale(w.bodies[j].inv_mass))
+
+                            let rv = w.bodies[j].vel.sub(w.bodies[i].vel)
+                            let vn = rv.dot(nrm)
+                            if vn < 0.0f32 {
+                                let e = std.f32.min(w.bodies[i].restitution, w.bodies[j].restitution)
+                                let imp = -(1.0f32 + e) * vn / inv_sum
+                                let iv = nrm.scale(imp)
+                                w.bodies[i].vel = w.bodies[i].vel.sub(iv.scale(w.bodies[i].inv_mass))
+                                w.bodies[j].vel = w.bodies[j].vel.add(iv.scale(w.bodies[j].inv_mass))
+                            }
+                            w.contact_count = w.contact_count + 1u32
+                        }
+                    }
+                    dx = dx + 1i32
+                }
+                dz = dz + 1i32
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn ray_sphere(ray: threert_math.Ray, center: threert_math.Vec3, radius: f32, max_t: f32) -> Option<(f32, threert_math.Vec3)> {
+    let ocx = ray.ox - center.x
+    let ocy = ray.oy - center.y
+    let ocz = ray.oz - center.z
+    let b = ocx * ray.dx + ocy * ray.dy + ocz * ray.dz
+    let c = ocx * ocx + ocy * ocy + ocz * ocz - radius * radius
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let s = std.f32.sqrt(disc)
+    let t = -b - s
+    if t < 0.0f32 { t = -b + s }
+    if t < 0.0f32 || t > max_t { return .None }
+    let px = ray.ox + ray.dx * t
+    let py = ray.oy + ray.dy * t
+    let pz = ray.oz + ray.dz * t
+    let nrm = threert_math.Vec3.new(px - center.x, py - center.y, pz - center.z).normalize()
+    .Some((t, nrm))
+}
+
+priv fn ray_aabb(ray: threert_math.Ray, center: threert_math.Vec3, half: threert_math.Vec3, max_t: f32) -> Option<(f32, threert_math.Vec3)> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = max_t
+    let hit_axis: i32 = 0i32
+    let hit_sign: f32 = 1.0f32
+
+    // X slab
+    if std.f32.abs(ray.dx) < 1.0e-7f32 {
+        if ray.ox < center.x - half.x || ray.ox > center.x + half.x { return .None }
+    } else {
+        let inv = 1.0f32 / ray.dx
+        let t1 = (center.x - half.x - ray.ox) * inv
+        let t2 = (center.x + half.x - ray.ox) * inv
+        let sgn = -1.0f32
+        let lo = t1; let hi = t2
+        if t1 > t2 { lo = t2; hi = t1; sgn = 1.0f32 }
+        if lo > tmin { tmin = lo; hit_axis = 0i32; hit_sign = sgn }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+    // Y slab
+    if std.f32.abs(ray.dy) < 1.0e-7f32 {
+        if ray.oy < center.y - half.y || ray.oy > center.y + half.y { return .None }
+    } else {
+        let inv = 1.0f32 / ray.dy
+        let t1 = (center.y - half.y - ray.oy) * inv
+        let t2 = (center.y + half.y - ray.oy) * inv
+        let sgn = -1.0f32
+        let lo = t1; let hi = t2
+        if t1 > t2 { lo = t2; hi = t1; sgn = 1.0f32 }
+        if lo > tmin { tmin = lo; hit_axis = 1i32; hit_sign = sgn }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+    // Z slab
+    if std.f32.abs(ray.dz) < 1.0e-7f32 {
+        if ray.oz < center.z - half.z || ray.oz > center.z + half.z { return .None }
+    } else {
+        let inv = 1.0f32 / ray.dz
+        let t1 = (center.z - half.z - ray.oz) * inv
+        let t2 = (center.z + half.z - ray.oz) * inv
+        let sgn = -1.0f32
+        let lo = t1; let hi = t2
+        if t1 > t2 { lo = t2; hi = t1; sgn = 1.0f32 }
+        if lo > tmin { tmin = lo; hit_axis = 2i32; hit_sign = sgn }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    let nrm = if hit_axis == 0i32 {
+        threert_math.Vec3.new(hit_sign, 0.0f32, 0.0f32)
+    } else if hit_axis == 1i32 {
+        threert_math.Vec3.new(0.0f32, hit_sign, 0.0f32)
+    } else {
+        threert_math.Vec3.new(0.0f32, 0.0f32, hit_sign)
+    }
+    .Some((tmin, nrm))
+}
+
+/// Raycasts against all matching rigid bodies AND the terrain heightfield (returning closest hit).
+pub fn PhysicsWorld.raycast(w: PhysicsWorld, ray: threert_math.Ray, max_dist: f32, mask: u32) -> Option<RaycastHit> {
+    let best_t = max_dist
+    let best_id: i32 = -2i32
+    let best_n = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let hit_terrain = false
+
+    let i: u64 = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if b.alive && (b.layer_mask & mask) != 0u32 {
+            let res: Option<(f32, threert_math.Vec3)> = match b.shape {
+                .Sphere { radius } => ray_sphere(ray, b.pos, radius, best_t)
+                .Box { half } => ray_aabb(ray, b.pos, half, best_t)
+                .Capsule { radius, half_height } => ray_aabb(ray, b.pos, threert_math.Vec3.new(radius, radius + half_height, radius), best_t)
+            }
+            match res {
+                .Some((t, nrm)) => {
+                    if t < best_t {
+                        best_t = t
+                        best_id = b.id.to_i32()
+                        best_n = nrm
+                        hit_terrain = false
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Raymarch + bisection against heightfield terrain
+    if w.terrain.enabled {
+        let steps: u32 = 64u32
+        let dt = best_t / steps.to_f32()
+        let prev_t: f32 = 0.0f32
+        let prev_diff = ray.oy - w.terrain.sample_y(ray.ox, ray.oz)
+        let s: u32 = 1u32
+        while s <= steps {
+            let t = s.to_f32() * dt
+            let px = ray.ox + ray.dx * t
+            let py = ray.oy + ray.dy * t
+            let pz = ray.oz + ray.dz * t
+            let diff = py - w.terrain.sample_y(px, pz)
+            if diff <= 0.0f32 && prev_diff >= 0.0f32 {
+                // 6-iteration binary refinement for sub-millimeter heightfield accuracy
+                let lo = prev_t
+                let hi = t
+                let k: u32 = 0u32
+                while k < 6u32 {
+                    let mid = (lo + hi) * 0.5f32
+                    let mx = ray.ox + ray.dx * mid
+                    let my = ray.oy + ray.dy * mid
+                    let mz = ray.oz + ray.dz * mid
+                    if my - w.terrain.sample_y(mx, mz) <= 0.0f32 { hi = mid } else { lo = mid }
+                    k = k + 1u32
+                }
+                let ht = (lo + hi) * 0.5f32
+                if ht < best_t {
+                    best_t = ht
+                    best_id = -1i32
+                    best_n = w.terrain.sample_normal(ray.ox + ray.dx * ht, ray.oz + ray.dz * ht)
+                    hit_terrain = true
+                }
+                break
+            }
+            prev_t = t
+            prev_diff = diff
+            s = s + 1u32
+        }
+    }
+
+    if best_id == -2i32 { return .None }
+    .Some(RaycastHit {
+        body_id: best_id
+        distance: best_t
+        point: threert_math.Vec3.new(ray.ox + ray.dx * best_t, ray.oy + ray.dy * best_t, ray.oz + ray.dz * best_t)
+        normal: best_n
+        hit_terrain
+    })
+}
+
+/// Swept continuous segment collision query (e.g. high-velocity projectile from `p0` to `p1`).
+pub fn PhysicsWorld.sweep_segment(w: PhysicsWorld, p0: threert_math.Vec3, p1: threert_math.Vec3, mask: u32) -> Option<RaycastHit> {
+    let delta = p1.sub(p0)
+    let dist = delta.len()
+    if dist < 1.0e-5f32 { return .None }
+    let dir = delta.scale(1.0f32 / dist)
+    w.raycast(threert_math.Ray { ox: p0.x, oy: p0.y, oz: p0.z, dx: dir.x, dy: dir.y, dz: dir.z }, dist, mask)
+}
+
+/// AoE sphere overlap query (appends matching body IDs into `out_ids`).
+pub fn PhysicsWorld.query_sphere(w: PhysicsWorld, center: threert_math.Vec3, radius: f32, mask: u32, mut out_ids: Vec<u32>) -> u32 {
+    let found: u32 = 0u32
+    let i: u64 = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if b.alive && (b.layer_mask & mask) != 0u32 {
+            let r = radius + b.shape.bound_radius()
+            if b.pos.sub(center).len_sq() <= r * r {
+                out_ids.push(b.id)
+                found = found + 1u32
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}

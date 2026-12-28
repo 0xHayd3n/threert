@@ -1,0 +1,937 @@
+/// High-level Three-Rattle Native GPU Engine (`threert_gpu`):
+/// Coordinates `SoaScene`, `Camera`, procedural meshes, directional shadow framing,
+/// dynamic point lights, GPU indirect culling, HDR Karis-Kawase bloom, and AgX/ACES post-process.
+/// Defaults to the Phase 1 NVIDIA NVRHI DX12 backend (`threert_rhi`) with seamless fallback
+/// to legacy `wgpu-native` (`threert_wgpu`) via `EngineRenderer.open_wgpu` / `BACKEND_WGPU`.
+namespace threert_gpu
+
+pub const MESH_WEDGE_HULL: u32 = 0u32
+pub const MESH_SPHERE_CORE: u32 = 1u32
+pub const MESH_BASTION_TOWER: u32 = 2u32
+pub const MESH_TORUS_RING: u32 = 3u32
+pub const MESH_TERRAIN_PAD: u32 = 4u32
+
+pub const BACKEND_WGPU: u32 = 0u32
+pub const BACKEND_NVRHI: u32 = 1u32
+pub const BACKEND_NVRHI_VULKAN: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+pub enum ToneMap {
+    AgX
+    Aces
+}
+
+@derive(Copy)
+pub struct RenderSettings {
+    pub shadows: bool = true
+    pub bloom: bool = true
+    pub gpu_cull: bool = true
+    pub dynamic_lights: bool = true
+    pub terrain_grid: bool = true
+    pub space_sky: bool = false
+    pub studio_sky: bool = false
+    pub atmo_sky: bool = false
+    pub low_orbit: bool = false
+    pub gtao: bool = false
+    pub galaxy_sky: bool = false
+    pub hiz_occlusion: bool = false
+    pub meshlets: bool = false
+    pub vsm: bool = false
+    pub clustered_lights: bool = false
+    pub gi: bool = false
+    pub volumetrics: bool = false
+    pub rt_reflections: bool = false
+    pub rt_shadows: bool = false
+    pub rt_gi: bool = false
+    pub tonemap: ToneMap = .AgX
+    pub exposure: f32 = 1.05f32
+    pub bloom_strength: f32 = 0.34f32
+    pub bloom_threshold: f32 = 1.15f32
+    pub sun_dir: threert_math.Vec3 = threert_math.Vec3 { x: 0.56f32, y: 0.42f32, z: -0.71f32 }
+    pub sun_intensity: f32 = 3.20f32
+    pub fog_color: threert_math.Vec3 = threert_math.Vec3 { x: 0.042f32, y: 0.075f32, z: 0.145f32 }
+    pub fog_density: f32 = 0.0058f32
+    pub shadow_extent: f32 = 46.0f32
+    pub atmo_rayleigh: threert_math.Vec3 = threert_math.Vec3 { x: 5.802f32, y: 13.558f32, z: 33.1f32 }
+    pub atmo_altitude_km: f32 = 0.08f32
+    pub atmo_mie_density: f32 = 1.15f32
+    pub atmo_mie_g: f32 = 0.78f32
+    pub cloud_coverage: f32 = 0.42f32
+    pub cloud_speed: f32 = 1.0f32
+    pub atmo_ground_albedo: threert_math.Vec3 = threert_math.Vec3 { x: 0.24f32, y: 0.22f32, z: 0.18f32 }
+    pub cloud_altitude: f32 = 28.0f32
+}
+
+pub struct EngineRenderer {
+    pub backend: u32
+    pub wgpu: threert_wgpu.Renderer
+    pub rhi: threert_rhi.Renderer
+    pub width: u32
+    pub height: u32
+}
+
+priv fn upload_builtin_meshes_wgpu(wgpu: threert_wgpu.Renderer) needs { threert_wgpu.WgpuHost } {
+    let m0 = mesh_wedge_hull()
+    let _ = wgpu.upload_mesh(MESH_WEDGE_HULL, m0.vertices.view_of(), m0.indices.view_of())
+    let m1 = mesh_uv_sphere(18u32, 12u32, 1.0f32)
+    let _ = wgpu.upload_mesh(MESH_SPHERE_CORE, m1.vertices.view_of(), m1.indices.view_of())
+    let m2 = mesh_bastion_tower()
+    let _ = wgpu.upload_mesh(MESH_BASTION_TOWER, m2.vertices.view_of(), m2.indices.view_of())
+    let m3 = mesh_torus_ring(36u32, 14u32, 4.2f32, 0.45f32)
+    let _ = wgpu.upload_mesh(MESH_TORUS_RING, m3.vertices.view_of(), m3.indices.view_of())
+    let m4 = mesh_terrain_pad(48u32, 65.0f32)
+    let _ = wgpu.upload_mesh(MESH_TERRAIN_PAD, m4.vertices.view_of(), m4.indices.view_of())
+}
+
+priv fn upload_builtin_meshes_rhi(rhi: threert_rhi.Renderer) needs { threert_rhi.RhiHost } {
+    let _ = upload_mesh_data_rhi(rhi, MESH_WEDGE_HULL, mesh_wedge_hull())
+    let _ = upload_mesh_data_rhi(rhi, MESH_SPHERE_CORE, mesh_uv_sphere(18u32, 12u32, 1.0f32))
+    let _ = upload_mesh_data_rhi(rhi, MESH_BASTION_TOWER, mesh_bastion_tower())
+    let _ = upload_mesh_data_rhi(rhi, MESH_TORUS_RING, mesh_torus_ring(36u32, 14u32, 4.2f32, 0.45f32))
+    let _ = upload_mesh_data_rhi(rhi, MESH_TERRAIN_PAD, mesh_terrain_pad(48u32, 65.0f32))
+}
+
+/// Opens the explicit NVRHI DX12 GPU renderer (`threert_rhi`) and uploads built-in meshes `0..4`.
+pub fn EngineRenderer.open_rhi(width: u32, height: u32, instance_cap: u32) -> EngineRenderer needs { threert_rhi.RhiHost } {
+    let rhi = threert_rhi.Renderer.open(width, height, instance_cap)
+    if rhi.is_open() {
+        upload_builtin_meshes_rhi(rhi)
+    }
+    EngineRenderer {
+        backend: BACKEND_NVRHI
+        wgpu: threert_wgpu.Renderer.closed()
+        rhi: move rhi
+        width
+        height
+    }
+}
+
+/// Opens the explicit NVRHI Vulkan 1.3 GPU renderer (`threert_rhi` over SPIR-V) and uploads built-in meshes `0..4`.
+pub fn EngineRenderer.open_vulkan(width: u32, height: u32, instance_cap: u32) -> EngineRenderer needs { threert_rhi.RhiHost } {
+    let rhi = threert_rhi.Renderer.open_vulkan(width, height, instance_cap)
+    if rhi.is_open() {
+        upload_builtin_meshes_rhi(rhi)
+    }
+    EngineRenderer {
+        backend: BACKEND_NVRHI
+        wgpu: threert_wgpu.Renderer.closed()
+        rhi: move rhi
+        width
+        height
+    }
+}
+
+/// Opens the explicit legacy `wgpu-native` GPU renderer (`threert_wgpu`) and uploads built-in meshes `0..4`.
+pub fn EngineRenderer.open_wgpu(width: u32, height: u32, instance_cap: u32) -> EngineRenderer needs { threert_wgpu.WgpuHost } {
+    let wgpu = threert_wgpu.Renderer.open(width, height, instance_cap)
+    if wgpu.is_open() {
+        upload_builtin_meshes_wgpu(wgpu)
+    }
+    EngineRenderer {
+        backend: BACKEND_WGPU
+        wgpu: move wgpu
+        rhi: threert_rhi.Renderer.closed()
+        width
+        height
+    }
+}
+
+/// Opens the requested backend (`BACKEND_NVRHI`, `BACKEND_NVRHI_VULKAN`, or `BACKEND_WGPU`).
+pub fn EngineRenderer.open_with_backend(
+    width: u32,
+    height: u32,
+    instance_cap: u32,
+    backend: u32,
+) -> EngineRenderer needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if backend == BACKEND_WGPU {
+        return EngineRenderer.open_wgpu(width, height, instance_cap)
+    }
+    if backend == BACKEND_NVRHI_VULKAN {
+        let vk_eng = EngineRenderer.open_vulkan(width, height, instance_cap)
+        if vk_eng.is_open() {
+            return vk_eng
+        }
+    }
+    let rhi_eng = EngineRenderer.open_rhi(width, height, instance_cap)
+    if rhi_eng.is_open() {
+        return rhi_eng
+    }
+    EngineRenderer.open_wgpu(width, height, instance_cap)
+}
+
+/// Opens the default native DX12 GPU renderer (NVRHI DX12 with automatic `wgpu-native` fallback)
+/// and pre-uploads all 5 built-in procedural 3D meshes into slots `0..4`.
+pub fn EngineRenderer.open(width: u32, height: u32, instance_cap: u32) -> EngineRenderer needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    EngineRenderer.open_with_backend(width, height, instance_cap, BACKEND_NVRHI)
+}
+
+pub fn EngineRenderer.is_nvrhi(e: EngineRenderer) -> bool { e.backend == BACKEND_NVRHI && e.rhi.is_open() }
+pub fn EngineRenderer.is_open(e: EngineRenderer) -> bool {
+    if e.backend == BACKEND_NVRHI { e.rhi.is_open() } else { e.wgpu.is_open() }
+}
+pub fn EngineRenderer.rhi_caps(e: EngineRenderer) -> threert_rhi.RhiCaps needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.caps() } else { threert_rhi.RhiCaps {} }
+}
+pub fn EngineRenderer.adapter_info(e: EngineRenderer) -> str needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.adapter_info() } else { e.wgpu.adapter_info() }
+}
+pub fn EngineRenderer.backend_name(e: EngineRenderer) -> str needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        threert_rhi.backend_name(e.rhi.backend_id())
+    } else {
+        threert_wgpu.backend_name(e.wgpu.backend_id())
+    }
+}
+pub fn EngineRenderer.has_bc_compression(e: EngineRenderer) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.has_bc_compression() } else { e.wgpu.has_bc_compression() }
+}
+pub fn EngineRenderer.close(mut e: EngineRenderer) needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.close() } else { e.wgpu.close() }
+}
+
+pub fn EngineRenderer.upload_mesh(e: EngineRenderer, slot: u32, mesh: MeshData) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        upload_mesh_data_rhi(e.rhi, slot, mesh)
+    } else {
+        e.wgpu.upload_mesh(slot, mesh.vertices.view_of(), mesh.indices.view_of())
+    }
+}
+
+/// Uploads a rigid mesh directly from raw `[VertexGpu]` and `[u32]` slices (`.ALO` / procedural loaders).
+pub fn EngineRenderer.upload_raw_mesh(
+    e: EngineRenderer,
+    slot: u32,
+    vertices: [threert_wgpu.VertexGpu],
+    indices: [u32],
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        let n = vertices.len()
+        let out = Vec.with_capacity<threert_rhi.VertexGpu>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let v = vertices[i]
+            out.push(threert_rhi.VertexGpu { pos: v.pos, normal: v.normal, uv: v.uv })
+            i = i + 1u64
+        }
+        e.rhi.upload_mesh(slot, out.view_of(), indices)
+    } else {
+        e.wgpu.upload_mesh(slot, vertices, indices)
+    }
+}
+
+/// Uploads a static bind-pose GPU-skinned mesh once to VRAM (`slot 0..2047`, `skin_slot 0..31`).
+pub fn EngineRenderer.upload_skinned_mesh(
+    e: EngineRenderer,
+    slot: u32,
+    skin_slot: u32,
+    bound_radius: f32,
+    vertices: [threert_wgpu.SkinnedVertexGpu],
+    indices: [u32],
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        let n = vertices.len()
+        let out = Vec.with_capacity<threert_rhi.SkinnedVertexGpu>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let v = vertices[i]
+            out.push(threert_rhi.SkinnedVertexGpu {
+                pos: v.pos, normal: v.normal, uv: v.uv, joints: v.joints, weights: v.weights,
+            })
+            i = i + 1u64
+        }
+        e.rhi.upload_skinned_mesh(slot, skin_slot, bound_radius, out.view_of(), indices)
+    } else {
+        e.wgpu.upload_skinned_mesh(slot, skin_slot, bound_radius, vertices, indices)
+    }
+}
+
+/// Streams a bone matrix palette (`bone_count * 16` column-major f32s) into GPU VRAM with zero buffer allocations.
+pub fn EngineRenderer.update_skin_palette(e: EngineRenderer, skin_slot: u32, mat_floats: [f32]) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.update_skin_palette(skin_slot, mat_floats)
+    } else {
+        e.wgpu.update_skin_palette(skin_slot, mat_floats)
+    }
+}
+
+/// Uploads an sRGB RGBA8 2D albedo texture into layer `1..255` of the 512x512 2D array (`layer 0` is solid white).
+pub fn EngineRenderer.upload_texture(e: EngineRenderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.upload_texture(slot, width, height, rgba)
+    } else {
+        e.wgpu.upload_texture(slot, width, height, rgba)
+    }
+}
+
+/// Uploads a linear RGBA8 tangent-space normal (+ gloss alpha) map into layer `1..255` (`layer 0` is flat normal).
+pub fn EngineRenderer.upload_normal_texture(e: EngineRenderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.upload_normal_texture(slot, width, height, rgba)
+    } else {
+        e.wgpu.upload_normal_texture(slot, width, height, rgba)
+    }
+}
+
+/// Uploads raw `.DDS` bytes directly into albedo layer `1..255` (returns `2` for zero-decode BC pass-through, `1` for resampled, `0` unsupported).
+pub fn EngineRenderer.upload_dds_albedo(e: EngineRenderer, slot: u32, dds_bytes: [u8]) -> u32 needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.upload_dds_texture(slot, false, dds_bytes)
+    } else {
+        e.wgpu.upload_dds_texture(slot, false, dds_bytes)
+    }
+}
+
+/// Uploads raw `.DDS` bytes directly into normal/gloss layer `1..255` (returns `2` for zero-decode BC pass-through, `1` for resampled, `0` unsupported).
+pub fn EngineRenderer.upload_dds_normal(e: EngineRenderer, slot: u32, dds_bytes: [u8]) -> u32 needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.upload_dds_texture(slot, true, dds_bytes)
+    } else {
+        e.wgpu.upload_dds_texture(slot, true, dds_bytes)
+    }
+}
+
+/// Uploads an extended 48-byte PBR mesh (UV + UV2 + packed RGBA8 vertex color) into mesh slot `0..2047`.
+pub fn EngineRenderer.upload_pbr_mesh(
+    e: EngineRenderer,
+    slot: u32,
+    vertices: [threert_wgpu.PbrVertexGpu],
+    indices: [u32],
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        let n = vertices.len()
+        let out = Vec.with_capacity<threert_rhi.PbrVertexGpu>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let v = vertices[i]
+            out.push(threert_rhi.PbrVertexGpu {
+                pos: v.pos, normal: v.normal, uv: v.uv, uv2: v.uv2, color: v.color, pad: v.pad,
+            })
+            i = i + 1u64
+        }
+        e.rhi.upload_pbr_mesh(slot, out.view_of(), indices)
+    } else {
+        e.wgpu.upload_pbr_mesh(slot, vertices, indices)
+    }
+}
+
+/// Assigns a per-mesh PBR material descriptor to mesh slot `0..2047`.
+pub fn EngineRenderer.set_mesh_material(
+    e: EngineRenderer,
+    slot: u32,
+    mat: threert_wgpu.MeshMaterialGpu,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        let rm = threert_rhi.MeshMaterialGpu {
+            pbr_albedo_slot: mat.pbr_albedo_slot
+            pbr_normal_slot: mat.pbr_normal_slot
+            pbr_orm_slot: mat.pbr_orm_slot
+            pbr_wear_slot: mat.pbr_wear_slot
+            pbr_flags: mat.pbr_flags
+            uv_scale: mat.uv_scale
+            metallic_override: mat.metallic_override
+            roughness_override: mat.roughness_override
+            base_color: mat.base_color
+            emissive_rgb: mat.emissive_rgb
+        }
+        e.rhi.set_mesh_material(slot, rm)
+    } else {
+        e.wgpu.set_mesh_material(slot, mat)
+    }
+}
+
+/// Zero-decode hardware BC3 mip-chain upload into PBR texture bank `0=albedo`, `1=normal`, `2=aux`.
+pub fn EngineRenderer.upload_pbr_bc3_mips(
+    e: EngineRenderer,
+    bank: u32,
+    slot: u32,
+    mip_count: u32,
+    bc3_bytes: [u8],
+) -> u32 needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.upload_pbr_bc3_mips(bank, slot, mip_count, bc3_bytes)
+    } else {
+        e.wgpu.upload_pbr_bc3_mips(bank, slot, mip_count, bc3_bytes)
+    }
+}
+
+/// Uploads an RGBA8 image into PBR texture bank `0=albedo`, `1=normal`, `2=aux` with auto mipmaps + BC3 compression.
+pub fn EngineRenderer.upload_pbr_rgba(
+    e: EngineRenderer,
+    bank: u32,
+    slot: u32,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.upload_pbr_rgba(bank, slot, width, height, rgba)
+    } else {
+        e.wgpu.upload_pbr_rgba(bank, slot, width, height, rgba)
+    }
+}
+
+/// Phase 2: Zero-decode DDS upload into the uncapped SM 6.6 bindless texture heap (`NVRHI` only; returns tex_id >= 3 or 0).
+pub fn EngineRenderer.upload_dds_bindless(e: EngineRenderer, dds_bytes: [u8], is_srgb: bool) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.upload_dds_bindless(dds_bytes, is_srgb) } else { 0u32 }
+}
+
+/// Phase 2: Native compressed/uncompressed GPU texture upload into the uncapped SM 6.6 bindless heap (`BC1..BC7`, `BC6H`, `RGBA8`, `RGBA16F`).
+pub fn EngineRenderer.upload_compressed_bindless(
+    e: EngineRenderer,
+    format_id: u32,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    data: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.upload_compressed_bindless(format_id, width, height, mip_count, data) } else { 0u32 }
+}
+
+/// Phase 2: Arbitrary-resolution RGBA8 upload with optional mipmap generation into the uncapped SM 6.6 bindless heap.
+pub fn EngineRenderer.upload_rgba_bindless(
+    e: EngineRenderer,
+    width: u32,
+    height: u32,
+    is_srgb: bool,
+    gen_mips: bool,
+    rgba: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.upload_rgba_bindless(width, height, is_srgb, gen_mips, rgba) } else { 0u32 }
+}
+
+pub fn EngineRenderer.release_bindless_texture(e: EngineRenderer, tex_id: u32) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.release_bindless_texture(tex_id)
+}
+
+pub fn EngineRenderer.bindless_stats(e: EngineRenderer) -> threert_rhi.BindlessStats needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.bindless_stats() } else { threert_rhi.BindlessStats {} }
+}
+
+pub fn EngineRenderer.mega_mesh_stats(e: EngineRenderer) -> threert_rhi.MegaMeshStats needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.mega_mesh_stats() } else { threert_rhi.MegaMeshStats {} }
+}
+
+pub fn EngineRenderer.register_asset_override(e: EngineRenderer, ov: threert_rhi.AssetOverride) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.register_asset_override(ov)
+}
+
+pub fn EngineRenderer.resolve_asset_override(
+    e: EngineRenderer,
+    key_hash: u64,
+    max_scope: u32,
+    mut ov_out: threert_rhi.AssetOverride,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.resolve_asset_override(key_hash, max_scope, mut ov_out)
+}
+
+pub fn EngineRenderer.clear_asset_overrides(e: EngineRenderer) needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.clear_asset_overrides() }
+}
+
+/// Attaches a Win32 HWND DX12 swapchain surface for zero-readback presentation (SDR Flip-Model).
+pub fn EngineRenderer.attach_surface_hwnd(
+    e: EngineRenderer,
+    hwnd: u64,
+    hinstance: u64,
+    width: u32,
+    height: u32,
+    vsync: bool,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.attach_surface_hwnd(hwnd, width, height, threert_rhi.HDR_OFF, vsync)
+    } else {
+        e.wgpu.attach_surface_hwnd(hwnd, hinstance, width, height, vsync)
+    }
+}
+
+/// Attaches a Win32 HWND DX12 swapchain surface with explicit HDR mode (`HDR_OFF`, `HDR_HDR10`, `HDR_SCRGB`).
+pub fn EngineRenderer.attach_surface_hwnd_hdr(
+    e: EngineRenderer,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    hdr_mode: u32,
+    vsync: bool,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.attach_surface_hwnd(hwnd, width, height, hdr_mode, vsync)
+    } else {
+        e.wgpu.attach_surface_hwnd(hwnd, 0u64, width, height, vsync)
+    }
+}
+
+/// Attaches a zero-readback DirectComposition swapchain visual (`HDR_OFF`, `HDR_HDR10`, `HDR_SCRGB`, NVRHI only).
+pub fn EngineRenderer.attach_dcomp_hwnd(
+    e: EngineRenderer,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    hdr_mode: u32,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.attach_dcomp_hwnd(hwnd, width, height, hdr_mode)
+}
+
+/// Attaches a zero-readback DirectComposition `topmost=FALSE` underlay visual beneath a `topmost=TRUE` UI window.
+pub fn EngineRenderer.attach_dcomp_underlay_hwnd(
+    e: EngineRenderer,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    hdr_mode: u32,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.attach_dcomp_underlay_hwnd(hwnd, width, height, hdr_mode)
+}
+
+/// Reconfigures the attached DX12 swapchain surface after a window resize or vsync toggle.
+pub fn EngineRenderer.resize_surface(e: EngineRenderer, width: u32, height: u32, vsync: bool) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.resize_surface(width, height, vsync)
+    } else {
+        e.wgpu.resize_surface(width, height, vsync)
+    }
+}
+
+/// Detaches the active DX12 swapchain surface.
+pub fn EngineRenderer.detach_surface(e: EngineRenderer) needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.detach_surface()
+    } else {
+        e.wgpu.detach_surface()
+    }
+}
+
+/// Returns active swapchain format enum id (DXGI_FORMAT on NVRHI, WGPUTextureFormat on wgpu; 0 when detached).
+pub fn EngineRenderer.surface_format(e: EngineRenderer) -> u32 needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.surface_format()
+    } else {
+        e.wgpu.surface_format()
+    }
+}
+
+/// Uploads additive HDR VFX primitives (energy bolts, fireballs, shockwaves) rendered before Karis-Kawase bloom.
+pub fn EngineRenderer.set_vfx(e: EngineRenderer, vfx: [threert_wgpu.VfxInstanceGpu]) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        let n = vfx.len()
+        let out = Vec.with_capacity<threert_rhi.VfxInstanceGpu>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let v = vfx[i]
+            out.push(threert_rhi.VfxInstanceGpu {
+                p0_rad: v.p0_rad, p1_kind: v.p1_kind, color_intensity: v.color_intensity,
+            })
+            i = i + 1u64
+        }
+        e.rhi.set_vfx(out.view_of())
+    } else {
+        e.wgpu.set_vfx(vfx)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_scene_params(
+    cam: threert_scene.Camera,
+    settings: RenderSettings,
+    light_count: u32,
+    total_instances: u32,
+    time_sec: f32,
+) -> (threert_wgpu.SceneParamsGpu, threert_math.Frustum) {
+    let vp = cam.view_proj_mat()
+    let inv_vp = match vp.invert() {
+        .Some(m) => m
+        .None => threert_math.Mat4.identity()
+    }
+    let fr = threert_math.Frustum.from_view_proj(vp)
+
+    // Fit 3-Cascade Directional CSM Shadow Frusta around camera focus point (Near Hero, Mid Tactical, Far Outskirts).
+    // In space-sky mode keep far clip tight (185u) so distant orbital planet backdrops never catch foreground ship shadows.
+    let sun = settings.sun_dir.normalize()
+    let ext = settings.shadow_extent
+    let ext0 = std.f32.max(ext * 0.34f32, 10.0f32)
+    let ext1 = std.f32.max(ext, 24.0f32)
+    let tight_sh = settings.space_sky || settings.low_orbit
+    let ext2 = if tight_sh { ext1 } else { std.f32.max(ext * 2.85f32, 96.0f32) }
+    let sun_up = if std.f32.abs(sun.y) > 0.96f32 {
+        threert_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    } else {
+        threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    }
+    let lview0 = threert_math.Mat4.look_at(cam.target.add(sun.scale(78.0f32)), cam.target, sun_up)
+    let lview2 = if tight_sh { lview0 } else { threert_math.Mat4.look_at(cam.target.add(sun.scale(150.0f32)), cam.target, sun_up) }
+    let far2 = if tight_sh { 185.0f32 } else { 340.0f32 }
+    let lvp0 = threert_math.Mat4.ortho_zo(-ext0, ext0, -ext0, ext0, 4.0f32, 185.0f32).mul(lview0)
+    let lvp1 = threert_math.Mat4.ortho_zo(-ext1, ext1, -ext1, ext1, 4.0f32, 185.0f32).mul(lview0)
+    let lvp2 = threert_math.Mat4.ortho_zo(-ext2, ext2, -ext2, ext2, 4.0f32, far2).mul(lview2)
+
+    let bits: u32 =
+        (if settings.shadows { threert_wgpu.FEAT_SHADOWS } else { 0u32 })
+        | (if settings.bloom { threert_wgpu.FEAT_BLOOM } else { 0u32 })
+        | (if settings.gpu_cull { threert_wgpu.FEAT_GPU_CULL } else { 0u32 })
+        | (if settings.dynamic_lights { threert_wgpu.FEAT_LIGHTS } else { 0u32 })
+        | (if settings.terrain_grid { threert_wgpu.FEAT_GRID } else { 0u32 })
+        | (if settings.space_sky { threert_wgpu.FEAT_SPACE_SKY } else { 0u32 })
+        | (if settings.studio_sky { threert_wgpu.FEAT_STUDIO_SKY } else { 0u32 })
+        | (if settings.atmo_sky { threert_wgpu.FEAT_ATMO_SKY } else { 0u32 })
+        | (if settings.low_orbit { threert_wgpu.FEAT_LOW_ORBIT } else { 0u32 })
+        | (if settings.gtao { threert_wgpu.FEAT_GTAO } else { 0u32 })
+        | (if settings.galaxy_sky { threert_wgpu.FEAT_GALAXY_SKY } else { 0u32 })
+    let tm_f = match settings.tonemap {
+        .AgX => 0.0f32
+        .Aces => 1.0f32
+    }
+
+    let params = threert_wgpu.SceneParamsGpu {
+        view_proj: vp.m
+        inv_view_proj: inv_vp.m
+        light_vp: lvp0.m
+        cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+        sun_dir_intensity: [sun.x, sun.y, sun.z, settings.sun_intensity]
+        fog_color_density: [settings.fog_color.x, settings.fog_color.y, settings.fog_color.z, settings.fog_density]
+        post_params: [settings.exposure, settings.bloom_strength, tm_f, settings.bloom_threshold]
+        feature_flags: bits
+        light_count
+        total_instances
+        time_sec
+        light_vp1: lvp1.m
+        light_vp2: lvp2.m
+        csm_splits: [ext0 * 1.15f32, ext1 * 1.15f32, ext2 * 1.15f32, 1.0f32]
+        atmo_rayleigh: [settings.atmo_rayleigh.x, settings.atmo_rayleigh.y, settings.atmo_rayleigh.z, settings.atmo_altitude_km]
+        atmo_mie_clouds: [settings.atmo_mie_density, settings.atmo_mie_g, settings.cloud_coverage, settings.cloud_speed]
+        atmo_ground_tint: [settings.atmo_ground_albedo.x, settings.atmo_ground_albedo.y, settings.atmo_ground_albedo.z, settings.cloud_altitude]
+    }
+    (params, fr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_rhi_stats_out(src: threert_rhi.FrameStats, mut dst: threert_wgpu.FrameStats) {
+    dst.compute_render_us = src.compute_render_us
+    dst.readback_us = src.readback_us
+    dst.total_us = src.total_us
+    dst.instance_count = src.instance_count
+    dst.draw_calls = src.draw_calls
+    dst.backend_id = src.backend_id
+    dst.status = src.status
+}
+
+/// Renders `scene` using the prepared `summary`, executing GPU indirect culling (if enabled),
+/// 3-cascade 2048px CSM shadows, HDR PBR + up to 128 dynamic lights, GTAO, Karis-Kawase bloom,
+/// and AgX/ACES tone mapping into tight sRGB `rgba_out`.
+pub fn EngineRenderer.render_scene_rgba8(
+    e: EngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut rgba_out: [u8],
+    mut stats_out: threert_wgpu.FrameStats,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if e.backend == BACKEND_NVRHI {
+        if n > 0u64 && scene.packed_entity_ids.len() >= n {
+            let _ = e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+        }
+        let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+        let rst = threert_rhi.FrameStats {}
+        let ok = e.rhi.render_scene_rgba8(
+            params,
+            fr.planes,
+            inst_slice,
+            summary.mesh_offsets,
+            summary.mesh_counts,
+            lights,
+            mut rgba_out,
+            mut rst,
+        )
+        copy_rhi_stats_out(rst, mut stats_out)
+        return ok
+    }
+    let (params, fr) = build_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    e.wgpu.render_scene_rgba8(
+        params,
+        fr.planes,
+        inst_slice,
+        summary.mesh_offsets,
+        summary.mesh_counts,
+        lights,
+        mut rgba_out,
+        mut stats_out,
+    )
+}
+
+/// Renders `scene` directly into the attached native DX12 swapchain surface and presents (zero CPU readback).
+pub fn EngineRenderer.render_scene_present(
+    e: EngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_wgpu.FrameStats,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if e.backend == BACKEND_NVRHI {
+        if n > 0u64 && scene.packed_entity_ids.len() >= n {
+            let _ = e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+        }
+        let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+        let rst = threert_rhi.FrameStats {}
+        let ok = e.rhi.render_scene_present(
+            params,
+            fr.planes,
+            inst_slice,
+            summary.mesh_offsets,
+            summary.mesh_counts,
+            lights,
+            mut rst,
+        )
+        copy_rhi_stats_out(rst, mut stats_out)
+        return ok
+    }
+    let (params, fr) = build_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    e.wgpu.render_scene_present(
+        params,
+        fr.planes,
+        inst_slice,
+        summary.mesh_offsets,
+        summary.mesh_counts,
+        lights,
+        mut stats_out,
+    )
+}
+
+/// Benchmarks `frames` pure-GPU full-pipeline DX12 frames (zero CPU readback) on the current `scene` snapshot.
+pub fn EngineRenderer.bench_scene_gpu(
+    e: EngineRenderer,
+    frames: u32,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_wgpu.FrameStats,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if e.backend == BACKEND_NVRHI {
+        if n > 0u64 && scene.packed_entity_ids.len() >= n {
+            let _ = e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+        }
+        let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+        let rst = threert_rhi.FrameStats {}
+        let ok = e.rhi.bench_scene_gpu(
+            frames,
+            params,
+            fr.planes,
+            inst_slice,
+            summary.mesh_offsets,
+            summary.mesh_counts,
+            lights,
+            mut rst,
+        )
+        copy_rhi_stats_out(rst, mut stats_out)
+        return ok
+    }
+    let (params, fr) = build_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    e.wgpu.bench_scene_gpu(
+        frames,
+        params,
+        fr.planes,
+        inst_slice,
+        summary.mesh_offsets,
+        summary.mesh_counts,
+        lights,
+        mut stats_out,
+    )
+}
+
+/// Phase 2 uncapped-mesh-slot (`<= 16,384` meshes) RGBA8 render using `DynamicDrawSummary`.
+pub fn EngineRenderer.render_scene_rgba8_dynamic(
+    e: EngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DynamicDrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut rgba_out: [u8],
+    mut stats_out: threert_wgpu.FrameStats,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let m = summary.mesh_slot_count.to_u64()
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    let offs = summary.mesh_offsets.view_of()[0u64..m]
+    let cnts = summary.mesh_counts.view_of()[0u64..m]
+    if e.backend == BACKEND_NVRHI {
+        if n > 0u64 && scene.packed_entity_ids.len() >= n {
+            let _ = e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+        }
+        let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+        let rst = threert_rhi.FrameStats {}
+        let ok = e.rhi.render_scene_rgba8(params, fr.planes, inst_slice, offs, cnts, lights, mut rgba_out, mut rst)
+        copy_rhi_stats_out(rst, mut stats_out)
+        return ok
+    }
+    let (params, fr) = build_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    e.wgpu.render_scene_rgba8(params, fr.planes, inst_slice, offs, cnts, lights, mut rgba_out, mut stats_out)
+}
+
+/// Phase 2 uncapped-mesh-slot (`<= 16,384` meshes) zero-readback present using `DynamicDrawSummary`.
+pub fn EngineRenderer.render_scene_present_dynamic(
+    e: EngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DynamicDrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_wgpu.FrameStats,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let m = summary.mesh_slot_count.to_u64()
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    let offs = summary.mesh_offsets.view_of()[0u64..m]
+    let cnts = summary.mesh_counts.view_of()[0u64..m]
+    if e.backend == BACKEND_NVRHI {
+        if n > 0u64 && scene.packed_entity_ids.len() >= n {
+            let _ = e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+        }
+        let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+        let rst = threert_rhi.FrameStats {}
+        let ok = e.rhi.render_scene_present(params, fr.planes, inst_slice, offs, cnts, lights, mut rst)
+        copy_rhi_stats_out(rst, mut stats_out)
+        return ok
+    }
+    let (params, fr) = build_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    e.wgpu.render_scene_present(params, fr.planes, inst_slice, offs, cnts, lights, mut stats_out)
+}
+
+/// Phase 2 uncapped-mesh-slot (`<= 16,384` meshes) pure GPU benchmark using `DynamicDrawSummary`.
+pub fn EngineRenderer.bench_scene_gpu_dynamic(
+    e: EngineRenderer,
+    frames: u32,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DynamicDrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_wgpu.FrameStats,
+) -> bool needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let m = summary.mesh_slot_count.to_u64()
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    let offs = summary.mesh_offsets.view_of()[0u64..m]
+    let cnts = summary.mesh_counts.view_of()[0u64..m]
+    if e.backend == BACKEND_NVRHI {
+        if n > 0u64 && scene.packed_entity_ids.len() >= n {
+            let _ = e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+        }
+        let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+        let rst = threert_rhi.FrameStats {}
+        let ok = e.rhi.bench_scene_gpu(frames, params, fr.planes, inst_slice, offs, cnts, lights, mut rst)
+        copy_rhi_stats_out(rst, mut stats_out)
+        return ok
+    }
+    let (params, fr) = build_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    e.wgpu.bench_scene_gpu(frames, params, fr.planes, inst_slice, offs, cnts, lights, mut stats_out)
+}
+
+/// Phase 3: Configures temporal upscaling (DLSS / FSR / XeSS / TAAU), display/render scaling, Reflex & HDR nits.
+pub fn EngineRenderer.configure_temporal(mut e: EngineRenderer, cfg: threert_rhi.TemporalConfig) -> bool needs { threert_rhi.RhiHost } {
+    if e.backend != BACKEND_NVRHI { return false }
+    let ok = e.rhi.configure_temporal(cfg)
+    if ok {
+        let ts = e.rhi.temporal_stats()
+        if ts.display_width > 0u32 && ts.display_height > 0u32 {
+            e.width = ts.display_width
+            e.height = ts.display_height
+        }
+    }
+    ok
+}
+
+pub fn EngineRenderer.reset_temporal_history(e: EngineRenderer) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.reset_temporal_history()
+}
+
+pub fn EngineRenderer.temporal_stats(e: EngineRenderer) -> threert_rhi.TemporalStats needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.temporal_stats() } else { threert_rhi.TemporalStats {} }
+}
+
+pub fn EngineRenderer.reflex_sleep(e: EngineRenderer) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.reflex_sleep()
+}
+
+/// Phase 4: Configures 16K Virtual Shadow Maps, 4,096+ Clustered Lights, Brixel GI & Froxel Volumetrics.
+pub fn EngineRenderer.configure_lighting(e: EngineRenderer, cfg: threert_rhi.LightingConfig) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.configure_lighting(cfg)
+}
+
+pub fn EngineRenderer.lighting_stats(e: EngineRenderer) -> threert_rhi.LightingStats needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.lighting_stats() } else { threert_rhi.LightingStats {} }
+}
+
+/// Phase 5: Configures DXR 1.1 / Vulkan 1.3 RayQuery hardware RT reflections, soft shadows & optional RTGI.
+pub fn EngineRenderer.configure_raytracing(e: EngineRenderer, cfg: threert_rhi.RayTracingConfig) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.configure_raytracing(cfg)
+}
+
+pub fn EngineRenderer.raytracing_stats(e: EngineRenderer) -> threert_rhi.RayTracingStats needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.raytracing_stats() } else { threert_rhi.RayTracingStats {} }
+}
+
+/// Phase 5: Non-blocking DirectStorage 1.4.0 async file DDS -> VRAM streaming into SM 6.6 bindless heap.
+pub fn EngineRenderer.stream_submit_file_dds(
+    e: EngineRenderer,
+    path: str,
+    file_offset: u64,
+    file_bytes: u32,
+    is_srgb: bool,
+) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.stream_submit_file_dds(path, file_offset, file_bytes, is_srgb) } else { 0u32 }
+}
+
+/// Phase 5: Non-blocking DirectStorage 1.4.0 memory + GPU GDeflate texture streaming into SM 6.6 bindless heap.
+pub fn EngineRenderer.stream_submit_memory_texture(
+    e: EngineRenderer,
+    format_id: u32,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    compression_fmt: u32,
+    uncompressed_bytes: u32,
+    data: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI {
+        e.rhi.stream_submit_memory_texture(format_id, width, height, mip_count, compression_fmt, uncompressed_bytes, data)
+    } else {
+        0u32
+    }
+}
+
+pub fn EngineRenderer.stream_gdeflate_compress(
+    e: EngineRenderer,
+    src: [u8],
+    mut dst_out: [u8],
+    mut out_len: u64,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.backend == BACKEND_NVRHI && e.rhi.stream_gdeflate_compress(src, mut dst_out, mut out_len)
+}
+
+pub fn EngineRenderer.stream_poll(e: EngineRenderer) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.stream_poll() } else { 0u32 }
+}
+
+pub fn EngineRenderer.stream_flush(e: EngineRenderer) -> u32 needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.stream_flush() } else { 0u32 }
+}
+
+pub fn EngineRenderer.stream_stats(e: EngineRenderer) -> threert_rhi.StreamStats needs { threert_rhi.RhiHost } {
+    if e.backend == BACKEND_NVRHI { e.rhi.stream_stats() } else { threert_rhi.StreamStats {} }
+}

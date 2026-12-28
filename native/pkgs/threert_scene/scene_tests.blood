@@ -1,0 +1,93 @@
+namespace threert_scene.tests
+
+fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "SoaScene propagates parent-child hierarchy, skips clean frames, and allocates zero heap bytes on steady state" {
+    let scene = threert_scene.SoaScene.with_capacity(64u64)
+
+    // Root parent at (10, 0, 0), rotated 90 deg around Y
+    let q90 = threert_math.Quat.from_axis_angle(threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), std.f32.HALF_PI)
+    let root_id = scene.add_node(
+        -1i32,
+        threert_math.Vec3.new(10.0f32, 0.0f32, 0.0f32),
+        q90,
+        threert_math.Vec3.one(),
+        0u32,
+        1.5f32,
+        threert_math.Vec3.new(0.2f32, 0.7f32, 1.0f32),
+        0.5f32, 0.8f32, 0.25f32,
+    )
+    // Child at local (0, 0, 5) -> rotated +90 deg around Y puts it at (+5, 0, 0) + (10, 0, 0) = (15, 0, 0)
+    let child_id = scene.add_node(
+        root_id.to_i32(),
+        threert_math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        threert_math.Quat.identity(),
+        threert_math.Vec3.one(),
+        1u32,
+        1.0f32,
+        threert_math.Vec3.new(1.0f32, 0.6f32, 0.2f32),
+        0.4f32, 0.6f32, 0.35f32,
+    )
+    // Behind-camera entity that should be frustum-culled
+    let _far_id = scene.add_node(
+        -1i32,
+        threert_math.Vec3.new(0.0f32, 0.0f32, 200.0f32),
+        threert_math.Quat.identity(),
+        threert_math.Vec3.one(),
+        2u32,
+        1.0f32,
+        threert_math.Vec3.one(),
+        0.0f32, 0.5f32, 0.5f32,
+    )
+
+    let cam = threert_scene.Camera.orbit(0.0f32, 0.3f32, 35.0f32, threert_math.Vec3.new(10.0f32, 0.0f32, 0.0f32), 16.0f32 / 9.0f32)
+    let sum1 = scene.prepare_frame(cam)
+    assert sum1.updated_nodes == 3u32
+    assert sum1.visible_count == 2u32
+    assert sum1.mesh_counts[0u64] == 1u32
+    assert sum1.mesh_counts[1u64] == 1u32
+    assert sum1.mesh_counts[2u64] == 0u32
+
+    let child_world = scene.world_position(child_id)
+    assert approx(child_world.x, 15.0f32, 1.0e-3f32)
+    assert approx(child_world.y, 0.0f32, 1.0e-3f32)
+    assert approx(child_world.z, 0.0f32, 1.0e-3f32)
+
+    // Steady-state frame with no dirty transforms: 0 updated nodes AND 0 heap allocations!
+    let allocs_before = std.perf.heap_allocs()
+    let sum2 = scene.prepare_frame(cam)
+    let allocs_after = std.perf.heap_allocs()
+    assert sum2.updated_nodes == 0u32
+    assert sum2.visible_count == 2u32
+    assert allocs_after == allocs_before
+}
+
+test "SoaScene supports 1024 mesh slots and 256 texture layers alongside alpha_cutout bit" {
+    let sc = threert_scene.SoaScene.with_capacity(8u64)
+    let id = sc.add_node(
+        -1i32,
+        threert_math.Vec3.zero(),
+        threert_math.Quat.identity(),
+        threert_math.Vec3.one(),
+        999u32,
+        2.0f32,
+        threert_math.Vec3.one(),
+        0.0f32, 0.2f32, 0.5f32,
+    )
+    sc.set_tex_slot(id, 250u32)
+    sc.set_alpha_cutout(id, true)
+    assert (sc.flags[id.to_u64()] & 255u32) == 250u32
+    assert (sc.flags[id.to_u64()] & 256u32) == 256u32
+    sc.set_tex_slot(id, 188u32)
+    assert (sc.flags[id.to_u64()] & 255u32) == 188u32
+    assert (sc.flags[id.to_u64()] & 256u32) == 256u32
+    sc.set_alpha_cutout(id, false)
+    assert sc.flags[id.to_u64()] == 188u32
+
+    let sum = sc.prepare_frame_all()
+    assert sum.visible_count == 1u32
+    assert sum.mesh_counts[999u64] == 1u32
+    assert sum.mesh_offsets[999u64] == 0u32
+}

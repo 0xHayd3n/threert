@@ -1,0 +1,20 @@
+/// Native Windows Three-Rattle Phase 1 Engine Showcase:
+/// Blood `pkg/ui` (Win32/DComp/D3D12/DirectWrite) + `threert_math` + `threert_cull` + `threert_scene` + `threert_rig` + `threert_gpu` (wgpu-native DX12).
+Package {
+    name: "threert_app"
+    entry: "threert_app.main"
+    deps: [
+        Dep { name: "threert_math" }
+        Dep { name: "threert_cull" }
+        Dep { name: "threert_scene" }
+        Dep { name: "threert_rig" }
+        Dep { name: "threert_wgpu", allow_ffi: true }
+        Dep { name: "threert_rhi", allow_ffi: true }
+        Dep { name: "threert_gpu", allow_ffi: true }
+        Dep { name: "threert_physics", allow_ffi: true }
+        Dep { name: "threert_audio", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

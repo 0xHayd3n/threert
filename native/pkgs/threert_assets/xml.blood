@@ -1,0 +1,192 @@
+/// Fast zero-dependency pure-Blood XML DOM parser for asset manifests and game data catalogs.
+namespace threert_assets
+
+pub struct XmlAttr {
+    pub name: str
+    pub value: str
+}
+
+pub struct XmlNode {
+    pub tag: str
+    pub attrs: Vec<XmlAttr>
+    pub text: str
+    pub children: Vec<XmlNode>
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn is_name_char(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        || c == 95u8 || c == 45u8 || c == 58u8 || c == 46u8
+}
+
+priv fn slice_to_trimmed_str(b: [u8], s: u64, e: u64) -> str {
+    let a = s
+    let z = e
+    while a < z && is_ws(b[a]) { a = a + 1u64 }
+    while z > a && is_ws(b[z - 1u64]) { z = z - 1u64 }
+    if a >= z { return "" }
+    try { std.text.from_utf8_slice(b[a..z])? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn parse_xml_elem(b: [u8], pos: u64, depth: u32) -> (Option<XmlNode>, u64) {
+    let n = b.len()
+    let p = pos
+    if depth > 64u32 { return (.None, n) }
+
+    // Skip whitespace, XML declarations <?...?>, comments <!--...-->, and DOCTYPE <!...>
+    while p < n {
+        while p < n && is_ws(b[p]) { p = p + 1u64 }
+        if p >= n { return (.None, p) }
+        if b[p] != 60u8 { // '<'
+            p = p + 1u64
+            continue
+        }
+        if p + 1u64 < n && b[p + 1u64] == 63u8 { // '<?'
+            p = p + 2u64
+            while p + 1u64 < n && !(b[p] == 63u8 && b[p + 1u64] == 62u8) { p = p + 1u64 }
+            p = if p + 2u64 <= n { p + 2u64 } else { n }
+            continue
+        }
+        if p + 3u64 < n && b[p + 1u64] == 33u8 && b[p + 2u64] == 45u8 && b[p + 3u64] == 45u8 { // '<!--'
+            p = p + 4u64
+            while p + 2u64 < n && !(b[p] == 45u8 && b[p + 1u64] == 45u8 && b[p + 2u64] == 62u8) { p = p + 1u64 }
+            p = if p + 3u64 <= n { p + 3u64 } else { n }
+            continue
+        }
+        if p + 1u64 < n && b[p + 1u64] == 33u8 { // '<!'
+            p = p + 2u64
+            while p < n && b[p] != 62u8 { p = p + 1u64 }
+            if p < n { p = p + 1u64 }
+            continue
+        }
+        if p + 1u64 < n && b[p + 1u64] == 47u8 { // '</' stray closing tag
+            return (.None, p)
+        }
+        break
+    }
+
+    if p >= n || b[p] != 60u8 { return (.None, p) }
+    p = p + 1u64
+    let tag_start = p
+    while p < n && is_name_char(b[p]) { p = p + 1u64 }
+    let tag = try { std.text.from_utf8_slice(b[tag_start..p])? } catch { std.Malformed { .. } => "" }
+    if tag.len() == 0u64 { return (.None, p) }
+
+    let attrs = Vec.new<XmlAttr>()
+    let self_close = false
+    while p < n {
+        while p < n && is_ws(b[p]) { p = p + 1u64 }
+        if p >= n { break }
+        if b[p] == 62u8 { // '>'
+            p = p + 1u64
+            break
+        }
+        if b[p] == 47u8 && p + 1u64 < n && b[p + 1u64] == 62u8 { // '/>'
+            self_close = true
+            p = p + 2u64
+            break
+        }
+        let an_start = p
+        while p < n && is_name_char(b[p]) { p = p + 1u64 }
+        let aname = try { std.text.from_utf8_slice(b[an_start..p])? } catch { std.Malformed { .. } => "" }
+        while p < n && is_ws(b[p]) { p = p + 1u64 }
+        let aval: str = ""
+        if p < n && b[p] == 61u8 { // '='
+            p = p + 1u64
+            while p < n && is_ws(b[p]) { p = p + 1u64 }
+            if p < n && (b[p] == 34u8 || b[p] == 39u8) {
+                let q = b[p]
+                p = p + 1u64
+                let av_start = p
+                while p < n && b[p] != q { p = p + 1u64 }
+                aval = try { std.text.from_utf8_slice(b[av_start..p])? } catch { std.Malformed { .. } => "" }
+                if p < n { p = p + 1u64 }
+            }
+        } else if aname.len() == 0u64 {
+            p = p + 1u64
+        }
+        if aname.len() > 0u64 {
+            attrs.push(XmlAttr { name: aname, value: aval })
+        }
+    }
+
+    let children = Vec.new<XmlNode>()
+    let text_acc: str = ""
+    if !self_close {
+        while p < n {
+            if b[p] == 60u8 {
+                if p + 1u64 < n && b[p + 1u64] == 47u8 { // '</tag>'
+                    p = p + 2u64
+                    while p < n && b[p] != 62u8 { p = p + 1u64 }
+                    if p < n { p = p + 1u64 }
+                    break
+                }
+                if p + 3u64 < n && b[p + 1u64] == 33u8 && b[p + 2u64] == 45u8 && b[p + 3u64] == 45u8 {
+                    p = p + 4u64
+                    while p + 2u64 < n && !(b[p] == 45u8 && b[p + 1u64] == 45u8 && b[p + 2u64] == 62u8) { p = p + 1u64 }
+                    p = if p + 3u64 <= n { p + 3u64 } else { n }
+                    continue
+                }
+                let (child_opt, next_p) = parse_xml_elem(b, p, depth + 1u32)
+                if next_p <= p { p = p + 1u64 } else { p = next_p }
+                match child_opt {
+                    .Some(ch) => children.push(move ch)
+                    .None => {}
+                }
+            } else {
+                let ts = p
+                while p < n && b[p] != 60u8 { p = p + 1u64 }
+                let seg = slice_to_trimmed_str(b, ts, p)
+                if seg.len() > 0u64 {
+                    text_acc = if text_acc.len() == 0u64 { seg } else { "${text_acc} ${seg}" }
+                }
+            }
+        }
+    }
+
+    (.Some(XmlNode { tag, attrs: move attrs, text: text_acc, children: move children }), p)
+}
+
+/// Parses an XML document into its root `XmlNode` (tolerates UTF-8 BOM, comments, and XML prologs).
+pub fn parse_xml(bytes: [u8]) -> Option<XmlNode> {
+    let start: u64 = if bytes.len() >= 3u64 && bytes[0u64] == 0xefu8 && bytes[1u64] == 0xbbu8 && bytes[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+    let (node, _) = parse_xml_elem(bytes, start, 0u32)
+    node
+}
+
+pub fn XmlNode.attr(node: XmlNode, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < node.attrs.len() {
+        if ascii_eq_ci(node.attrs[i].name, name) {
+            return .Some(node.attrs[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn XmlNode.child_text(node: XmlNode, tag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        if ascii_eq_ci(node.children[i].tag, tag) {
+            return .Some(node.children[i].text.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn XmlNode.children_named(node: XmlNode, tag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        if ascii_eq_ci(node.children[i].tag, tag) {
+            out.push(node.children[i].text.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}

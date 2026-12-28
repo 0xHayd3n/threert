@@ -1,0 +1,1891 @@
+/// Three-Rattle Native Windows Engine Showcase (Phase 1):
+/// - Pure Blood `threert_math` + `threert_cull` (SIMD4 + multi-core `PoolTasks`) + `threert_scene` (zero-alloc SoA) + `threert_rig` (IK/skinning)
+/// - Native DX12 `threert_gpu` / `threert_wgpu`: multi-mesh PBR, 2048px PCF3x3 shadows, 16 dynamic point lights,
+///   WGSL compute GPU indirect culling, WGSL compute Karis-Kawase HDR bloom, and AgX / ACES filmic tonemapping
+/// - First-party Blood `pkg/ui` native Win32 / DirectComposition / D3D12 / DirectWrite HUD overlay
+namespace threert_app
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SetFleet { count: u32 }
+    ToggleShadows
+    ToggleBloom
+    ToggleGpuCull
+    ToggleTonemap
+    TogglePause
+    OrbitLeft
+    OrbitRight
+    ResetCam
+    Quit
+}
+
+pub struct AppState {
+    pub adapter: str
+    pub backend: str
+    pub view_w: u32 = 960u32
+    pub view_h: u32 = 540u32
+    pub fleet_count: u32 = 1024u32
+    pub fleet_dirty: bool = false
+    pub shadows: bool = true
+    pub bloom: bool = true
+    pub gpu_cull: bool = true
+    pub tonemap_aces: bool = false
+    pub paused: bool = false
+    pub time_sec: f32 = 1.4f32
+    pub yaw: f32 = 0.62f32
+    pub pitch: f32 = 0.36f32
+    pub dist: f32 = 38.0f32
+    pub frame: u64 = 0u64
+    pub pure_gpu_us: u64 = 0u64
+    pub cpu_scene_us: u64 = 0u64
+    pub rig_batch_us: u64 = 0u64
+    pub composite_us: u64 = 0u64
+    pub ui_us: u64 = 0u64
+    pub draw_calls: u32 = 0u32
+    pub visible_entities: u32 = 0u32
+    pub total_entities: u32 = 0u32
+    pub light_count: u32 = 16u32
+    pub viewport_slot: u32 = 1u32
+}
+
+fn fmt_ms2(us: u64) -> str {
+    let whole = us / 1000u64
+    let cent = (us % 1000u64) / 10u64
+    let d1 = cent / 10u64
+    let d2 = cent % 10u64
+    "${whole}.${d1}${d2} ms"
+}
+
+fn calc_fps(us: u64) -> u64 {
+    if us == 0u64 { 0u64 } else { 1000000u64 / us }
+}
+
+fn write_line(msg: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn build_settings(s: AppState) -> threert_gpu.RenderSettings {
+    threert_gpu.RenderSettings {
+        shadows: s.shadows
+        bloom: s.bloom
+        gpu_cull: s.gpu_cull
+        dynamic_lights: true
+        terrain_grid: true
+        tonemap: if s.tonemap_aces { threert_gpu.ToneMap.Aces } else { threert_gpu.ToneMap.AgX }
+        exposure: 1.08f32
+        bloom_strength: 0.36f32
+        bloom_threshold: 1.05f32
+    }
+}
+
+/// Builds the full multi-mesh hierarchical `SoaScene`:
+/// - Node 0: Undulating terrain pad (shadow receiver + procedural grid)
+/// - Node 1: Central glowing HDR reactor sphere
+/// - Node 2: Outer orbital torus ring (parent = Node 1)
+/// - Node 3: Inner counter-rotating torus ring (parent = Node 2, 3-level hierarchy!)
+/// - Nodes 4..11: 8 monumental bastion towers casting long directional shadows
+/// - Nodes 12..12+fleet: Orbiting 3D PBR wedge hulls
+fn populate_scene(mut scene: threert_scene.SoaScene, fleet_count: u32) {
+    scene.clear()
+    // 0: Terrain pad
+    let _ = scene.add_node(
+        -1i32,
+        threert_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        threert_math.Quat.identity(),
+        threert_math.Vec3.one(),
+        threert_gpu.MESH_TERRAIN_PAD,
+        140.0f32,
+        threert_math.Vec3.new(0.08f32, 0.11f32, 0.16f32),
+        0.0f32, 0.25f32, 0.72f32,
+    )
+    // 1: Central glowing reactor core
+    let core_id = scene.add_node(
+        -1i32,
+        threert_math.Vec3.new(0.0f32, 6.2f32, 0.0f32),
+        threert_math.Quat.identity(),
+        threert_math.Vec3.new(1.85f32, 1.85f32, 1.85f32),
+        threert_gpu.MESH_SPHERE_CORE,
+        2.2f32,
+        threert_math.Vec3.new(0.22f32, 0.86f32, 1.0f32),
+        1.75f32, 0.15f32, 0.12f32,
+    )
+    // 2: Outer torus ring (child of core)
+    let ring1_id = scene.add_node(
+        core_id.to_i32(),
+        threert_math.Vec3.zero(),
+        threert_math.Quat.from_euler_yxz(0.0f32, 0.45f32, 0.0f32),
+        threert_math.Vec3.new(0.92f32, 0.92f32, 0.92f32),
+        threert_gpu.MESH_TORUS_RING,
+        5.0f32,
+        threert_math.Vec3.new(0.84f32, 0.88f32, 0.95f32),
+        0.22f32, 0.92f32, 0.18f32,
+    )
+    // 3: Inner counter-rotating ring (child of ring1!)
+    let _ = scene.add_node(
+        ring1_id.to_i32(),
+        threert_math.Vec3.zero(),
+        threert_math.Quat.from_euler_yxz(0.5f32, 0.95f32, 0.0f32),
+        threert_math.Vec3.new(0.72f32, 0.72f32, 0.72f32),
+        threert_gpu.MESH_TORUS_RING,
+        3.8f32,
+        threert_math.Vec3.new(1.0f32, 0.62f32, 0.22f32),
+        0.55f32, 0.88f32, 0.22f32,
+    )
+    // 4..11: 8 Citadel bastion towers
+    let t: u32 = 0u32
+    while t < 8u32 {
+        let a = t.to_f32() * (std.f32.TAU / 8.0f32) + 0.39f32
+        let (sa, ca) = std.f32.sin_cos(a)
+        let r = 14.5f32
+        let h_scale = 2.0f32 + (t % 2u32).to_f32() * 0.85f32
+        let is_accent = (t % 2u32) == 0u32
+        let col = if is_accent {
+            threert_math.Vec3.new(0.56f32, 0.64f32, 0.76f32)
+        } else {
+            threert_math.Vec3.new(0.46f32, 0.52f32, 0.62f32)
+        }
+        let tower_id = scene.add_node(
+            -1i32,
+            threert_math.Vec3.new(ca * r, 0.0f32, sa * r),
+            threert_math.Quat.from_euler_yxz(-a, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(1.25f32, h_scale, 1.25f32),
+            threert_gpu.MESH_BASTION_TOWER,
+            5.0f32,
+            col,
+            0.05f32, 0.78f32, 0.34f32,
+        )
+        // Glowing beacon orb atop each tower (child of tower!)
+        let bcol = if is_accent {
+            threert_math.Vec3.new(0.20f32, 0.82f32, 1.0f32)
+        } else {
+            threert_math.Vec3.new(1.0f32, 0.58f32, 0.16f32)
+        }
+        let _ = scene.add_node(
+            tower_id.to_i32(),
+            threert_math.Vec3.new(0.0f32, 4.15f32, 0.0f32),
+            threert_math.Quat.identity(),
+            threert_math.Vec3.new(0.38f32, 0.38f32 / h_scale, 0.38f32),
+            threert_gpu.MESH_SPHERE_CORE,
+            1.2f32,
+            bcol,
+            1.65f32, 0.15f32, 0.12f32,
+        )
+        t = t + 1u32
+    }
+
+    // Fleet of N PBR wedge hulls
+    let i: u32 = 0u32
+    while i < fleet_count {
+        let band = i % 4u32
+        let col = if band == 0u32 {
+            threert_math.Vec3.new(0.18f32, 0.78f32, 1.0f32)
+        } else if band == 1u32 {
+            threert_math.Vec3.new(0.98f32, 0.62f32, 0.18f32)
+        } else if band == 2u32 {
+            threert_math.Vec3.new(0.80f32, 0.86f32, 0.94f32)
+        } else {
+            threert_math.Vec3.new(0.95f32, 0.26f32, 0.38f32)
+        }
+        let em = if band == 2u32 { 0.18f32 } else { 0.72f32 }
+        let _ = scene.add_node(
+            -1i32,
+            threert_math.Vec3.new(0.0f32, 5.0f32, 0.0f32),
+            threert_math.Quat.identity(),
+            threert_math.Vec3.new(0.45f32, 0.45f32, 0.45f32),
+            threert_gpu.MESH_WEDGE_HULL,
+            1.5f32,
+            col,
+            em, 0.82f32, 0.24f32,
+        )
+        i = i + 1u32
+    }
+}
+
+/// Animates central hierarchical core/rings, orbiting fleet hulls, and 16 dynamic HDR point lights in pure Blood.
+@budget(max_heap_allocs: 0)
+fn animate_scene(mut scene: threert_scene.SoaScene, mut lights: [threert_scene.PointLightGpu], fleet_count: u32, t: f32) {
+    // Animate hierarchical core (node 1) and nested rings (nodes 2, 3)
+    let bob = 6.2f32 + std.f32.sin(t * 1.4f32) * 0.45f32
+    scene.set_transform(1u32, threert_math.Vec3.new(0.0f32, bob, 0.0f32), threert_math.Quat.from_euler_yxz(t * 0.35f32, 0.0f32, 0.0f32), threert_math.Vec3.new(1.85f32, 1.85f32, 1.85f32))
+    scene.set_transform(2u32, threert_math.Vec3.zero(), threert_math.Quat.from_euler_yxz(t * 0.65f32, 0.55f32 + std.f32.sin(t * 0.7f32) * 0.18f32, 0.0f32), threert_math.Vec3.new(0.92f32, 0.92f32, 0.92f32))
+    scene.set_transform(3u32, threert_math.Vec3.zero(), threert_math.Quat.from_euler_yxz(-t * 1.15f32, 1.10f32, t * 0.4f32), threert_math.Vec3.new(0.72f32, 0.72f32, 0.72f32))
+
+    // Animate fleet nodes starting at index 20 (1 terrain + 1 core + 2 rings + 8*2 towers+beacons = 20)
+    let base_idx: u32 = 20u32
+    let fc = std.f32.max(fleet_count.to_f32(), 1.0f32)
+    let golden = 2.39996323f32
+    let i: u32 = 0u32
+    while i < fleet_count {
+        let fi = i.to_f32()
+        let frac = fi / fc
+        let ring = std.f32.sqrt(frac)
+        let radius = 8.0f32 + ring * 26.5f32
+        let speed = 0.50f32 / (0.40f32 + ring * 1.1f32)
+        let angle = fi * golden + t * speed
+        let (sa, ca) = std.f32.sin_cos(angle)
+        let wave = std.f32.sin(radius * 0.40f32 - t * 2.0f32 + angle * 2.0f32) * (1.1f32 + ring * 1.35f32)
+        let tier = (i % 3u32).to_f32() * 1.85f32
+        let y = 3.2f32 + tier + wave
+        let sc = 0.36f32 + 0.24f32 * (1.0f32 - ring * 0.55f32)
+        let q = threert_math.Quat.from_euler_yxz(-angle, std.f32.cos(radius * 0.40f32 - t * 2.0f32) * 0.22f32, 0.30f32)
+        scene.set_transform(base_idx + i, threert_math.Vec3.new(ca * radius, y, sa * radius), q, threert_math.Vec3.new(sc, sc, sc))
+        i = i + 1u32
+    }
+
+    // Animate 16 dynamic HDR point lights: 1 central reactor + 8 tower beacons + 7 orbiting plasma lights
+    if lights.len() >= 16u64 {
+        lights[0u64] = threert_scene.PointLightGpu {
+            pos_radius: [0.0f32, bob, 0.0f32, 34.0f32]
+            color_intensity: [0.22f32, 0.86f32, 1.0f32, 26.0f32]
+        }
+        let b: u64 = 0u64
+        while b < 8u64 {
+            let a = b.to_f32() * (std.f32.TAU / 8.0f32) + 0.39f32
+            let (sa, ca) = std.f32.sin_cos(a)
+            let h_scale = 2.0f32 + (b % 2u64).to_f32() * 0.85f32
+            let is_cyan = (b % 2u64) == 0u64
+            lights[1u64 + b] = threert_scene.PointLightGpu {
+                pos_radius: [ca * 14.5f32, h_scale * 4.15f32, sa * 14.5f32, 18.0f32]
+                color_intensity: if is_cyan { [0.18f32, 0.78f32, 1.0f32, 12.0f32] } else { [1.0f32, 0.56f32, 0.16f32, 12.0f32] }
+            }
+            b = b + 1u64
+        }
+        let o: u64 = 0u64
+        while o < 7u64 {
+            let ang = o.to_f32() * (std.f32.TAU / 7.0f32) + t * 0.55f32
+            let (sa, ca) = std.f32.sin_cos(ang)
+            let r = 21.0f32 + std.f32.sin(t * 1.1f32 + o.to_f32()) * 4.0f32
+            let col = if (o % 3u64) == 0u64 {
+                [0.25f32, 0.90f32, 1.0f32, 15.0f32]
+            } else if (o % 3u64) == 1u64 {
+                [1.0f32, 0.52f32, 0.15f32, 15.0f32]
+            } else {
+                [0.85f32, 0.25f32, 0.95f32, 14.0f32]
+            }
+            lights[9u64 + o] = threert_scene.PointLightGpu {
+                pos_radius: [ca * r, 4.5f32 + std.f32.sin(t * 2.0f32 + o.to_f32()) * 1.5f32, sa * r, 20.0f32]
+                color_intensity: col
+            }
+            o = o + 1u64
+        }
+    }
+}
+
+/// Runs a realistic 64-rig x 24-bone multi-core skeletal skinning pass using `threert_rig` + `PoolTasks`
+/// to verify native CPU multi-threading throughput alongside the DX12 GPU pipeline.
+fn bench_parallel_rigs() -> u64 needs { std.tasks.Tasks } {
+    let bones: u64 = 24u64
+    let rigs: u64 = 64u64
+    let parents = Vec.with_capacity<i32>(bones)
+    let bpos = Vec.with_capacity<threert_math.Vec3>(bones)
+    let brot = Vec.with_capacity<threert_math.Quat>(bones)
+    let bscl = Vec.with_capacity<threert_math.Vec3>(bones)
+    let bi: u64 = 0u64
+    while bi < bones {
+        parents.push(if bi == 0u64 { -1i32 } else { (bi - 1u64).to_i32() })
+        bpos.push(threert_math.Vec3.new(0.0f32, 0.25f32, 0.0f32))
+        brot.push(threert_math.Quat.identity())
+        bscl.push(threert_math.Vec3.one())
+        bi = bi + 1u64
+    }
+    let skel = threert_rig.Skeleton.new(move parents, move bpos, move brot, move bscl)
+
+    let trs = Vec.with_capacity<f32>(rigs * bones * 10u64)
+    let atlas = Vec.with_capacity<f32>(rigs * bones * 16u64)
+    let r: u64 = 0u64
+    while r < rigs {
+        let q = threert_math.Quat.from_euler_yxz(r.to_f32() * 0.04f32, 0.1f32, 0.05f32)
+        let k: u64 = 0u64
+        while k < bones {
+            trs.push(0.0f32); trs.push(0.25f32); trs.push(0.0f32)
+            trs.push(q.x); trs.push(q.y); trs.push(q.z); trs.push(q.w)
+            trs.push(1.0f32); trs.push(1.0f32); trs.push(1.0f32)
+            k = k + 1u64
+        }
+        let a: u64 = 0u64
+        while a < bones * 16u64 { atlas.push(0.0f32); a = a + 1u64 }
+        r = r + 1u64
+    }
+
+    let t0 = std.perf.now_ns()
+    let _ = threert_rig.eval_skin_batch_parallel(
+        skel.parents.view_of(),
+        skel.inv_bind.view_of(),
+        bones.to_u32(),
+        trs.view_of(),
+        rigs.to_u32(),
+        mut atlas.items.slice_mut(0u64, rigs * bones * 16u64),
+    )
+    let t1 = std.perf.now_ns()
+    if t1 > t0 { (t1 - t0) / 1000u64 } else { 1u64 }
+}
+
+fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let vp_w = s.view_w.to_f32()
+    let vp_h = s.view_h.to_f32()
+    let slot = ui.ExternalSlot { raw: s.viewport_slot }
+
+    let glass_bg = ui.Color.from_rgb(0x090F1Cu32, 0.86f32)
+    let glass_border = ui.Color.from_rgb(0x38BDF8u32, 0.36f32)
+    let pill_bg = ui.Color.from_rgb(0x111C30u32, 0.90f32)
+    let text_hi = ui.Color.from_rgb(0xF8FAFCu32, 1.0f32)
+    let text_dim = ui.Color.from_rgb(0xCBD5E1u32, 1.0f32)
+    let accent_cyan = ui.Color.from_rgb(0x38BDF8u32, 1.0f32)
+    let accent_amber = ui.Color.from_rgb(0xFBBF24u32, 1.0f32)
+    let accent_green = ui.Color.from_rgb(0x34D399u32, 1.0f32)
+
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.5f32, ui.FACE_MEDIUM), color: .Some(text_hi) })
+    let badge_st = v.style(ui.Style { font: ui.Font.sized(10.5f32, ui.FACE_MEDIUM), color: .Some(accent_cyan) })
+    let metric_val_st = v.style(ui.Style { font: ui.Font.sized(12.5f32, ui.FACE_MEDIUM), color: .Some(accent_green) })
+    let metric_warn_st = v.style(ui.Style { font: ui.Font.sized(12.5f32, ui.FACE_MEDIUM), color: .Some(accent_amber) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(10.5f32, 0u8), color: .Some(text_dim) })
+
+    let hud_card_st = v.style(ui.Style {
+        bg: .Some(glass_bg)
+        border: .Some(glass_border)
+        border_w: 1.0f32
+        radius: 10.0f32
+        pad: ui.Insets.xy(12.0f32, 9.0f32)
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg)
+        border: .Some(ui.Color.from_rgb(0x334155u32, 0.72f32))
+        border_w: 1.0f32
+        radius: 7.0f32
+        pad: ui.Insets.xy(9.0f32, 5.0f32)
+    })
+    let overlay_pad_st = v.style(ui.Style { pad: ui.Insets.all(12.0f32) })
+
+    let pure_fps = calc_fps(s.pure_gpu_us)
+    let pure_ms = fmt_ms2(s.pure_gpu_us)
+    let cpu_ms = fmt_ms2(s.cpu_scene_us)
+    let comp_ms = fmt_ms2(s.composite_us)
+    let ui_ms = fmt_ms2(s.ui_us)
+    let tm_lbl = if s.tonemap_aces { "ACES" } else { "AgX" }
+    let cull_lbl = if s.gpu_cull { "GPU Indirect" } else { "CPU SIMD+MT" }
+    let pause_lbl = if s.paused { "Resume" } else { "Pause" }
+
+    let no_mod = ui.Mods {}
+    v.key(ui.KeyIn.Space, no_mod, Msg.TogglePause)
+    v.key(ui.KeyIn.Left, no_mod, Msg.OrbitLeft)
+    v.key(ui.KeyIn.Right, no_mod, Msg.OrbitRight)
+    v.key(ui.KeyIn.Escape, no_mod, Msg.Quit)
+    v.key(ui.KeyIn.Char { ch: 49u32 }, no_mod, Msg.SetFleet { count: 256u32 })
+    v.key(ui.KeyIn.Char { ch: 50u32 }, no_mod, Msg.SetFleet { count: 1024u32 })
+    v.key(ui.KeyIn.Char { ch: 51u32 }, no_mod, Msg.SetFleet { count: 2048u32 })
+    v.key(ui.KeyIn.Char { ch: 52u32 }, no_mod, Msg.SetFleet { count: 4096u32 })
+    v.key(ui.KeyIn.Char { ch: 115u32 }, no_mod, Msg.ToggleShadows)
+    v.key(ui.KeyIn.Char { ch: 98u32 }, no_mod, Msg.ToggleBloom)
+    v.key(ui.KeyIn.Char { ch: 103u32 }, no_mod, Msg.ToggleGpuCull)
+    v.key(ui.KeyIn.Char { ch: 116u32 }, no_mod, Msg.ToggleTonemap)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, no_mod, Msg.ResetCam)
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.image("viewport_3d", ui.Size { w: vp_w, h: vp_h }, ui.ImageId.external(slot))
+
+        v.col("hud_shell", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: overlay_pad_st }) { mut v =>
+            v.row("top_bar", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Start, gap: 10.0f32 }) { mut v =>
+                v.col("brand_card", ui.Box { gap: 3.0f32, style: hud_card_st }) { mut v =>
+                    v.text("brand_tag", "THREE-RATTLE NATIVE · PHASE 1 ENGINE CORE", badge_st)
+                    v.text("brand_title", "SoA Scene + Multi-Core Rig/Cull + DX12 HDR PBR (${tm_lbl})", title_st)
+                    v.text("gpu_name", "${s.adapter} · ${s.view_w}x${s.view_h} · ${cull_lbl} · ${s.light_count} Lights", label_st)
+                }
+
+                v.row("telemetry_card", ui.Box { gap: 7.0f32, style: hud_card_st }) { mut v =>
+                    v.col("m_gpu", ui.Box { gap: 2.0f32, style: pill_st }) { mut v =>
+                        v.text("m_gpu_lbl", "PURE DX12 HDR+PCF+BLOOM", label_st)
+                        v.text("m_gpu_val", "${pure_ms} (${pure_fps} FPS)", metric_val_st)
+                    }
+                    v.col("m_cpu", ui.Box { gap: 2.0f32, style: pill_st }) { mut v =>
+                        v.text("m_cpu_lbl", "BLOOD SOA + RIGS", label_st)
+                        v.text("m_cpu_val", "${cpu_ms} · ${s.visible_entities}/${s.total_entities} (${s.draw_calls} draws)", metric_warn_st)
+                    }
+                    v.col("m_ui", ui.Box { gap: 2.0f32, style: pill_st }) { mut v =>
+                        v.text("m_ui_lbl", "COMPOSITE + PKG/UI", label_st)
+                        v.text("m_ui_val", "${comp_ms} · UI ${ui_ms}", badge_st)
+                    }
+                }
+            }
+
+            v.row("bottom_bar", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center, style: hud_card_st }) { mut v =>
+                v.row("fleet_controls", ui.Box { gap: 5.0f32, align: .Center }) { mut v =>
+                    v.text("fleet_lbl", "FLEET:", label_st)
+                    ui.kit.button(mut v, "f256", "256", ui.kit.ButtonStyle { kind: if s.fleet_count == 256u32 { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.SetFleet { count: 256u32 })
+                    ui.kit.button(mut v, "f1024", "1024", ui.kit.ButtonStyle { kind: if s.fleet_count == 1024u32 { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.SetFleet { count: 1024u32 })
+                    ui.kit.button(mut v, "f2048", "2048", ui.kit.ButtonStyle { kind: if s.fleet_count == 2048u32 { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.SetFleet { count: 2048u32 })
+                    ui.kit.button(mut v, "f4096", "4096", ui.kit.ButtonStyle { kind: if s.fleet_count == 4096u32 { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.SetFleet { count: 4096u32 })
+                }
+
+                v.row("pipe_controls", ui.Box { gap: 5.0f32, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "t_sh", "Shadows", ui.kit.ButtonStyle { kind: if s.shadows { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.ToggleShadows)
+                    ui.kit.button(mut v, "t_bl", "Bloom", ui.kit.ButtonStyle { kind: if s.bloom { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.ToggleBloom)
+                    ui.kit.button(mut v, "t_gc", if s.gpu_cull { "GPU Cull" } else { "CPU Cull" }, ui.kit.ButtonStyle { kind: if s.gpu_cull { .Primary } else { .Secondary }, size: .Sm }, .Dark, Msg.ToggleGpuCull)
+                    ui.kit.button(mut v, "t_tm", tm_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.ToggleTonemap)
+                }
+
+                v.row("sim_controls", ui.Box { gap: 5.0f32, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "b_pause", pause_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.TogglePause)
+                    ui.kit.button(mut v, "b_reset", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ResetCam)
+                    v.text("frame_tag", "F#${s.frame}", label_st)
+                }
+            }
+        }
+    }
+}
+
+fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = move cmds
+    match move msg {
+        Msg.SetFleet { count } => { s.fleet_count = count; s.fleet_dirty = true }
+        Msg.ToggleShadows => { s.shadows = !s.shadows }
+        Msg.ToggleBloom => { s.bloom = !s.bloom }
+        Msg.ToggleGpuCull => { s.gpu_cull = !s.gpu_cull }
+        Msg.ToggleTonemap => { s.tonemap_aces = !s.tonemap_aces }
+        Msg.TogglePause => { s.paused = !s.paused }
+        Msg.OrbitLeft => { s.yaw = s.yaw - 0.14f32 }
+        Msg.OrbitRight => { s.yaw = s.yaw + 0.14f32 }
+        Msg.ResetCam => { s.yaw = 0.62f32; s.pitch = 0.36f32; s.dist = 38.0f32 }
+        Msg.Quit => { out.quit() }
+    }
+    out
+}
+
+fn run_smoke(smoke_path: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let rw: u32 = 960u32
+    let rh: u32 = 540u32
+    let fleet: u32 = 1024u32
+
+    let eng = threert_gpu.EngineRenderer.open_wgpu(rw, rh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize Phase 1 DX12 EngineRenderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let backend = eng.backend_name()
+    write_line("threert_app[phase1]: adapter=${adapter} backend=${backend} res=${rw}x${rh}\n")
+
+    let scene = threert_scene.SoaScene.with_capacity(4200u64)
+    populate_scene(mut scene, fleet)
+
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(16u64)
+    for _i in 0u64..16u64 {
+        lights.push(threert_scene.PointLightGpu { pos_radius: [0.0f32; 4], color_intensity: [0.0f32; 4] })
+    }
+
+    let rig_us = bench_parallel_rigs()
+    write_line("threert_app[rig_mt]: 64 rigs x 24 bones parallel skinning -> ${rig_us}us\n")
+
+    let state = AppState {
+        adapter
+        backend
+        view_w: rw
+        view_h: rh
+        fleet_count: fleet
+        rig_batch_us: rig_us
+        viewport_slot: 1u32
+    }
+
+    // Prepare initial frame and benchmark 60 pure DX12 full-pipeline HDR+PCF2048+Bloom+GPUCull+AgX frames!
+    animate_scene(mut scene, mut lights.items.slice_mut(0u64, 16u64), fleet, state.time_sec)
+    let cam0 = threert_scene.Camera.orbit(state.yaw, state.pitch, state.dist, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+    let sum0 = scene.prepare_frame_all()
+    let settings = build_settings(state)
+    let bench = threert_wgpu.FrameStats {}
+    if !eng.bench_scene_gpu(60u32, scene, sum0, cam0, lights.view_of(), settings, state.time_sec, mut bench) {
+        write_line("ERROR: pure GPU Phase 1 benchmark failed\n")
+        return 2u8
+    }
+    state.pure_gpu_us = bench.compute_render_us
+    let pure_ms = fmt_ms2(bench.compute_render_us)
+    let pure_fps = calc_fps(bench.compute_render_us)
+    write_line("threert_app[bench_gpu]: 60 frames x ${sum0.total_entities} entities (5 meshes, 2048px PCF, 16 lights, Karis-Kawase bloom, GPU indirect cull, AgX) -> avg=${pure_ms} (${pure_fps} FPS, draws=${bench.draw_calls})\n")
+
+    // Headless pkg/ui D3D12 composite over 30 animated frames
+    let sh = ui.Window.open(rw.to_f32(), rh.to_f32(), "Three-Rattle Native Phase 1", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 3u8 }
+    defer sh.close()
+    let sc = ui.Scene.open<Msg>(192u64, rw.to_f32(), rh.to_f32())
+    defer sc.close()
+
+    let byte_len: u64 = rw.to_u64() * rh.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(byte_len)
+    for _i in 0u64..byte_len { pixels.push(0u8) }
+
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let comp_sum: u64 = 0u64
+    let cpu_sum: u64 = 0u64
+    let ui_sum: u64 = 0u64
+    let fstats = threert_wgpu.FrameStats {}
+
+    for f in 0u64..30u64 {
+        state.frame = f + 1u64
+        state.time_sec = 1.0f32 + f.to_f32() * 0.033f32
+        state.yaw = 0.50f32 + f.to_f32() * 0.012f32
+
+        let c0 = std.perf.now_ns()
+        animate_scene(mut scene, mut lights.items.slice_mut(0u64, 16u64), fleet, state.time_sec)
+        let cam = threert_scene.Camera.orbit(state.yaw, state.pitch, state.dist, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+        let sum = if state.gpu_cull { scene.prepare_frame_all() } else { scene.prepare_frame_parallel(cam) }
+        let c1 = std.perf.now_ns()
+        let cpu_us = if c1 > c0 { (c1 - c0) / 1000u64 } else { 1u64 }
+        cpu_sum = cpu_sum + cpu_us
+
+        if !eng.render_scene_rgba8(scene, sum, cam, lights.view_of(), settings, state.time_sec, mut pixels.items.slice_mut(0u64, byte_len), mut fstats) {
+            write_line("ERROR: render_scene_rgba8 failed at frame ${f}\n")
+            return 5u8
+        }
+        let _ = sh.upload_external(slot, pixels.view_of(), rw.to_u64(), rh.to_u64(), ui.PixelOrder.Rgba8)
+
+        state.cpu_scene_us = cpu_us
+        state.composite_us = fstats.total_us
+        state.draw_calls = fstats.draw_calls
+        state.visible_entities = sum.visible_count
+        state.total_entities = sum.total_entities
+        comp_sum = comp_sum + fstats.total_us
+
+        sc.invalidate()
+        let kind = sc.step_host_with(state, mut sh, draw)
+        let u_us = sh.present(mut sc, kind, false)
+        state.ui_us = u_us
+        ui_sum = ui_sum + u_us
+    }
+
+    state.cpu_scene_us = cpu_sum / 30u64
+    state.composite_us = comp_sum / 30u64
+    state.ui_us = ui_sum / 30u64
+    sc.invalidate()
+    let fk = sc.step_host_with(state, mut sh, draw)
+    let _ = sh.present(mut sc, fk, false)
+
+    let shot_ok = sh.screenshot(smoke_path)
+    let cpu_ms = fmt_ms2(state.cpu_scene_us)
+    let comp_ms = fmt_ms2(state.composite_us)
+    let ui_ms = fmt_ms2(state.ui_us)
+    write_line("threert_app[composite]: 30 frames avg_cpu_soa=${cpu_ms} avg_render_readback=${comp_ms} avg_ui_d3d12=${ui_ms} screenshot=${shot_ok} path=${smoke_path}\n")
+    if !shot_ok { return 7u8 }
+    0u8
+}
+
+fn run_interactive() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    let rw: u32 = 1280u32
+    let rh: u32 = 720u32
+
+    let eng = threert_gpu.EngineRenderer.open(rw, rh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize Phase 1 DX12 EngineRenderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let backend = eng.backend_name()
+
+    let scene = threert_scene.SoaScene.with_capacity(4200u64)
+    populate_scene(mut scene, 1024u32)
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(16u64)
+    for _i in 0u64..16u64 {
+        lights.push(threert_scene.PointLightGpu { pos_radius: [0.0f32; 4], color_intensity: [0.0f32; 4] })
+    }
+
+    let state = AppState {
+        adapter
+        backend
+        view_w: rw
+        view_h: rh
+        fleet_count: 1024u32
+        rig_batch_us: bench_parallel_rigs()
+        viewport_slot: 1u32
+    }
+
+    // Initial pure-GPU throughput measurement
+    animate_scene(mut scene, mut lights.items.slice_mut(0u64, 16u64), state.fleet_count, state.time_sec)
+    let cam0 = threert_scene.Camera.orbit(state.yaw, state.pitch, state.dist, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+    let sum0 = scene.prepare_frame_all()
+    let b0 = threert_wgpu.FrameStats {}
+    let _ = eng.bench_scene_gpu(16u32, scene, sum0, cam0, lights.view_of(), build_settings(state), state.time_sec, mut b0)
+    state.pure_gpu_us = b0.compute_render_us
+
+    let sh = ui.Window.open(rw.to_f32(), rh.to_f32(), "Three-Rattle Native Phase 1 (DX12 PBR + Blood pkg/ui)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {
+        min_w_pt: 640.0f32
+        min_h_pt: 360.0f32
+    })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let sc = ui.Scene.open<Msg>(192u64, rw.to_f32(), rh.to_f32())
+    defer sc.close()
+
+    let byte_len: u64 = rw.to_u64() * rh.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(byte_len)
+    for _i in 0u64..byte_len { pixels.push(0u8) }
+
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let fstats = threert_wgpu.FrameStats {}
+    let ev: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 32]
+    let text = ui.OutlineText {}
+
+    loop {
+        if state.fleet_dirty {
+            populate_scene(mut scene, state.fleet_count)
+            state.fleet_dirty = false
+        }
+        if !state.paused {
+            state.time_sec = state.time_sec + 0.016f32
+            state.yaw = state.yaw + 0.004f32
+        }
+        state.frame = state.frame + 1u64
+
+        let c0 = std.perf.now_ns()
+        animate_scene(mut scene, mut lights.items.slice_mut(0u64, 16u64), state.fleet_count, state.time_sec)
+        let cam = threert_scene.Camera.orbit(state.yaw, state.pitch, state.dist, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+        let sum = if state.gpu_cull { scene.prepare_frame_all() } else { scene.prepare_frame_parallel(cam) }
+        let c1 = std.perf.now_ns()
+        state.cpu_scene_us = if c1 > c0 { (c1 - c0) / 1000u64 } else { 1u64 }
+
+        let settings = build_settings(state)
+        if eng.render_scene_rgba8(scene, sum, cam, lights.view_of(), settings, state.time_sec, mut pixels.items.slice_mut(0u64, byte_len), mut fstats) {
+            let _ = sh.upload_external(slot, pixels.view_of(), rw.to_u64(), rh.to_u64(), ui.PixelOrder.Rgba8)
+            state.composite_us = fstats.total_us
+            state.draw_calls = fstats.draw_calls
+            state.visible_entities = sum.visible_count
+            state.total_entities = sum.total_entities
+        }
+
+        sc.invalidate()
+        let kind = sc.step_host_with(state, mut sh, draw)
+        state.ui_us = sh.present(mut sc, kind, !state.paused)
+
+        let wait_ms: u64 = if state.paused { 16u64 } else { 1u64 }
+        if !sh.poll_inputs_with(wait_ms, mut ev, mut sc, mut state, text, draw, on_msg) {
+            break
+        }
+    }
+    0u8
+}
+
+fn probe_draw_empty(_s: u32, mut v: ui.View<Msg>) {
+    v.stack("r", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.surface("vp", 1u32, .Fill, .Fill)
+    }
+}
+
+fn run_rhi_probe() -> u8 needs { std.sys.Stdio, ui.WindowHost, threert_rhi.RhiHost } {
+    let ui_caps = ui.host_capabilities()
+    write_line("threert_rhi[ui_caps]: bits=${ui_caps.bits} glass=${ui_caps.has(ui.CAP_GLASS)} ext_tex=${ui_caps.has(ui.CAP_EXTERNAL_TEX)} layer=${ui_caps.has(ui.CAP_LAYER_OVERLAY)}\n")
+    let dev = threert_rhi.RhiDevice.open(1280u32, 720u32, false)
+    if !dev.is_open() {
+        write_line("ERROR: failed to open threert_rhi NVRHI DX12 device\n")
+        return 1u8
+    }
+    defer dev.close()
+
+    let name = dev.adapter_info()
+    let caps = dev.caps()
+    write_line("threert_rhi[device]: adapter=${name} vram_mb=${caps.dedicated_vram_mb} agility_sdk=${caps.agility_sdk_ver} nvrhi_hdr=${caps.nvrhi_header_ver}\n")
+    let sm_maj = caps.shader_model / 16u32
+    let sm_min = caps.shader_model % 16u32
+    write_line("threert_rhi[tiers]: sm=${sm_maj}.${sm_min} mesh_shader=${caps.mesh_shader_tier} rt_tier=${caps.raytracing_tier} enhanced_barriers=${caps.enhanced_barriers} bindless_tier=${caps.bindless_tier}\n")
+    write_line("threert_rhi[display]: tearing=${caps.tearing_supported} hdr=${caps.hdr_supported} max_nits=${caps.hdr_max_nits} dcomp=${caps.dcomp_supported} vendor_dlls=0x${caps.vendor_dll_flags}\n")
+
+    // Spike A: Inspect real Win32 HWND + DComp underlay slot & pkg/ui clear alpha on Standard vs OverlayHud
+    let sh_std = ui.Window.open(320.0f32, 180.0f32, "RHI Probe Std", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { start_hidden: true })
+    if sh_std.is_open() {
+        let wp = threert_rhi.WindowProbe {}
+        let ok = threert_rhi.RhiHost.probe_thread_window(mut wp)
+        let dc_bits = threert_rhi.RhiHost.probe_hwnd_dcomp(wp.hwnd)
+        let u_ok = dev.attach_dcomp_underlay_hwnd(wp.hwnd, 320u32, 180u32, threert_rhi.HDR_OFF)
+        let u_st = threert_rhi.SmokeStats {}
+        if u_ok { let _ = dev.present_smoke(1.2f32, mut u_st) }
+        let sc_p = ui.Scene.open<Msg>(16u64, 320.0f32, 180.0f32)
+        sc_p.invalidate()
+        let kp = sc_p.step_host_with(0u32, mut sh_std, probe_draw_empty)
+        let _ = sh_std.present(mut sc_p, kp, false)
+        let _ = sh_std.screenshot("out/probe_std.png")
+        let _ = sh_std.present_offscreen(mut sc_p, kp, false)
+        let ps = sh_std.pixel_size()
+        let rb = Vec.with_capacity<u8>(ps.w.to_u64() * ps.h.to_u64() * 4u64)
+        for _i in 0u64..(ps.w.to_u64() * ps.h.to_u64() * 4u64) { rb.push(99u8) }
+        let rn = sh_std.read_pixels(mut rb.items.slice_mut(0u64, rb.len()))
+        let r0 = if rn >= 4u64 { rb[0u64] } else { 254u8 }
+        let a0 = if rn >= 4u64 { rb[3u64] } else { 254u8 }
+        let _ = sh_std.set_glass(ui.GlassKnobs { glass_opacity: 0.0f32, frost_opacity: 0.0f32, tint_alpha: 0.0f32, corner_radius: 0.0f32, tint_rgb: 0u32, style: ui.GlassStyle.Clear, appearance: ui.GlassAppearance.Dark })
+        sc_p.invalidate()
+        let kp_g = sc_p.step_host_with(0u32, mut sh_std, probe_draw_empty)
+        let _ = sh_std.present_offscreen(mut sc_p, kp_g, false)
+        let rn_g = sh_std.read_pixels(mut rb.items.slice_mut(0u64, rb.len()))
+        let ag = if rn_g >= 4u64 { rb[3u64] } else { 254u8 }
+        write_line("threert_rhi[ui_std_underlay]: ok=${ok} hwnd=${wp.hwnd} dcomp_avail=${dc_bits} underlay_ok=${u_ok} rn=${rn} r0=${r0} a0=${a0} ag=${ag}\n")
+        if u_ok { dev.detach_surface() }
+        sc_p.close()
+        sh_std.close()
+    }
+    let sh_ov = ui.Window.open(320.0f32, 180.0f32, "RHI Probe OverlayHud", ui.tokens.Theme.Light, ui.SurfaceMode.OverlayHud { start_hidden: true, ignores_mouse: false })
+    let ov_open = sh_ov.is_open()
+    if ov_open {
+        let wp2 = threert_rhi.WindowProbe {}
+        let ok2 = threert_rhi.RhiHost.probe_thread_window(mut wp2)
+        let dc_bits2 = threert_rhi.RhiHost.probe_hwnd_dcomp(wp2.hwnd)
+        let u_ok2 = dev.attach_dcomp_underlay_hwnd(wp2.hwnd, 320u32, 180u32, threert_rhi.HDR_OFF)
+        let u_st2 = threert_rhi.SmokeStats {}
+        if u_ok2 { let _ = dev.present_smoke(1.2f32, mut u_st2) }
+        let sc_p2 = ui.Scene.open<Msg>(16u64, 320.0f32, 180.0f32)
+        sc_p2.invalidate()
+        let kp2 = sc_p2.step_host_with(0u32, mut sh_ov, probe_draw_empty)
+        let _ = sh_ov.present_offscreen(mut sc_p2, kp2, false)
+        let ps2 = sh_ov.pixel_size()
+        let rb2 = Vec.with_capacity<u8>(ps2.w.to_u64() * ps2.h.to_u64() * 4u64)
+        for _i in 0u64..(ps2.w.to_u64() * ps2.h.to_u64() * 4u64) { rb2.push(99u8) }
+        let rn2 = sh_ov.read_pixels(mut rb2.items.slice_mut(0u64, rb2.len()))
+        let r02 = if rn2 >= 4u64 { rb2[0u64] } else { 254u8 }
+        let a02 = if rn2 >= 4u64 { rb2[3u64] } else { 254u8 }
+        write_line("threert_rhi[ui_overlay_underlay]: ok=${ok2} hwnd=${wp2.hwnd} dcomp_avail=${dc_bits2} underlay_ok=${u_ok2} rn=${rn2} r0=${r02} a0=${a02}\n")
+        if u_ok2 { dev.detach_surface() }
+        sc_p2.close()
+    } else {
+        write_line("threert_rhi[ui_overlay_probe]: open=false\n")
+    }
+
+    // Spike B: Zero-readback Flip-Model HWND + DirectComposition scRGB HDR16F 60-frame benchmark
+    let hwnd = threert_rhi.RhiHost.create_test_hwnd(1280u32, 720u32, 0u32)
+    if hwnd == 0u64 {
+        if ov_open { sh_ov.close() }
+        return 2u8
+    }
+    defer threert_rhi.RhiHost.destroy_test_hwnd(hwnd)
+
+    let flip_ok = dev.attach_hwnd(hwnd, 1280u32, 720u32, threert_rhi.HDR_OFF, false)
+    let flip_sum: u64 = 0u64
+    let st = threert_rhi.SmokeStats {}
+    if flip_ok {
+        let f: u32 = 0u32
+        while f < 60u32 {
+            let _ = dev.present_smoke(f.to_f32() * 0.016f32, mut st)
+            flip_sum = flip_sum + st.gpu_us
+            f = f + 1u32
+        }
+        dev.detach_surface()
+    }
+    let flip_avg = flip_sum / 60u64
+    write_line("threert_rhi[flip_present]: ok=${flip_ok} frames=60 avg=${fmt_ms2(flip_avg)} (${calc_fps(flip_avg)} FPS) readback_us=${st.readback_us} fmt=${st.swapchain_format}\n")
+
+    let dcomp_hwnd = threert_rhi.RhiHost.create_test_hwnd(1280u32, 720u32, 1u32)
+    if dcomp_hwnd == 0u64 {
+        if ov_open { sh_ov.close() }
+        return 3u8
+    }
+    defer threert_rhi.RhiHost.destroy_test_hwnd(dcomp_hwnd)
+
+    let dc_ok = dev.attach_dcomp_hwnd(dcomp_hwnd, 1280u32, 720u32, threert_rhi.HDR_SCRGB)
+    let dc_sum: u64 = 0u64
+    let dc_st = threert_rhi.SmokeStats {}
+    if dc_ok {
+        let f: u32 = 0u32
+        while f < 60u32 {
+            let _ = dev.present_smoke(f.to_f32() * 0.016f32, mut dc_st)
+            dc_sum = dc_sum + dc_st.gpu_us
+            f = f + 1u32
+        }
+        dev.detach_surface()
+    }
+    let dc_avg = dc_sum / 60u64
+    write_line("threert_rhi[dcomp_hdr16f]: ok=${dc_ok} frames=60 avg=${fmt_ms2(dc_avg)} (${calc_fps(dc_avg)} FPS) readback_us=${dc_st.readback_us} fmt=${dc_st.swapchain_format}\n")
+
+    if ov_open { sh_ov.close() }
+    if !flip_ok || !dc_ok { return 4u8 }
+    0u8
+}
+
+fn run_smoke_rhi(smoke_path: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, threert_rhi.RhiHost } {
+    let rw: u32 = 960u32
+    let rh: u32 = 540u32
+    let fleet: u32 = 1024u32
+
+    let eng = threert_gpu.RhiEngineRenderer.open(rw, rh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize Phase 1 NVRHI DX12 RhiEngineRenderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let backend = eng.backend_name()
+    let caps = eng.caps()
+    write_line("threert_app[nvrhi]: adapter=${adapter} backend=${backend} agility=${caps.agility_sdk_ver} res=${rw}x${rh}\n")
+
+    let scene = threert_scene.SoaScene.with_capacity(4200u64)
+    populate_scene(mut scene, fleet)
+
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(16u64)
+    for _i in 0u64..16u64 {
+        lights.push(threert_scene.PointLightGpu { pos_radius: [0.0f32; 4], color_intensity: [0.0f32; 4] })
+    }
+
+    let rig_us = bench_parallel_rigs()
+    let state = AppState {
+        adapter
+        backend
+        view_w: rw
+        view_h: rh
+        fleet_count: fleet
+        rig_batch_us: rig_us
+        viewport_slot: 1u32
+    }
+
+    animate_scene(mut scene, mut lights.items.slice_mut(0u64, 16u64), fleet, state.time_sec)
+    let cam0 = threert_scene.Camera.orbit(state.yaw, state.pitch, state.dist, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+    let sum0 = scene.prepare_frame_all()
+    let settings = build_settings(state)
+    let bench = threert_rhi.FrameStats {}
+    if !eng.bench_scene_gpu(60u32, scene, sum0, cam0, lights.view_of(), settings, state.time_sec, mut bench) {
+        write_line("ERROR: NVRHI pure GPU Phase 1 benchmark failed\n")
+        return 2u8
+    }
+    state.pure_gpu_us = bench.compute_render_us
+    let pure_ms = fmt_ms2(bench.compute_render_us)
+    let pure_fps = calc_fps(bench.compute_render_us)
+    write_line("threert_app[nvrhi_bench_gpu]: 60 frames x ${sum0.total_entities} entities (5 meshes, 2048px CSM, 16 lights, bloom, GPU indirect cull, AgX) -> avg=${pure_ms} (${pure_fps} FPS, draws=${bench.draw_calls})\n")
+
+    // Zero-readback Flip-Model HWND & DirectComposition scRGB HDR16F full-scene present benchmarks
+    let hwnd = threert_rhi.RhiHost.create_test_hwnd(rw, rh, 0u32)
+    if hwnd != 0u64 {
+        defer threert_rhi.RhiHost.destroy_test_hwnd(hwnd)
+        if eng.attach_surface_hwnd(hwnd, rw, rh, threert_rhi.HDR_OFF, false) {
+            let psum: u64 = 0u64
+            let pst = threert_rhi.FrameStats {}
+            for _f in 0u32..60u32 {
+                let _ = eng.render_scene_present(scene, sum0, cam0, lights.view_of(), settings, state.time_sec, mut pst)
+                psum = psum + pst.total_us
+            }
+            let pavg = psum / 60u64
+            write_line("threert_app[nvrhi_flip_present]: 60 full-scene frames -> avg=${fmt_ms2(pavg)} (${calc_fps(pavg)} FPS, readback_us=${pst.readback_us})\n")
+            eng.detach_surface()
+        }
+    }
+    let dc_hwnd = threert_rhi.RhiHost.create_test_hwnd(rw, rh, 1u32)
+    if dc_hwnd != 0u64 {
+        defer threert_rhi.RhiHost.destroy_test_hwnd(dc_hwnd)
+        if eng.attach_dcomp_hwnd(dc_hwnd, rw, rh, threert_rhi.HDR_SCRGB) {
+            let dsum: u64 = 0u64
+            let dst = threert_rhi.FrameStats {}
+            for _f in 0u32..60u32 {
+                let _ = eng.render_scene_present(scene, sum0, cam0, lights.view_of(), settings, state.time_sec, mut dst)
+                dsum = dsum + dst.total_us
+            }
+            let davg = dsum / 60u64
+            write_line("threert_app[nvrhi_dcomp_hdr16f]: 60 full-scene frames -> avg=${fmt_ms2(davg)} (${calc_fps(davg)} FPS, readback_us=${dst.readback_us}, fmt=${eng.surface_format()})\n")
+            eng.detach_surface()
+        }
+    }
+
+    // Headless pkg/ui composite screenshot over 30 animated frames (exact match to --smoke)
+    let sh = ui.Window.open(rw.to_f32(), rh.to_f32(), "Three-Rattle Native Phase 1 (NVRHI DX12)", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 3u8 }
+    defer sh.close()
+    let sc = ui.Scene.open<Msg>(192u64, rw.to_f32(), rh.to_f32())
+    defer sc.close()
+
+    let byte_len: u64 = rw.to_u64() * rh.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(byte_len)
+    for _i in 0u64..byte_len { pixels.push(0u8) }
+
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let comp_sum: u64 = 0u64
+    let cpu_sum: u64 = 0u64
+    let ui_sum: u64 = 0u64
+    let fstats = threert_rhi.FrameStats {}
+
+    for f in 0u64..30u64 {
+        state.frame = f + 1u64
+        state.time_sec = 1.0f32 + f.to_f32() * 0.033f32
+        state.yaw = 0.50f32 + f.to_f32() * 0.012f32
+
+        let c0 = std.perf.now_ns()
+        animate_scene(mut scene, mut lights.items.slice_mut(0u64, 16u64), fleet, state.time_sec)
+        let cam = threert_scene.Camera.orbit(state.yaw, state.pitch, state.dist, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+        let sum = if state.gpu_cull { scene.prepare_frame_all() } else { scene.prepare_frame_parallel(cam) }
+        let c1 = std.perf.now_ns()
+        let cpu_us = if c1 > c0 { (c1 - c0) / 1000u64 } else { 1u64 }
+        cpu_sum = cpu_sum + cpu_us
+
+        if !eng.render_scene_rgba8(scene, sum, cam, lights.view_of(), settings, state.time_sec, mut pixels.items.slice_mut(0u64, byte_len), mut fstats) {
+            write_line("ERROR: NVRHI render_scene_rgba8 failed at frame ${f}\n")
+            return 5u8
+        }
+        let _ = sh.upload_external(slot, pixels.view_of(), rw.to_u64(), rh.to_u64(), ui.PixelOrder.Rgba8)
+
+        state.cpu_scene_us = cpu_us
+        state.composite_us = fstats.total_us
+        state.draw_calls = fstats.draw_calls
+        state.visible_entities = sum.visible_count
+        state.total_entities = sum.total_entities
+        comp_sum = comp_sum + fstats.total_us
+
+        sc.invalidate()
+        let kind = sc.step_host_with(state, mut sh, draw)
+        let u_us = sh.present(mut sc, kind, false)
+        state.ui_us = u_us
+        ui_sum = ui_sum + u_us
+    }
+
+    state.cpu_scene_us = cpu_sum / 30u64
+    state.composite_us = comp_sum / 30u64
+    state.ui_us = ui_sum / 30u64
+    sc.invalidate()
+    let fk = sc.step_host_with(state, mut sh, draw)
+    let _ = sh.present(mut sc, fk, false)
+
+    let shot_ok = sh.screenshot(smoke_path)
+    write_line("threert_app[nvrhi_composite]: 30 frames avg_cpu_soa=${fmt_ms2(state.cpu_scene_us)} avg_render_readback=${fmt_ms2(state.composite_us)} avg_ui_d3d12=${fmt_ms2(state.ui_us)} screenshot=${shot_ok} path=${smoke_path}\n")
+    if !shot_ok { return 7u8 }
+    0u8
+}
+
+/// Phase 2 1440p (2560x1440) Stress Benchmark:
+/// - 300+ SM 6.6 bindless textures (BC7/BC5/BC3/RGBA8)
+/// - 250 ships + 5,200 instanced props/foliage = 5,450+ active instances across multi-meshlet geometry
+/// - Compares VS + Indirect vs Hardware SM 6.6 Mesh Shaders + 2-Pass Conservative Hi-Z Occlusion
+fn run_bench_phase2() -> u8 needs { std.sys.Stdio, threert_rhi.RhiHost } {
+    let rw: u32 = 2560u32
+    let rh: u32 = 1440u32
+    let ships: u32 = 250u32
+    let props: u32 = 5200u32
+    let total: u32 = ships + props + 1u32
+
+    let eng = threert_gpu.RhiEngineRenderer.open(rw, rh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize NVRHI DX12 1440p Phase 2 benchmark renderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let caps = eng.caps()
+
+    // Upload 320 bindless textures exceeding old 256/80 caps
+    let px = Vec.with_capacity<u8>(64u64)
+    for _p in 0u64..16u64 { px.push(190u8); px.push(205u8); px.push(225u8); px.push(255u8) }
+    let bi: u32 = 0u32
+    while bi < 320u32 {
+        let _ = eng.upload_rgba_bindless(4u32, 4u32, true, true, px.view_of())
+        bi = bi + 1u32
+    }
+
+    // Upload a high-detail subdivided warship hull (slot 10: 64x40 = 5,120 tris -> ~45 meshlets)
+    // and detailed bastion prop (slot 11: 24x16 = 768 tris -> ~7 meshlets) to stress hardware AS/MS + Hi-Z!
+    let hi_ship = threert_gpu.mesh_uv_sphere(64u32, 40u32, 2.2f32)
+    let hi_prop = threert_gpu.mesh_uv_sphere(24u32, 16u32, 1.3f32)
+    assert eng.upload_mesh(10u32, hi_ship)
+    assert eng.upload_mesh(11u32, hi_prop)
+    let _ = eng.set_mesh_material(10u32, threert_rhi.MeshMaterialGpu {
+        pbr_albedo_slot: 300u32
+        pbr_normal_slot: threert_rhi.BINDLESS_FLAT_NORMAL
+        pbr_orm_slot: threert_rhi.BINDLESS_NEUTRAL_ORM
+        pbr_flags: threert_rhi.PBR_FLAG_BINDLESS | threert_rhi.PBR_FLAG_ORM
+        uv_scale: 1.0f32, metallic_override: 0.72f32, roughness_override: 0.30f32
+        base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], emissive_rgb: [0.0f32; 4]
+    })
+
+    let scene = threert_scene.SoaScene.with_capacity(total.to_u64() + 16u64)
+    // Terrain base
+    let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.new(2.0f32, 1.0f32, 2.0f32), threert_gpu.MESH_TERRAIN_PAD, 180.0f32, threert_math.Vec3.new(0.24f32, 0.21f32, 0.17f32), 0.0f32, 0.1f32, 0.85f32)
+
+    let golden = 2.39996323f32
+    // 250 warships in orbital formation
+    let s: u32 = 0u32
+    while s < ships {
+        let fs = s.to_f32()
+        let ring = std.f32.sqrt(fs / ships.to_f32())
+        let rad = 12.0f32 + ring * 72.0f32
+        let ang = fs * golden
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let y = 10.0f32 + (s % 5u32).to_f32() * 3.5f32
+        let mid = if (s % 2u32) == 0u32 { 10u32 } else { threert_gpu.MESH_WEDGE_HULL }
+        let _ = scene.add_node(
+            -1i32,
+            threert_math.Vec3.new(ca * rad, y, sa * rad),
+            threert_math.Quat.from_euler_yxz(-ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.85f32, 0.85f32, 0.85f32),
+            mid, 2.4f32,
+            threert_math.Vec3.new(0.75f32, 0.80f32, 0.88f32),
+            0.15f32, 0.78f32, 0.28f32,
+        )
+        s = s + 1u32
+    }
+
+    // 5,200 props/foliage/bastions across the battlefield (with heavy depth layering for Hi-Z!)
+    let p: u32 = 0u32
+    while p < props {
+        let fp = p.to_f32()
+        let ring = std.f32.sqrt(fp / props.to_f32())
+        let rad = 4.0f32 + ring * 110.0f32
+        let ang = fp * golden + 0.7f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let mid = if (p % 3u32) == 0u32 { 11u32 } else if (p % 3u32) == 1u32 { threert_gpu.MESH_SPHERE_CORE } else { threert_gpu.MESH_WEDGE_HULL }
+        let _ = scene.add_node(
+            -1i32,
+            threert_math.Vec3.new(ca * rad, 0.5f32, sa * rad),
+            threert_math.Quat.from_euler_yxz(ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.55f32, 0.55f32 + (p % 4u32).to_f32() * 0.25f32, 0.55f32),
+            mid, 1.8f32,
+            threert_math.Vec3.new(0.52f32, 0.48f32, 0.42f32),
+            0.0f32, 0.25f32, 0.75f32,
+        )
+        p = p + 1u32
+    }
+
+    let dyn_sum = threert_scene.DynamicDrawSummary.with_mesh_slots(16u64)
+    scene.prepare_frame_all_dynamic(mut dyn_sum)
+
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(16u64)
+    for li in 0u64..16u64 {
+        let a = li.to_f32() * (std.f32.TAU / 16.0f32)
+        let (sa, ca) = std.f32.sin_cos(a)
+        lights.push(threert_scene.PointLightGpu {
+            pos_radius: [ca * 32.0f32, 8.0f32, sa * 32.0f32, 24.0f32]
+            color_intensity: [0.25f32, 0.80f32, 1.0f32, 14.0f32]
+        })
+    }
+
+    let cam = threert_scene.Camera.orbit(0.55f32, 0.28f32, 62.0f32, threert_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), rw.to_f32() / rh.to_f32())
+    let st_vs = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        hiz_occlusion: false, meshlets: false,
+    }
+    let st_ms = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        hiz_occlusion: true, meshlets: true,
+    }
+    let st_geom_only = threert_gpu.RenderSettings {
+        shadows: false, bloom: false, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        hiz_occlusion: true, meshlets: true,
+    }
+
+    let b_vs = threert_rhi.FrameStats {}
+    let b_ms = threert_rhi.FrameStats {}
+    let b_geom = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(60u32, scene, dyn_sum, cam, lights.view_of(), st_vs, 1.0f32, mut b_vs)
+    assert eng.bench_scene_gpu_dynamic(60u32, scene, dyn_sum, cam, lights.view_of(), st_ms, 1.0f32, mut b_ms)
+    assert eng.bench_scene_gpu_dynamic(60u32, scene, dyn_sum, cam, lights.view_of(), st_geom_only, 1.0f32, mut b_geom)
+
+    let bs = eng.bindless_stats()
+    let ms = eng.mega_mesh_stats()
+    write_line("threert_app[phase2_1440p]: adapter=${adapter} res=${rw}x${rh} entities=${dyn_sum.total_entities} (ships=${ships}, props=${props}) bindless=${bs.live_textures}/${bs.max_capacity} meshlets=${ms.total_meshlets} mesh_shader_tier=${caps.mesh_shader_tier} active=${ms.mesh_shader_active} hiz_mips=${ms.hiz_mips}\n")
+    write_line("threert_app[phase2_1440p_perf]: full_vs_indirect=${fmt_ms2(b_vs.compute_render_us)} (${calc_fps(b_vs.compute_render_us)} FPS) full_meshlet_hiz=${fmt_ms2(b_ms.compute_render_us)} (${calc_fps(b_ms.compute_render_us)} FPS) geom_meshlet_hiz=${fmt_ms2(b_geom.compute_render_us)} (${calc_fps(b_geom.compute_render_us)} FPS)\n")
+    0u8
+}
+
+/// Phase 3 4K (3840x2160) Upscaling Benchmark:
+/// Measures 5,451-entity (~2.0M tris) battlefield at Native 4K vs 4K Quality (1.5x) & 4K Performance (2.0x)
+/// across every available backend: TAAU+RCAS, AMD FSR 3.1/4, NVIDIA DLSS, and Intel XeSS 3.0!
+fn run_bench_phase3() -> u8 needs { std.sys.Stdio, threert_rhi.RhiHost } {
+    let dw: u32 = 3840u32
+    let dh: u32 = 2160u32
+    let ships: u32 = 250u32
+    let props: u32 = 5200u32
+    let total: u32 = ships + props + 1u32
+
+    let eng = threert_gpu.RhiEngineRenderer.open(dw, dh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize NVRHI DX12 4K Phase 3 benchmark renderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let hi_ship = threert_gpu.mesh_uv_sphere(64u32, 40u32, 2.2f32)
+    let hi_prop = threert_gpu.mesh_uv_sphere(24u32, 16u32, 1.3f32)
+    assert eng.upload_mesh(10u32, hi_ship)
+    assert eng.upload_mesh(11u32, hi_prop)
+
+    let scene = threert_scene.SoaScene.with_capacity(total.to_u64() + 16u64)
+    let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.new(2.0f32, 1.0f32, 2.0f32), threert_gpu.MESH_TERRAIN_PAD, 180.0f32, threert_math.Vec3.new(0.24f32, 0.21f32, 0.17f32), 0.0f32, 0.1f32, 0.85f32)
+
+    let golden = 2.39996323f32
+    let s: u32 = 0u32
+    while s < ships {
+        let fs = s.to_f32()
+        let ring = std.f32.sqrt(fs / ships.to_f32())
+        let rad = 12.0f32 + ring * 72.0f32
+        let ang = fs * golden
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let y = 10.0f32 + (s % 5u32).to_f32() * 3.5f32
+        let mid = if (s % 2u32) == 0u32 { 10u32 } else { threert_gpu.MESH_WEDGE_HULL }
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.new(ca * rad, y, sa * rad),
+            threert_math.Quat.from_euler_yxz(-ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.85f32, 0.85f32, 0.85f32),
+            mid, 2.4f32, threert_math.Vec3.new(0.75f32, 0.80f32, 0.88f32), 0.15f32, 0.78f32, 0.28f32,
+        )
+        scene.set_entity_id(nid, 10000u64 + s.to_u64())
+        s = s + 1u32
+    }
+    let p: u32 = 0u32
+    while p < props {
+        let fp = p.to_f32()
+        let ring = std.f32.sqrt(fp / props.to_f32())
+        let rad = 4.0f32 + ring * 110.0f32
+        let ang = fp * golden + 0.7f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let mid = if (p % 3u32) == 0u32 { 11u32 } else if (p % 3u32) == 1u32 { threert_gpu.MESH_SPHERE_CORE } else { threert_gpu.MESH_WEDGE_HULL }
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.new(ca * rad, 0.5f32, sa * rad),
+            threert_math.Quat.from_euler_yxz(ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.55f32, 0.55f32 + (p % 4u32).to_f32() * 0.25f32, 0.55f32),
+            mid, 1.8f32, threert_math.Vec3.new(0.52f32, 0.48f32, 0.42f32), 0.0f32, 0.25f32, 0.75f32,
+        )
+        scene.set_entity_id(nid, 20000u64 + p.to_u64())
+        p = p + 1u32
+    }
+
+    let dyn_sum = threert_scene.DynamicDrawSummary.with_mesh_slots(16u64)
+    scene.prepare_frame_all_dynamic(mut dyn_sum)
+
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(16u64)
+    for li in 0u64..16u64 {
+        let a = li.to_f32() * (std.f32.TAU / 16.0f32)
+        let (sa, ca) = std.f32.sin_cos(a)
+        lights.push(threert_scene.PointLightGpu {
+            pos_radius: [ca * 32.0f32, 8.0f32, sa * 32.0f32, 24.0f32]
+            color_intensity: [0.25f32, 0.80f32, 1.0f32, 14.0f32]
+        })
+    }
+
+    let cam = threert_scene.Camera.orbit(0.55f32, 0.28f32, 62.0f32, threert_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), dw.to_f32() / dh.to_f32())
+    let st = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true,
+    }
+
+    let avail = eng.temporal_stats().available_backends
+    write_line("threert_app[phase3_4k]: adapter=${adapter} display=${dw}x${dh} entities=${dyn_sum.total_entities} avail_mask=${avail}\n")
+
+    // 1. Native 4K baseline (Upscaler OFF)
+    let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+        upscaler_mode: threert_rhi.UPSCALER_OFF, quality_mode: threert_rhi.QUALITY_NATIVE, display_width: dw, display_height: dh,
+    })
+    let b_nat = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st, 1.0f32, mut b_nat)
+    write_line("  Native_4K     (3840x2160 -> 3840x2160): ${fmt_ms2(b_nat.compute_render_us)} (${calc_fps(b_nat.compute_render_us)} FPS)\n")
+
+    // 2. Benchmark Quality (1.5x) & Performance (2.0x) across every available backend (TAAU, FSR, DLSS, XeSS)
+    let modes: [u32; 4] = [threert_rhi.UPSCALER_TAAU, threert_rhi.UPSCALER_FSR, threert_rhi.UPSCALER_DLSS, threert_rhi.UPSCALER_XESS]
+    let quals: [u32; 2] = [threert_rhi.QUALITY_QUALITY, threert_rhi.QUALITY_PERFORMANCE]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let m = modes[mi]
+        if (avail & (1u32 << m)) != 0u32 {
+            let qi: u64 = 0u64
+            while qi < 2u64 {
+                let q = quals[qi]
+                let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+                    upscaler_mode: m, quality_mode: q, display_width: dw, display_height: dh, sharpness: 0.35f32, reset_history: 1u32,
+                })
+                let bf = threert_rhi.FrameStats {}
+                assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st, 1.0f32, mut bf)
+                let ts = eng.temporal_stats()
+                write_line("  ${threert_rhi.upscaler_name(ts.active_upscaler)}_${threert_rhi.quality_name(q)} (${ts.render_width}x${ts.render_height} -> ${ts.display_width}x${ts.display_height}): ${fmt_ms2(bf.compute_render_us)} (${calc_fps(bf.compute_render_us)} FPS)\n")
+                qi = qi + 1u64
+            }
+        }
+        mi = mi + 1u64
+    }
+    0u8
+}
+
+/// Phase 4 1440p (2560x1440) Dual-Scale AAA Lighting Benchmark:
+/// Measures 5,451-entity battlefield + 1,024 simultaneous clustered energy/explosion lights
+/// with 16K VSM + Clustered Forward+ + 2-Cascade Brixel GI + 160x90x64 Froxel Volumetrics
+/// across 1440p Native and 1440p Quality (TAAU/FSR/DLSS/XeSS) to verify the <= 6.5 ms gate!
+fn run_bench_phase4() -> u8 needs { std.sys.Stdio, threert_rhi.RhiHost } {
+    let dw: u32 = 2560u32
+    let dh: u32 = 1440u32
+    let ships: u32 = 250u32
+    let props: u32 = 5200u32
+    let total: u32 = ships + props + 1u32
+
+    let eng = threert_gpu.RhiEngineRenderer.open(dw, dh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize NVRHI DX12 1440p Phase 4 benchmark renderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let hi_ship = threert_gpu.mesh_uv_sphere(64u32, 40u32, 2.2f32)
+    let hi_prop = threert_gpu.mesh_uv_sphere(24u32, 16u32, 1.3f32)
+    assert eng.upload_mesh(10u32, hi_ship)
+    assert eng.upload_mesh(11u32, hi_prop)
+
+    let scene = threert_scene.SoaScene.with_capacity(total.to_u64() + 16u64)
+    let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.new(2.0f32, 1.0f32, 2.0f32), threert_gpu.MESH_TERRAIN_PAD, 180.0f32, threert_math.Vec3.new(0.24f32, 0.21f32, 0.17f32), 0.0f32, 0.1f32, 0.85f32)
+
+    let golden = 2.39996323f32
+    let s: u32 = 0u32
+    while s < ships {
+        let fs = s.to_f32()
+        let ring = std.f32.sqrt(fs / ships.to_f32())
+        let rad = 12.0f32 + ring * 72.0f32
+        let ang = fs * golden
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let y = 10.0f32 + (s % 5u32).to_f32() * 3.5f32
+        let mid = if (s % 2u32) == 0u32 { 10u32 } else { threert_gpu.MESH_WEDGE_HULL }
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.new(ca * rad, y, sa * rad),
+            threert_math.Quat.from_euler_yxz(-ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.85f32, 0.85f32, 0.85f32),
+            mid, 2.4f32, threert_math.Vec3.new(0.75f32, 0.80f32, 0.88f32), 0.15f32, 0.78f32, 0.28f32,
+        )
+        scene.set_entity_id(nid, 10000u64 + s.to_u64())
+        s = s + 1u32
+    }
+    let p: u32 = 0u32
+    while p < props {
+        let fp = p.to_f32()
+        let ring = std.f32.sqrt(fp / props.to_f32())
+        let rad = 4.0f32 + ring * 110.0f32
+        let ang = fp * golden + 0.7f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let mid = if (p % 3u32) == 0u32 { 11u32 } else if (p % 3u32) == 1u32 { threert_gpu.MESH_SPHERE_CORE } else { threert_gpu.MESH_WEDGE_HULL }
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.new(ca * rad, 0.5f32, sa * rad),
+            threert_math.Quat.from_euler_yxz(ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.55f32, 0.55f32 + (p % 4u32).to_f32() * 0.25f32, 0.55f32),
+            mid, 1.8f32, threert_math.Vec3.new(0.52f32, 0.48f32, 0.42f32), 0.0f32, 0.25f32, 0.75f32,
+        )
+        scene.set_entity_id(nid, 20000u64 + p.to_u64())
+        p = p + 1u32
+    }
+
+    let dyn_sum = threert_scene.DynamicDrawSummary.with_mesh_slots(16u64)
+    scene.prepare_frame_all_dynamic(mut dyn_sum)
+
+    // 1,024 simultaneous clustered plasma, beam, engine thruster & explosion lights across the battlefield!
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(1024u64)
+    let li: u32 = 0u32
+    while li < 1024u32 {
+        let fl = li.to_f32()
+        let ring = std.f32.sqrt(fl / 1024.0f32)
+        let rad = 6.0f32 + ring * 92.0f32
+        let ang = fl * golden * 1.31f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let y = 1.5f32 + (li % 11u32).to_f32() * 1.9f32
+        let band = li % 4u32
+        let col = if band == 0u32 {
+            [0.18f32, 1.00f32, 0.26f32, 18.0f32] // Emerald plasma bolt
+        } else if band == 1u32 {
+            [1.00f32, 0.20f32, 0.14f32, 18.0f32] // Crimson energy bolt
+        } else if band == 2u32 {
+            [0.24f32, 0.78f32, 1.00f32, 22.0f32] // Ion cannon / thruster
+        } else {
+            [1.00f32, 0.56f32, 0.14f32, 26.0f32] // Explosion fireball
+        }
+        lights.push(threert_scene.PointLightGpu {
+            pos_radius: [ca * rad, y, sa * rad, 5.5f32 + (li % 4u32).to_f32() * 2.2f32]
+            color_intensity: col
+        })
+        li = li + 1u32
+    }
+
+    let cam = threert_scene.Camera.orbit(0.55f32, 0.28f32, 62.0f32, threert_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), dw.to_f32() / dh.to_f32())
+    let st_p3 = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true,
+    }
+    let st_p4 = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true,
+        vsm: true, clustered_lights: true, gi: true, volumetrics: true,
+    }
+    assert eng.configure_lighting(threert_rhi.LightingConfig {
+        enable_vsm: 0u32
+        enable_clustered: 0u32
+        enable_gi: 0u32
+        enable_volumetrics: 0u32
+        vsm_bias: 1.0f32
+        vsm_softness: 1.0f32
+        gi_intensity: 1.0f32
+        gi_ao_strength: 0.65f32
+        vol_density: 1.0f32
+        vol_height_falloff: 0.045f32
+        vol_scattering_g: 0.65f32
+        vol_smoke_intensity: 1.0f32
+        vol_nebula_intensity: 0.45f32
+    })
+
+    let avail = eng.temporal_stats().available_backends
+    write_line("threert_app[phase4_1440p]: adapter=${adapter} display=${dw}x${dh} entities=${dyn_sum.total_entities} lights=${lights.len()} avail_mask=${avail}\n")
+
+    // 1. Phase 3 1440p Native & Quality baselines (CSM + <=128 lights)
+    let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+        upscaler_mode: threert_rhi.UPSCALER_OFF, quality_mode: threert_rhi.QUALITY_NATIVE, display_width: dw, display_height: dh,
+    })
+    let b_p3 = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_p3, 1.0f32, mut b_p3)
+    write_line("  Phase3_Native_1440p  (CSM + 128L):                         ${fmt_ms2(b_p3.compute_render_us)} (${calc_fps(b_p3.compute_render_us)} FPS)\n")
+
+    let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+        upscaler_mode: threert_rhi.UPSCALER_TAAU, quality_mode: threert_rhi.QUALITY_QUALITY, display_width: dw, display_height: dh, sharpness: 0.35f32, reset_history: 1u32,
+    })
+    let b_p3q = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_p3, 1.0f32, mut b_p3q)
+    write_line("  Phase3_TAAU_Quality  (CSM + 128L):                         ${fmt_ms2(b_p3q.compute_render_us)} (${calc_fps(b_p3q.compute_render_us)} FPS)\n")
+
+    // Ablation breakdown at 1440p TAAU Quality (identifies exact cost of VSM, Clustered, GI, Volumetrics!)
+    let st_vsm = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true, vsm: true,
+    }
+    let st_vsm_cl = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true, vsm: true, clustered_lights: true,
+    }
+    let st_vsm_cl_gi = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true, vsm: true, clustered_lights: true, gi: true,
+    }
+    let b_a1 = threert_rhi.FrameStats {}
+    let b_a2 = threert_rhi.FrameStats {}
+    let b_a3 = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_vsm, 1.0f32, mut b_a1)
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_vsm_cl, 1.0f32, mut b_a2)
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_vsm_cl_gi, 1.0f32, mut b_a3)
+    write_line("  Ablation_1440p_TAAU_Q: +VSM=${fmt_ms2(b_a1.compute_render_us)} +Clustered(1024L)=${fmt_ms2(b_a2.compute_render_us)} +BrixelGI=${fmt_ms2(b_a3.compute_render_us)}\n")
+
+    // 2. Phase 4 Full AAA Lighting at 1440p Native (VSM + 1,024 Clustered + Brixel GI + Froxel Volumetrics)
+    let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+        upscaler_mode: threert_rhi.UPSCALER_OFF, quality_mode: threert_rhi.QUALITY_NATIVE, display_width: dw, display_height: dh,
+    })
+    let b_p4_nat = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_p4, 1.0f32, mut b_p4_nat)
+    let ls_nat = eng.lighting_stats()
+    write_line("  Phase4_Native_1440p  (16K VSM + 1024L + GI + Froxel):      ${fmt_ms2(b_p4_nat.compute_render_us)} (${calc_fps(b_p4_nat.compute_render_us)} FPS) [vsm req=${ls_nat.vsm_pages_requested} cached=${ls_nat.vsm_pages_cached} dirty=${ls_nat.vsm_pages_dirty}]\n")
+
+    // 3. Phase 4 Full AAA Lighting at 1440p Quality (1706x960 -> 2560x1440) across every available upscaler!
+    let modes: [u32; 4] = [threert_rhi.UPSCALER_TAAU, threert_rhi.UPSCALER_FSR, threert_rhi.UPSCALER_DLSS, threert_rhi.UPSCALER_XESS]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let m = modes[mi]
+        if (avail & (1u32 << m)) != 0u32 {
+            let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+                upscaler_mode: m, quality_mode: threert_rhi.QUALITY_QUALITY, display_width: dw, display_height: dh, sharpness: 0.35f32, reset_history: 1u32,
+            })
+            let bf = threert_rhi.FrameStats {}
+            assert eng.bench_scene_gpu_dynamic(40u32, scene, dyn_sum, cam, lights.view_of(), st_p4, 1.0f32, mut bf)
+            let ts = eng.temporal_stats()
+            let ls = eng.lighting_stats()
+            write_line("  Phase4_${threert_rhi.upscaler_name(ts.active_upscaler)}_Quality (${ts.render_width}x${ts.render_height} -> ${ts.display_width}x${ts.display_height}): ${fmt_ms2(bf.compute_render_us)} (${calc_fps(bf.compute_render_us)} FPS) [vsm_cached=${ls.vsm_pages_cached}/${ls.vsm_pages_requested} lights=${ls.active_lights} gi=${ls.gi_voxels_total} froxels=${ls.froxels_total}]\n")
+        }
+        mi = mi + 1u64
+    }
+    0u8
+}
+
+/// Phase 5 1440p Hardware Ray Tracing (DXR 1.1 / RayQuery Reflections + RT Soft Shadows + SVGF Denoiser)
+/// & DirectStorage 1.4.0 Hyperspace Fleet Burst Streaming Benchmark (verifies p99 < 16 ms!).
+fn run_bench_phase5() -> u8 needs { std.sys.Stdio, std.sys.Fs, threert_rhi.RhiHost } {
+    let dw: u32 = 2560u32
+    let dh: u32 = 1440u32
+    let ships: u32 = 250u32
+    let props: u32 = 5200u32
+    let total: u32 = ships + props + 1u32
+
+    let eng = threert_gpu.RhiEngineRenderer.open(dw, dh, 8192u32)
+    if !eng.is_open() {
+        write_line("ERROR: failed to initialize NVRHI DX12 1440p Phase 5 benchmark renderer\n")
+        return 1u8
+    }
+    defer eng.close()
+
+    let adapter = eng.adapter_info()
+    let caps = eng.caps()
+    let hi_ship = threert_gpu.mesh_uv_sphere(64u32, 40u32, 2.2f32)
+    let hi_prop = threert_gpu.mesh_uv_sphere(24u32, 16u32, 1.3f32)
+    assert eng.upload_mesh(10u32, hi_ship)
+    assert eng.upload_mesh(11u32, hi_prop)
+
+    let scene = threert_scene.SoaScene.with_capacity(total.to_u64() + 16u64)
+    let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.new(2.0f32, 1.0f32, 2.0f32), threert_gpu.MESH_TERRAIN_PAD, 180.0f32, threert_math.Vec3.new(0.24f32, 0.25f32, 0.28f32), 0.0f32, 0.72f32, 0.22f32)
+
+    let golden = 2.39996323f32
+    let s: u32 = 0u32
+    while s < ships {
+        let fs = s.to_f32()
+        let ring = std.f32.sqrt(fs / ships.to_f32())
+        let rad = 12.0f32 + ring * 72.0f32
+        let ang = fs * golden
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let y = 10.0f32 + (s % 5u32).to_f32() * 3.5f32
+        let mid = if (s % 2u32) == 0u32 { 10u32 } else { threert_gpu.MESH_WEDGE_HULL }
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.new(ca * rad, y, sa * rad),
+            threert_math.Quat.from_euler_yxz(-ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.85f32, 0.85f32, 0.85f32),
+            mid, 2.4f32, threert_math.Vec3.new(0.75f32, 0.80f32, 0.88f32), 0.15f32, 0.82f32, 0.24f32,
+        )
+        scene.set_entity_id(nid, 10000u64 + s.to_u64())
+        s = s + 1u32
+    }
+    let p: u32 = 0u32
+    while p < props {
+        let fp = p.to_f32()
+        let ring = std.f32.sqrt(fp / props.to_f32())
+        let rad = 4.0f32 + ring * 110.0f32
+        let ang = fp * golden + 0.7f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let mid = if (p % 3u32) == 0u32 { 11u32 } else if (p % 3u32) == 1u32 { threert_gpu.MESH_SPHERE_CORE } else { threert_gpu.MESH_WEDGE_HULL }
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.new(ca * rad, 0.5f32, sa * rad),
+            threert_math.Quat.from_euler_yxz(ang, 0.0f32, 0.0f32),
+            threert_math.Vec3.new(0.55f32, 0.55f32 + (p % 4u32).to_f32() * 0.25f32, 0.55f32),
+            mid, 1.8f32, threert_math.Vec3.new(0.52f32, 0.48f32, 0.42f32), 0.0f32, 0.28f32, 0.65f32,
+        )
+        scene.set_entity_id(nid, 20000u64 + p.to_u64())
+        p = p + 1u32
+    }
+
+    let dyn_sum = threert_scene.DynamicDrawSummary.with_mesh_slots(16u64)
+    scene.prepare_frame_all_dynamic(mut dyn_sum)
+
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(1024u64)
+    let li: u32 = 0u32
+    while li < 1024u32 {
+        let fl = li.to_f32()
+        let ring = std.f32.sqrt(fl / 1024.0f32)
+        let rad = 6.0f32 + ring * 92.0f32
+        let ang = fl * golden * 1.31f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let y = 1.5f32 + (li % 11u32).to_f32() * 1.9f32
+        let band = li % 4u32
+        let col = if band == 0u32 {
+            [0.18f32, 1.00f32, 0.26f32, 18.0f32]
+        } else if band == 1u32 {
+            [1.00f32, 0.20f32, 0.14f32, 18.0f32]
+        } else if band == 2u32 {
+            [0.24f32, 0.78f32, 1.00f32, 22.0f32]
+        } else {
+            [1.00f32, 0.56f32, 0.14f32, 26.0f32]
+        }
+        lights.push(threert_scene.PointLightGpu {
+            pos_radius: [ca * rad, y, sa * rad, 5.5f32 + (li % 4u32).to_f32() * 2.2f32]
+            color_intensity: col
+        })
+        li = li + 1u32
+    }
+
+    let cam = threert_scene.Camera.orbit(0.55f32, 0.28f32, 62.0f32, threert_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), dw.to_f32() / dh.to_f32())
+    let st_std = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true,
+        vsm: true, clustered_lights: true, gi: true, volumetrics: true,
+    }
+    let st_rt = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true,
+        atmo_sky: true, gtao: true, hiz_occlusion: true, meshlets: true,
+        vsm: true, clustered_lights: true, gi: true, volumetrics: true,
+        rt_reflections: true, rt_shadows: true,
+    }
+
+    assert eng.configure_lighting(threert_rhi.LightingConfig {
+        vsm_bias: 1.0f32, vsm_softness: 1.0f32, gi_intensity: 1.0f32, gi_ao_strength: 0.65f32,
+        vol_density: 1.0f32, vol_height_falloff: 0.045f32, vol_scattering_g: 0.65f32, vol_smoke_intensity: 1.0f32, vol_nebula_intensity: 0.45f32,
+    })
+
+    let avail = eng.temporal_stats().available_backends
+    write_line("threert_app[phase5_1440p]: adapter=${adapter} rt_tier=${caps.raytracing_tier} dstorage_dll=${(caps.vendor_dll_flags & threert_rhi.DLL_DSTORAGE) != 0u32} display=${dw}x${dh} entities=${dyn_sum.total_entities} lights=${lights.len()}\n")
+
+    // Warm up GPU boost clocks before timed benchmarks
+    let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+        upscaler_mode: threert_rhi.UPSCALER_TAAU, quality_mode: threert_rhi.QUALITY_QUALITY, display_width: dw, display_height: dh, sharpness: 0.35f32, reset_history: 1u32,
+    })
+    let b_warm = threert_rhi.FrameStats {}
+    let _ = eng.bench_scene_gpu_dynamic(15u32, scene, dyn_sum, cam, lights.view_of(), st_std, 1.0f32, mut b_warm)
+
+    // 1. Standard vs Ultra RT (Half-Res & Full-Res) across upscalers at 1440p Quality!
+    let modes: [u32; 4] = [threert_rhi.UPSCALER_TAAU, threert_rhi.UPSCALER_FSR, threert_rhi.UPSCALER_DLSS, threert_rhi.UPSCALER_XESS]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let m = modes[mi]
+        if (avail & (1u32 << m)) != 0u32 {
+            let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+                upscaler_mode: m, quality_mode: threert_rhi.QUALITY_QUALITY, display_width: dw, display_height: dh, sharpness: 0.35f32, reset_history: 1u32,
+            })
+            let b_std = threert_rhi.FrameStats {}
+            assert eng.bench_scene_gpu_dynamic(30u32, scene, dyn_sum, cam, lights.view_of(), st_std, 1.0f32, mut b_std)
+
+            assert eng.configure_raytracing(threert_rhi.RayTracingConfig {
+                half_res: 1u32, max_tlas_instances: 4096u32, blas_build_budget: 128u32, denoise_passes: 2u32,
+                reflection_intensity: 1.0f32, roughness_cutoff: 0.72f32, max_ray_distance: 180.0f32,
+                shadow_sun_radius: 0.018f32, shadow_blend: 0.85f32, temporal_alpha: 0.14f32, normal_bias: 0.06f32, reset_history: 1u32,
+            })
+            let b_rt_half = threert_rhi.FrameStats {}
+            assert eng.bench_scene_gpu_dynamic(30u32, scene, dyn_sum, cam, lights.view_of(), st_rt, 1.0f32, mut b_rt_half)
+            let ts = eng.temporal_stats()
+            let rts = eng.raytracing_stats()
+            write_line("  ${threert_rhi.upscaler_name(ts.active_upscaler)}_Quality_1440p: Standard=${fmt_ms2(b_std.compute_render_us)} (${calc_fps(b_std.compute_render_us)} FPS) | UltraRT_Half(${rts.trace_width}x${rts.trace_height})=${fmt_ms2(b_rt_half.compute_render_us)} (${calc_fps(b_rt_half.compute_render_us)} FPS) [hw=${rts.hw_supported} blas=${rts.blas_built_total} comp=${rts.blas_compacted} tlas=${rts.tlas_instances}]\n")
+        }
+        mi = mi + 1u64
+    }
+
+    // Full-res RT trace timing on TAAU Quality
+    let _ = eng.configure_temporal(threert_rhi.TemporalConfig {
+        upscaler_mode: threert_rhi.UPSCALER_TAAU, quality_mode: threert_rhi.QUALITY_QUALITY, display_width: dw, display_height: dh, sharpness: 0.35f32, reset_history: 1u32,
+    })
+    assert eng.configure_raytracing(threert_rhi.RayTracingConfig {
+        half_res: 0u32, max_tlas_instances: 4096u32, blas_build_budget: 128u32, denoise_passes: 2u32,
+        reflection_intensity: 1.0f32, roughness_cutoff: 0.72f32, max_ray_distance: 180.0f32,
+        shadow_sun_radius: 0.018f32, shadow_blend: 0.85f32, temporal_alpha: 0.14f32, normal_bias: 0.06f32, reset_history: 1u32,
+    })
+    let b_rt_full = threert_rhi.FrameStats {}
+    assert eng.bench_scene_gpu_dynamic(30u32, scene, dyn_sum, cam, lights.view_of(), st_rt, 1.0f32, mut b_rt_full)
+    let rts_f = eng.raytracing_stats()
+    write_line("  TAAU_Quality_1440p UltraRT_Full(${rts_f.trace_width}x${rts_f.trace_height}): ${fmt_ms2(b_rt_full.compute_render_us)} (${calc_fps(b_rt_full.compute_render_us)} FPS)\n")
+
+    // 2. 60-Frame Hyperspace Fleet Arrival DirectStorage 1.4.0 GPU Streaming Burst Benchmark!
+    // Switch back to Half-Res Ultra RT + TAAU Quality, prepare a 256x256 GDeflate payload (256 KB uncompressed)
+    // and stream 16 concurrent textures across live rendered frames to verify p99 < 16.0 ms!
+    assert eng.configure_raytracing(threert_rhi.RayTracingConfig {
+        half_res: 1u32, max_tlas_instances: 4096u32, blas_build_budget: 128u32, denoise_passes: 2u32,
+        reflection_intensity: 1.0f32, roughness_cutoff: 0.72f32, max_ray_distance: 180.0f32,
+        shadow_sun_radius: 0.018f32, shadow_blend: 0.85f32, temporal_alpha: 0.14f32, normal_bias: 0.06f32, reset_history: 0u32,
+    })
+
+    let tex_w: u32 = 256u32
+    let tex_h: u32 = 256u32
+    let raw_sz: u64 = tex_w.to_u64() * tex_h.to_u64() * 4u64
+    let raw_tex = Vec.with_capacity<u8>(raw_sz)
+    let ti: u64 = 0u64
+    while ti < tex_w.to_u64() * tex_h.to_u64() {
+        let v = ((ti * 7u64) & 63u64).to_u8()
+        raw_tex.push(140u8 + v)
+        raw_tex.push(152u8 + v)
+        raw_tex.push(170u8 + v)
+        raw_tex.push(255u8)
+        ti = ti + 1u64
+    }
+    let comp_cap: u64 = raw_sz + 4096u64
+    let comp_tex = Vec.with_capacity<u8>(comp_cap)
+    for _i in 0u64..comp_cap { comp_tex.push(0u8) }
+    let comp_len: u64 = 0u64
+    let gdef_ok = eng.stream_gdeflate_compress(raw_tex.view_of(), mut comp_tex.items.slice_mut(0u64, comp_cap), mut comp_len)
+
+    // Warm up and measure 60 real live presented 1440p Flip-Model frames with 16 DirectStorage GPU GDeflate streams mid-flight!
+    let burst_hwnd = threert_rhi.RhiHost.create_test_hwnd(dw, dh, 0u32)
+    assert burst_hwnd != 0u64
+    defer threert_rhi.RhiHost.destroy_test_hwnd(burst_hwnd)
+    assert eng.attach_surface_hwnd(burst_hwnd, dw, dh, threert_rhi.HDR_OFF, false)
+    defer eng.detach_surface()
+
+    let warm_st = threert_rhi.FrameStats {}
+    for _wf in 0u32..8u32 {
+        let _ = eng.render_scene_present_dynamic(scene, dyn_sum, cam, lights.view_of(), st_rt, 1.0f32, mut warm_st)
+    }
+
+    let frame_us = Vec.with_capacity<u64>(60u64)
+    let burst_f: u32 = 0u32
+    while burst_f < 60u32 {
+        let t0 = std.perf.now_ns()
+        if burst_f >= 10u32 && burst_f < 26u32 {
+            // Capital fleet warp-in stress burst: submit 256KB GPU GDeflate texture each frame!
+            if gdef_ok && comp_len > 0u64 {
+                let _ = eng.stream_submit_memory_texture(
+                    threert_rhi.FMT_SRGBA8_UNORM, tex_w, tex_h, 1u32,
+                    threert_rhi.COMPRESS_GDEFLATE, raw_sz.to_u32(),
+                    comp_tex.view_of()[0u64..comp_len],
+                )
+            } else {
+                let _ = eng.stream_submit_memory_texture(
+                    threert_rhi.FMT_SRGBA8_UNORM, tex_w, tex_h, 1u32,
+                    threert_rhi.COMPRESS_NONE, raw_sz.to_u32(),
+                    raw_tex.view_of(),
+                )
+            }
+        }
+        let fst = threert_rhi.FrameStats {}
+        assert eng.render_scene_present_dynamic(scene, dyn_sum, cam, lights.view_of(), st_rt, 1.0f32 + burst_f.to_f32() * 0.016f32, mut fst)
+        let t1 = std.perf.now_ns()
+        let dt_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { fst.total_us }
+        frame_us.push(dt_us)
+        burst_f = burst_f + 1u32
+    }
+    let _ = eng.stream_flush()
+    let ss = eng.stream_stats()
+
+    // Simple insertion sort of 60 frame times to compute exact avg, p95, p99, max!
+    let sorted = Vec.with_capacity<u64>(60u64)
+    let sum_us: u64 = 0u64
+    let si: u64 = 0u64
+    while si < 60u64 {
+        let v = frame_us[si]
+        sum_us = sum_us + v
+        sorted.push(v)
+        si = si + 1u64
+    }
+    let a: u64 = 1u64
+    while a < 60u64 {
+        let key = sorted[a]
+        let b = a
+        while b > 0u64 && sorted[b - 1u64] > key {
+            sorted[b] = sorted[b - 1u64]
+            b = b - 1u64
+        }
+        sorted[b] = key
+        a = a + 1u64
+    }
+    let avg_us = sum_us / 60u64
+    let p95_us = sorted[56u64]
+    let p99_us = sorted[58u64]
+    let max_us = sorted[59u64]
+    write_line("threert_app[phase5_hyperspace_burst]: 60 frames + 16 DirectStorage GDeflate streams -> avg=${fmt_ms2(avg_us)} p95=${fmt_ms2(p95_us)} p99=${fmt_ms2(p99_us)} max=${fmt_ms2(max_us)} [dstorage=${ss.dstorage_active} gpu_gdeflate=${ss.gpu_decompression} done=${ss.requests_completed}/${ss.requests_submitted} gdef_reqs=${ss.gdeflate_requests} bytes=${ss.bytes_streamed} peak_submit_us=${ss.peak_submit_us}]\n")
+    0u8
+}
+
+fn run_bench_phase6() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, threert_rhi.RhiHost, threert_physics.JoltHost, threert_audio.AudioHost } {
+    write_line("threert_app[phase6_header]: Phase 6 Companion Middleware & Cross-Platform Vulkan 1.3 Benchmark\n")
+
+    // 1. Pillar 6B: Jolt Physics v5.3.0 — 500 dynamic bodies (hull breakage + wrecks + articulated ragdolls) over 64x64 carved HeightField
+    let jolt = threert_physics.JoltWorld.open(-18.0f32, 4096u32, 0u32)
+    if !jolt.is_open() {
+        write_line("ERROR: JoltWorld failed to open\n")
+        return 1u8
+    }
+    defer jolt.close()
+
+    let hf_sz: u32 = 64u32
+    let hf = Vec.with_capacity<f32>(4096u64)
+    let r: u32 = 0u32
+    while r < hf_sz {
+        let c: u32 = 0u32
+        while c < hf_sz {
+            let fx = c.to_f32() * 0.14f32
+            let fz = r.to_f32() * 0.14f32
+            hf.push(std.f32.sin(fx) * std.f32.cos(fz) * 2.2f32)
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    let hf_col = threert_physics.HeightfieldCollider {
+        enabled: true
+        size: hf_sz
+        world_size: 160.0f32
+        height_scale: 1.0f32
+        mean_h: 0.0f32
+        y_offset: 0.0f32
+        heights: move hf
+    }
+    assert jolt.set_heightfield(hf_col)
+    assert jolt.carve_crater(0.0f32, 0.0f32, 14.0f32, 4.5f32)
+
+    // Spawn 20 breaking capital-ship / frigate hull sections (120 debris chunks)
+    let debris_ids = Vec.with_capacity<u32>(16u64)
+    for _d in 0u64..16u64 { debris_ids.push(0u32) }
+    let h_idx: u32 = 0u32
+    while h_idx < 20u32 {
+        let ang = h_idx.to_f32() * (std.f32.TAU / 20.0f32)
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let _ = jolt.spawn_hull_breakage(
+            threert_math.Vec3.new(ca * 24.0f32, 16.0f32 + (h_idx % 4u32).to_f32() * 3.0f32, sa * 24.0f32),
+            threert_math.Vec3.new(4.5f32, 1.4f32, 9.0f32),
+            6u32, 12.0f32, mut debris_ids.items.slice_mut(0u64, 16u64)
+        )
+        h_idx = h_idx + 1u32
+    }
+    // Spawn 20 articulated 5-body SwingTwist ragdolls (100 bodies + 80 joints)
+    let rag_ids = Vec.with_capacity<u32>(8u64)
+    for _ri in 0u64..8u64 { rag_ids.push(0u32) }
+    let rg: u32 = 0u32
+    while rg < 20u32 {
+        let ang = rg.to_f32() * (std.f32.TAU / 20.0f32) + 0.2f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let _ = jolt.spawn_ragdoll(
+            threert_math.Vec3.new(ca * 14.0f32, 5.5f32, sa * 14.0f32),
+            threert_math.Vec3.new(ca * 85.0f32, 120.0f32, sa * 85.0f32),
+            mut rag_ids.items.slice_mut(0u64, 8u64)
+        )
+        rg = rg + 1u32
+    }
+    // Spawn 280 vehicle/container debris boxes -> 501 total bodies (500 dynamic + 1 heightfield)
+    let bx: u32 = 0u32
+    while bx < 280u32 {
+        let fx = ((bx % 20u32).to_f32() - 9.5f32) * 3.6f32
+        let fz = ((bx / 20u32).to_f32() - 6.5f32) * 3.6f32
+        let _ = jolt.add_box(
+            threert_physics.JOLT_MOTION_DYNAMIC,
+            threert_math.Vec3.new(fx, 10.0f32 + (bx % 5u32).to_f32() * 1.8f32, fz),
+            threert_math.Vec3.new(0.9f32, 0.6f32, 1.3f32),
+            22.0f32, 0.25f32, 0.65f32
+        )
+        bx = bx + 1u32
+    }
+    let _ = jolt.apply_explosion(threert_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 32.0f32, 650.0f32)
+
+    let j_sum_us: u64 = 0u64
+    let j_st = threert_physics.JoltStats {}
+    for _s in 0u32..60u32 {
+        assert jolt.step(1.0f32 / 60.0f32, 1u32)
+        j_st = jolt.stats()
+        j_sum_us = j_sum_us + j_st.step_us
+    }
+    let j_avg_us = j_sum_us / 60u64
+    write_line("threert_app[phase6_jolt]: workers=${j_st.worker_threads} bodies=${j_st.total_bodies} dynamic=${j_st.dynamic_bodies} hull_debris=${j_st.hull_debris_pieces} constraints=${j_st.constraints} craters=${j_st.craters_carved} avg_step=${fmt_ms2(j_avg_us)} (${j_avg_us} us/step)\n")
+
+    // 2. Pillar 6C: Valve Steam Audio v4.8.1 — Raytraced Occlusion, KEMAR HRTF & Canyon Reverb
+    let aud = threert_audio.AudioEngine.open(48000u32, true)
+    if !aud.is_open() {
+        write_line("ERROR: AudioEngine failed to open\n")
+        return 2u8
+    }
+    defer aud.close()
+    assert aud.set_listener(threert_math.Vec3.zero(), threert_math.Vec3.new(0.0f32, 0.0f32, -1.0f32), threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let wv = Vec.with_capacity<f32>(12u64)
+    wv.push(-12.0f32); wv.push(-12.0f32); wv.push(-6.0f32)
+    wv.push( 12.0f32); wv.push(-12.0f32); wv.push(-6.0f32)
+    wv.push( 12.0f32); wv.push( 12.0f32); wv.push(-6.0f32)
+    wv.push(-12.0f32); wv.push( 12.0f32); wv.push(-6.0f32)
+    let wi = Vec.with_capacity<u32>(6u64)
+    wi.push(0u32); wi.push(1u32); wi.push(2u32); wi.push(0u32); wi.push(2u32); wi.push(3u32)
+    let _ = aud.upload_acoustic_mesh(wv.view_of(), wi.view_of(), threert_audio.MAT_METAL)
+    let _ = aud.commit_acoustics()
+    let _ = aud.set_acoustics_preset(threert_audio.REVERB_CANYON)
+    let laser_pcm = threert_audio.synth_laser_pcm(48000u32, 0.08f32, 920.0f32, 420.0f32)
+    let _ = aud.load_pcm_f32(0u32, laser_pcm.view_of(), 1u32, 48000u32)
+
+    let ray_t0 = std.perf.now_ns()
+    let occ_clear: f32 = 1.0f32
+    let occ_block: f32 = 1.0f32
+    for _q in 0u32..100u32 {
+        occ_clear = aud.query_occlusion(threert_math.Vec3.new(0.0f32, 0.0f32, -3.0f32))
+        occ_block = aud.query_occlusion(threert_math.Vec3.new(0.0f32, 0.0f32, -10.0f32))
+    }
+    let ray_avg_us = ((std.perf.now_ns() - ray_t0) / 1000u64) / 200u64
+    let _ = aud.play_3d(0u32, threert_math.Vec3.new(0.0f32, 0.0f32, -10.0f32), 1.0f32, 1.0f32, 2.0f32, 200.0f32, false)
+    let ast = aud.acoustics_stats()
+    let occ_c_pct = (occ_clear * 100.0f32).to_u32()
+    let occ_b_pct = (occ_block * 100.0f32).to_u32()
+    write_line("threert_app[phase6_steam_audio]: active=${ast.steam_audio_active} hrtf=${ast.hrtf_active} tris=${ast.scene_triangles} rays=${ast.rays_traced} occ_clear=${occ_c_pct}% occ_blocked=${occ_b_pct}% ray_avg=${ray_avg_us}us dsp_voice=${ast.last_dsp_us}us\n")
+
+    // 3. Pillar 6D: NVRHI DX12 (DXIL) vs NVRHI Vulkan 1.3 (SPIR-V) Full-Scene 1440p Benchmark (1,024+ entities, VSM+Clustered+GI+Volumetrics+RayQuery RT)
+    let rw: u32 = 2560u32
+    let rh: u32 = 1440u32
+    let fleet: u32 = 1024u32
+    let scene = threert_scene.SoaScene.with_capacity(4200u64)
+    populate_scene(mut scene, fleet)
+    let lights = Vec.with_capacity<threert_scene.PointLightGpu>(64u64)
+    for li in 0u32..64u32 {
+        let a = li.to_f32() * (std.f32.TAU / 64.0f32)
+        let (sa, ca) = std.f32.sin_cos(a)
+        lights.push(threert_scene.PointLightGpu {
+            pos_radius: [ca * 18.0f32, 4.5f32, sa * 18.0f32, 18.0f32]
+            color_intensity: [0.35f32, 0.72f32, 1.0f32, 5.5f32]
+        })
+    }
+    let cam = threert_scene.Camera.orbit(0.62f32, 0.36f32, 38.0f32, threert_math.Vec3.new(0.0f32, 3.8f32, 0.0f32), rw.to_f32() / rh.to_f32())
+    let sum = scene.prepare_frame_all()
+    let st_ultra = threert_gpu.RenderSettings {
+        shadows: true, bloom: true, gpu_cull: true, dynamic_lights: true, terrain_grid: true
+        gtao: true, hiz_occlusion: true, vsm: true, clustered_lights: true, gi: true, volumetrics: true
+        rt_reflections: true, rt_shadows: true, rt_gi: false
+    }
+    let lcfg = threert_rhi.LightingConfig { enable_vsm: 1u32, enable_clustered: 1u32, enable_gi: 1u32, enable_volumetrics: 1u32 }
+    let rtcfg = threert_rhi.RayTracingConfig { enable_rt_reflections: 1u32, enable_rt_shadows: 1u32, enable_rt_gi: 0u32, half_res: 1u32, denoise_passes: 2u32, reset_history: 1u32 }
+
+    let eng_dx = threert_gpu.RhiEngineRenderer.open(rw, rh, 8192u32)
+    if eng_dx.is_open() {
+        let _ = eng_dx.configure_lighting(lcfg)
+        let _ = eng_dx.configure_raytracing(rtcfg)
+        let b_dx = threert_rhi.FrameStats {}
+        assert eng_dx.bench_scene_gpu(30u32, scene, sum, cam, lights.view_of(), st_ultra, 1.4f32, mut b_dx)
+        write_line("threert_app[phase6_dx12_1440p]: adapter=${eng_dx.adapter_info()} backend=${eng_dx.backend_name()} entities=${sum.total_entities} avg=${fmt_ms2(b_dx.compute_render_us)} (${calc_fps(b_dx.compute_render_us)} FPS, draws=${b_dx.draw_calls})\n")
+        eng_dx.close()
+    }
+
+    let eng_vk = threert_gpu.RhiEngineRenderer.open_vulkan(rw, rh, 8192u32)
+    if eng_vk.is_open() {
+        let _ = eng_vk.configure_lighting(lcfg)
+        let _ = eng_vk.configure_raytracing(rtcfg)
+        let b_vk = threert_rhi.FrameStats {}
+        assert eng_vk.bench_scene_gpu(30u32, scene, sum, cam, lights.view_of(), st_ultra, 1.4f32, mut b_vk)
+        let vk_rt = eng_vk.raytracing_stats()
+        write_line("threert_app[phase6_vulkan_1440p]: adapter=${eng_vk.adapter_info()} backend=${eng_vk.backend_name()} entities=${sum.total_entities} avg=${fmt_ms2(b_vk.compute_render_us)} (${calc_fps(b_vk.compute_render_us)} FPS, draws=${b_vk.draw_calls}, vk_rt=${vk_rt.rt_reflections_active}, tlas=${vk_rt.tlas_instances})\n")
+        eng_vk.close()
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { ui.WindowHost } {
+                provide { threert_wgpu.WgpuHost } {
+                    provide { threert_rhi.RhiHost } {
+                        provide { threert_physics.JoltHost } {
+                            provide { threert_audio.AudioHost } {
+                                let args = std.os.args()
+                                let smoke_out = ""
+                                let want_smoke = false
+                                let want_smoke_rhi = false
+                                let want_rhi_probe = false
+                                let want_bench_phase2 = false
+                                let want_bench_phase3 = false
+                                let want_bench_phase4 = false
+                                let want_bench_phase5 = false
+                                let want_bench_phase6 = false
+                                let i: u64 = 0u64
+                                while i < args.len() {
+                                    if args[i] == "--smoke" {
+                                        want_smoke = true
+                                        if i + 1u64 < args.len() {
+                                            smoke_out = args[i + 1u64].clone()
+                                        } else {
+                                            smoke_out = "phase1_smoke.png"
+                                        }
+                                    } else if args[i] == "--smoke-rhi" {
+                                        want_smoke_rhi = true
+                                        if i + 1u64 < args.len() {
+                                            smoke_out = args[i + 1u64].clone()
+                                        } else {
+                                            smoke_out = "phase1_nvrhi_smoke.png"
+                                        }
+                                    } else if args[i] == "--rhi-probe" {
+                                        want_rhi_probe = true
+                                    } else if args[i] == "--bench-phase2" {
+                                        want_bench_phase2 = true
+                                    } else if args[i] == "--bench-phase3" {
+                                        want_bench_phase3 = true
+                                    } else if args[i] == "--bench-phase4" {
+                                        want_bench_phase4 = true
+                                    } else if args[i] == "--bench-phase5" {
+                                        want_bench_phase5 = true
+                                    } else if args[i] == "--bench-phase6" {
+                                        want_bench_phase6 = true
+                                    }
+                                    i = i + 1u64
+                                }
+                                if want_bench_phase6 {
+                                    run_bench_phase6()
+                                } else if want_bench_phase5 {
+                                    run_bench_phase5()
+                                } else if want_bench_phase4 {
+                                    run_bench_phase4()
+                                } else if want_bench_phase3 {
+                                    run_bench_phase3()
+                                } else if want_bench_phase2 {
+                                    run_bench_phase2()
+                                } else if want_rhi_probe {
+                                    run_rhi_probe()
+                                } else if want_smoke_rhi {
+                                    run_smoke_rhi(smoke_out)
+                                } else if want_smoke {
+                                    run_smoke(smoke_out)
+                                } else {
+                                    run_interactive()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

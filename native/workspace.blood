@@ -1,0 +1,18 @@
+Workspace {
+    members: [
+        "pkgs/threert_math",
+        "pkgs/threert_cull",
+        "pkgs/threert_scene",
+        "pkgs/threert_rig",
+        "pkgs/threert_wgpu",
+        "pkgs/threert_rhi",
+        "pkgs/threert_gpu",
+        "pkgs/threert_assets",
+        "pkgs/threert_assets_cabi",
+        "pkgs/threert_audio",
+        "pkgs/threert_physics",
+        "pkgs/threert_nav",
+        "pkgs/threert_atmosphere",
+        "pkgs/threert_app",
+    ]
+}

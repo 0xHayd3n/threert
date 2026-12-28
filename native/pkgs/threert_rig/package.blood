@@ -1,0 +1,7 @@
+/// Skeletal animation, C2 pose inertialization, analytic 2-bone IK, and parallel SIMD skinning.
+Package {
+    name: "threert_rig"
+    deps: [
+        Dep { name: "threert_math" }
+    ]
+}

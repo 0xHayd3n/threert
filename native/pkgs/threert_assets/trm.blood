@@ -1,0 +1,183 @@
+/// Pure-Blood `TRM1` (Three-Rattle Cooked Multi-Part PBR Mesh) Binary Format.
+/// Zero-JSON, streaming-ready multi-part PBR geometry with per-part material descriptors,
+/// UV + UV2 wear coordinates, and packed RGBA8 vertex colors (BVH AO).
+namespace threert_assets
+
+pub const TRM1_MAGIC: u32 = 0x314d_5254u32 // "TRM1"
+pub const TRM1_VERSION: u32 = 1u32
+pub const TRM1_HDR_LEN: u64 = 44u64
+pub const TRM1_PART_HDR_LEN: u64 = 60u64
+
+pub struct TrmPart {
+    pub pbr_family_slot: u32
+    pub pbr_flags: u32
+    pub uv_scale: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub base_color: [f32; 4]
+    pub emissive_rgb: [f32; 4]
+    pub vertices: Vec<threert_wgpu.PbrVertexGpu>
+    pub indices: Vec<u32>
+}
+
+pub struct TrmModel {
+    pub flags: u32
+    pub bbox_min: [f32; 3]
+    pub bbox_max: [f32; 3]
+    pub total_tris: u32
+    pub parts: Vec<TrmPart>
+}
+
+/// Parses a `TRM1` binary cooked multi-part PBR mesh payload.
+@overflow(wrap)
+pub fn parse_trm1(data: [u8]) -> Option<TrmModel> {
+    let n = data.len()
+    if n < TRM1_HDR_LEN { return .None }
+    if read_u32_le(data, 0u64) != TRM1_MAGIC { return .None }
+    if read_u32_le(data, 4u64) != TRM1_VERSION { return .None }
+    let part_count = read_u32_le(data, 8u64).to_u64()
+    let flags = read_u32_le(data, 12u64)
+    let bbox_min: [f32; 3] = [read_f32_le(data, 16u64), read_f32_le(data, 20u64), read_f32_le(data, 24u64)]
+    let bbox_max: [f32; 3] = [read_f32_le(data, 28u64), read_f32_le(data, 32u64), read_f32_le(data, 36u64)]
+    let total_tris = read_u32_le(data, 40u64)
+    if part_count == 0u64 || part_count > 128u64 { return .None }
+
+    let parts = Vec.with_capacity<TrmPart>(part_count)
+    let off = TRM1_HDR_LEN
+    let pi: u64 = 0u64
+    while pi < part_count {
+        if off + TRM1_PART_HDR_LEN > n { return .None }
+        let pbr_family_slot = read_u32_le(data, off)
+        let pbr_flags = read_u32_le(data, off + 4u64)
+        let uv_scale = read_f32_le(data, off + 8u64)
+        let metallic = read_f32_le(data, off + 12u64)
+        let roughness = read_f32_le(data, off + 16u64)
+        let base_color: [f32; 4] = [
+            read_f32_le(data, off + 20u64),
+            read_f32_le(data, off + 24u64),
+            read_f32_le(data, off + 28u64),
+            read_f32_le(data, off + 32u64),
+        ]
+        let emissive_rgb: [f32; 4] = [
+            read_f32_le(data, off + 36u64),
+            read_f32_le(data, off + 40u64),
+            read_f32_le(data, off + 44u64),
+            read_f32_le(data, off + 48u64),
+        ]
+        let v_count = read_u32_le(data, off + 52u64).to_u64()
+        let i_count = read_u32_le(data, off + 56u64).to_u64()
+        off = off + TRM1_PART_HDR_LEN
+
+        let v_bytes = v_count * 48u64
+        let i_bytes = i_count * 4u64
+        if v_count == 0u64 || i_count < 3u64 || v_bytes > n - off || i_bytes > n - off - v_bytes {
+            return .None
+        }
+
+        let verts = Vec.with_capacity<threert_wgpu.PbrVertexGpu>(v_count)
+        let vi: u64 = 0u64
+        while vi < v_count {
+            let vo = off + vi * 48u64
+            verts.push(threert_wgpu.PbrVertexGpu {
+                pos: [read_f32_le(data, vo), read_f32_le(data, vo + 4u64), read_f32_le(data, vo + 8u64)]
+                normal: [read_f32_le(data, vo + 12u64), read_f32_le(data, vo + 16u64), read_f32_le(data, vo + 20u64)]
+                uv: [read_f32_le(data, vo + 24u64), read_f32_le(data, vo + 28u64)]
+                uv2: [read_f32_le(data, vo + 32u64), read_f32_le(data, vo + 36u64)]
+                color: read_u32_le(data, vo + 40u64)
+                pad: read_u32_le(data, vo + 44u64)
+            })
+            vi = vi + 1u64
+        }
+        off = off + v_bytes
+
+        let idxs = Vec.with_capacity<u32>(i_count)
+        let ii: u64 = 0u64
+        while ii < i_count {
+            idxs.push(read_u32_le(data, off + ii * 4u64))
+            ii = ii + 1u64
+        }
+        off = off + i_bytes
+
+        parts.push(TrmPart {
+            pbr_family_slot
+            pbr_flags
+            uv_scale
+            metallic
+            roughness
+            base_color
+            emissive_rgb
+            vertices: move verts
+            indices: move idxs
+        })
+        pi = pi + 1u64
+    }
+
+    .Some(TrmModel {
+        flags
+        bbox_min
+        bbox_max
+        total_tris
+        parts: move parts
+    })
+}
+
+/// Serializes a `TrmModel` into a `TRM1` binary buffer.
+@overflow(wrap)
+pub fn build_trm1(model: TrmModel) -> Vec<u8> {
+    let est = TRM1_HDR_LEN
+    let pi: u64 = 0u64
+    while pi < model.parts.len() {
+        est = est + TRM1_PART_HDR_LEN + model.parts[pi].vertices.len() * 48u64 + model.parts[pi].indices.len() * 4u64
+        pi = pi + 1u64
+    }
+    let out = Vec.with_capacity<u8>(est)
+    write_u32_le(mut out, TRM1_MAGIC)
+    write_u32_le(mut out, TRM1_VERSION)
+    write_u32_le(mut out, model.parts.len().to_u32())
+    write_u32_le(mut out, model.flags)
+    write_f32_le(mut out, model.bbox_min[0u64])
+    write_f32_le(mut out, model.bbox_min[1u64])
+    write_f32_le(mut out, model.bbox_min[2u64])
+    write_f32_le(mut out, model.bbox_max[0u64])
+    write_f32_le(mut out, model.bbox_max[1u64])
+    write_f32_le(mut out, model.bbox_max[2u64])
+    write_u32_le(mut out, model.total_tris)
+
+    pi = 0u64
+    while pi < model.parts.len() {
+        let p = model.parts[pi]
+        write_u32_le(mut out, p.pbr_family_slot)
+        write_u32_le(mut out, p.pbr_flags)
+        write_f32_le(mut out, p.uv_scale)
+        write_f32_le(mut out, p.metallic)
+        write_f32_le(mut out, p.roughness)
+        write_f32_le(mut out, p.base_color[0u64])
+        write_f32_le(mut out, p.base_color[1u64])
+        write_f32_le(mut out, p.base_color[2u64])
+        write_f32_le(mut out, p.base_color[3u64])
+        write_f32_le(mut out, p.emissive_rgb[0u64])
+        write_f32_le(mut out, p.emissive_rgb[1u64])
+        write_f32_le(mut out, p.emissive_rgb[2u64])
+        write_f32_le(mut out, p.emissive_rgb[3u64])
+        write_u32_le(mut out, p.vertices.len().to_u32())
+        write_u32_le(mut out, p.indices.len().to_u32())
+        let vi: u64 = 0u64
+        while vi < p.vertices.len() {
+            let v = p.vertices[vi]
+            write_f32_le(mut out, v.pos[0u64]); write_f32_le(mut out, v.pos[1u64]); write_f32_le(mut out, v.pos[2u64])
+            write_f32_le(mut out, v.normal[0u64]); write_f32_le(mut out, v.normal[1u64]); write_f32_le(mut out, v.normal[2u64])
+            write_f32_le(mut out, v.uv[0u64]); write_f32_le(mut out, v.uv[1u64])
+            write_f32_le(mut out, v.uv2[0u64]); write_f32_le(mut out, v.uv2[1u64])
+            write_u32_le(mut out, v.color)
+            write_u32_le(mut out, v.pad)
+            vi = vi + 1u64
+        }
+        let ii: u64 = 0u64
+        while ii < p.indices.len() {
+            write_u32_le(mut out, p.indices[ii])
+            ii = ii + 1u64
+        }
+        pi = pi + 1u64
+    }
+    out
+}

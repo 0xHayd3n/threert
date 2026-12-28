@@ -1,0 +1,223 @@
+/// Phase 6B: Typed Blood bindings over multithreaded Jolt Physics v5.3.0 (`threert_jolt.lib`).
+/// Provides real 3D rigid bodies with quaternion orientation, Steam `.TED` `HeightFieldShape`
+/// with dynamic walkable blast crater carving, breaking capital-ship hull sections, vehicle wreck pushing,
+/// and 5-body articulated `SwingTwistConstraint` ragdolls.
+namespace threert_physics
+
+pub const JOLT_MOTION_STATIC: u32    = 0u32
+pub const JOLT_MOTION_KINEMATIC: u32 = 1u32
+pub const JOLT_MOTION_DYNAMIC: u32   = 2u32
+
+/// Exact 64-byte kinematic body state matching `TrJoltBodyState`.
+@repr(C, nopad) @derive(Copy)
+pub struct JoltBodyState {
+    pub pos: [f32; 3] = [0.0f32; 3]
+    pub rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub lin_vel: [f32; 3] = [0.0f32; 3]
+    pub ang_vel: [f32; 3] = [0.0f32; 3]
+    pub body_id: u32 = 0u32
+    pub is_active: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+/// Exact 48-byte narrow-phase raycast hit matching `TrJoltRaycastHit`.
+@repr(C, nopad) @derive(Copy)
+pub struct JoltRaycastHit {
+    pub point: [f32; 3] = [0.0f32; 3]
+    pub normal: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    pub distance: f32 = 0.0f32
+    pub fraction: f32 = 0.0f32
+    pub body_id: u32 = 0u32
+    pub hit_terrain: u32 = 0u32
+    pub hit: u32 = 0u32
+    pub pad0: u32 = 0u32
+}
+
+/// Exact 48-byte multithreaded Jolt world telemetry matching `TrJoltStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct JoltStats {
+    pub worker_threads: u32 = 0u32
+    pub total_bodies: u32 = 0u32
+    pub active_bodies: u32 = 0u32
+    pub dynamic_bodies: u32 = 0u32
+    pub static_bodies: u32 = 0u32
+    pub constraints: u32 = 0u32
+    pub hull_debris_pieces: u32 = 0u32
+    pub craters_carved: u32 = 0u32
+    pub step_us: u64 = 0u64
+    pub total_steps: u64 = 0u64
+}
+
+pub extern service JoltHost {
+    fn create(gravity_y: f32, max_bodies: u32, worker_threads: u32) -> u64 = "tr_jolt_create"
+    fn destroy(handle: u64) = "tr_jolt_destroy"
+    fn set_heightfield(
+        handle: u64,
+        size: u32,
+        world_size: f32,
+        height_scale: f32,
+        mean_h: f32,
+        y_offset: f32,
+        heights: [f32],
+    ) -> u32 = "tr_jolt_set_heightfield"
+    fn carve_crater(handle: u64, cx: f32, cz: f32, radius: f32, depth: f32) -> u32 = "tr_jolt_carve_crater"
+    fn add_box(
+        handle: u64, motion_type: u32,
+        px: f32, py: f32, pz: f32,
+        hx: f32, hy: f32, hz: f32,
+        mass: f32, restitution: f32, friction: f32,
+    ) -> u32 = "tr_jolt_add_box"
+    fn add_sphere(
+        handle: u64, motion_type: u32,
+        px: f32, py: f32, pz: f32,
+        radius: f32,
+        mass: f32, restitution: f32, friction: f32,
+    ) -> u32 = "tr_jolt_add_sphere"
+    fn add_capsule(
+        handle: u64, motion_type: u32,
+        px: f32, py: f32, pz: f32,
+        radius: f32, half_height: f32,
+        mass: f32, restitution: f32, friction: f32,
+    ) -> u32 = "tr_jolt_add_capsule"
+    fn spawn_hull_breakage(
+        handle: u64,
+        cx: f32, cy: f32, cz: f32,
+        hull_hx: f32, hull_hy: f32, hull_hz: f32,
+        piece_count: u32,
+        explosion_impulse: f32,
+        mut out_ids: [u32],
+    ) -> u32 = "tr_jolt_spawn_hull_breakage"
+    fn spawn_ragdoll(
+        handle: u64,
+        px: f32, py: f32, pz: f32,
+        imp_x: f32, imp_y: f32, imp_z: f32,
+        mut out_ids: [u32],
+    ) -> u32 = "tr_jolt_spawn_ragdoll"
+    fn set_velocity(handle: u64, body_id: u32, vx: f32, vy: f32, vz: f32) -> u32 = "tr_jolt_set_velocity"
+    fn apply_impulse(handle: u64, body_id: u32, ix: f32, iy: f32, iz: f32) -> u32 = "tr_jolt_apply_impulse"
+    fn apply_explosion(handle: u64, cx: f32, cy: f32, cz: f32, radius: f32, strength: f32) -> u32 = "tr_jolt_apply_explosion"
+    fn step(handle: u64, dt: f32, collision_steps: u32) -> u32 = "tr_jolt_step"
+    fn get_body_state(handle: u64, body_id: u32, mut state_out: JoltBodyState) -> u32 = "tr_jolt_get_body_state"
+    fn raycast(
+        handle: u64,
+        ox: f32, oy: f32, oz: f32,
+        dx: f32, dy: f32, dz: f32,
+        max_dist: f32,
+        mut hit_out: JoltRaycastHit,
+    ) -> u32 = "tr_jolt_raycast"
+    fn stats(handle: u64, mut stats_out: JoltStats) -> u32 = "tr_jolt_stats"
+}
+
+pub struct JoltWorld {
+    priv handle: u64
+}
+
+pub fn JoltWorld.open(gravity_y: f32, max_bodies: u32, worker_threads: u32) -> JoltWorld needs { JoltHost } {
+    JoltWorld { handle: JoltHost.create(gravity_y, max_bodies, worker_threads) }
+}
+
+pub fn JoltWorld.closed() -> JoltWorld {
+    JoltWorld { handle: 0u64 }
+}
+
+pub fn JoltWorld.is_open(w: JoltWorld) -> bool { w.handle != 0u64 }
+
+pub fn JoltWorld.close(mut w: JoltWorld) needs { JoltHost } {
+    if w.handle != 0u64 {
+        JoltHost.destroy(w.handle)
+        w.handle = 0u64
+    }
+}
+
+pub fn JoltWorld.set_heightfield(w: JoltWorld, hf: HeightfieldCollider) -> bool needs { JoltHost } {
+    if w.handle == 0u64 || !hf.enabled { return false }
+    JoltHost.set_heightfield(w.handle, hf.size, hf.world_size, hf.height_scale, hf.mean_h, hf.y_offset, hf.heights.view_of()) == 1u32
+}
+
+pub fn JoltWorld.carve_crater(w: JoltWorld, cx: f32, cz: f32, radius: f32, depth: f32) -> bool needs { JoltHost } {
+    w.handle != 0u64 && JoltHost.carve_crater(w.handle, cx, cz, radius, depth) == 1u32
+}
+
+pub fn JoltWorld.add_box(
+    w: JoltWorld, motion_type: u32,
+    pos: threert_math.Vec3, half: threert_math.Vec3,
+    mass: f32, restitution: f32, friction: f32,
+) -> u32 needs { JoltHost } {
+    if w.handle == 0u64 { return 0u32 }
+    JoltHost.add_box(w.handle, motion_type, pos.x, pos.y, pos.z, half.x, half.y, half.z, mass, restitution, friction)
+}
+
+pub fn JoltWorld.add_sphere(
+    w: JoltWorld, motion_type: u32,
+    pos: threert_math.Vec3, radius: f32,
+    mass: f32, restitution: f32, friction: f32,
+) -> u32 needs { JoltHost } {
+    if w.handle == 0u64 { return 0u32 }
+    JoltHost.add_sphere(w.handle, motion_type, pos.x, pos.y, pos.z, radius, mass, restitution, friction)
+}
+
+pub fn JoltWorld.add_capsule(
+    w: JoltWorld, motion_type: u32,
+    pos: threert_math.Vec3, radius: f32, half_height: f32,
+    mass: f32, restitution: f32, friction: f32,
+) -> u32 needs { JoltHost } {
+    if w.handle == 0u64 { return 0u32 }
+    JoltHost.add_capsule(w.handle, motion_type, pos.x, pos.y, pos.z, radius, half_height, mass, restitution, friction)
+}
+
+pub fn JoltWorld.spawn_hull_breakage(
+    w: JoltWorld,
+    center: threert_math.Vec3,
+    hull_half: threert_math.Vec3,
+    piece_count: u32,
+    explosion_impulse: f32,
+    mut out_ids: [u32],
+) -> u32 needs { JoltHost } {
+    if w.handle == 0u64 { return 0u32 }
+    JoltHost.spawn_hull_breakage(w.handle, center.x, center.y, center.z, hull_half.x, hull_half.y, hull_half.z, piece_count, explosion_impulse, mut out_ids)
+}
+
+pub fn JoltWorld.spawn_ragdoll(
+    w: JoltWorld,
+    pos: threert_math.Vec3,
+    impulse: threert_math.Vec3,
+    mut out_ids: [u32],
+) -> u32 needs { JoltHost } {
+    if w.handle == 0u64 { return 0u32 }
+    JoltHost.spawn_ragdoll(w.handle, pos.x, pos.y, pos.z, impulse.x, impulse.y, impulse.z, mut out_ids)
+}
+
+pub fn JoltWorld.set_velocity(w: JoltWorld, body_id: u32, vel: threert_math.Vec3) -> bool needs { JoltHost } {
+    w.handle != 0u64 && JoltHost.set_velocity(w.handle, body_id, vel.x, vel.y, vel.z) == 1u32
+}
+
+pub fn JoltWorld.apply_impulse(w: JoltWorld, body_id: u32, imp: threert_math.Vec3) -> bool needs { JoltHost } {
+    w.handle != 0u64 && JoltHost.apply_impulse(w.handle, body_id, imp.x, imp.y, imp.z) == 1u32
+}
+
+pub fn JoltWorld.apply_explosion(w: JoltWorld, center: threert_math.Vec3, radius: f32, strength: f32) -> u32 needs { JoltHost } {
+    if w.handle == 0u64 { return 0u32 }
+    JoltHost.apply_explosion(w.handle, center.x, center.y, center.z, radius, strength)
+}
+
+pub fn JoltWorld.step(w: JoltWorld, dt: f32, collision_steps: u32) -> bool needs { JoltHost } {
+    w.handle != 0u64 && JoltHost.step(w.handle, dt, collision_steps) == 1u32
+}
+
+pub fn JoltWorld.body_state(w: JoltWorld, body_id: u32) -> JoltBodyState needs { JoltHost } {
+    let out = JoltBodyState {}
+    if w.handle != 0u64 { let _ = JoltHost.get_body_state(w.handle, body_id, mut out) }
+    out
+}
+
+pub fn JoltWorld.raycast(w: JoltWorld, origin: threert_math.Vec3, dir: threert_math.Vec3, max_dist: f32) -> JoltRaycastHit needs { JoltHost } {
+    let out = JoltRaycastHit {}
+    if w.handle != 0u64 { let _ = JoltHost.raycast(w.handle, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, max_dist, mut out) }
+    out
+}
+
+pub fn JoltWorld.stats(w: JoltWorld) -> JoltStats needs { JoltHost } {
+    let out = JoltStats {}
+    if w.handle != 0u64 { let _ = JoltHost.stats(w.handle, mut out) }
+    out
+}

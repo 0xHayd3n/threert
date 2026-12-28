@@ -1,0 +1,153 @@
+namespace threert_physics
+
+test "physics heightfield gravity bounce pairwise impulse and raycast sweep" {
+    let world = PhysicsWorld.new(-9.81f32, 6.0f32)
+
+    // Flat 8x8 heightfield at y = 0
+    let hs = Vec.new<f32>()
+    let k: u64 = 0u64
+    while k < 64u64 { hs.push(0.0f32); k = k + 1u64 }
+    world.set_terrain(HeightfieldCollider {
+        enabled: true
+        size: 8u32
+        world_size: 100.0f32
+        height_scale: 1.0f32
+        mean_h: 0.0f32
+        y_offset: 0.0f32
+        heights: move hs
+    })
+
+    // Drop dynamic sphere from y = 5.0
+    let s0 = world.add_body(.Dynamic, .Sphere { radius: 1.0f32 }, threert_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), 1.0f32, 0.4f32, 0.3f32, 1u32)
+    // Add static capital ship box target at (20, 10, 0)
+    let box_id = world.add_body(.Static, .Box { half: threert_math.Vec3.new(4.0f32, 2.0f32, 2.0f32) }, threert_math.Vec3.new(20.0f32, 10.0f32, 0.0f32), 0.0f32, 0.1f32, 0.5f32, 2u32)
+
+    // Step 120 frames (2 seconds at 60Hz) -> sphere lands cleanly on y == 1.0
+    let f: u32 = 0u32
+    while f < 120u32 {
+        world.step(1.0f32 / 60.0f32)
+        f = f + 1u32
+    }
+    assert world.bodies[s0.to_u64()].grounded
+    assert std.f32.abs(world.bodies[s0.to_u64()].pos.y - 1.0f32) < 0.05f32
+
+    // Dynamic-vs-dynamic head-on elastic collision impulse
+    let a = world.add_body(.Dynamic, .Sphere { radius: 1.0f32 }, threert_math.Vec3.new(-3.0f32, 10.0f32, 10.0f32), 1.0f32, 0.9f32, 0.0f32, 1u32)
+    let b = world.add_body(.Dynamic, .Sphere { radius: 1.0f32 }, threert_math.Vec3.new( 3.0f32, 10.0f32, 10.0f32), 1.0f32, 0.9f32, 0.0f32, 1u32)
+    world.set_velocity(a, threert_math.Vec3.new(8.0f32, 0.0f32, 0.0f32))
+    world.set_velocity(b, threert_math.Vec3.new(-8.0f32, 0.0f32, 0.0f32))
+    let c: u32 = 0u32
+    while c < 30u32 { world.step(1.0f32 / 60.0f32); c = c + 1u32 }
+    // Velocities must reverse cleanly after impact!
+    assert world.bodies[a.to_u64()].vel.x < -4.0f32 && world.bodies[b.to_u64()].vel.x > 4.0f32
+
+    // Swept high-velocity bolt hitting the static box target at x = 16.0
+    let hit = match world.sweep_segment(threert_math.Vec3.new(0.0f32, 10.0f32, 0.0f32), threert_math.Vec3.new(30.0f32, 10.0f32, 0.0f32), 2u32) {
+        .Some(h) => h
+        .None => { assert false; return }
+    }
+    assert !hit.hit_terrain && hit.body_id == box_id.to_i32()
+    assert std.f32.abs(hit.point.x - 16.0f32) < 0.05f32
+
+    // Downward raycast hits heightfield at y = 0
+    let thit = match world.raycast(threert_math.Ray { ox: -15.0f32, oy: 12.0f32, oz: -15.0f32, dx: 0.0f32, dy: -1.0f32, dz: 0.0f32 }, 50.0f32, 0u32) {
+        .Some(h) => h
+        .None => { assert false; return }
+    }
+    assert thit.hit_terrain && std.f32.abs(thit.distance - 12.0f32) < 0.05f32
+
+    // AoE sphere query around origin finds landed sphere s0
+    let hits = Vec.new<u32>()
+    let cnt = world.query_sphere(threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 2.5f32, 1u32, mut hits)
+    assert cnt >= 1u32 && hits[0u64] == s0
+}
+
+test "Phase 6B: Jolt Physics v5.3.0 multithreaded rigid bodies, walkable blast craters, capital hull breakage & ragdolls" {
+    provide { JoltHost } {
+        let jw = JoltWorld.open(-9.81f32, 4096u32, 0u32)
+        assert jw.is_open()
+        defer jw.close()
+
+        // 1. Upload 32x32 flat terrain heightfield at y = 0 & drop a dynamic probe sphere
+        let hs = Vec.with_capacity<f32>(32u64 * 32u64)
+        let k: u64 = 0u64
+        while k < 32u64 * 32u64 { hs.push(0.0f32); k = k + 1u64 }
+        assert jw.set_heightfield(HeightfieldCollider {
+            enabled: true, size: 32u32, world_size: 64.0f32, height_scale: 1.0f32, mean_h: 0.0f32, y_offset: 0.0f32,
+            heights: move hs,
+        })
+
+        let probe = jw.add_sphere(JOLT_MOTION_DYNAMIC, threert_math.Vec3.new(0.0f32, 4.0f32, 0.0f32), 0.75f32, 20.0f32, 0.25f32, 0.6f32)
+        assert probe != 0u32
+        let f: u32 = 0u32
+        while f < 90u32 { assert jw.step(1.0f32 / 60.0f32, 1u32); f = f + 1u32 }
+        let s_flat = jw.body_state(probe)
+        assert std.f32.abs(s_flat.pos[1u64] - 0.75f32) < 0.15f32
+
+        // 2. Carve a walkable orbital-bombardment blast crater (r=8m, depth=3.0m) directly under the probe!
+        assert jw.carve_crater(0.0f32, 0.0f32, 8.0f32, 3.0f32)
+        let rc = jw.raycast(threert_math.Vec3.new(0.0f32, 10.0f32, 0.0f32), threert_math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 25.0f32)
+        assert rc.hit == 1u32
+        // Probe settles cleanly down into the carved crater (y < -1.2m)!
+        f = 0u32
+        while f < 90u32 { assert jw.step(1.0f32 / 60.0f32, 1u32); f = f + 1u32 }
+        let s_crater = jw.body_state(probe)
+        assert s_crater.pos[1u64] < -1.0f32
+
+        // 3. Capital-Ship Hull Breakage: split capital vessel into 6 tumbling rigid sections with radial + angular spin!
+        let debris_ids: [u32; 8] = [0u32; 8]
+        let n_deb = jw.spawn_hull_breakage(
+            threert_math.Vec3.new(20.0f32, 18.0f32, 0.0f32),
+            threert_math.Vec3.new(3.5f32, 1.4f32, 6.0f32),
+            6u32, 9.5f32, mut debris_ids,
+        )
+        assert n_deb == 6u32
+
+        // 4. Articulated 5-body Humanoid Ragdoll (SwingTwistConstraint joints) blasted sideways!
+        let rag_ids: [u32; 5] = [0u32; 5]
+        let n_rag = jw.spawn_ragdoll(
+            threert_math.Vec3.new(-14.0f32, 0.2f32, 0.0f32),
+            threert_math.Vec3.new(180.0f32, 120.0f32, 0.0f32),
+            mut rag_ids,
+        )
+        assert n_rag == 5u32
+
+        // 5. Vehicle Wreck Pushing: dynamic armored vehicle wreck box pushed radially by orbital explosion!
+        let wreck = jw.add_box(JOLT_MOTION_DYNAMIC, threert_math.Vec3.new(-10.0f32, 1.2f32, 12.0f32), threert_math.Vec3.new(1.5f32, 1.0f32, 2.0f32), 80.0f32, 0.2f32, 0.5f32)
+        let pushed = jw.apply_explosion(threert_math.Vec3.new(-12.5f32, 0.5f32, 12.0f32), 10.0f32, 950.0f32)
+        assert pushed >= 1u32
+
+        f = 0u32
+        while f < 45u32 { assert jw.step(1.0f32 / 60.0f32, 1u32); f = f + 1u32 }
+
+        // Verify hull sections rotated & scattered, ragdoll head stayed tethered to torso via SwingTwistConstraint, and wreck moved +X!
+        let d0 = jw.body_state(debris_ids[0u64])
+        let d5 = jw.body_state(debris_ids[5u64])
+        let d_sep = std.f32.sqrt(
+            (d5.pos[0u64] - d0.pos[0u64]) * (d5.pos[0u64] - d0.pos[0u64])
+            + (d5.pos[1u64] - d0.pos[1u64]) * (d5.pos[1u64] - d0.pos[1u64])
+            + (d5.pos[2u64] - d0.pos[2u64]) * (d5.pos[2u64] - d0.pos[2u64]),
+        )
+        assert d_sep > 6.0f32
+        assert std.f32.abs(d0.rot[3u64]) < 0.995f32 // genuinely tumbling quaternion!
+
+        let rag_torso = jw.body_state(rag_ids[1u64])
+        let rag_head  = jw.body_state(rag_ids[2u64])
+        assert rag_torso.pos[0u64] > -12.5f32 // blasted in +X!
+        let neck_dist = std.f32.sqrt(
+            (rag_head.pos[0u64] - rag_torso.pos[0u64]) * (rag_head.pos[0u64] - rag_torso.pos[0u64])
+            + (rag_head.pos[1u64] - rag_torso.pos[1u64]) * (rag_head.pos[1u64] - rag_torso.pos[1u64])
+            + (rag_head.pos[2u64] - rag_torso.pos[2u64]) * (rag_head.pos[2u64] - rag_torso.pos[2u64]),
+        )
+        assert neck_dist < 0.95f32 // articulated SwingTwistConstraint keeps head bound to torso!
+
+        let ws = jw.body_state(wreck)
+        assert ws.pos[0u64] > -9.2f32
+
+        let st = jw.stats()
+        assert st.worker_threads >= 1u32
+        assert st.constraints == 4u32
+        assert st.hull_debris_pieces == 6u32
+        assert st.craters_carved == 1u32
+    }
+}

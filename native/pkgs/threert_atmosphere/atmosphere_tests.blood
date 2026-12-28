@@ -1,0 +1,57 @@
+namespace threert_atmosphere
+
+test "bruneton atmospheric scattering LUTs generate valid f16 transmittance, irradiance and 4D scattering" {
+    let dims: Vec<u32> = [16u32, 8u32, 8u32, 4u32, 4u32, 8u32, 8u32, 3u32]
+    let empty_p: Vec<f32> = Vec.new()
+    let out_t: Vec<u16> = [0u16; 512].to_vec()
+    let out_i: Vec<u16> = [0u16; 128].to_vec()
+    let out_s: Vec<u16> = [0u16; 3072].to_vec()
+    let ok: i32 = atmo_generate_luts_impl(
+        0u32, empty_p.view_of(), dims.view_of(),
+        mut out_t.slice_mut(0u64, 512u64),
+        mut out_i.slice_mut(0u64, 128u64),
+        mut out_s.slice_mut(0u64, 3072u64),
+    )
+    assert ok == 1i32
+    assert out_t[3u64] == 0x3c00u16 // f16 1.0 alpha
+    assert out_i[3u64] == 0x3c00u16
+    let any_pos = false
+    let i: u64 = 0u64
+    while i < 3072u64 {
+        if out_s[i] > 0u16 { any_pos = true; break }
+        i = i + 1u64
+    }
+    assert any_pos
+    // Reject invalid preset id
+    assert atmo_generate_luts_impl(
+        99u32, empty_p.view_of(), dims.view_of(),
+        mut out_t.slice_mut(0u64, 512u64),
+        mut out_i.slice_mut(0u64, 128u64),
+        mut out_s.slice_mut(0u64, 3072u64),
+    ) == 0i32
+}
+
+test "orbital PCG32 star catalog, curved planetary grid and 3D cloud volumes are deterministic" {
+    let stars_a: Vec<f32> = [0.0f32; 512].to_vec()
+    let stars_b: Vec<f32> = [0.0f32; 512].to_vec()
+    assert sky_generate_stars_impl(64u32, 42u32, mut stars_a.slice_mut(0u64, 512u64)) == 512i32
+    assert sky_generate_stars_impl(64u32, 42u32, mut stars_b.slice_mut(0u64, 512u64)) == 512i32
+    let s: u64 = 0u64
+    while s < 512u64 {
+        assert stars_a[s] == stars_b[s]
+        s = s + 1u64
+    }
+    // Star direction vectors are unit length
+    let len0 = std.f32.sqrt(stars_a[0u64] * stars_a[0u64] + stars_a[1u64] * stars_a[1u64] + stars_a[2u64] * stars_a[2u64])
+    assert std.f32.abs(len0 - 1.0f32) < 0.01f32
+
+    // 3D cloud shape + 2D curl & weather textures
+    let shape: Vec<u8> = [0u8; 2048].to_vec() // 8^3 * 4
+    assert clouds_generate_shape_3d_impl(8u32, 7u32, mut shape.slice_mut(0u64, 2048u64)) == 2048i32
+    let detail: Vec<u8> = [0u8; 2048].to_vec()
+    assert clouds_generate_detail_3d_impl(8u32, 7u32, mut detail.slice_mut(0u64, 2048u64)) == 2048i32
+    let curl: Vec<u8> = [0u8; 256].to_vec() // 8^2 * 4
+    assert clouds_generate_curl_2d_impl(8u32, 7u32, mut curl.slice_mut(0u64, 256u64)) == 256i32
+    let weather: Vec<u8> = [0u8; 256].to_vec()
+    assert clouds_generate_weather_2d_impl(8u32, 7u32, 0.5f32, 0.3f32, mut weather.slice_mut(0u64, 256u64)) == 256i32
+}

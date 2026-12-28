@@ -1,0 +1,242 @@
+/// Pure-Blood `BPK1` Binary Asset Pack Validator, O(log N) Lookup, and Builder.
+namespace threert_assets
+
+pub const BPK1_MAGIC: u32 = 0x314b_5042u32
+pub const BPK1_VERSION: u32 = 1u32
+pub const BPK1_HDR_LEN: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub struct BpackHeader {
+    pub version: u32
+    pub flags: u32
+    pub entry_count: u32
+    pub hash_off: u32
+    pub meta_off: u32
+    pub names_off: u32
+    pub names_len: u32
+    pub ted_count: u32
+    pub ted_off: u32
+    pub payload_off: u32
+    pub payload_len: u32
+    pub fp_lo: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BpackMatch {
+    pub index: u32
+    pub payload_off: u32
+    pub payload_len: u32
+    pub name_off: u32
+    pub name_len: u32
+}
+
+@overflow(wrap)
+pub fn bpack_validate(data: [u8]) -> Option<BpackHeader> {
+    let n = data.len()
+    if n < BPK1_HDR_LEN { return .None }
+    let magic = read_u32_le(data, 0u64)
+    let version = read_u32_le(data, 4u64)
+    let flags = read_u32_le(data, 8u64)
+    let entry_count = read_u32_le(data, 12u64)
+    let hash_off = read_u32_le(data, 16u64)
+    let meta_off = read_u32_le(data, 20u64)
+    let names_off = read_u32_le(data, 24u64)
+    let names_len = read_u32_le(data, 28u64)
+    let ted_count = read_u32_le(data, 32u64)
+    let ted_off = read_u32_le(data, 36u64)
+    let payload_off = read_u32_le(data, 40u64)
+    let payload_len = read_u32_le(data, 44u64)
+    let fp_lo = read_u32_le(data, 48u64)
+    let total_bytes = read_u32_le(data, 56u64)
+    let header_crc = read_u32_le(data, 60u64)
+
+    if magic != BPK1_MAGIC || version != BPK1_VERSION || total_bytes.to_u64() != n { return .None }
+    if header_crc != fnv1a_32(data, 0u64, 60u64) { return .None }
+
+    let ec = entry_count.to_u64()
+    let ho = hash_off.to_u64()
+    let mo = meta_off.to_u64()
+    let no = names_off.to_u64()
+    let nl = names_len.to_u64()
+    let tc = ted_count.to_u64()
+    let to = ted_off.to_u64()
+    let po = payload_off.to_u64()
+    let pl = payload_len.to_u64()
+    if ho < BPK1_HDR_LEN || ho > n || ec * 8u64 > n - ho { return .None }
+    if mo < BPK1_HDR_LEN || mo > n || ec * 16u64 > n - mo { return .None }
+    if no < BPK1_HDR_LEN || no > n || nl > n - no { return .None }
+    if to < BPK1_HDR_LEN || to > n || tc * 32u64 > n - to { return .None }
+    if po < BPK1_HDR_LEN || po > n || pl > n - po { return .None }
+
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ec {
+        let cur = read_u64_le(data, ho + i * 8u64)
+        if i > 0u64 && cur < prev { return .None }
+        prev = cur
+        i = i + 1u64
+    }
+    .Some(BpackHeader {
+        version, flags, entry_count, hash_off, meta_off, names_off, names_len,
+        ted_count, ted_off, payload_off, payload_len, fp_lo
+    })
+}
+
+@overflow(wrap)
+pub fn bpack_lookup(data: [u8], path: str) -> Option<BpackMatch> {
+    let hdr = match bpack_validate(data) { .Some(h) => h, .None => return .None }
+    let ec = hdr.entry_count.to_u64()
+    if ec == 0u64 { return .None }
+    let canon = canonical_vfs_path(path)
+    let clen = canon.len()
+    let target = fnv1a_64_canonical_str(canon)
+    let ho = hdr.hash_off.to_u64()
+    let mo = hdr.meta_off.to_u64()
+    let no = hdr.names_off.to_u64()
+    let nl = hdr.names_len.to_u64()
+
+    let lo: u64 = 0u64
+    let hi: u64 = ec
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let mh = read_u64_le(data, ho + mid * 8u64)
+        if mh < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    let idx = lo
+    while idx < ec {
+        if read_u64_le(data, ho + idx * 8u64) != target { break }
+        let rec = mo + idx * 16u64
+        let p_off = read_u32_le(data, rec)
+        let p_len = read_u32_le(data, rec + 4u64)
+        let n_off = read_u32_le(data, rec + 8u64)
+        let n_len = read_u32_le(data, rec + 12u64)
+        if n_off.to_u64() <= nl && n_len.to_u64() <= nl - n_off.to_u64() && n_len.to_u64() == clen {
+            let eq = true
+            let k: u64 = 0u64
+            while k < clen {
+                if data[no + n_off.to_u64() + k] != canon.byte(k) { eq = false; break }
+                k = k + 1u64
+            }
+            if eq {
+                return .Some(BpackMatch { index: idx.to_u32(), payload_off: p_off, payload_len: p_len, name_off: n_off, name_len: n_len })
+            }
+        }
+        idx = idx + 1u64
+    }
+    .None
+}
+
+/// Fast O(log N) lookup in a validated `BPK1` archive returning the raw payload byte slice directly.
+@overflow(wrap)
+pub fn bpack_slice(data: [u8], path: str) -> Option<[u8]> {
+    match bpack_lookup(data, path) {
+        .Some(m) => {
+            let s = m.payload_off.to_u64()
+            let e = s + m.payload_len.to_u64()
+            if e <= data.len() { .Some(data[s..e]) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Builds a valid `BPK1` binary asset pack from `(path, payload)` slices with sorted 64-bit hashes and CRC.
+@overflow(wrap)
+pub fn build_bpack(paths: [str], payloads: [Vec<u8>]) -> Vec<u8> {
+    let count = if paths.len() < payloads.len() { paths.len() } else { payloads.len() }
+    let canons = Vec.with_capacity<str>(count)
+    let hashes = Vec.with_capacity<u64>(count)
+    let order = Vec.with_capacity<u64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let c = canonical_vfs_path(paths[i])
+        let h = fnv1a_64_canonical_str(c)
+        canons.push(move c)
+        hashes.push(h)
+        order.push(i)
+        i = i + 1u64
+    }
+    // Simple insertion sort by hash (monotonic invariant)
+    let a: u64 = 1u64
+    while a < count {
+        let key = order[a]
+        let kh = hashes[key]
+        let b = a
+        while b > 0u64 && hashes[order[b - 1u64]] > kh {
+            order[b] = order[b - 1u64]
+            b = b - 1u64
+        }
+        order[b] = key
+        a = a + 1u64
+    }
+
+    let hash_off = BPK1_HDR_LEN
+    let meta_off = hash_off + count * 8u64
+    let names_off = meta_off + count * 16u64
+    let names_len: u64 = 0u64
+    i = 0u64
+    while i < count { names_len = names_len + canons[order[i]].len(); i = i + 1u64 }
+    let ted_off = names_off + names_len
+    let payload_off = ted_off
+    let payload_len: u64 = 0u64
+    i = 0u64
+    while i < count { payload_len = payload_len + payloads[order[i]].len(); i = i + 1u64 }
+    let total = payload_off + payload_len
+
+    let out = Vec.with_capacity<u8>(total)
+    write_u32_le(mut out, BPK1_MAGIC)
+    write_u32_le(mut out, BPK1_VERSION)
+    write_u32_le(mut out, 0u32)
+    write_u32_le(mut out, count.to_u32())
+    write_u32_le(mut out, hash_off.to_u32())
+    write_u32_le(mut out, meta_off.to_u32())
+    write_u32_le(mut out, names_off.to_u32())
+    write_u32_le(mut out, names_len.to_u32())
+    write_u32_le(mut out, 0u32)
+    write_u32_le(mut out, ted_off.to_u32())
+    write_u32_le(mut out, payload_off.to_u32())
+    write_u32_le(mut out, payload_len.to_u32())
+    write_u32_le(mut out, 0u32)
+    write_u32_le(mut out, 0u32)
+    write_u32_le(mut out, total.to_u32())
+    write_u32_le(mut out, 0u32) // CRC placeholder
+
+    let crc = fnv1a_32(out.view_of(), 0u64, 60u64)
+    put_u32_le(mut out.items.slice_mut(0u64, 64u64), 60u64, crc)
+
+    i = 0u64
+    while i < count {
+        write_u64_le(mut out, hashes[order[i]])
+        i = i + 1u64
+    }
+    let cur_p = payload_off
+    let cur_n: u64 = 0u64
+    i = 0u64
+    while i < count {
+        let oi = order[i]
+        let plen = payloads[oi].len()
+        let nlen = canons[oi].len()
+        write_u32_le(mut out, cur_p.to_u32())
+        write_u32_le(mut out, plen.to_u32())
+        write_u32_le(mut out, cur_n.to_u32())
+        write_u32_le(mut out, nlen.to_u32())
+        cur_p = cur_p + plen
+        cur_n = cur_n + nlen
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < count {
+        let cs = canons[order[i]]
+        let cl = cs.len()
+        let k: u64 = 0u64
+        while k < cl { out.push(cs.byte(k)); k = k + 1u64 }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < count {
+        let pl = payloads[order[i]].view_of()
+        let k: u64 = 0u64
+        while k < pl.len() { out.push(pl[k]); k = k + 1u64 }
+        i = i + 1u64
+    }
+    out
+}

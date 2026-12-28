@@ -1,0 +1,142 @@
+namespace threert_nav
+
+test "astar navigates around wall obstacle and smooths waypoints via LOS" {
+    let nav = NavGrid.new(16u32, 16u32, 64.0f32)
+    // Build solid vertical wall at column x = 8 from z = 0..12 (leaving gap at z = 13..15)
+    let z: u32 = 0u32
+    while z <= 12u32 {
+        nav.set_blocked(8u32, z, true)
+        z = z + 1u32
+    }
+    let (sx, sz) = nav.cell_to_world(3u32, 4u32)
+    let (gx, gz) = nav.cell_to_world(12u32, 4u32)
+    let path = nav.find_path(sx, sz, gx, gz)
+    // Must route around bottom gap -> at least 2 waypoints, and every waypoint passable
+    assert path.len() >= 2u64 && path.len() <= 8u64
+    let last = path[path.len() - 1u64]
+    assert std.f32.abs(last.x - gx) < 0.01f32 && std.f32.abs(last.z - gz) < 0.01f32
+
+    // Verify steering pushes overlapping crowd agents apart symmetrically
+    let px: [f32; 2] = [0.0f32, 0.5f32]
+    let pz: [f32; 2] = [0.0f32, 0.0f32]
+    let rad: [f32; 2] = [1.0f32, 1.0f32]
+    let alive: [u8; 2] = [1u8, 1u8]
+    let fx: [f32; 2] = [0.0f32; 2]
+    let fz: [f32; 2] = [0.0f32; 2]
+    steer_crowd_separation_2d(px, pz, rad, alive, 4.0f32, mut fx, mut fz)
+    assert fx[0u64] < -2.0f32 && fx[1u64] > 2.0f32
+}
+
+test "promoted JPS, Lazy Theta*, Supercover LOS, and exact 2D EDT solve wall obstacles" {
+    let n: u32 = 16u32
+    let pass: Vec<u8> = [1u8; 256].to_vec()
+    let y: u32 = 0u32
+    while y <= 11u32 {
+        pass[(y * n + 8u32).to_u64()] = 0u8
+        y = y + 1u32
+    }
+    // Blocked across wall, clear along bottom corridor
+    assert grid_los_impl(pass.view_of(), n, 2i32, 4i32, 13i32, 4i32) == 0i32
+    assert grid_los_impl(pass.view_of(), n, 2i32, 14i32, 13i32, 14i32) == 1i32
+
+    let g_score: Vec<f32> = [0.0f32; 256].to_vec()
+    let parent: Vec<i32> = [-1i32; 256].to_vec()
+    let closed: Vec<u8> = [0u8; 256].to_vec()
+    let heap_id: Vec<i32> = [0i32; 512].to_vec()
+    let heap_f: Vec<f32> = [0.0f32; 512].to_vec()
+    let out_xy: Vec<i32> = [0i32; 512].to_vec()
+    let out_stats: Vec<u32> = [0u32; 4].to_vec()
+
+    let jps_pts = jps_find_path_impl(
+        pass.view_of(), n, 2i32, 4i32, 13i32, 4i32, 512u32,
+        mut g_score.slice_mut(0u64, 256u64), mut parent.slice_mut(0u64, 256u64),
+        mut closed.slice_mut(0u64, 256u64), mut heap_id.slice_mut(0u64, 512u64),
+        mut heap_f.slice_mut(0u64, 512u64), mut out_xy.slice_mut(0u64, 512u64),
+        mut out_stats.slice_mut(0u64, 4u64),
+    )
+    assert jps_pts >= 3i32
+    assert out_xy[0u64] == 2i32 && out_xy[1u64] == 4i32
+    let last_base = (jps_pts - 1i32).to_u64() * 2u64
+    assert out_xy[last_base] == 13i32 && out_xy[last_base + 1u64] == 4i32
+
+    let lt_pts = lazy_theta_find_path_impl(
+        pass.view_of(), n, 2i32, 4i32, 13i32, 4i32, 512u32,
+        mut g_score.slice_mut(0u64, 256u64), mut parent.slice_mut(0u64, 256u64),
+        mut closed.slice_mut(0u64, 256u64), mut heap_id.slice_mut(0u64, 512u64),
+        mut heap_f.slice_mut(0u64, 512u64), mut out_xy.slice_mut(0u64, 512u64),
+        mut out_stats.slice_mut(0u64, 4u64),
+    )
+    assert lt_pts >= 3i32 && lt_pts <= jps_pts
+
+    // Exact 2D Euclidean Distance Transform (`blocked[i] != 0` = impassable)
+    let blocked: Vec<u8> = [0u8; 256].to_vec()
+    y = 0u32
+    while y <= 11u32 {
+        blocked[(y * n + 8u32).to_u64()] = 1u8
+        y = y + 1u32
+    }
+    let edt_out: Vec<f32> = [0.0f32; 256].to_vec()
+    let work_grid: Vec<f64> = [0.0f64; 256].to_vec()
+    let scratch_f: Vec<f64> = [0.0f64; 32].to_vec()
+    let scratch_d: Vec<f64> = [0.0f64; 32].to_vec()
+    let scratch_v: Vec<i32> = [0i32; 32].to_vec()
+    let scratch_z: Vec<f64> = [0.0f64; 33].to_vec()
+    let edt_rc = edt_2d_impl(
+        blocked.view_of(), n, 1.0f32,
+        mut work_grid.slice_mut(0u64, 256u64),
+        mut scratch_f.slice_mut(0u64, 32u64), mut scratch_d.slice_mut(0u64, 32u64),
+        mut scratch_v.slice_mut(0u64, 32u64), mut scratch_z.slice_mut(0u64, 33u64),
+        mut edt_out.slice_mut(0u64, 256u64),
+    )
+    assert edt_rc == 1i32
+    assert edt_out[(4u32 * n + 8u32).to_u64()] == 0.0f32
+    assert std.f32.abs(edt_out[(4u32 * n + 5u32).to_u64()] - 3.0f32) < 0.01f32
+}
+
+test "promoted kinematic Space A* and RVO2 ORCA / Land Crowd solver steer cleanly" {
+    // 1. Space kinematic turn-radius A* straight run (0,0) -> (400,0)
+    let sp_p: Vec<f64> = [0.0f64; 80].to_vec()
+    sp_p[2u64] = 400.0f64; sp_p[5u64] = 30.0f64; sp_p[6u64] = 20.0f64; sp_p[7u64] = 30.0f64
+    sp_p[17u64] = -2000.0f64; sp_p[18u64] = -2000.0f64; sp_p[19u64] = 2000.0f64; sp_p[20u64] = 2000.0f64
+    sp_p[21u64] = 50.0f64; sp_p[22u64] = 0.5f64; sp_p[23u64] = 20.0f64; sp_p[24u64] = 30.0f64
+    sp_p[25u64] = 8.0f64; sp_p[26u64] = 0.7853981633974483f64; sp_p[27u64] = 100.0f64; sp_p[28u64] = 66.6666667f64
+    sp_p[29u64] = 100.0f64; sp_p[30u64] = 70.710678f64; sp_p[31u64] = 29.289322f64; sp_p[32u64] = 1.5707963f64
+    sp_p[33u64] = 10.0f64; sp_p[34u64] = 136.0f64; sp_p[35u64] = 100.0f64; sp_p[36u64] = 0.8f64
+    sp_p[37u64] = 200.0f64; sp_p[38u64] = 6.0f64; sp_p[39u64] = 10.0f64; sp_p[40u64] = 20.0f64
+    sp_p[41u64] = 1.0f64; sp_p[43u64] = 1.0f64; sp_p[44u64] = 50.0f64; sp_p[49u64] = 0.0333333f64
+    sp_p[50u64] = 400.0f64; sp_p[51u64] = 236.0f64; sp_p[52u64] = 20.0f64; sp_p[53u64] = 30.0f64
+    let sp_sf: Vec<f64> = [0.0f64; 8].to_vec()
+    let sp_si: Vec<i32> = [0i32; 4].to_vec()
+    let sp_tf32: Vec<f32> = [0.0f32; 4].to_vec()
+    let sp_tf64: Vec<f64> = [0.0f64; 4].to_vec()
+    let sp_ti: Vec<i32> = [0i32; 4].to_vec()
+    let sp_nf: Vec<f64> = [0.0f64; 1792].to_vec()
+    let sp_ni: Vec<i32> = [0i32; 1024].to_vec()
+    let sp_hi: Vec<i32> = [0i32; 1536].to_vec()
+    let sp_hf: Vec<f64> = [0.0f64; 512].to_vec()
+    let found = space_path_search_impl(
+        mut sp_p.slice_mut(0u64, 80u64), sp_sf.view_of(), mut sp_si.slice_mut(0u64, 4u64),
+        sp_tf32.view_of(), sp_tf64.view_of(), mut sp_ti.slice_mut(0u64, 4u64),
+        mut sp_nf.slice_mut(0u64, 1792u64), mut sp_ni.slice_mut(0u64, 1024u64),
+        mut sp_hi.slice_mut(0u64, 1536u64), mut sp_hf.slice_mut(0u64, 512u64),
+    )
+    assert found >= 0i32
+
+    // 2. RVO2 ORCA batch + fused Land Crowd step
+    let orca_agents: Vec<f32> = [
+        0.0f32, 0.0f32, 10.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, 12.0f32, 3.0f32, 1.0f32, 1.0f32,
+        16.0f32, 0.0f32, -10.0f32, 0.0f32, -10.0f32, 0.0f32, 5.0f32, 12.0f32, 3.0f32, 1.0f32, 2.0f32,
+    ].to_vec()
+    let orca_params: Vec<f32> = [1.65f32].to_vec()
+    let orca_out: Vec<f32> = [0.0f32; 6].to_vec()
+    assert orca_batch_impl(orca_agents.view_of(), 2u32, orca_params.view_of(), mut orca_out.slice_mut(0u64, 6u64)) == 2i32
+
+    let lc_agents: Vec<f32> = [
+        0.0f32, 0.0f32, 10.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, 5.0f32, 12.0f32, 3.0f32, 3.0f32, 1.0f32, 0.0f32,
+        14.0f32, 0.0f32, -10.0f32, 0.0f32, -10.0f32, 0.0f32, 3.14f32, 22.0f32, 12.0f32, 8.0f32, 3.0f32, 2.0f32, 0.0f32,
+    ].to_vec()
+    let lc_haz: Vec<f32> = [5.0f32, 10.0f32, 40.0f32].to_vec()
+    let lc_params: Vec<f32> = [0.25f32, 1.65f32, 9.5f32, 2.8f32, 1.35f32, 1.6f32].to_vec()
+    let lc_out: Vec<f32> = [0.0f32; 12].to_vec()
+    assert land_crowd_step_impl(lc_agents.view_of(), 2u32, lc_haz.view_of(), 1u32, lc_params.view_of(), mut lc_out.slice_mut(0u64, 12u64)) == 2i32
+}

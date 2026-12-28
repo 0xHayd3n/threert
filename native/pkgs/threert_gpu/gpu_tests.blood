@@ -1,0 +1,251 @@
+namespace threert_gpu.tests
+
+fn avg_luma(rgba: [u8]) -> u64 {
+    let sum: u64 = 0u64
+    let n = rgba.len() / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = i * 4u64
+        sum = sum + (rgba[b].to_u64() * 21u64 + rgba[b + 1u64].to_u64() * 72u64 + rgba[b + 2u64].to_u64() * 7u64) / 100u64
+        i = i + 1u64
+    }
+    if n == 0u64 { 0u64 } else { sum / n }
+}
+
+test "EngineRenderer renders multi-mesh SoaScene with shadows, Karis-Kawase bloom, GPU indirect cull, and AgX vs ACES" {
+    provide { threert_wgpu.WgpuHost } {
+        provide { threert_rhi.RhiHost } {
+            let eng = threert_gpu.EngineRenderer.open(320u32, 180u32, 1024u32)
+            assert eng.is_open()
+            assert eng.is_nvrhi()
+            defer eng.close()
+
+        let sc = threert_scene.SoaScene.with_capacity(64u64)
+        // Terrain pad (mesh 4)
+        let _ = sc.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(),
+                            threert_gpu.MESH_TERRAIN_PAD, 120.0f32, threert_math.Vec3.new(0.08f32, 0.12f32, 0.18f32), 0.0f32, 0.25f32, 0.72f32)
+        // Central glowing reactor sphere (mesh 1) + orbital ring (mesh 3)
+        let _ = sc.add_node(-1i32, threert_math.Vec3.new(0.0f32, 4.5f32, 0.0f32), threert_math.Quat.identity(), threert_math.Vec3.new(2.2f32, 2.2f32, 2.2f32),
+                            threert_gpu.MESH_SPHERE_CORE, 2.4f32, threert_math.Vec3.new(0.25f32, 0.85f32, 1.0f32), 1.8f32, 0.2f32, 0.15f32)
+        let _ = sc.add_node(-1i32, threert_math.Vec3.new(0.0f32, 4.5f32, 0.0f32), threert_math.Quat.identity(), threert_math.Vec3.one(),
+                            threert_gpu.MESH_TORUS_RING, 5.0f32, threert_math.Vec3.new(0.85f32, 0.88f32, 0.94f32), 0.15f32, 0.85f32, 0.22f32)
+        // Four bastion towers casting directional shadows (mesh 2)
+        let t: u64 = 0u64
+        while t < 4u64 {
+            let a = t.to_f32() * std.f32.HALF_PI
+            let (sa, ca) = std.f32.sin_cos(a)
+            let _ = sc.add_node(-1i32, threert_math.Vec3.new(ca * 10.0f32, 0.0f32, sa * 10.0f32), threert_math.Quat.identity(), threert_math.Vec3.new(1.2f32, 2.0f32, 1.2f32),
+                                threert_gpu.MESH_BASTION_TOWER, 4.5f32, threert_math.Vec3.new(0.55f32, 0.62f32, 0.72f32), 0.1f32, 0.75f32, 0.35f32)
+            t = t + 1u64
+        }
+        // 32 orbiting wedge hulls (mesh 0)
+        let k: u64 = 0u64
+        while k < 32u64 {
+            let a = k.to_f32() * 0.2f32
+            let (sa, ca) = std.f32.sin_cos(a)
+            let _ = sc.add_node(-1i32, threert_math.Vec3.new(ca * 14.0f32, 5.5f32, sa * 14.0f32), threert_math.Quat.from_euler_yxz(-a, 0.0f32, 0.2f32),
+                                threert_math.Vec3.new(0.7f32, 0.7f32, 0.7f32), threert_gpu.MESH_WEDGE_HULL, 1.5f32,
+                                threert_math.Vec3.new(0.95f32, 0.55f32, 0.18f32), 0.65f32, 0.8f32, 0.25f32)
+            k = k + 1u64
+        }
+
+        let lights: [threert_scene.PointLightGpu; 2] = [
+            threert_scene.PointLightGpu { pos_radius: [0.0f32, 4.5f32, 0.0f32, 26.0f32], color_intensity: [0.2f32, 0.82f32, 1.0f32, 18.0f32] },
+            threert_scene.PointLightGpu { pos_radius: [10.0f32, 6.0f32, 0.0f32, 20.0f32], color_intensity: [1.0f32, 0.55f32, 0.15f32, 14.0f32] },
+        ]
+        let cam = threert_scene.Camera.orbit(0.6f32, 0.42f32, 30.0f32, threert_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 16.0f32 / 9.0f32)
+        let sum_all = sc.prepare_frame_all()
+
+        let byte_len: u64 = 320u64 * 180u64 * 4u64
+        let px_bloom = Vec.with_capacity<u8>(byte_len)
+        let px_nobloom = Vec.with_capacity<u8>(byte_len)
+        for _i in 0u64..byte_len { px_bloom.push(0u8); px_nobloom.push(0u8) }
+
+        let st1 = threert_wgpu.FrameStats {}
+        let set_on = threert_gpu.RenderSettings { shadows: true, bloom: true, gpu_cull: true, tonemap: .AgX }
+        assert eng.render_scene_rgba8(sc, sum_all, cam, lights, set_on, 1.0f32, mut px_bloom.items.slice_mut(0u64, byte_len), mut st1)
+        assert st1.status == 0u32
+
+        let st2 = threert_wgpu.FrameStats {}
+        let set_nobloom = threert_gpu.RenderSettings { shadows: true, bloom: false, gpu_cull: false, tonemap: .Aces }
+        let sum_cpu = sc.prepare_frame(cam)
+        assert eng.render_scene_rgba8(sc, sum_cpu, cam, lights, set_nobloom, 1.0f32, mut px_nobloom.items.slice_mut(0u64, byte_len), mut st2)
+        assert st2.status == 0u32
+
+        // Bloom + AgX and NoBloom + ACES both produce well-lit non-blank frames and visibly differ
+        let l1 = avg_luma(px_bloom.view_of())
+        let l2 = avg_luma(px_nobloom.view_of())
+        assert l1 > 20u64 && l2 > 20u64
+        let diff: u64 = 0u64
+        let j: u64 = 0u64
+        while j < byte_len {
+            if px_bloom[j] != px_nobloom[j] { diff = diff + 1u64 }
+            j = j + 4u64
+        }
+        assert diff > 2000u64
+        }
+    }
+}
+
+test "EngineRenderer uploads 2D sRGB albedo texture slot and renders textured PBR" {
+    provide { threert_wgpu.WgpuHost } {
+        provide { threert_rhi.RhiHost } {
+            let eng = threert_gpu.EngineRenderer.open(160u32, 120u32, 16u32)
+            assert eng.is_open()
+            assert eng.is_nvrhi()
+            defer eng.close()
+
+        // 8x8 high-contrast red/cyan checkerboard RGBA8 texture
+        let tex = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+        let y: u64 = 0u64
+        while y < 8u64 {
+            let x: u64 = 0u64
+            while x < 8u64 {
+                let is_red = ((x / 4u64) + (y / 4u64)) % 2u64 == 0u64
+                if is_red {
+                    tex.push(255u8); tex.push(16u8); tex.push(16u8); tex.push(255u8)
+                } else {
+                    tex.push(16u8); tex.push(240u8); tex.push(255u8); tex.push(255u8)
+                }
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+        assert eng.upload_texture(25u32, 8u32, 8u32, tex.view_of())
+        let m_hi = threert_gpu.mesh_uv_sphere(16u32, 10u32, 1.0f32)
+        assert eng.upload_mesh(32u32, m_hi)
+
+        let sc = threert_scene.SoaScene.with_capacity(8u64)
+        let id = sc.add_node(
+            -1i32,
+            threert_math.Vec3.zero(),
+            threert_math.Quat.identity(),
+            threert_math.Vec3.new(3.5f32, 3.5f32, 3.5f32),
+            32u32,
+            4.0f32,
+            threert_math.Vec3.one(),
+            0.0f32,
+            0.1f32,
+            0.55f32,
+        )
+        let cam = threert_scene.Camera.orbit(0.0f32, 0.25f32, 11.0f32, threert_math.Vec3.zero(), 160.0f32 / 120.0f32)
+        let settings = threert_gpu.RenderSettings { shadows: false, bloom: false, gpu_cull: false, dynamic_lights: false, terrain_grid: false }
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+
+        let byte_len: u64 = 160u64 * 120u64 * 4u64
+        let px_a = Vec.with_capacity<u8>(byte_len)
+        let px_b = Vec.with_capacity<u8>(byte_len)
+        for _i in 0u64..byte_len { px_a.push(0u8); px_b.push(0u8) }
+        let st = threert_wgpu.FrameStats {}
+
+        sc.set_tex_slot(id, 0u32)
+        let sum_a = sc.prepare_frame_all()
+        assert eng.render_scene_rgba8(sc, sum_a, cam, lights.view_of(), settings, 0.0f32, mut px_a.items.slice_mut(0u64, byte_len), mut st)
+
+        sc.set_tex_slot(id, 25u32)
+        let sum_b = sc.prepare_frame_all()
+        assert eng.render_scene_rgba8(sc, sum_b, cam, lights.view_of(), settings, 0.0f32, mut px_b.items.slice_mut(0u64, byte_len), mut st)
+
+        let diff_pixels: u64 = 0u64
+        let px: u64 = 0u64
+        while px < 160u64 * 120u64 {
+            let o = px * 4u64
+            let dr = if px_a[o] > px_b[o] { px_a[o] - px_b[o] } else { px_b[o] - px_a[o] }
+            let dg = if px_a[o + 1u64] > px_b[o + 1u64] { px_a[o + 1u64] - px_b[o + 1u64] } else { px_b[o + 1u64] - px_a[o + 1u64] }
+            let db = if px_a[o + 2u64] > px_b[o + 2u64] { px_a[o + 2u64] - px_b[o + 2u64] } else { px_b[o + 2u64] - px_a[o + 2u64] }
+            if dr > 18u8 || dg > 18u8 || db > 18u8 { diff_pixels = diff_pixels + 1u64 }
+            px = px + 1u64
+        }
+        assert diff_pixels > 400u64
+
+        // Now verify additive HDR VFX pass (beam + fireball + shockwave ring) brightens the HDR frame + bloom!
+        let vfx: [threert_wgpu.VfxInstanceGpu; 3] = [
+            threert_wgpu.VfxInstanceGpu {
+                p0_rad: [-6.0f32, 0.5f32, 4.5f32, 0.65f32]
+                p1_kind: [6.0f32, 0.5f32, 4.5f32, threert_wgpu.VFX_BEAM]
+                color_intensity: [0.15f32, 1.0f32, 0.25f32, 4.5f32]
+            },
+            threert_wgpu.VfxInstanceGpu {
+                p0_rad: [0.0f32, 2.5f32, 4.5f32, 2.2f32]
+                p1_kind: [0.0f32, 0.0f32, 0.0f32, threert_wgpu.VFX_GLOW]
+                color_intensity: [1.0f32, 0.55f32, 0.12f32, 5.0f32]
+            },
+            threert_wgpu.VfxInstanceGpu {
+                p0_rad: [0.0f32, -1.5f32, 4.5f32, 3.0f32]
+                p1_kind: [0.0f32, 1.0f32, 0.0f32, threert_wgpu.VFX_RING]
+                color_intensity: [0.25f32, 0.80f32, 1.0f32, 4.0f32]
+            },
+        ]
+        assert eng.set_vfx(vfx)
+        let px_vfx = Vec.with_capacity<u8>(byte_len)
+        for _i in 0u64..byte_len { px_vfx.push(0u8) }
+        assert eng.render_scene_rgba8(sc, sum_b, cam, lights.view_of(), settings, 0.0f32, mut px_vfx.items.slice_mut(0u64, byte_len), mut st)
+        assert avg_luma(px_vfx.view_of()) > avg_luma(px_b.view_of()) + 5u64
+        let empty_vfx: [threert_wgpu.VfxInstanceGpu; 0] = []
+        assert eng.set_vfx(empty_vfx)
+        }
+    }
+}
+
+test "RhiEngineRenderer (NVRHI DX12) achieves pixel parity with EngineRenderer (wgpu-native) across full multi-mesh PBR+CSM+Bloom+AgX" {
+    provide { threert_wgpu.WgpuHost } {
+        provide { threert_rhi.RhiHost } {
+            let eng_w = threert_gpu.EngineRenderer.open_wgpu(320u32, 180u32, 1024u32)
+            let eng_r = threert_gpu.EngineRenderer.open_rhi(320u32, 180u32, 1024u32)
+            assert eng_w.is_open() && eng_r.is_open() && !eng_w.is_nvrhi() && eng_r.is_nvrhi()
+            defer eng_w.close()
+            defer eng_r.close()
+
+            let sc = threert_scene.SoaScene.with_capacity(64u64)
+            let _ = sc.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(),
+                                threert_gpu.MESH_TERRAIN_PAD, 120.0f32, threert_math.Vec3.new(0.08f32, 0.12f32, 0.18f32), 0.0f32, 0.25f32, 0.72f32)
+            let _ = sc.add_node(-1i32, threert_math.Vec3.new(0.0f32, 4.5f32, 0.0f32), threert_math.Quat.identity(), threert_math.Vec3.new(2.2f32, 2.2f32, 2.2f32),
+                                threert_gpu.MESH_SPHERE_CORE, 2.4f32, threert_math.Vec3.new(0.25f32, 0.85f32, 1.0f32), 1.8f32, 0.2f32, 0.15f32)
+            let _ = sc.add_node(-1i32, threert_math.Vec3.new(0.0f32, 4.5f32, 0.0f32), threert_math.Quat.identity(), threert_math.Vec3.one(),
+                                threert_gpu.MESH_TORUS_RING, 5.0f32, threert_math.Vec3.new(0.85f32, 0.88f32, 0.94f32), 0.15f32, 0.85f32, 0.22f32)
+            let t: u64 = 0u64
+            while t < 4u64 {
+                let a = t.to_f32() * std.f32.HALF_PI
+                let (sa, ca) = std.f32.sin_cos(a)
+                let _ = sc.add_node(-1i32, threert_math.Vec3.new(ca * 10.0f32, 0.0f32, sa * 10.0f32), threert_math.Quat.identity(), threert_math.Vec3.new(1.2f32, 2.0f32, 1.2f32),
+                                    threert_gpu.MESH_BASTION_TOWER, 4.5f32, threert_math.Vec3.new(0.55f32, 0.62f32, 0.72f32), 0.1f32, 0.75f32, 0.35f32)
+                t = t + 1u64
+            }
+
+            let lights: [threert_scene.PointLightGpu; 2] = [
+                threert_scene.PointLightGpu { pos_radius: [0.0f32, 4.5f32, 0.0f32, 26.0f32], color_intensity: [0.2f32, 0.82f32, 1.0f32, 18.0f32] },
+                threert_scene.PointLightGpu { pos_radius: [10.0f32, 6.0f32, 0.0f32, 20.0f32], color_intensity: [1.0f32, 0.55f32, 0.15f32, 14.0f32] },
+            ]
+            let cam = threert_scene.Camera.orbit(0.6f32, 0.42f32, 30.0f32, threert_math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 16.0f32 / 9.0f32)
+            let sum = sc.prepare_frame_all()
+            let set = threert_gpu.RenderSettings { shadows: true, bloom: true, gpu_cull: true, tonemap: .AgX }
+
+            let byte_len: u64 = 320u64 * 180u64 * 4u64
+            let px_w = Vec.with_capacity<u8>(byte_len)
+            let px_r = Vec.with_capacity<u8>(byte_len)
+            for _i in 0u64..byte_len { px_w.push(0u8); px_r.push(0u8) }
+
+            let st_w = threert_wgpu.FrameStats {}
+            let st_r = threert_wgpu.FrameStats {}
+            assert eng_w.render_scene_rgba8(sc, sum, cam, lights, set, 1.0f32, mut px_w.items.slice_mut(0u64, byte_len), mut st_w)
+            assert eng_r.render_scene_rgba8(sc, sum, cam, lights, set, 1.0f32, mut px_r.items.slice_mut(0u64, byte_len), mut st_r)
+            assert st_w.status == 0u32 && st_r.status == 0u32
+            assert st_w.draw_calls == st_r.draw_calls
+
+            // Mean absolute RGB channel difference across all 57,600 pixels must be < 3/255 (< 1.2%)!
+            let sum_abs: u64 = 0u64
+            let n_px: u64 = 320u64 * 180u64
+            let i: u64 = 0u64
+            while i < n_px {
+                let b = i * 4u64
+                let dr = if px_w[b] > px_r[b] { (px_w[b] - px_r[b]).to_u64() } else { (px_r[b] - px_w[b]).to_u64() }
+                let dg = if px_w[b + 1u64] > px_r[b + 1u64] { (px_w[b + 1u64] - px_r[b + 1u64]).to_u64() } else { (px_r[b + 1u64] - px_w[b + 1u64]).to_u64() }
+                let db = if px_w[b + 2u64] > px_r[b + 2u64] { (px_w[b + 2u64] - px_r[b + 2u64]).to_u64() } else { (px_r[b + 2u64] - px_w[b + 2u64]).to_u64() }
+                sum_abs = sum_abs + dr + dg + db
+                i = i + 1u64
+            }
+            let mean_abs = sum_abs / (n_px * 3u64)
+            assert mean_abs <= 3u64
+        }
+    }
+}

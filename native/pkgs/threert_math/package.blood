@@ -1,0 +1,4 @@
+/// Pure Blood SIMD 3D math, camera matrices, frustums, Oklab color, and dynamics for Three-Rattle.
+Package {
+    name: "threert_math"
+}

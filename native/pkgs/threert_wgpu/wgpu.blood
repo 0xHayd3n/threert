@@ -1,0 +1,501 @@
+/// Typed Blood bindings over `wgpu-native` (DX12 on Windows) for Three-Rattle Phase 1 PBR + Compute Engine.
+namespace threert_wgpu
+
+pub const MAX_MESHES: u32 = 2048u32
+pub const MAX_TEXTURES: u32 = 256u32
+pub const PBR_LAYERS: u32 = 80u32
+pub const PBR_BANK_ALBEDO: u32 = 0u32
+pub const PBR_BANK_NORMAL: u32 = 1u32
+pub const PBR_BANK_AUX: u32 = 2u32
+pub const PBR_FLAG_VCOLOR: u32 = 1u32
+pub const PBR_FLAG_WEAR: u32 = 2u32
+pub const PBR_FLAG_ORM: u32 = 4u32
+pub const PBR_FLAG_GLASS: u32 = 8u32
+pub const PBR_FLAG_THRUSTER: u32 = 16u32
+pub const PBR_FLAG_BARE_METAL: u32 = 32u32
+pub const PBR_FLAG_HIRES_PBR: u32 = 64u32
+pub const PBR_FLAG_TERRAIN_SPLAT: u32 = 128u32
+pub const PBR_FLAG_WATER: u32 = 256u32
+pub const PBR_FLAG_FOLIAGE: u32 = 512u32
+pub const PBR_FLAG_PLANET_ORBITAL: u32 = 1024u32
+pub const PBR_FLAG_LIGHTMAP: u32 = 2048u32
+pub const PBR_FLAG_OBSIDIAN_FLOOR: u32 = 4096u32
+pub const PBR_FLAG_UNLIT_EMISSIVE: u32 = 8192u32
+pub const MAX_LIGHTS: u32 = 128u32
+pub const MAX_VFX: u32 = 4096u32
+pub const MAX_BONES: u32 = 128u32
+pub const MAX_SKIN_SLOTS: u32 = 32u32
+
+pub const FEAT_SHADOWS: u32 = 1u32
+pub const FEAT_BLOOM: u32 = 2u32
+pub const FEAT_GPU_CULL: u32 = 4u32
+pub const FEAT_LIGHTS: u32 = 8u32
+pub const FEAT_GRID: u32 = 16u32
+pub const FEAT_SPACE_SKY: u32 = 32u32
+pub const FEAT_STUDIO_SKY: u32 = 64u32
+pub const FEAT_ATMO_SKY: u32 = 128u32
+pub const FEAT_LOW_ORBIT: u32 = 256u32
+pub const FEAT_GTAO: u32 = 512u32
+pub const FEAT_GALAXY_SKY: u32 = 1024u32
+
+pub const VFX_BEAM: f32 = 0.0f32
+pub const VFX_GLOW: f32 = 1.0f32
+pub const VFX_RING: f32 = 2.0f32
+pub const VFX_SHIELD_RIPPLE: f32 = 3.0f32
+pub const VFX_EXPLOSION: f32 = 4.0f32
+pub const VFX_SCORCH_DECAL: f32 = 5.0f32
+
+/// 48-byte additive HDR VFX primitive matching `TrWgpuVfxInstance`.
+@repr(C, nopad) @derive(Copy)
+pub struct VfxInstanceGpu {
+    pub p0_rad: [f32; 4]
+    pub p1_kind: [f32; 4]
+    pub color_intensity: [f32; 4]
+}
+
+/// 40-byte C-ABI frame telemetry matching `TrWgpuFrameStats`.
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct FrameStats {
+    pub compute_render_us: u64 = 0u64
+    pub readback_us: u64 = 0u64
+    pub total_us: u64 = 0u64
+    pub instance_count: u32 = 0u32
+    pub draw_calls: u32 = 0u32
+    pub backend_id: u32 = 0u32
+    pub status: u32 = 0u32
+}
+
+/// 32-byte vertex layout matching `TrWgpuVertex` (`pos: vec3, normal: vec3, uv: vec2`).
+@repr(C, nopad) @derive(Copy)
+pub struct VertexGpu {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+}
+
+/// 64-byte GPU-skinned vertex layout matching `TrWgpuSkinnedVertex`.
+@repr(C, nopad) @derive(Copy)
+pub struct SkinnedVertexGpu {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub joints: [u32; 4]
+    pub weights: [f32; 4]
+}
+
+/// 48-byte extended PBR vertex layout matching `TrWgpuPbrVertex` (`pos, normal, uv, uv2, rgba8 color`).
+@repr(C, nopad) @derive(Copy)
+pub struct PbrVertexGpu {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub uv2: [f32; 2]
+    pub color: u32
+    pub pad: u32
+}
+
+/// 64-byte per-mesh PBR material descriptor matching `TrWgpuMeshMaterial`.
+@repr(C, nopad) @derive(Copy)
+pub struct MeshMaterialGpu {
+    pub pbr_albedo_slot: u32 = 0u32
+    pub pbr_normal_slot: u32 = 0u32
+    pub pbr_orm_slot: u32 = 0u32
+    pub pbr_wear_slot: u32 = 0u32
+    pub pbr_flags: u32 = 0u32
+    pub uv_scale: f32 = 1.0f32
+    pub metallic_override: f32 = -1.0f32
+    pub roughness_override: f32 = -1.0f32
+    pub base_color: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    pub emissive_rgb: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+/// 464-byte frame parameters matching `TrWgpuSceneParams`.
+@repr(C, nopad) @derive(Copy)
+pub struct SceneParamsGpu {
+    pub view_proj: [f32; 16]
+    pub inv_view_proj: [f32; 16]
+    pub light_vp: [f32; 16]
+    pub cam_pos: [f32; 4]
+    pub sun_dir_intensity: [f32; 4]
+    pub fog_color_density: [f32; 4]
+    pub post_params: [f32; 4]
+    pub feature_flags: u32 = 31u32
+    pub light_count: u32 = 0u32
+    pub total_instances: u32 = 0u32
+    pub time_sec: f32 = 0.0f32
+    pub light_vp1: [f32; 16] = [0.0f32; 16]
+    pub light_vp2: [f32; 16] = [0.0f32; 16]
+    pub csm_splits: [f32; 4] = [0.0f32; 4]
+    pub atmo_rayleigh: [f32; 4] = [0.0f32; 4]
+    pub atmo_mie_clouds: [f32; 4] = [0.0f32; 4]
+    pub atmo_ground_tint: [f32; 4] = [0.0f32; 4]
+}
+
+/// Raw `wgpu-native` C-ABI service capability.
+pub extern service WgpuHost {
+    fn create(width: u32, height: u32, instance_cap: u32) -> u64 = "tr_wgpu_create"
+    fn adapter_info(handle: u64, mut out: [u8]) -> u64 = "tr_wgpu_adapter_info"
+    fn backend_id(handle: u64) -> u32 = "tr_wgpu_backend_id"
+    fn has_bc_compression(handle: u64) -> u32 = "tr_wgpu_has_bc_compression"
+    fn upload_mesh(
+        handle: u64,
+        slot: u32,
+        vertices: [VertexGpu],
+        indices: [u32],
+    ) -> u32 = "tr_wgpu_upload_mesh"
+    fn upload_skinned_mesh(
+        handle: u64,
+        slot: u32,
+        skin_slot: u32,
+        bound_radius: f32,
+        vertices: [SkinnedVertexGpu],
+        indices: [u32],
+    ) -> u32 = "tr_wgpu_upload_skinned_mesh"
+    fn update_skin_palette(
+        handle: u64,
+        skin_slot: u32,
+        mat_floats: [f32],
+    ) -> u32 = "tr_wgpu_update_skin_palette"
+    fn upload_texture(
+        handle: u64,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_wgpu_upload_texture"
+    fn upload_normal_texture(
+        handle: u64,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_wgpu_upload_normal_texture"
+    fn upload_dds_texture(
+        handle: u64,
+        slot: u32,
+        is_normal: u32,
+        dds_bytes: [u8],
+    ) -> u32 = "tr_wgpu_upload_dds_texture"
+    fn upload_pbr_mesh(
+        handle: u64,
+        slot: u32,
+        vertices: [PbrVertexGpu],
+        indices: [u32],
+    ) -> u32 = "tr_wgpu_upload_pbr_mesh"
+    fn set_mesh_material(
+        handle: u64,
+        slot: u32,
+        mat: MeshMaterialGpu,
+    ) -> u32 = "tr_wgpu_set_mesh_material"
+    fn upload_pbr_bc3_mips(
+        handle: u64,
+        bank: u32,
+        slot: u32,
+        mip_count: u32,
+        bc3_bytes: [u8],
+    ) -> u32 = "tr_wgpu_upload_pbr_bc3_mips"
+    fn upload_pbr_rgba(
+        handle: u64,
+        bank: u32,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_wgpu_upload_pbr_rgba"
+    fn set_vfx(
+        handle: u64,
+        vfx: [VfxInstanceGpu],
+    ) -> u32 = "tr_wgpu_set_vfx"
+    fn render_scene_rgba8(
+        handle: u64,
+        params: SceneParamsGpu,
+        frustum_planes: [f32],
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+        lights: [threert_scene.PointLightGpu],
+        mut rgba_out: [u8],
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_wgpu_render_scene_rgba8"
+    fn attach_surface_hwnd(
+        handle: u64,
+        hwnd: u64,
+        hinstance: u64,
+        width: u32,
+        height: u32,
+        vsync: u32,
+    ) -> u32 = "tr_wgpu_attach_surface_hwnd"
+    fn resize_surface(
+        handle: u64,
+        width: u32,
+        height: u32,
+        vsync: u32,
+    ) -> u32 = "tr_wgpu_resize_surface"
+    fn detach_surface(handle: u64) = "tr_wgpu_detach_surface"
+    fn surface_format(handle: u64) -> u32 = "tr_wgpu_surface_format"
+    fn render_scene_present(
+        handle: u64,
+        params: SceneParamsGpu,
+        frustum_planes: [f32],
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+        lights: [threert_scene.PointLightGpu],
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_wgpu_render_scene_present"
+    fn create_hidden_hwnd(width: u32, height: u32) -> u64 = "tr_wgpu_create_hidden_hwnd"
+    fn destroy_hidden_hwnd(hwnd: u64) = "tr_wgpu_destroy_hidden_hwnd"
+    fn bench_scene_gpu(
+        handle: u64,
+        frames: u32,
+        params: SceneParamsGpu,
+        frustum_planes: [f32],
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+        lights: [threert_scene.PointLightGpu],
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_wgpu_bench_scene_gpu"
+    fn destroy(handle: u64) = "tr_wgpu_destroy"
+}
+
+/// Human-readable WebGPU backend name from `WGPUBackendType`.
+pub fn backend_name(id: u32) -> str {
+    match id {
+        1u32 => "Null"
+        2u32 => "WebGPU"
+        3u32 => "D3D11"
+        4u32 => "D3D12"
+        5u32 => "Metal"
+        6u32 => "Vulkan"
+        7u32 => "OpenGL"
+        8u32 => "OpenGLES"
+        _ => "Unknown"
+    }
+}
+
+/// Owned native DX12 / WebGPU renderer handle.
+pub struct Renderer {
+    priv handle: u64
+    pub width: u32
+    pub height: u32
+    pub instance_cap: u32
+}
+
+pub fn Renderer.open(width: u32, height: u32, instance_cap: u32) -> Renderer needs { WgpuHost } {
+    let handle = WgpuHost.create(width, height, instance_cap)
+    Renderer { handle, width, height, instance_cap }
+}
+
+pub fn Renderer.closed() -> Renderer {
+    Renderer { handle: 0u64, width: 0u32, height: 0u32, instance_cap: 0u32 }
+}
+
+pub fn Renderer.is_open(r: Renderer) -> bool {
+    r.handle != 0u64
+}
+
+pub fn Renderer.adapter_info(r: Renderer) -> str needs { WgpuHost } {
+    if r.handle == 0u64 { return "Unavailable" }
+    let buf = Vec.with_capacity<u8>(256u64)
+    for _i in 0u64..256u64 { buf.push(0u8) }
+    let n = WgpuHost.adapter_info(r.handle, mut buf.items.slice_mut(0u64, 256u64))
+    if n == 0u64 { return "Unknown GPU" }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => "Unknown GPU" }
+}
+
+pub fn Renderer.backend_id(r: Renderer) -> u32 needs { WgpuHost } {
+    if r.handle == 0u64 { 0u32 } else { WgpuHost.backend_id(r.handle) }
+}
+
+pub fn Renderer.has_bc_compression(r: Renderer) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { false } else { WgpuHost.has_bc_compression(r.handle) != 0u32 }
+}
+
+pub fn Renderer.upload_mesh(r: Renderer, slot: u32, vertices: [VertexGpu], indices: [u32]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.upload_mesh(r.handle, slot, vertices, indices) == 1u32
+}
+
+/// Uploads a static bind-pose GPU-skinned mesh into mesh slot `0..511`, bound to bone palette `skin_slot` (`0..31`).
+pub fn Renderer.upload_skinned_mesh(
+    r: Renderer,
+    slot: u32,
+    skin_slot: u32,
+    bound_radius: f32,
+    vertices: [SkinnedVertexGpu],
+    indices: [u32],
+) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.upload_skinned_mesh(r.handle, slot, skin_slot, bound_radius, vertices, indices) == 1u32
+}
+
+/// Updates the persistent GPU bone matrix palette (`bone_count * 16` column-major f32s) for `skin_slot` (`0..31`).
+pub fn Renderer.update_skin_palette(r: Renderer, skin_slot: u32, mat_floats: [f32]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.update_skin_palette(r.handle, skin_slot, mat_floats) == 1u32
+}
+
+/// Uploads an sRGB RGBA8 2D albedo texture into layer `1..255` of the 512x512 2D array (`layer 0` is solid white).
+pub fn Renderer.upload_texture(r: Renderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.upload_texture(r.handle, slot, width, height, rgba) == 1u32
+}
+
+/// Uploads a linear RGBA8 tangent-space normal (+ gloss alpha) map into layer `1..255` (`layer 0` is flat normal).
+pub fn Renderer.upload_normal_texture(r: Renderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.upload_normal_texture(r.handle, slot, width, height, rgba) == 1u32
+}
+
+/// Uploads raw `.DDS` bytes directly into albedo (`is_normal == false`) or normal (`is_normal == true`) layer `1..255`.
+/// Returns `2` on zero-decode hardware BC pass-through, `1` on C23 decode+resample upload, `0` on unsupported/error.
+pub fn Renderer.upload_dds_texture(r: Renderer, slot: u32, is_normal: bool, dds_bytes: [u8]) -> u32 needs { WgpuHost } {
+    if r.handle == 0u64 { return 0u32 }
+    WgpuHost.upload_dds_texture(r.handle, slot, if is_normal { 1u32 } else { 0u32 }, dds_bytes)
+}
+
+/// Uploads an extended 48-byte PBR vertex mesh (UV + UV2 + packed RGBA8 vertex color) into mesh slot `0..1023`.
+pub fn Renderer.upload_pbr_mesh(r: Renderer, slot: u32, vertices: [PbrVertexGpu], indices: [u32]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.upload_pbr_mesh(r.handle, slot, vertices, indices) == 1u32
+}
+
+/// Assigns a per-mesh PBR material descriptor (1024px mipmapped albedo/normal, ORM, wear, glass, thruster, emissive) to mesh `slot`.
+pub fn Renderer.set_mesh_material(r: Renderer, slot: u32, mat: MeshMaterialGpu) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.set_mesh_material(r.handle, slot, mat) == 1u32
+}
+
+/// Zero-decode hardware BC3 mip-chain upload into PBR texture bank `0=albedo (1024^2)`, `1=normal (1024^2)`, `2=aux ORM/wear (512^2)`.
+pub fn Renderer.upload_pbr_bc3_mips(r: Renderer, bank: u32, slot: u32, mip_count: u32, bc3_bytes: [u8]) -> u32 needs { WgpuHost } {
+    if r.handle == 0u64 { return 0u32 }
+    WgpuHost.upload_pbr_bc3_mips(r.handle, bank, slot, mip_count, bc3_bytes)
+}
+
+/// Uploads an RGBA8 image into PBR texture bank `0=albedo`, `1=normal`, `2=aux` with automatic mipmap generation & BC3 compression.
+pub fn Renderer.upload_pbr_rgba(r: Renderer, bank: u32, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.upload_pbr_rgba(r.handle, bank, slot, width, height, rgba) == 1u32
+}
+
+/// Uploads up to 4096 additive HDR VFX primitives (bolts, fireballs, shockwave rings) for Pass 3b.
+pub fn Renderer.set_vfx(r: Renderer, vfx: [VfxInstanceGpu]) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.set_vfx(r.handle, vfx) == 1u32
+}
+
+pub fn Renderer.render_scene_rgba8(
+    r: Renderer,
+    params: SceneParamsGpu,
+    frustum_planes: [f32],
+    instances: [threert_scene.InstanceGpu],
+    mesh_offsets: [u32],
+    mesh_counts: [u32],
+    lights: [threert_scene.PointLightGpu],
+    mut rgba_out: [u8],
+    mut stats_out: FrameStats,
+) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.render_scene_rgba8(
+        r.handle,
+        params,
+        frustum_planes,
+        instances,
+        mesh_offsets,
+        mesh_counts,
+        lights,
+        mut rgba_out,
+        mut stats_out,
+    ) == 1u32
+}
+
+pub fn Renderer.attach_surface_hwnd(
+    r: Renderer,
+    hwnd: u64,
+    hinstance: u64,
+    width: u32,
+    height: u32,
+    vsync: bool,
+) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 || hwnd == 0u64 { return false }
+    WgpuHost.attach_surface_hwnd(r.handle, hwnd, hinstance, width, height, if vsync { 1u32 } else { 0u32 }) == 1u32
+}
+
+pub fn Renderer.resize_surface(r: Renderer, width: u32, height: u32, vsync: bool) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.resize_surface(r.handle, width, height, if vsync { 1u32 } else { 0u32 }) == 1u32
+}
+
+pub fn Renderer.detach_surface(r: Renderer) needs { WgpuHost } {
+    if r.handle != 0u64 {
+        WgpuHost.detach_surface(r.handle)
+    }
+}
+
+pub fn Renderer.surface_format(r: Renderer) -> u32 needs { WgpuHost } {
+    if r.handle == 0u64 { 0u32 } else { WgpuHost.surface_format(r.handle) }
+}
+
+pub fn Renderer.render_scene_present(
+    r: Renderer,
+    params: SceneParamsGpu,
+    frustum_planes: [f32],
+    instances: [threert_scene.InstanceGpu],
+    mesh_offsets: [u32],
+    mesh_counts: [u32],
+    lights: [threert_scene.PointLightGpu],
+    mut stats_out: FrameStats,
+) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.render_scene_present(
+        r.handle,
+        params,
+        frustum_planes,
+        instances,
+        mesh_offsets,
+        mesh_counts,
+        lights,
+        mut stats_out,
+    ) == 1u32
+}
+
+pub fn create_hidden_hwnd(width: u32, height: u32) -> u64 needs { WgpuHost } {
+    WgpuHost.create_hidden_hwnd(width, height)
+}
+
+pub fn destroy_hidden_hwnd(hwnd: u64) needs { WgpuHost } {
+    WgpuHost.destroy_hidden_hwnd(hwnd)
+}
+
+pub fn Renderer.bench_scene_gpu(
+    r: Renderer,
+    frames: u32,
+    params: SceneParamsGpu,
+    frustum_planes: [f32],
+    instances: [threert_scene.InstanceGpu],
+    mesh_offsets: [u32],
+    mesh_counts: [u32],
+    lights: [threert_scene.PointLightGpu],
+    mut stats_out: FrameStats,
+) -> bool needs { WgpuHost } {
+    if r.handle == 0u64 { return false }
+    WgpuHost.bench_scene_gpu(
+        r.handle,
+        frames,
+        params,
+        frustum_planes,
+        instances,
+        mesh_offsets,
+        mesh_counts,
+        lights,
+        mut stats_out,
+    ) == 1u32
+}
+
+pub fn Renderer.close(mut r: Renderer) needs { WgpuHost } {
+    if r.handle != 0u64 {
+        WgpuHost.destroy(r.handle)
+        r.handle = 0u64
+    }
+}

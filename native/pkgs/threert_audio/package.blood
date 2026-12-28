@@ -1,0 +1,22 @@
+/// Native 3D Spatial Audio Engine (`threert_audio`) built on `miniaudio` + dynamic Valve Steam Audio v4.8.1 (`phonon.dll`).
+Package {
+    name: "threert_audio"
+    deps: [
+        Dep { name: "threert_math" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["tr_audio_*"]
+        windows: Link {
+            c_sources: ["c/audio_shim.c"]
+            include_dirs: ["c", "vendor/miniaudio", "vendor/steamaudio"]
+            c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare"]
+            libs: ["ole32", "advapi32", "user32"]
+        }
+        linux: Link {
+            c_sources: ["c/audio_shim.c"]
+            include_dirs: ["c", "vendor/miniaudio", "vendor/steamaudio"]
+            c_flags: ["-std=c11", "-O2", "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare"]
+            libs: ["dl", "pthread", "m"]
+        }
+    } }
+}

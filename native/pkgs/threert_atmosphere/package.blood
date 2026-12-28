@@ -1,0 +1,6 @@
+/// Pure-Blood Bruneton Atmospheric Scattering LUTs & Orbital Sky / Curved Terrain / 3D Cloud Generators (`threert_atmosphere`).
+/// Game-agnostic engine package promoted from `threert/tools/blood-wasm-poc/`.
+/// Zero FFI, zero unsafe, zero host imports.
+Package {
+    name: "threert_atmosphere"
+}

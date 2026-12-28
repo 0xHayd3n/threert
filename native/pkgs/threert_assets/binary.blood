@@ -1,0 +1,290 @@
+/// Shared little-endian binary readers, canonical VFS path normalization, and FNV-1a hashes.
+namespace threert_assets
+
+pub const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3u64
+pub const FNV32_OFFSET: u32 = 0x811c_9dc5u32
+pub const FNV32_PRIME: u32 = 0x0100_0193u32
+
+@inline @overflow(wrap)
+pub fn read_u16_le(b: [u8], o: u64) -> u16 {
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16)
+}
+
+@inline @overflow(wrap)
+pub fn read_i16_le(b: [u8], o: u64) -> i16 {
+    read_u16_le(b, o).to_i16()
+}
+
+@inline @overflow(wrap)
+pub fn read_u32_le(b: [u8], o: u64) -> u32 {
+    b[o].to_u32()
+        | (b[o + 1u64].to_u32() << 8u32)
+        | (b[o + 2u64].to_u32() << 16u32)
+        | (b[o + 3u64].to_u32() << 24u32)
+}
+
+@inline @overflow(wrap)
+pub fn read_i32_le(b: [u8], o: u64) -> i32 {
+    read_u32_le(b, o).to_i32()
+}
+
+@inline @overflow(wrap)
+pub fn read_u64_le(b: [u8], o: u64) -> u64 {
+    read_u32_le(b, o).to_u64() | (read_u32_le(b, o + 4u64).to_u64() << 32u64)
+}
+
+@inline @overflow(wrap)
+pub fn read_f32_le(b: [u8], o: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, o))
+}
+
+@inline @overflow(wrap)
+pub fn write_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+@inline @overflow(wrap)
+pub fn write_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline @overflow(wrap)
+pub fn write_u64_le(mut out: Vec<u8>, v: u64) {
+    write_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    write_u32_le(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+@inline @overflow(wrap)
+pub fn write_f32_le(mut out: Vec<u8>, v: f32) {
+    write_u32_le(mut out, std.f32.to_bits(v))
+}
+
+@inline @overflow(wrap)
+pub fn put_u32_le(mut dst: [u8], o: u64, v: u32) {
+    dst[o] = (v & 0xffu32).to_u8()
+    dst[o + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[o + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[o + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Reads an ASCII / UTF-8 NUL-terminated string from `b[start..end]`, substituting non-ASCII bytes safely.
+pub fn read_cstr(b: [u8], start: u64, end: u64) -> str {
+    let lim = if end > b.len() { b.len() } else { end }
+    if start >= lim { return "" }
+    let out = Vec.with_capacity<u8>(lim - start)
+    let i = start
+    while i < lim {
+        let c = b[i]
+        if c == 0u8 { break }
+        if c >= 32u8 && c < 127u8 {
+            out.push(c)
+        } else if c == 9u8 || c == 10u8 || c == 13u8 {
+            out.push(c)
+        }
+        i = i + 1u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Reads a UTF-16LE string from `b[start..end]` down to NUL into ASCII/UTF-8.
+pub fn read_utf16_le(b: [u8], start: u64, end: u64) -> str {
+    let lim = if end > b.len() { b.len() } else { end }
+    let out = Vec.new<u8>()
+    let i = start
+    while i + 2u64 <= lim {
+        let ch = read_u16_le(b, i)
+        if ch == 0u16 { break }
+        if ch >= 32u16 && ch < 127u16 {
+            out.push(ch.to_u8())
+        }
+        i = i + 2u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+@inline @overflow(wrap)
+pub fn ascii_upper_byte(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+@inline @overflow(wrap)
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ascii_lower_byte(s.byte(i)))
+        i = i + 1u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Canonicalizes a VFS path (`/` -> `\`, ASCII uppercase, collapsed/trimmed leading slashes).
+@overflow(wrap)
+pub fn canonical_vfs_path(path: str) -> str {
+    let n = path.len()
+    let out = Vec.with_capacity<u8>(n)
+    let prev_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        let raw = path.byte(i)
+        let c = if raw == 47u8 { 92u8 } else { ascii_upper_byte(raw) }
+        if c == 92u8 {
+            if out.len() == 0u64 || prev_slash {
+                i = i + 1u64
+                continue
+            }
+            prev_slash = true
+        } else {
+            prev_slash = false
+        }
+        out.push(c)
+        i = i + 1u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// ASCII case-insensitive substring check.
+pub fn ascii_contains_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let lim = hn - nn
+    let i: u64 = 0u64
+    while i <= lim {
+        let j: u64 = 0u64
+        let ok = true
+        while j < nn {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// ASCII case-insensitive suffix check.
+pub fn ascii_ends_with_ci(s: str, suffix: str) -> bool {
+    let sn = s.len()
+    let nn = suffix.len()
+    if nn > sn { return false }
+    let start = sn - nn
+    let i: u64 = 0u64
+    while i < nn {
+        if ascii_lower_byte(s.byte(start + i)) != ascii_lower_byte(suffix.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// ASCII case-insensitive exact equality.
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    let an = a.len()
+    let bn = b.len()
+    if an != bn { return false }
+    let i: u64 = 0u64
+    while i < an {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// FNV-1a 32-bit hash over `data[start..end)`.
+@overflow(wrap)
+pub fn fnv1a_32(data: [u8], start: u64, end: u64) -> u32 {
+    let h = FNV32_OFFSET
+    let i = start
+    while i < end {
+        h = (h ^ data[i].to_u32()) * FNV32_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+/// FNV-1a 64-bit hash over canonical VFS path bytes.
+@overflow(wrap)
+pub fn fnv1a_64_canonical(path: [u8], start: u64, len: u64) -> u64 {
+    let h = FNV64_OFFSET
+    let end = start + len
+    let emitted: u64 = 0u64
+    let prev_slash = false
+    let i = start
+    while i < end {
+        let raw = path[i]
+        let c = if raw == 47u8 { 92u8 } else { ascii_upper_byte(raw) }
+        if c == 92u8 {
+            if emitted == 0u64 || prev_slash {
+                i = i + 1u64
+                continue
+            }
+            prev_slash = true
+        } else {
+            prev_slash = false
+        }
+        h = (h ^ c.to_u64()) * FNV64_PRIME
+        emitted = emitted + 1u64
+        i = i + 1u64
+    }
+    h
+}
+
+/// FNV-1a 64-bit hash over canonical VFS path string.
+@overflow(wrap)
+pub fn fnv1a_64_canonical_str(path: str) -> u64 {
+    let h = FNV64_OFFSET
+    let end = path.len()
+    let emitted: u64 = 0u64
+    let prev_slash = false
+    let i: u64 = 0u64
+    while i < end {
+        let raw = path.byte(i)
+        let c = if raw == 47u8 { 92u8 } else { ascii_upper_byte(raw) }
+        if c == 92u8 {
+            if emitted == 0u64 || prev_slash {
+                i = i + 1u64
+                continue
+            }
+            prev_slash = true
+        } else {
+            prev_slash = false
+        }
+        h = (h ^ c.to_u64()) * FNV64_PRIME
+        emitted = emitted + 1u64
+        i = i + 1u64
+    }
+    h
+}
+
+/// Strips directory prefix from a path (`/` or `\`) and returns the basename.
+pub fn path_basename(path: str) -> str {
+    let n = path.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = path.byte(i)
+        if c == 47u8 || c == 92u8 {
+            last = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if last >= n { return "" }
+    let out = Vec.with_capacity<u8>(n - last)
+    let k = last
+    while k < n { out.push(path.byte(k)); k = k + 1u64 }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => "" }
+}

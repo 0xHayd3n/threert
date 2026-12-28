@@ -1,0 +1,545 @@
+/// Pure-Blood zero-`unsafe` image decoders:
+/// - `.DDS` (BC1/DXT1, BC2/DXT3, BC3/DXT5, BC4/ATI1, BC5/ATI2 normal-Z reconstruct, DX10, uncompressed 24/32bpp)
+/// - `.TGA` (uncompressed & RLE, 8/24/32bpp, top-down & bottom-up)
+/// - `.HDR` (Radiance RGBE flat & new-style RLE)
+namespace threert_assets
+
+pub struct ImageRgba {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8> // tight RGBA8 row-major (width * height * 4 bytes)
+}
+
+pub struct HdrImage {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<f32> // tight linear RGB f32 (width * height * 3 floats)
+}
+
+@inline @overflow(wrap)
+priv fn decode_rgb565(c: u32) -> (u8, u8, u8) {
+    let r5 = (c >> 11u32) & 31u32
+    let g6 = (c >> 5u32) & 63u32
+    let b5 = c & 31u32
+    (
+        ((r5 << 3u32) | (r5 >> 2u32)).to_u8(),
+        ((g6 << 2u32) | (g6 >> 4u32)).to_u8(),
+        ((b5 << 3u32) | (b5 >> 2u32)).to_u8(),
+    )
+}
+
+/// Decodes BC1 (DXT1, `mode == 1`), BC2 (DXT3, `mode == 2`), or BC3 (DXT5, `mode == 3`)
+/// directly into caller-owned `out` RGBA8 buffer with zero heap allocations.
+@overflow(wrap)
+pub fn decode_bc123_into(blocks: [u8], width: u32, height: u32, mode: u32, mut out: [u8]) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 || w > 8192u64 || h > 8192u64 { return false }
+    let out_bytes = w * h * 4u64
+    let bx = (w + 3u64) >> 2u64
+    let by = (h + 3u64) >> 2u64
+    let bsize: u64 = if mode == 1u32 { 8u64 } else { 16u64 }
+    if blocks.len() < bx * by * bsize || out.len() < out_bytes { return false }
+
+    let row_stride = w * 4u64
+    let i: u64 = 0u64
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let alpha_tbl: [u8; 8] = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+            let sel: u64 = 0u64
+            let dxt3_alpha_off: u64 = i
+            if mode == 2u32 {
+                // DXT3 / BC2: 8 bytes of 4-bit explicit alpha precede 8-byte color block
+                i = i + 8u64
+            } else if mode == 3u32 {
+                let a0 = blocks[i].to_u32()
+                let a1 = blocks[i + 1u64].to_u32()
+                alpha_tbl[0u64] = a0.to_u8()
+                alpha_tbl[1u64] = a1.to_u8()
+                if a0 > a1 {
+                    alpha_tbl[2u64] = ((6u32 * a0 + a1) / 7u32).to_u8()
+                    alpha_tbl[3u64] = ((5u32 * a0 + 2u32 * a1) / 7u32).to_u8()
+                    alpha_tbl[4u64] = ((4u32 * a0 + 3u32 * a1) / 7u32).to_u8()
+                    alpha_tbl[5u64] = ((3u32 * a0 + 4u32 * a1) / 7u32).to_u8()
+                    alpha_tbl[6u64] = ((2u32 * a0 + 5u32 * a1) / 7u32).to_u8()
+                    alpha_tbl[7u64] = ((a0 + 6u32 * a1) / 7u32).to_u8()
+                } else {
+                    alpha_tbl[2u64] = ((4u32 * a0 + a1) / 5u32).to_u8()
+                    alpha_tbl[3u64] = ((3u32 * a0 + 2u32 * a1) / 5u32).to_u8()
+                    alpha_tbl[4u64] = ((2u32 * a0 + 3u32 * a1) / 5u32).to_u8()
+                    alpha_tbl[5u64] = ((a0 + 4u32 * a1) / 5u32).to_u8()
+                    alpha_tbl[6u64] = 0u8
+                    alpha_tbl[7u64] = 255u8
+                }
+                sel = read_u32_le(blocks, i + 2u64).to_u64() | (read_u16_le(blocks, i + 6u64).to_u64() << 32u64)
+                i = i + 8u64
+            }
+
+            let c0 = read_u16_le(blocks, i).to_u32()
+            let c1 = read_u16_le(blocks, i + 2u64).to_u32()
+            let (r0, g0, b0) = decode_rgb565(c0)
+            let (r1, g1, b1) = decode_rgb565(c1)
+            let cr: [u8; 4] = [r0, r1, 0u8, 0u8]
+            let cg: [u8; 4] = [g0, g1, 0u8, 0u8]
+            let cb: [u8; 4] = [b0, b1, 0u8, 0u8]
+            let ca: [u8; 4] = [255u8, 255u8, 255u8, 0u8]
+
+            if mode != 1u32 || c0 > c1 {
+                cr[2u64] = ((r0.to_u32() * 2u32 + r1.to_u32()) / 3u32).to_u8()
+                cg[2u64] = ((g0.to_u32() * 2u32 + g1.to_u32()) / 3u32).to_u8()
+                cb[2u64] = ((b0.to_u32() * 2u32 + b1.to_u32()) / 3u32).to_u8()
+                cr[3u64] = ((r0.to_u32() + r1.to_u32() * 2u32) / 3u32).to_u8()
+                cg[3u64] = ((g0.to_u32() + g1.to_u32() * 2u32) / 3u32).to_u8()
+                cb[3u64] = ((b0.to_u32() + b1.to_u32() * 2u32) / 3u32).to_u8()
+                ca[3u64] = 255u8
+            } else {
+                cr[2u64] = ((r0.to_u32() + r1.to_u32()) >> 1u32).to_u8()
+                cg[2u64] = ((g0.to_u32() + g1.to_u32()) >> 1u32).to_u8()
+                cb[2u64] = ((b0.to_u32() + b1.to_u32()) >> 1u32).to_u8()
+            }
+
+            let codes = read_u32_le(blocks, i + 4u64)
+            let k: u64 = 0u64
+            while k < 16u64 {
+                let px = x + (k & 3u64)
+                let py = y + (k >> 2u64)
+                if px < w && py < h {
+                    let ci = ((codes >> (k.to_u32() * 2u32)) & 3u32).to_u64()
+                    let dst = py * row_stride + px * 4u64
+                    out[dst] = cr[ci]
+                    out[dst + 1u64] = cg[ci]
+                    out[dst + 2u64] = cb[ci]
+                    let a_val: u8 = if mode == 3u32 {
+                        alpha_tbl[(sel >> (k * 3u64)) & 7u64]
+                    } else if mode == 2u32 {
+                        let ab = blocks[dxt3_alpha_off + (k >> 1u64)]
+                        let nib = if (k & 1u64) == 0u64 { ab & 0x0fu8 } else { ab >> 4u8 }
+                        nib | (nib << 4u8)
+                    } else {
+                        ca[ci]
+                    }
+                    out[dst + 3u64] = a_val
+                }
+                k = k + 1u64
+            }
+            i = i + 8u64
+            x = x + 4u64
+        }
+        y = y + 4u64
+    }
+    true
+}
+
+/// Decodes BC4 (ATI1, `channels == 1`) or BC5 (ATI2, `channels == 2`) into RGBA8.
+/// For BC4, writes `(r, r, r, 255)`. For BC5, reconstructs unit normal `z = sqrt(1 - nx^2 - ny^2)`.
+@overflow(wrap)
+pub fn decode_rgtc_rgba_into(blocks: [u8], width: u32, height: u32, channels: u64, mut out: [u8]) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 || w > 8192u64 || h > 8192u64 { return false }
+    let bx = (w + 3u64) >> 2u64
+    let by = (h + 3u64) >> 2u64
+    if blocks.len() < bx * by * 8u64 * channels || out.len() < w * h * 4u64 { return false }
+
+    let row_stride = w * 4u64
+    let p: u64 = 0u64
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let ch_vals: [u8; 32] = [0u8; 32]
+            let c: u64 = 0u64
+            while c < channels {
+                let a = blocks[p].to_u32()
+                let b = blocks[p + 1u64].to_u32()
+                let tbl: [u8; 8] = [a.to_u8(), b.to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+                if a > b {
+                    tbl[2u64] = ((6u32 * a + b) / 7u32).to_u8()
+                    tbl[3u64] = ((5u32 * a + 2u32 * b) / 7u32).to_u8()
+                    tbl[4u64] = ((4u32 * a + 3u32 * b) / 7u32).to_u8()
+                    tbl[5u64] = ((3u32 * a + 4u32 * b) / 7u32).to_u8()
+                    tbl[6u64] = ((2u32 * a + 5u32 * b) / 7u32).to_u8()
+                    tbl[7u64] = ((a + 6u32 * b) / 7u32).to_u8()
+                } else {
+                    tbl[2u64] = ((4u32 * a + b) / 5u32).to_u8()
+                    tbl[3u64] = ((3u32 * a + 2u32 * b) / 5u32).to_u8()
+                    tbl[4u64] = ((2u32 * a + 3u32 * b) / 5u32).to_u8()
+                    tbl[5u64] = ((a + 4u32 * b) / 5u32).to_u8()
+                }
+                let sel = read_u32_le(blocks, p + 2u64).to_u64() | (read_u16_le(blocks, p + 6u64).to_u64() << 32u64)
+                let k: u64 = 0u64
+                while k < 16u64 {
+                    ch_vals[c * 16u64 + k] = tbl[(sel >> (k * 3u64)) & 7u64]
+                    k = k + 1u64
+                }
+                p = p + 8u64
+                c = c + 1u64
+            }
+            let k: u64 = 0u64
+            while k < 16u64 {
+                let px = x + (k & 3u64)
+                let py = y + (k >> 2u64)
+                if px < w && py < h {
+                    let dst = py * row_stride + px * 4u64
+                    let r = ch_vals[k]
+                    if channels == 1u64 {
+                        out[dst] = r
+                        out[dst + 1u64] = r
+                        out[dst + 2u64] = r
+                        out[dst + 3u64] = 255u8
+                    } else {
+                        let g = ch_vals[16u64 + k]
+                        let nx = r.to_f32() / 127.5f32 - 1.0f32
+                        let ny = g.to_f32() / 127.5f32 - 1.0f32
+                        let nz = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - nx * nx - ny * ny))
+                        let zb = std.f32.clamp(nz * 127.5f32 + 127.5f32, 0.0f32, 255.0f32).to_u8()
+                        out[dst] = r
+                        out[dst + 1u64] = g
+                        out[dst + 2u64] = zb
+                        out[dst + 3u64] = 255u8
+                    }
+                }
+                k = k + 1u64
+            }
+            x = x + 4u64
+        }
+        y = y + 4u64
+    }
+    true
+}
+
+@inline @overflow(wrap)
+priv fn extract_masked_u8(val: u32, mask: u32) -> u8 {
+    if mask == 0u32 { return 255u8 }
+    let shift: u32 = 0u32
+    let m = mask
+    while (m & 1u32) == 0u32 && shift < 32u32 {
+        m = m >> 1u32
+        shift = shift + 1u32
+    }
+    let raw = (val & mask) >> shift
+    if m == 255u32 { raw.to_u8() } else if m > 0u32 { ((raw * 255u32) / m).to_u8() } else { 0u8 }
+}
+
+/// Decodes a `.DDS` file (mip 0) into tight RGBA8 `ImageRgba`.
+/// Supports BC1/DXT1, BC2/DXT3, BC3/DXT5, BC4/ATI1, BC5/ATI2, DX10, and uncompressed 24/32-bit RGB/BGRA/RGBA.
+@overflow(wrap)
+pub fn decode_dds(data: [u8]) -> Option<ImageRgba> {
+    if data.len() < 128u64 { return .None }
+    if read_u32_le(data, 0u64) != 0x2053_4444u32 { return .None } // "DDS "
+    let height = read_u32_le(data, 12u64)
+    let width = read_u32_le(data, 16u64)
+    if width == 0u32 || height == 0u32 || width > 8192u32 || height > 8192u32 { return .None }
+
+    let pf_flags = read_u32_le(data, 80u64)
+    let fourcc = read_u32_le(data, 84u64)
+    let rgb_bits = read_u32_le(data, 88u64)
+    let r_mask = read_u32_le(data, 92u64)
+    let g_mask = read_u32_le(data, 96u64)
+    let b_mask = read_u32_le(data, 100u64)
+    let a_mask = read_u32_le(data, 104u64)
+
+    let data_off: u64 = 128u64
+    let mode: u32 = 0u32 // 1=BC1, 2=BC2, 3=BC3, 4=BC4, 5=BC5, 10=RGBA8, 11=BGRA8, 12=uncomp
+    if (pf_flags & 4u32) != 0u32 {
+        if fourcc == 0x3154_5844u32 { mode = 1u32 }      // DXT1
+        else if fourcc == 0x3354_5844u32 { mode = 2u32 } // DXT3
+        else if fourcc == 0x3554_5844u32 { mode = 3u32 } // DXT5
+        else if fourcc == 0x3149_5441u32 || fourcc == 0x5534_4342u32 { mode = 4u32 } // ATI1 / BC4U
+        else if fourcc == 0x3249_5441u32 || fourcc == 0x5535_4342u32 { mode = 5u32 } // ATI2 / BC5U
+        else if fourcc == 0x3031_5844u32 { // DX10
+            if data.len() < 148u64 { return .None }
+            let dxgi = read_u32_le(data, 128u64)
+            data_off = 148u64
+            if dxgi == 70u32 || dxgi == 71u32 || dxgi == 72u32 { mode = 1u32 }
+            else if dxgi == 73u32 || dxgi == 74u32 || dxgi == 75u32 { mode = 2u32 }
+            else if dxgi == 76u32 || dxgi == 77u32 || dxgi == 78u32 { mode = 3u32 }
+            else if dxgi == 79u32 || dxgi == 80u32 || dxgi == 81u32 { mode = 4u32 }
+            else if dxgi == 82u32 || dxgi == 83u32 || dxgi == 84u32 { mode = 5u32 }
+            else if dxgi == 28u32 || dxgi == 29u32 { mode = 10u32 }
+            else if dxgi == 87u32 || dxgi == 91u32 { mode = 11u32 }
+            else { return .None }
+        } else {
+            return .None
+        }
+    } else if (pf_flags & 0x40u32) != 0u32 {
+        mode = 12u32
+    } else {
+        return .None
+    }
+
+    let n_pix = width.to_u64() * height.to_u64()
+    let out = Vec.with_capacity<u8>(n_pix * 4u64)
+    let z: u64 = 0u64
+    while z < n_pix * 4u64 { out.push(0u8); z = z + 1u64 }
+    let payload = data[data_off..data.len()]
+
+    if mode >= 1u32 && mode <= 3u32 {
+        if !decode_bc123_into(payload, width, height, mode, mut out.items.slice_mut(0u64, n_pix * 4u64)) {
+            return .None
+        }
+        return .Some(ImageRgba { width, height, pixels: move out })
+    }
+    if mode == 4u32 || mode == 5u32 {
+        let ch: u64 = if mode == 4u32 { 1u64 } else { 2u64 }
+        if !decode_rgtc_rgba_into(payload, width, height, ch, mut out.items.slice_mut(0u64, n_pix * 4u64)) {
+            return .None
+        }
+        return .Some(ImageRgba { width, height, pixels: move out })
+    }
+    if mode == 10u32 || mode == 11u32 {
+        if payload.len() < n_pix * 4u64 { return .None }
+        let i: u64 = 0u64
+        while i < n_pix {
+            let p = i * 4u64
+            if mode == 10u32 {
+                out[p] = payload[p]; out[p + 1u64] = payload[p + 1u64]; out[p + 2u64] = payload[p + 2u64]; out[p + 3u64] = payload[p + 3u64]
+            } else {
+                out[p] = payload[p + 2u64]; out[p + 1u64] = payload[p + 1u64]; out[p + 2u64] = payload[p]; out[p + 3u64] = payload[p + 3u64]
+            }
+            i = i + 1u64
+        }
+        return .Some(ImageRgba { width, height, pixels: move out })
+    }
+    // Uncompressed masked RGB/RGBA (24 or 32 bpp)
+    let bpp = (rgb_bits / 8u32).to_u64()
+    if (bpp != 3u64 && bpp != 4u64) || payload.len() < n_pix * bpp { return .None }
+    let i: u64 = 0u64
+    while i < n_pix {
+        let sp = i * bpp
+        let dp = i * 4u64
+        let v: u32 = if bpp == 4u64 {
+            read_u32_le(payload, sp)
+        } else {
+            payload[sp].to_u32() | (payload[sp + 1u64].to_u32() << 8u32) | (payload[sp + 2u64].to_u32() << 16u32)
+        }
+        out[dp] = extract_masked_u8(v, r_mask)
+        out[dp + 1u64] = extract_masked_u8(v, g_mask)
+        out[dp + 2u64] = extract_masked_u8(v, b_mask)
+        out[dp + 3u64] = if a_mask != 0u32 { extract_masked_u8(v, a_mask) } else { 255u8 }
+        i = i + 1u64
+    }
+    .Some(ImageRgba { width, height, pixels: move out })
+}
+
+/// Decodes a `.TGA` image (uncompressed types 2/3 or RLE types 10/11, 8/24/32bpp) into top-down RGBA8.
+@overflow(wrap)
+pub fn decode_tga(data: [u8]) -> Option<ImageRgba> {
+    if data.len() < 18u64 { return .None }
+    let id_len = data[0u64].to_u64()
+    let cmap_type = data[1u64]
+    let img_type = data[2u64]
+    let width = read_u16_le(data, 12u64).to_u32()
+    let height = read_u16_le(data, 14u64).to_u32()
+    let bpp = data[16u64].to_u64()
+    let desc = data[17u64]
+    if cmap_type != 0u8 || width == 0u32 || height == 0u32 || width > 8192u32 || height > 8192u32 { return .None }
+    if bpp != 8u64 && bpp != 24u64 && bpp != 32u64 { return .None }
+    let rle = img_type == 10u8 || img_type == 11u8
+    if img_type != 2u8 && img_type != 3u8 && !rle { return .None }
+
+    let bytes_pp = bpp / 8u64
+    let n_pix = width.to_u64() * height.to_u64()
+    let out = Vec.with_capacity<u8>(n_pix * 4u64)
+    let z: u64 = 0u64
+    while z < n_pix * 4u64 { out.push(0u8); z = z + 1u64 }
+
+    let top_origin = (desc & 0x20u8) != 0u8
+    let p = 18u64 + id_len
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let idx: u64 = 0u64
+
+    while idx < n_pix {
+        if rle {
+            if p >= data.len() { return .None }
+            let hdr = data[p]
+            p = p + 1u64
+            let run = (hdr & 0x7fu8).to_u64() + 1u64
+            if (hdr & 0x80u8) != 0u8 {
+                if p + bytes_pp > data.len() { return .None }
+                let (r, g, b, a) = if bytes_pp == 1u64 {
+                    (data[p], data[p], data[p], 255u8)
+                } else if bytes_pp == 3u64 {
+                    (data[p + 2u64], data[p + 1u64], data[p], 255u8)
+                } else {
+                    (data[p + 2u64], data[p + 1u64], data[p], data[p + 3u64])
+                }
+                p = p + bytes_pp
+                let k: u64 = 0u64
+                while k < run && idx < n_pix {
+                    let row = idx / w
+                    let col = idx - row * w
+                    let dst_y = if top_origin { row } else { h - 1u64 - row }
+                    let dp = (dst_y * w + col) * 4u64
+                    out[dp] = r; out[dp + 1u64] = g; out[dp + 2u64] = b; out[dp + 3u64] = a
+                    idx = idx + 1u64
+                    k = k + 1u64
+                }
+            } else {
+                let k: u64 = 0u64
+                while k < run && idx < n_pix {
+                    if p + bytes_pp > data.len() { return .None }
+                    let (r, g, b, a) = if bytes_pp == 1u64 {
+                        (data[p], data[p], data[p], 255u8)
+                    } else if bytes_pp == 3u64 {
+                        (data[p + 2u64], data[p + 1u64], data[p], 255u8)
+                    } else {
+                        (data[p + 2u64], data[p + 1u64], data[p], data[p + 3u64])
+                    }
+                    p = p + bytes_pp
+                    let row = idx / w
+                    let col = idx - row * w
+                    let dst_y = if top_origin { row } else { h - 1u64 - row }
+                    let dp = (dst_y * w + col) * 4u64
+                    out[dp] = r; out[dp + 1u64] = g; out[dp + 2u64] = b; out[dp + 3u64] = a
+                    idx = idx + 1u64
+                    k = k + 1u64
+                }
+            }
+        } else {
+            if p + bytes_pp > data.len() { return .None }
+            let (r, g, b, a) = if bytes_pp == 1u64 {
+                (data[p], data[p], data[p], 255u8)
+            } else if bytes_pp == 3u64 {
+                (data[p + 2u64], data[p + 1u64], data[p], 255u8)
+            } else {
+                (data[p + 2u64], data[p + 1u64], data[p], data[p + 3u64])
+            }
+            p = p + bytes_pp
+            let row = idx / w
+            let col = idx - row * w
+            let dst_y = if top_origin { row } else { h - 1u64 - row }
+            let dp = (dst_y * w + col) * 4u64
+            out[dp] = r; out[dp + 1u64] = g; out[dp + 2u64] = b; out[dp + 3u64] = a
+            idx = idx + 1u64
+        }
+    }
+    .Some(ImageRgba { width, height, pixels: move out })
+}
+
+/// Auto-detects `.DDS` vs `.TGA` and decodes to tight RGBA8.
+pub fn decode_texture_auto(data: [u8]) -> Option<ImageRgba> {
+    if data.len() >= 4u64 && read_u32_le(data, 0u64) == 0x2053_4444u32 {
+        decode_dds(data)
+    } else {
+        decode_tga(data)
+    }
+}
+
+/// Decodes a Radiance RGBE `.hdr` image (flat or new-style scanline RLE) into linear `f32` RGB.
+@overflow(wrap)
+pub fn decode_hdr_rgbe(data: [u8]) -> Option<HdrImage> {
+    let n = data.len()
+    if n < 16u64 { return .None }
+    // Find blank line ("\n\n") separating header from resolution string
+    let p: u64 = 0u64
+    let found_blank = false
+    while p + 1u64 < n {
+        if data[p] == 10u8 && data[p + 1u64] == 10u8 {
+            p = p + 2u64
+            found_blank = true
+            break
+        }
+        p = p + 1u64
+    }
+    if !found_blank { return .None }
+    // Read resolution line (e.g. "-Y 512 +X 1024\n")
+    let line_end = p
+    while line_end < n && data[line_end] != 10u8 { line_end = line_end + 1u64 }
+    if line_end >= n { return .None }
+    // Parse two positive integers in resolution line: first = height, second = width
+    let nums: [u32; 2] = [0u32, 0u32]
+    let num_idx: u64 = 0u64
+    let q = p
+    while q < line_end && num_idx < 2u64 {
+        if data[q] >= 48u8 && data[q] <= 57u8 {
+            let val: u32 = 0u32
+            while q < line_end && data[q] >= 48u8 && data[q] <= 57u8 {
+                val = val * 10u32 + (data[q] - 48u8).to_u32()
+                q = q + 1u64
+            }
+            nums[num_idx] = val
+            num_idx = num_idx + 1u64
+        } else {
+            q = q + 1u64
+        }
+    }
+    if num_idx < 2u64 || nums[0u64] == 0u32 || nums[1u64] == 0u32 { return .None }
+    let height = nums[0u64]
+    let width = nums[1u64]
+    if width > 8192u32 || height > 8192u32 { return .None }
+    p = line_end + 1u64
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let rgb = Vec.with_capacity<f32>(w * h * 3u64)
+    let z: u64 = 0u64
+    while z < w * h * 3u64 { rgb.push(0.0f32); z = z + 1u64 }
+    let scan = Vec.with_capacity<u8>(w * 4u64)
+    let s0: u64 = 0u64
+    while s0 < w * 4u64 { scan.push(0u8); s0 = s0 + 1u64 }
+
+    let y: u64 = 0u64
+    while y < h {
+        if p + 4u64 > n { return .None }
+        if data[p] == 2u8 && data[p + 1u64] == 2u8 && (data[p + 2u64].to_u64() << 8u64 | data[p + 3u64].to_u64()) == w {
+            // New-style per-channel RLE scanline
+            p = p + 4u64
+            let ch: u64 = 0u64
+            while ch < 4u64 {
+                let x: u64 = 0u64
+                while x < w {
+                    if p >= n { return .None }
+                    let code = data[p].to_u64()
+                    p = p + 1u64
+                    if code > 128u64 {
+                        let cnt = code - 128u64
+                        if p >= n || x + cnt > w { return .None }
+                        let val = data[p]
+                        p = p + 1u64
+                        let k: u64 = 0u64
+                        while k < cnt {
+                            scan[(x + k) * 4u64 + ch] = val
+                            k = k + 1u64
+                        }
+                        x = x + cnt
+                    } else {
+                        if code == 0u64 || p + code > n || x + code > w { return .None }
+                        let k: u64 = 0u64
+                        while k < code {
+                            scan[(x + k) * 4u64 + ch] = data[p + k]
+                            k = k + 1u64
+                        }
+                        p = p + code
+                        x = x + code
+                    }
+                }
+                ch = ch + 1u64
+            }
+        } else {
+            // Flat uncompressed RGBE scanline
+            if p + w * 4u64 > n { return .None }
+            let k: u64 = 0u64
+            while k < w * 4u64 { scan[k] = data[p + k]; k = k + 1u64 }
+            p = p + w * 4u64
+        }
+
+        let x: u64 = 0u64
+        while x < w {
+            let e = scan[x * 4u64 + 3u64].to_i32()
+            let dst = (y * w + x) * 3u64
+            if e > 0i32 {
+                let scale = std.f32.exp2((e - 136i32).to_f32())
+                rgb[dst] = (scan[x * 4u64].to_f32() + 0.5f32) * scale
+                rgb[dst + 1u64] = (scan[x * 4u64 + 1u64].to_f32() + 0.5f32) * scale
+                rgb[dst + 2u64] = (scan[x * 4u64 + 2u64].to_f32() + 0.5f32) * scale
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Some(HdrImage { width, height, rgb: move rgb })
+}

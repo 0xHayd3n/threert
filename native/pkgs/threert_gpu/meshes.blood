@@ -1,0 +1,280 @@
+/// Pure Blood procedural 3D mesh builders producing indexed `threert_wgpu.VertexGpu` buffers.
+namespace threert_gpu
+
+pub struct MeshData {
+    pub vertices: Vec<threert_wgpu.VertexGpu>
+    pub indices: Vec<u32>
+}
+
+priv fn push_flat_tri(
+    mut verts: Vec<threert_wgpu.VertexGpu>,
+    mut idxs: Vec<u32>,
+    a: threert_math.Vec3,
+    b: threert_math.Vec3,
+    c: threert_math.Vec3,
+) {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let n = e1.cross(e2).normalize()
+    let base = verts.len().to_u32()
+    verts.push(threert_wgpu.VertexGpu { pos: [a.x, a.y, a.z], normal: [n.x, n.y, n.z], uv: [0.0f32, 0.0f32] })
+    verts.push(threert_wgpu.VertexGpu { pos: [b.x, b.y, b.z], normal: [n.x, n.y, n.z], uv: [1.0f32, 0.0f32] })
+    verts.push(threert_wgpu.VertexGpu { pos: [c.x, c.y, c.z], normal: [n.x, n.y, n.z], uv: [0.5f32, 1.0f32] })
+    idxs.push(base)
+    idxs.push(base + 1u32)
+    idxs.push(base + 2u32)
+}
+
+priv fn push_quad(
+    mut verts: Vec<threert_wgpu.VertexGpu>,
+    mut idxs: Vec<u32>,
+    a: threert_math.Vec3,
+    b: threert_math.Vec3,
+    c: threert_math.Vec3,
+    d: threert_math.Vec3,
+) {
+    let n = b.sub(a).cross(c.sub(a)).normalize()
+    let base = verts.len().to_u32()
+    verts.push(threert_wgpu.VertexGpu { pos: [a.x, a.y, a.z], normal: [n.x, n.y, n.z], uv: [0.0f32, 0.0f32] })
+    verts.push(threert_wgpu.VertexGpu { pos: [b.x, b.y, b.z], normal: [n.x, n.y, n.z], uv: [1.0f32, 0.0f32] })
+    verts.push(threert_wgpu.VertexGpu { pos: [c.x, c.y, c.z], normal: [n.x, n.y, n.z], uv: [1.0f32, 1.0f32] })
+    verts.push(threert_wgpu.VertexGpu { pos: [d.x, d.y, d.z], normal: [n.x, n.y, n.z], uv: [0.0f32, 1.0f32] })
+    idxs.push(base); idxs.push(base + 1u32); idxs.push(base + 2u32)
+    idxs.push(base); idxs.push(base + 2u32); idxs.push(base + 3u32)
+}
+
+/// Mesh slot 0: Sharp faceted beveled wedge / dart hull with swept winglets.
+pub fn mesh_wedge_hull() -> MeshData {
+    let verts = Vec.with_capacity<threert_wgpu.VertexGpu>(48u64)
+    let idxs = Vec.with_capacity<u32>(48u64)
+
+    let nose = threert_math.Vec3.new(0.0f32, 0.05f32, 1.35f32)
+    let tail = threert_math.Vec3.new(0.0f32, 0.12f32, -1.05f32)
+    let top = threert_math.Vec3.new(0.0f32, 0.48f32, -0.10f32)
+    let bot = threert_math.Vec3.new(0.0f32, -0.28f32, 0.05f32)
+    let left = threert_math.Vec3.new(-0.68f32, 0.00f32, -0.20f32)
+    let right = threert_math.Vec3.new(0.68f32, 0.00f32, -0.20f32)
+    let wl_tip = threert_math.Vec3.new(-1.18f32, -0.08f32, -0.78f32)
+    let wl_root = threert_math.Vec3.new(-0.34f32, 0.08f32, -0.88f32)
+    let wr_tip = threert_math.Vec3.new(1.18f32, -0.08f32, -0.78f32)
+    let wr_root = threert_math.Vec3.new(0.34f32, 0.08f32, -0.88f32)
+
+    // Upper & lower fuselage (CCW outward winding)
+    push_flat_tri(mut verts, mut idxs, nose, right, top)
+    push_flat_tri(mut verts, mut idxs, nose, top, left)
+    push_flat_tri(mut verts, mut idxs, tail, top, right)
+    push_flat_tri(mut verts, mut idxs, tail, left, top)
+    push_flat_tri(mut verts, mut idxs, nose, bot, right)
+    push_flat_tri(mut verts, mut idxs, nose, left, bot)
+    push_flat_tri(mut verts, mut idxs, tail, right, bot)
+    push_flat_tri(mut verts, mut idxs, tail, bot, left)
+    // Swept winglets (double-sided)
+    push_flat_tri(mut verts, mut idxs, left, wl_root, wl_tip)
+    push_flat_tri(mut verts, mut idxs, left, wl_tip, wl_root)
+    push_flat_tri(mut verts, mut idxs, right, wr_tip, wr_root)
+    push_flat_tri(mut verts, mut idxs, right, wr_root, wr_tip)
+    // Dorsal crest
+    push_flat_tri(mut verts, mut idxs, top, tail, wl_root)
+    push_flat_tri(mut verts, mut idxs, top, wr_root, tail)
+
+    MeshData { vertices: move verts, indices: move idxs }
+}
+
+/// Mesh slot 1: Smooth-shaded UV sphere (for reactor cores, energy beacons, orbital nodes).
+pub fn mesh_uv_sphere(seg_u: u32, seg_v: u32, radius: f32) -> MeshData {
+    let su = if seg_u < 6u32 { 6u32 } else { seg_u }
+    let sv = if seg_v < 4u32 { 4u32 } else { seg_v }
+    let verts = Vec.with_capacity<threert_wgpu.VertexGpu>(((su + 1u32) * (sv + 1u32)).to_u64())
+    let idxs = Vec.with_capacity<u32>((su * sv * 6u32).to_u64())
+
+    let iv: u32 = 0u32
+    while iv <= sv {
+        let v = iv.to_f32() / sv.to_f32()
+        let phi = v * std.f32.PI
+        let (sp, cp) = std.f32.sin_cos(phi)
+        let iu: u32 = 0u32
+        while iu <= su {
+            let u = iu.to_f32() / su.to_f32()
+            let theta = u * std.f32.TAU
+            let (st, ct) = std.f32.sin_cos(theta)
+            let nx = sp * ct
+            let ny = cp
+            let nz = sp * st
+            verts.push(threert_wgpu.VertexGpu {
+                pos: [nx * radius, ny * radius, nz * radius]
+                normal: [nx, ny, nz]
+                uv: [u, v]
+            })
+            iu = iu + 1u32
+        }
+        iv = iv + 1u32
+    }
+
+    let stride = su + 1u32
+    let r: u32 = 0u32
+    while r < sv {
+        let c: u32 = 0u32
+        while c < su {
+            let a = r * stride + c
+            let b = a + 1u32
+            let d = (r + 1u32) * stride + c
+            let e = d + 1u32
+            idxs.push(a); idxs.push(d); idxs.push(b)
+            idxs.push(b); idxs.push(d); idxs.push(e)
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    MeshData { vertices: move verts, indices: move idxs }
+}
+
+/// Mesh slot 2: Tapered monolithic bastion / armored pylon tower (casts crisp directional shadows!).
+pub fn mesh_bastion_tower() -> MeshData {
+    let verts = Vec.with_capacity<threert_wgpu.VertexGpu>(48u64)
+    let idxs = Vec.with_capacity<u32>(72u64)
+
+    // Base plinth [-1..1] y=0..0.6, tapered shaft [-0.72..0.72] -> [-0.45..0.45] y=0.6..3.2, crown cap
+    let b0 = threert_math.Vec3.new(-1.0f32, 0.0f32, -1.0f32)
+    let b1 = threert_math.Vec3.new( 1.0f32, 0.0f32, -1.0f32)
+    let b2 = threert_math.Vec3.new( 1.0f32, 0.0f32,  1.0f32)
+    let b3 = threert_math.Vec3.new(-1.0f32, 0.0f32,  1.0f32)
+
+    let m0 = threert_math.Vec3.new(-0.78f32, 0.7f32, -0.78f32)
+    let m1 = threert_math.Vec3.new( 0.78f32, 0.7f32, -0.78f32)
+    let m2 = threert_math.Vec3.new( 0.78f32, 0.7f32,  0.78f32)
+    let m3 = threert_math.Vec3.new(-0.78f32, 0.7f32,  0.78f32)
+
+    let t0 = threert_math.Vec3.new(-0.46f32, 3.2f32, -0.46f32)
+    let t1 = threert_math.Vec3.new( 0.46f32, 3.2f32, -0.46f32)
+    let t2 = threert_math.Vec3.new( 0.46f32, 3.2f32,  0.46f32)
+    let t3 = threert_math.Vec3.new(-0.46f32, 3.2f32,  0.46f32)
+
+    let apex = threert_math.Vec3.new(0.0f32, 3.85f32, 0.0f32)
+
+    // Lower tier sides
+    push_quad(mut verts, mut idxs, b0, m0, m1, b1)
+    push_quad(mut verts, mut idxs, b1, m1, m2, b2)
+    push_quad(mut verts, mut idxs, b2, m2, m3, b3)
+    push_quad(mut verts, mut idxs, b3, m3, m0, b0)
+    // Upper tapered shaft
+    push_quad(mut verts, mut idxs, m0, t0, t1, m1)
+    push_quad(mut verts, mut idxs, m1, t1, t2, m2)
+    push_quad(mut verts, mut idxs, m2, t2, t3, m3)
+    push_quad(mut verts, mut idxs, m3, t3, t0, m0)
+    // Crown pyramid
+    push_flat_tri(mut verts, mut idxs, t0, apex, t1)
+    push_flat_tri(mut verts, mut idxs, t1, apex, t2)
+    push_flat_tri(mut verts, mut idxs, t2, apex, t3)
+    push_flat_tri(mut verts, mut idxs, t3, apex, t0)
+
+    MeshData { vertices: move verts, indices: move idxs }
+}
+
+/// Mesh slot 3: Segmented orbital torus ring (central command halo / gate).
+pub fn mesh_torus_ring(seg_u: u32, seg_v: u32, major_r: f32, minor_r: f32) -> MeshData {
+    let su = if seg_u < 8u32 { 8u32 } else { seg_u }
+    let sv = if seg_v < 6u32 { 6u32 } else { seg_v }
+    let verts = Vec.with_capacity<threert_wgpu.VertexGpu>(((su + 1u32) * (sv + 1u32)).to_u64())
+    let idxs = Vec.with_capacity<u32>((su * sv * 6u32).to_u64())
+
+    let iu: u32 = 0u32
+    while iu <= su {
+        let u = iu.to_f32() / su.to_f32()
+        let ua = u * std.f32.TAU
+        let (su_s, cu_s) = std.f32.sin_cos(ua)
+        let iv: u32 = 0u32
+        while iv <= sv {
+            let v = iv.to_f32() / sv.to_f32()
+            let va = v * std.f32.TAU
+            let (sv_s, cv_s) = std.f32.sin_cos(va)
+            let ring_r = major_r + minor_r * cv_s
+            let px = ring_r * cu_s
+            let py = minor_r * sv_s
+            let pz = ring_r * su_s
+            let nx = cv_s * cu_s
+            let ny = sv_s
+            let nz = cv_s * su_s
+            verts.push(threert_wgpu.VertexGpu {
+                pos: [px, py, pz]
+                normal: [nx, ny, nz]
+                uv: [u, v]
+            })
+            iv = iv + 1u32
+        }
+        iu = iu + 1u32
+    }
+
+    let stride = sv + 1u32
+    let i: u32 = 0u32
+    while i < su {
+        let j: u32 = 0u32
+        while j < sv {
+            let a = i * stride + j
+            let b = (i + 1u32) * stride + j
+            let c = b + 1u32
+            let d = a + 1u32
+            idxs.push(a); idxs.push(b); idxs.push(c)
+            idxs.push(a); idxs.push(c); idxs.push(d)
+            j = j + 1u32
+        }
+        i = i + 1u32
+    }
+    MeshData { vertices: move verts, indices: move idxs }
+}
+
+/// Mesh slot 4: Undulating 3D ground terrain pad that receives real directional PCF shadows & point lights!
+pub fn mesh_terrain_pad(cells: u32, half_extent: f32) -> MeshData {
+    let n = if cells < 2u32 { 2u32 } else { cells }
+    let stride = n + 1u32
+    let verts = Vec.with_capacity<threert_wgpu.VertexGpu>((stride * stride).to_u64())
+    let idxs = Vec.with_capacity<u32>((n * n * 6u32).to_u64())
+
+    let iz: u32 = 0u32
+    while iz <= n {
+        let vz = iz.to_f32() / n.to_f32()
+        let z = (vz * 2.0f32 - 1.0f32) * half_extent
+        let ix: u32 = 0u32
+        while ix <= n {
+            let vx = ix.to_f32() / n.to_f32()
+            let x = (vx * 2.0f32 - 1.0f32) * half_extent
+            let r = std.f32.sqrt(x * x + z * z)
+            // Flat tactical landing basin near center, rolling dunes/ridges further out
+            let rim = std.f32.smoothstep(14.0f32, 42.0f32, r)
+            let y = rim * (1.8f32 * std.f32.sin(x * 0.14f32) * std.f32.cos(z * 0.14f32) + 0.9f32 * std.f32.cos(r * 0.18f32))
+            // Analytic-ish finite-difference normal
+            let eps = 0.25f32
+            let rx = std.f32.sqrt((x + eps) * (x + eps) + z * z)
+            let rimx = std.f32.smoothstep(14.0f32, 42.0f32, rx)
+            let yx = rimx * (1.8f32 * std.f32.sin((x + eps) * 0.14f32) * std.f32.cos(z * 0.14f32) + 0.9f32 * std.f32.cos(rx * 0.18f32))
+            let rz = std.f32.sqrt(x * x + (z + eps) * (z + eps))
+            let rimz = std.f32.smoothstep(14.0f32, 42.0f32, rz)
+            let yz = rimz * (1.8f32 * std.f32.sin(x * 0.14f32) * std.f32.cos((z + eps) * 0.14f32) + 0.9f32 * std.f32.cos(rz * 0.18f32))
+            let dx = threert_math.Vec3.new(eps, yx - y, 0.0f32)
+            let dz = threert_math.Vec3.new(0.0f32, yz - y, eps)
+            let norm = dz.cross(dx).normalize()
+            verts.push(threert_wgpu.VertexGpu {
+                pos: [x, y, z]
+                normal: [norm.x, norm.y, norm.z]
+                uv: [vx * 12.0f32, vz * 12.0f32]
+            })
+            ix = ix + 1u32
+        }
+        iz = iz + 1u32
+    }
+
+    let r: u32 = 0u32
+    while r < n {
+        let c: u32 = 0u32
+        while c < n {
+            let a = r * stride + c
+            let b = a + 1u32
+            let d = (r + 1u32) * stride + c
+            let e = d + 1u32
+            idxs.push(a); idxs.push(d); idxs.push(b)
+            idxs.push(b); idxs.push(d); idxs.push(e)
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    MeshData { vertices: move verts, indices: move idxs }
+}

@@ -1,0 +1,665 @@
+/// Three-Rattle Native SoA Scene Graph (`threert_scene`):
+/// - `@repr(C, nopad)` GPU-ready `InstanceGpu` (96B) and `PointLightGpu` (32B) structs
+/// - `Camera` with WebGPU `[0, 1]` clip-Z projection, frustum extraction, and screen-ray unprojection
+/// - `SoaScene` with hierarchical SIMD transform propagation, dirty tracking, multi-core frustum culling,
+///   and zero-allocation steady-state GPU instance bucketing grouped by `mesh_id`
+namespace threert_scene
+
+pub const MAX_MESH_SLOTS: u64 = 2048u64
+pub const MAX_MESH_SLOTS_DYNAMIC: u64 = 16384u64
+pub const MAX_TEXTURE_SLOTS: u32 = 256u32
+pub const MAX_LIGHT_SLOTS: u32 = 128u32
+
+/// 96-byte GPU-aligned per-instance transform & PBR material override matching `wgpu_shim.c` WGSL.
+@repr(C, nopad) @derive(Copy)
+pub struct InstanceGpu {
+    pub model: [f32; 16]
+    pub color_emissive: [f32; 4]
+    pub mat_meta: [f32; 4] // x=metallic, y=roughness, z=mesh_id, w=flags
+}
+
+/// 32-byte GPU-aligned dynamic point light matching `wgpu_shim.c` WGSL.
+@repr(C, nopad) @derive(Copy)
+pub struct PointLightGpu {
+    pub pos_radius: [f32; 4]      // xyz = world position, w = attenuation radius
+    pub color_intensity: [f32; 4] // rgb = linear color, w = intensity
+}
+
+/// Perspective camera with WebGPU `[0, 1]` clip-Z projection.
+@derive(Copy)
+pub struct Camera {
+    pub eye: threert_math.Vec3
+    pub target: threert_math.Vec3
+    pub up: threert_math.Vec3
+    pub fovy_rad: f32 = 0.88f32
+    pub aspect: f32 = 1.7777778f32
+    pub near: f32 = 0.25f32
+    pub far: f32 = 360.0f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Camera.orbit(yaw: f32, pitch: f32, dist: f32, target: threert_math.Vec3, aspect: f32) -> Camera {
+    let cp = std.f32.clamp(pitch, 0.06f32, 1.42f32)
+    let d = std.f32.clamp(dist, 4.0f32, 220.0f32)
+    let (sp, cosp) = std.f32.sin_cos(cp)
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let eye = threert_math.Vec3 {
+        x: target.x + cosp * sy * d
+        y: target.y + sp * d
+        z: target.z + cosp * cy * d
+    }
+    Camera {
+        eye
+        target
+        up: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        fovy_rad: 0.86f32
+        aspect
+        near: 0.25f32
+        far: 360.0f32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Camera.view_mat(c: Camera) -> threert_math.Mat4 {
+    threert_math.Mat4.look_at(c.eye, c.target, c.up)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Camera.proj_mat(c: Camera) -> threert_math.Mat4 {
+    threert_math.Mat4.perspective_zo(c.fovy_rad, c.aspect, c.near, c.far)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Camera.view_proj_mat(c: Camera) -> threert_math.Mat4 {
+    c.proj_mat().mul(c.view_mat())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Camera.frustum(c: Camera) -> threert_math.Frustum {
+    threert_math.Frustum.from_view_proj(c.view_proj_mat())
+}
+
+/// Unprojects normalized device coordinates `ndc_x, ndc_y` in `[-1, 1]` into a world-space ray.
+@budget(max_heap_allocs: 0)
+pub fn Camera.screen_ray(c: Camera, ndc_x: f32, ndc_y: f32) -> threert_math.Ray {
+    let vp = c.view_proj_mat()
+    let inv = match vp.invert() {
+        .Some(m) => m
+        .None => threert_math.Mat4.identity()
+    }
+    let p0_h = inv.mul_vec4(threert_math.Vec4 { x: ndc_x, y: ndc_y, z: 0.0f32, w: 1.0f32 })
+    let p1_h = inv.mul_vec4(threert_math.Vec4 { x: ndc_x, y: ndc_y, z: 1.0f32, w: 1.0f32 })
+    let inv_w0 = 1.0f32 / std.f32.max(std.f32.abs(p0_h.w), 1.0e-6f32) * std.f32.signum(p0_h.w)
+    let inv_w1 = 1.0f32 / std.f32.max(std.f32.abs(p1_h.w), 1.0e-6f32) * std.f32.signum(p1_h.w)
+    let p0 = threert_math.Vec3.new(p0_h.x * inv_w0, p0_h.y * inv_w0, p0_h.z * inv_w0)
+    let p1 = threert_math.Vec3.new(p1_h.x * inv_w1, p1_h.y * inv_w1, p1_h.z * inv_w1)
+    let dir = p1.sub(p0).normalize()
+    threert_math.Ray { ox: p0.x, oy: p0.y, oz: p0.z, dx: dir.x, dy: dir.y, dz: dir.z }
+}
+
+/// Packed visible draw batch summary emitted each frame (zero heap allocations, legacy 2048 cap).
+@derive(Copy)
+pub struct DrawSummary {
+    pub total_entities: u32 = 0u32
+    pub visible_count: u32 = 0u32
+    pub updated_nodes: u32 = 0u32
+    pub mesh_counts: [u32; 2048] = [0u32; 2048]
+    pub mesh_offsets: [u32; 2048] = [0u32; 2048]
+}
+
+/// Phase 2 growable draw batch summary supporting up to `16,384` unique mesh slots with zero steady-state allocations.
+pub struct DynamicDrawSummary {
+    pub total_entities: u32 = 0u32
+    pub visible_count: u32 = 0u32
+    pub updated_nodes: u32 = 0u32
+    pub mesh_slot_count: u32 = 0u32
+    pub mesh_counts: Vec<u32>
+    pub mesh_offsets: Vec<u32>
+    priv cursors: Vec<u32>
+}
+
+pub fn DynamicDrawSummary.with_mesh_slots(slots: u64) -> DynamicDrawSummary {
+    let n = if slots == 0u64 { 1u64 } else if slots > MAX_MESH_SLOTS_DYNAMIC { MAX_MESH_SLOTS_DYNAMIC } else { slots }
+    let counts = Vec.with_capacity<u32>(n)
+    let offsets = Vec.with_capacity<u32>(n)
+    let cursors = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        counts.push(0u32)
+        offsets.push(0u32)
+        cursors.push(0u32)
+        i = i + 1u64
+    }
+    DynamicDrawSummary {
+        total_entities: 0u32
+        visible_count: 0u32
+        updated_nodes: 0u32
+        mesh_slot_count: n.to_u32()
+        mesh_counts: move counts
+        mesh_offsets: move offsets
+        cursors: move cursors
+    }
+}
+
+pub fn DynamicDrawSummary.ensure_slots(mut d: DynamicDrawSummary, slots: u64) {
+    let target = if slots > MAX_MESH_SLOTS_DYNAMIC { MAX_MESH_SLOTS_DYNAMIC } else { slots }
+    while d.mesh_counts.len() < target {
+        d.mesh_counts.push(0u32)
+        d.mesh_offsets.push(0u32)
+        d.cursors.push(0u32)
+    }
+    d.mesh_slot_count = d.mesh_counts.len().to_u32()
+}
+
+/// Cache-friendly Structure-of-Arrays scene graph with hierarchical transforms and frustum culling.
+pub struct SoaScene {
+    pub count: u64 = 0u64
+    pub parent: Vec<i32>
+    pub dirty: Vec<u8>
+    pub visible: Vec<u8>
+    pub px: Vec<f32>
+    pub py: Vec<f32>
+    pub pz: Vec<f32>
+    pub qx: Vec<f32>
+    pub qy: Vec<f32>
+    pub qz: Vec<f32>
+    pub qw: Vec<f32>
+    pub sx: Vec<f32>
+    pub sy: Vec<f32>
+    pub sz: Vec<f32>
+    pub local_mats: Vec<f32>
+    pub world_mats: Vec<f32>
+    pub local_r: Vec<f32>
+    pub wx: Vec<f32>
+    pub wy: Vec<f32>
+    pub wz: Vec<f32>
+    pub wr: Vec<f32>
+    pub mesh_id: Vec<u32>
+    pub color_r: Vec<f32>
+    pub color_g: Vec<f32>
+    pub color_b: Vec<f32>
+    pub emissive: Vec<f32>
+    pub metallic: Vec<f32>
+    pub roughness: Vec<f32>
+    pub flags: Vec<u32>
+    // Persistent scratch buffers for zero-allocation steady-state frames
+    pub vis_mask: Vec<u8>
+    pub lod_tier: Vec<u8>
+    pub entity_id: Vec<u64>
+    pub packed: Vec<InstanceGpu>
+    pub packed_entity_ids: Vec<u64>
+}
+
+pub fn SoaScene.with_capacity(cap: u64) -> SoaScene {
+    SoaScene {
+        count: 0u64
+        parent: Vec.with_capacity<i32>(cap)
+        dirty: Vec.with_capacity<u8>(cap)
+        visible: Vec.with_capacity<u8>(cap)
+        px: Vec.with_capacity<f32>(cap)
+        py: Vec.with_capacity<f32>(cap)
+        pz: Vec.with_capacity<f32>(cap)
+        qx: Vec.with_capacity<f32>(cap)
+        qy: Vec.with_capacity<f32>(cap)
+        qz: Vec.with_capacity<f32>(cap)
+        qw: Vec.with_capacity<f32>(cap)
+        sx: Vec.with_capacity<f32>(cap)
+        sy: Vec.with_capacity<f32>(cap)
+        sz: Vec.with_capacity<f32>(cap)
+        local_mats: Vec.with_capacity<f32>(cap * 16u64)
+        world_mats: Vec.with_capacity<f32>(cap * 16u64)
+        local_r: Vec.with_capacity<f32>(cap)
+        wx: Vec.with_capacity<f32>(cap)
+        wy: Vec.with_capacity<f32>(cap)
+        wz: Vec.with_capacity<f32>(cap)
+        wr: Vec.with_capacity<f32>(cap)
+        mesh_id: Vec.with_capacity<u32>(cap)
+        color_r: Vec.with_capacity<f32>(cap)
+        color_g: Vec.with_capacity<f32>(cap)
+        color_b: Vec.with_capacity<f32>(cap)
+        emissive: Vec.with_capacity<f32>(cap)
+        metallic: Vec.with_capacity<f32>(cap)
+        roughness: Vec.with_capacity<f32>(cap)
+        flags: Vec.with_capacity<u32>(cap)
+        vis_mask: Vec.with_capacity<u8>(cap)
+        lod_tier: Vec.with_capacity<u8>(cap)
+        entity_id: Vec.with_capacity<u64>(cap)
+        packed: Vec.with_capacity<InstanceGpu>(cap)
+        packed_entity_ids: Vec.with_capacity<u64>(cap)
+    }
+}
+
+pub fn SoaScene.clear(mut s: SoaScene) {
+    s.count = 0u64
+    s.parent.clear()
+    s.dirty.clear()
+    s.visible.clear()
+    s.px.clear(); s.py.clear(); s.pz.clear()
+    s.qx.clear(); s.qy.clear(); s.qz.clear(); s.qw.clear()
+    s.sx.clear(); s.sy.clear(); s.sz.clear()
+    s.local_mats.clear()
+    s.world_mats.clear()
+    s.local_r.clear()
+    s.wx.clear(); s.wy.clear(); s.wz.clear(); s.wr.clear()
+    s.mesh_id.clear()
+    s.color_r.clear(); s.color_g.clear(); s.color_b.clear()
+    s.emissive.clear(); s.metallic.clear(); s.roughness.clear()
+    s.flags.clear()
+    s.vis_mask.clear()
+    s.lod_tier.clear()
+    s.entity_id.clear()
+    s.packed.clear()
+    s.packed_entity_ids.clear()
+}
+
+/// Appends an entity node in topological parent order (`parent_id == -1` for root) and returns its node ID.
+pub fn SoaScene.add_node(
+    mut s: SoaScene,
+    parent_id: i32,
+    pos: threert_math.Vec3,
+    rot: threert_math.Quat,
+    scale: threert_math.Vec3,
+    mesh: u32,
+    local_radius: f32,
+    color: threert_math.Vec3,
+    emissive: f32,
+    metallic: f32,
+    roughness: f32,
+) -> u32 {
+    let id = s.count.to_u32()
+    s.count = s.count + 1u64
+    s.parent.push(parent_id)
+    s.dirty.push(1u8)
+    s.visible.push(1u8)
+    s.px.push(pos.x); s.py.push(pos.y); s.pz.push(pos.z)
+    s.qx.push(rot.x); s.qy.push(rot.y); s.qz.push(rot.z); s.qw.push(rot.w)
+    s.sx.push(scale.x); s.sy.push(scale.y); s.sz.push(scale.z)
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let diag = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0f32 } else { 0.0f32 }
+        s.local_mats.push(diag)
+        s.world_mats.push(diag)
+        k = k + 1u64
+    }
+    s.local_r.push(local_radius)
+    s.wx.push(pos.x); s.wy.push(pos.y); s.wz.push(pos.z); s.wr.push(local_radius)
+    let clamped_mesh = if mesh.to_u64() < MAX_MESH_SLOTS_DYNAMIC { mesh } else { 0u32 }
+    s.mesh_id.push(clamped_mesh)
+    s.color_r.push(color.x); s.color_g.push(color.y); s.color_b.push(color.z)
+    s.emissive.push(emissive)
+    s.metallic.push(metallic)
+    s.roughness.push(roughness)
+    s.flags.push(0u32)
+    s.vis_mask.push(0u8)
+    s.lod_tier.push(0u8)
+    s.entity_id.push(id.to_u64() + 1u64)
+    s.packed.push(InstanceGpu {
+        model: threert_math.Mat4.identity().m
+        color_emissive: [color.x, color.y, color.z, emissive]
+        mat_meta: [metallic, roughness, clamped_mesh.to_f32(), 0.0f32]
+    })
+    s.packed_entity_ids.push(id.to_u64() + 1u64)
+    id
+}
+
+/// Assigns a stable persistent 64-bit entity UID on node `id` for exact Phase 3 temporal motion-vector tracking.
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_entity_id(mut s: SoaScene, id: u32, uid: u64) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    s.entity_id[i] = uid
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_transform(mut s: SoaScene, id: u32, pos: threert_math.Vec3, rot: threert_math.Quat, scale: threert_math.Vec3) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    s.px[i] = pos.x; s.py[i] = pos.y; s.pz[i] = pos.z
+    s.qx[i] = rot.x; s.qy[i] = rot.y; s.qz[i] = rot.z; s.qw[i] = rot.w
+    s.sx[i] = scale.x; s.sy[i] = scale.y; s.sz[i] = scale.z
+    s.dirty[i] = 1u8
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_color(mut s: SoaScene, id: u32, color: threert_math.Vec3, emissive: f32) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    s.color_r[i] = color.x; s.color_g[i] = color.y; s.color_b[i] = color.z
+    s.emissive[i] = emissive
+}
+
+/// Assigns 2D albedo texture array layer (`0..255`, where `0` is untextured solid white) on node `id`.
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_tex_slot(mut s: SoaScene, id: u32, slot: u32) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    s.flags[i] = (s.flags[i] & 0xFFFF_FF00u32) | (slot & 255u32)
+}
+
+/// Toggles alpha cutout discard (`bit 8 = 256`) on node `id`.
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_alpha_cutout(mut s: SoaScene, id: u32, enabled: bool) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    if enabled {
+        s.flags[i] = s.flags[i] | 256u32
+    } else {
+        s.flags[i] = s.flags[i] & 0xFFFF_FEFFu32
+    }
+}
+
+/// Assigns 2D tangent-space normal map array layer (`0..255`, bits `9..16`) and optional
+/// gloss-alpha roughness modulation (`bit 17 = 131072`) on node `id`.
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_normal_slot(mut s: SoaScene, id: u32, slot: u32, gloss_alpha: bool) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    let cleared = s.flags[i] & 0xFFFC_01FFu32
+    let bits = ((slot & 255u32) << 9u32) | (if gloss_alpha && slot > 0u32 { 131072u32 } else { 0u32 })
+    s.flags[i] = cleared | bits
+}
+
+/// Sets raw per-instance shader flags (`bits 0..7 = tex_slot`, `bit 8 = alpha_cutout`, `bits 9..16 = normal_slot`, `bit 17 = gloss_alpha`).
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_flags(mut s: SoaScene, id: u32, flags: u32) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    s.flags[i] = flags
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.set_visible(mut s: SoaScene, id: u32, visible: bool) {
+    let i = id.to_u64()
+    if i >= s.count { return }
+    s.visible[i] = if visible { 1u8 } else { 0u8 }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn SoaScene.world_position(s: SoaScene, id: u32) -> threert_math.Vec3 {
+    let i = id.to_u64()
+    if i >= s.count { return threert_math.Vec3.zero() }
+    threert_math.Vec3 { x: s.wx[i], y: s.wy[i], z: s.wz[i] }
+}
+
+/// Propagates dirty local TRS transforms through the parent hierarchy in SIMD4 with zero heap allocations.
+/// Returns the number of world matrices recomputed this frame.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
+    let n = s.count
+    let updated: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let p = s.parent[i]
+        let parent_dirty = if p >= 0i32 && p.to_u64() < i { s.dirty[p.to_u64()] != 0u8 } else { false }
+        if s.dirty[i] != 0u8 || parent_dirty {
+            s.dirty[i] = 2u8 // mark updated this pass so children know parent changed
+            let mb = i * 16u64
+            let m = threert_math.Mat4.compose_trs(
+                threert_math.Vec3 { x: s.px[i], y: s.py[i], z: s.pz[i] },
+                threert_math.Quat { x: s.qx[i], y: s.qy[i], z: s.qz[i], w: s.qw[i] },
+                threert_math.Vec3 { x: s.sx[i], y: s.sy[i], z: s.sz[i] },
+            )
+            let lm_slice = s.local_mats.items.slice_mut(mb, mb + 16u64)
+            let j: u64 = 0u64
+            while j < 16u64 {
+                lm_slice[j] = m.m[j]
+                j = j + 1u64
+            }
+            if p >= 0i32 && p.to_u64() < i {
+                let pb = p.to_u64() * 16u64
+                // Copy parent matrix into stack array to avoid aliasing mutable world_mats slice
+                let pm: [f32; 16] = [
+                    s.world_mats[pb],       s.world_mats[pb + 1u64],  s.world_mats[pb + 2u64],  s.world_mats[pb + 3u64],
+                    s.world_mats[pb + 4u64], s.world_mats[pb + 5u64],  s.world_mats[pb + 6u64],  s.world_mats[pb + 7u64],
+                    s.world_mats[pb + 8u64], s.world_mats[pb + 9u64],  s.world_mats[pb + 10u64], s.world_mats[pb + 11u64],
+                    s.world_mats[pb + 12u64], s.world_mats[pb + 13u64], s.world_mats[pb + 14u64], s.world_mats[pb + 15u64],
+                ]
+                threert_math.mat4_mul_slice_simd(pm, 0u64, m.m, 0u64, mut s.world_mats.items.slice_mut(mb, mb + 16u64), 0u64)
+            } else {
+                let wm = s.world_mats.items.slice_mut(mb, mb + 16u64)
+                let k: u64 = 0u64
+                while k < 16u64 { wm[k] = m.m[k]; k = k + 1u64 }
+            }
+
+            // World bounding sphere center & conservative scale radius
+            let wx = s.world_mats[mb + 12u64]
+            let wy = s.world_mats[mb + 13u64]
+            let wz = s.world_mats[mb + 14u64]
+            let c0 = s.world_mats[mb]*s.world_mats[mb] + s.world_mats[mb+1u64]*s.world_mats[mb+1u64] + s.world_mats[mb+2u64]*s.world_mats[mb+2u64]
+            let c1 = s.world_mats[mb+4u64]*s.world_mats[mb+4u64] + s.world_mats[mb+5u64]*s.world_mats[mb+5u64] + s.world_mats[mb+6u64]*s.world_mats[mb+6u64]
+            let c2 = s.world_mats[mb+8u64]*s.world_mats[mb+8u64] + s.world_mats[mb+9u64]*s.world_mats[mb+9u64] + s.world_mats[mb+10u64]*s.world_mats[mb+10u64]
+            let max_s = std.f32.sqrt(std.f32.max(c0, std.f32.max(c1, c2)))
+            s.wx[i] = wx
+            s.wy[i] = wy
+            s.wz[i] = wz
+            let lr = s.local_r[i]
+            s.wr[i] = if lr < 0.0f32 { lr } else { lr * max_s }
+            updated = updated + 1u32
+        }
+        i = i + 1u64
+    }
+    // Clear dirty flags after full topological sweep
+    let c: u64 = 0u64
+    while c < n {
+        s.dirty[c] = 0u8
+        c = c + 1u64
+    }
+    updated
+}
+
+/// Packs visible entities into `s.packed` grouped contiguously by `mesh_id` (zero heap allocations).
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn pack_visible_buckets(mut s: SoaScene, updated: u32) -> DrawSummary {
+    let n = s.count
+    let counts: [u32; 2048] = [0u32; 2048]
+    let vis_total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if s.visible[i] != 0u8 && s.vis_mask[i] != 0u8 {
+            let mid = s.mesh_id[i].to_u64()
+            if mid < MAX_MESH_SLOTS {
+                counts[mid] = counts[mid] + 1u32
+                vis_total = vis_total + 1u32
+            }
+        }
+        i = i + 1u64
+    }
+
+    let offsets: [u32; 2048] = [0u32; 2048]
+    let cursors: [u32; 2048] = [0u32; 2048]
+    let run: u32 = 0u32
+    let m: u64 = 0u64
+    while m < MAX_MESH_SLOTS {
+        offsets[m] = run
+        cursors[m] = run
+        run = run + counts[m]
+        m = m + 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < n {
+        if s.visible[k] != 0u8 && s.vis_mask[k] != 0u8 {
+            let mid = s.mesh_id[k].to_u64()
+            if mid < MAX_MESH_SLOTS {
+                let dst = cursors[mid].to_u64()
+                cursors[mid] = cursors[mid] + 1u32
+                let mb = k * 16u64
+                s.packed[dst] = InstanceGpu {
+                    model: [
+                        s.world_mats[mb],        s.world_mats[mb + 1u64],  s.world_mats[mb + 2u64],  s.world_mats[mb + 3u64],
+                        s.world_mats[mb + 4u64], s.world_mats[mb + 5u64],  s.world_mats[mb + 6u64],  s.world_mats[mb + 7u64],
+                        s.world_mats[mb + 8u64], s.world_mats[mb + 9u64],  s.world_mats[mb + 10u64], s.world_mats[mb + 11u64],
+                        s.world_mats[mb + 12u64], s.world_mats[mb + 13u64], s.world_mats[mb + 14u64], s.world_mats[mb + 15u64],
+                    ]
+                    color_emissive: [s.color_r[k], s.color_g[k], s.color_b[k], s.emissive[k]]
+                    mat_meta: [s.metallic[k], s.roughness[k], mid.to_f32(), s.flags[k].to_f32()]
+                }
+                s.packed_entity_ids[dst] = s.entity_id[k]
+            }
+        }
+        k = k + 1u64
+    }
+
+    DrawSummary {
+        total_entities: n.to_u32()
+        visible_count: vis_total
+        updated_nodes: updated
+        mesh_counts: counts
+        mesh_offsets: offsets
+    }
+}
+
+/// Single-threaded zero-allocation frame preparation: updates world hierarchy, frustum culls via SIMD4,
+/// and buckets visible instances into `s.packed[0..visible_count]` by `mesh_id`.
+@budget(max_heap_allocs: 0)
+pub fn SoaScene.prepare_frame(mut s: SoaScene, cam: Camera) -> DrawSummary {
+    let updated = s.update_world_matrices()
+    let n = s.count
+    if n == 0u64 { return DrawSummary {} }
+    let fr = cam.frustum()
+    let _ = threert_cull.cull_spheres_soa_simd(
+        fr.planes,
+        s.wx.view_of(),
+        s.wy.view_of(),
+        s.wz.view_of(),
+        s.wr.view_of(),
+        mut s.vis_mask.items.slice_mut(0u64, n),
+    )
+    pack_visible_buckets(mut s, updated)
+}
+
+/// Multi-core frame preparation using `PoolTasks` parallel SIMD4 frustum culling.
+pub fn SoaScene.prepare_frame_parallel(mut s: SoaScene, cam: Camera) -> DrawSummary needs { std.tasks.Tasks } {
+    let updated = s.update_world_matrices()
+    let n = s.count
+    if n == 0u64 { return DrawSummary {} }
+    let fr = cam.frustum()
+    let _ = threert_cull.cull_spheres_soa_parallel(
+        fr.planes,
+        s.wx.view_of(),
+        s.wy.view_of(),
+        s.wz.view_of(),
+        s.wr.view_of(),
+        mut s.vis_mask.items.slice_mut(0u64, n),
+    )
+    pack_visible_buckets(mut s, updated)
+}
+
+/// Packs ALL entities (skipping CPU frustum cull when GPU compute indirect culling owns visibility).
+@budget(max_heap_allocs: 0)
+pub fn SoaScene.prepare_frame_all(mut s: SoaScene) -> DrawSummary {
+    let updated = s.update_world_matrices()
+    let n = s.count
+    let i: u64 = 0u64
+    while i < n { s.vis_mask[i] = 1u8; i = i + 1u64 }
+    pack_visible_buckets(mut s, updated)
+}
+
+@overflow(wrap)
+priv fn pack_visible_buckets_dynamic(mut s: SoaScene, updated: u32, mut out: DynamicDrawSummary) {
+    let n = s.count
+    let max_mid: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.visible[i] != 0u8 && s.vis_mask[i] != 0u8 {
+            let mid = s.mesh_id[i].to_u64()
+            if mid < MAX_MESH_SLOTS_DYNAMIC && mid + 1u64 > max_mid {
+                max_mid = mid + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let slots = if max_mid == 0u64 { 1u64 } else { max_mid }
+    out.ensure_slots(slots)
+    let clear_n = out.mesh_counts.len()
+    let z: u64 = 0u64
+    while z < clear_n {
+        out.mesh_counts[z] = 0u32
+        out.mesh_offsets[z] = 0u32
+        out.cursors[z] = 0u32
+        z = z + 1u64
+    }
+
+    let vis_total: u32 = 0u32
+    let j: u64 = 0u64
+    while j < n {
+        if s.visible[j] != 0u8 && s.vis_mask[j] != 0u8 {
+            let mid = s.mesh_id[j].to_u64()
+            if mid < slots {
+                out.mesh_counts[mid] = out.mesh_counts[mid] + 1u32
+                vis_total = vis_total + 1u32
+            }
+        }
+        j = j + 1u64
+    }
+
+    let run: u32 = 0u32
+    let m: u64 = 0u64
+    while m < slots {
+        out.mesh_offsets[m] = run
+        out.cursors[m] = run
+        run = run + out.mesh_counts[m]
+        m = m + 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < n {
+        if s.visible[k] != 0u8 && s.vis_mask[k] != 0u8 {
+            let mid = s.mesh_id[k].to_u64()
+            if mid < slots {
+                let dst = out.cursors[mid].to_u64()
+                out.cursors[mid] = out.cursors[mid] + 1u32
+                let mb = k * 16u64
+                s.packed[dst] = InstanceGpu {
+                    model: [
+                        s.world_mats[mb],        s.world_mats[mb + 1u64],  s.world_mats[mb + 2u64],  s.world_mats[mb + 3u64],
+                        s.world_mats[mb + 4u64], s.world_mats[mb + 5u64],  s.world_mats[mb + 6u64],  s.world_mats[mb + 7u64],
+                        s.world_mats[mb + 8u64], s.world_mats[mb + 9u64],  s.world_mats[mb + 10u64], s.world_mats[mb + 11u64],
+                        s.world_mats[mb + 12u64], s.world_mats[mb + 13u64], s.world_mats[mb + 14u64], s.world_mats[mb + 15u64],
+                    ]
+                    color_emissive: [s.color_r[k], s.color_g[k], s.color_b[k], s.emissive[k]]
+                    mat_meta: [s.metallic[k], s.roughness[k], mid.to_f32(), s.flags[k].to_f32()]
+                }
+                s.packed_entity_ids[dst] = s.entity_id[k]
+            }
+        }
+        k = k + 1u64
+    }
+
+    out.total_entities = n.to_u32()
+    out.visible_count = vis_total
+    out.updated_nodes = updated
+    out.mesh_slot_count = slots.to_u32()
+}
+
+/// Phase 2 uncapped frame preparation (`<= 16,384` unique mesh slots) with SIMD4 CPU frustum culling.
+pub fn SoaScene.prepare_frame_dynamic(mut s: SoaScene, cam: Camera, mut out: DynamicDrawSummary) {
+    let updated = s.update_world_matrices()
+    let n = s.count
+    if n == 0u64 {
+        out.total_entities = 0u32
+        out.visible_count = 0u32
+        out.updated_nodes = 0u32
+        out.mesh_slot_count = 0u32
+        return
+    }
+    let fr = cam.frustum()
+    let _ = threert_cull.cull_spheres_soa_simd(
+        fr.planes,
+        s.wx.view_of(),
+        s.wy.view_of(),
+        s.wz.view_of(),
+        s.wr.view_of(),
+        mut s.vis_mask.items.slice_mut(0u64, n),
+    )
+    pack_visible_buckets_dynamic(mut s, updated, mut out)
+}
+
+/// Phase 2 uncapped frame preparation (`<= 16,384` unique mesh slots) delegating visibility to GPU compute/Hi-Z culling.
+pub fn SoaScene.prepare_frame_all_dynamic(mut s: SoaScene, mut out: DynamicDrawSummary) {
+    let updated = s.update_world_matrices()
+    let n = s.count
+    let i: u64 = 0u64
+    while i < n { s.vis_mask[i] = 1u8; i = i + 1u64 }
+    pack_visible_buckets_dynamic(mut s, updated, mut out)
+}

@@ -1,0 +1,18 @@
+/// Pure-Blood C-ABI export facade for `threert_assets` (`.MEG`, `.bpack`, `.DDS` parsers & decoders).
+/// Strictly game-agnostic binary container and image parsing compiled to native x64 (`cdylib`).
+Package {
+    name: "threert_assets_cabi"
+    deps: [
+        Dep { name: "threert_assets" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "tr_assets_abi_version",
+            "tr_assets_meg_probe_header",
+            "tr_assets_meg_parse_index",
+            "tr_assets_bpack_validate",
+            "tr_assets_bpack_lookup",
+            "tr_assets_dds_decode_bc",
+        ]
+    }
+}

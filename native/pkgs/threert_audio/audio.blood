@@ -1,0 +1,223 @@
+/// Typed Blood bindings over native `miniaudio` + Valve Steam Audio v4.8.1 (KEMAR HRTF, raytraced occlusion & reverb).
+namespace threert_audio
+
+pub const REVERB_OFF: u32    = 0u32
+pub const REVERB_CANYON: u32 = 1u32
+pub const REVERB_FOREST: u32 = 2u32
+pub const REVERB_BRIDGE: u32 = 3u32
+
+pub const MAT_ROCK: u32      = 0u32
+pub const MAT_METAL: u32     = 1u32
+pub const MAT_WOOD: u32      = 2u32
+pub const MAT_CONCRETE: u32  = 3u32
+
+@repr(C, nopad)
+pub struct AcousticsStats {
+    pub steam_audio_active: u32
+    pub hrtf_active: u32
+    pub reverb_preset: u32
+    pub scene_meshes: u32
+    pub scene_triangles: u32
+    pub occluded_voices: u32
+    pub rays_traced: u64
+    pub last_occlusion: f32
+    pub last_reverb_wet: f32
+    pub last_dsp_us: u64
+}
+
+pub extern service AudioHost {
+    fn create(sample_rate: u32, headless: u32) -> u64 = "tr_audio_create"
+    fn set_listener(
+        handle: u64,
+        px: f32, py: f32, pz: f32,
+        fx: f32, fy: f32, fz: f32,
+        ux: f32, uy: f32, uz: f32,
+    ) -> u32 = "tr_audio_set_listener"
+    fn load_encoded(handle: u64, slot: u32, bytes: [u8]) -> u32 = "tr_audio_load_encoded"
+    fn load_encoded_stereo(handle: u64, slot: u32, bytes: [u8]) -> u32 = "tr_audio_load_encoded_stereo"
+    fn load_pcm_f32(handle: u64, slot: u32, samples: [f32], channels: u32, sample_rate: u32) -> u32 = "tr_audio_load_pcm_f32"
+    fn play_3d(
+        handle: u64,
+        slot: u32,
+        x: f32, y: f32, z: f32,
+        volume: f32,
+        pitch: f32,
+        min_dist: f32,
+        max_dist: f32,
+        looping: u32,
+    ) -> u32 = "tr_audio_play_3d"
+    fn play_2d(handle: u64, slot: u32, volume: f32, pitch: f32) -> u32 = "tr_audio_play_2d"
+    fn play_music(handle: u64, slot: u32, volume: f32, looping: u32) -> u32 = "tr_audio_play_music"
+    fn stop_music(handle: u64) = "tr_audio_stop_music"
+    fn set_music_volume(handle: u64, volume: f32) = "tr_audio_set_music_volume"
+    fn read_pcm_f32(handle: u64, mut stereo_out: [f32]) -> u32 = "tr_audio_read_pcm_f32"
+    fn active_voices(handle: u64) -> u32 = "tr_audio_active_voices"
+    fn set_acoustics_preset(handle: u64, preset_id: u32) -> u32 = "tr_audio_set_acoustics_preset"
+    fn clear_acoustics_scene(handle: u64) -> u32 = "tr_audio_clear_acoustics_scene"
+    fn upload_acoustic_mesh(
+        handle: u64,
+        verts_xyz: [f32],
+        indices: [u32],
+        material_id: u32,
+    ) -> u32 = "tr_audio_upload_acoustic_mesh"
+    fn commit_acoustics(handle: u64) -> u32 = "tr_audio_commit_acoustics"
+    fn query_occlusion(handle: u64, sx: f32, sy: f32, sz: f32) -> f32 = "tr_audio_query_occlusion"
+    fn acoustics_stats(handle: u64, mut stats_out: AcousticsStats) -> u32 = "tr_audio_acoustics_stats"
+    fn destroy(handle: u64) = "tr_audio_destroy"
+}
+
+pub struct AudioEngine {
+    priv handle: u64
+    pub sample_rate: u32
+    pub headless: bool
+}
+
+pub fn AudioEngine.open(sample_rate: u32, headless: bool) -> AudioEngine needs { AudioHost } {
+    let h = AudioHost.create(sample_rate, if headless { 1u32 } else { 0u32 })
+    AudioEngine { handle: h, sample_rate, headless }
+}
+
+pub fn AudioEngine.is_open(a: AudioEngine) -> bool { a.handle != 0u64 }
+
+pub fn AudioEngine.set_listener(
+    a: AudioEngine,
+    pos: threert_math.Vec3,
+    forward: threert_math.Vec3,
+    up: threert_math.Vec3,
+) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.set_listener(a.handle, pos.x, pos.y, pos.z, forward.x, forward.y, forward.z, up.x, up.y, up.z) == 1u32
+}
+
+/// Decodes raw `.WAV` / `.MP3` / `.FLAC` bytes into cached mono 3D/2D sound slot `0..63`. Returns decoded frame count.
+pub fn AudioEngine.load_encoded(a: AudioEngine, slot: u32, bytes: [u8]) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.load_encoded(a.handle, slot, bytes)
+}
+
+/// Decodes raw `.WAV` / `.MP3` / `.FLAC` bytes into cached 2-channel stereo music slot `0..63`. Returns decoded frame count.
+pub fn AudioEngine.load_encoded_stereo(a: AudioEngine, slot: u32, bytes: [u8]) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.load_encoded_stereo(a.handle, slot, bytes)
+}
+
+pub fn AudioEngine.load_pcm_f32(a: AudioEngine, slot: u32, samples: [f32], channels: u32, sample_rate: u32) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.load_pcm_f32(a.handle, slot, samples, channels, sample_rate)
+}
+
+pub fn AudioEngine.play_3d(
+    a: AudioEngine,
+    slot: u32,
+    pos: threert_math.Vec3,
+    volume: f32,
+    pitch: f32,
+    min_dist: f32,
+    max_dist: f32,
+    looping: bool,
+) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.play_3d(a.handle, slot, pos.x, pos.y, pos.z, volume, pitch, min_dist, max_dist, if looping { 1u32 } else { 0u32 }) == 1u32
+}
+
+/// Plays a crisp non-spatialized 2D sound effect or voiceover bark.
+pub fn AudioEngine.play_2d(a: AudioEngine, slot: u32, volume: f32, pitch: f32) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.play_2d(a.handle, slot, volume, pitch) == 1u32
+}
+
+/// Plays a background stereo music track on the dedicated non-spatialized music bus.
+pub fn AudioEngine.play_music(a: AudioEngine, slot: u32, volume: f32, looping: bool) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.play_music(a.handle, slot, volume, if looping { 1u32 } else { 0u32 }) == 1u32
+}
+
+pub fn AudioEngine.stop_music(a: AudioEngine) needs { AudioHost } {
+    if a.handle != 0u64 { AudioHost.stop_music(a.handle) }
+}
+
+pub fn AudioEngine.set_music_volume(a: AudioEngine, volume: f32) needs { AudioHost } {
+    if a.handle != 0u64 { AudioHost.set_music_volume(a.handle, volume) }
+}
+
+pub fn AudioEngine.read_pcm_f32(a: AudioEngine, mut stereo_out: [f32]) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.read_pcm_f32(a.handle, mut stereo_out)
+}
+
+pub fn AudioEngine.active_voices(a: AudioEngine) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.active_voices(a.handle)
+}
+
+/// Phase 6C: Selects Steam Audio environment reverb preset (`REVERB_OFF`, `REVERB_CANYON`, `REVERB_FOREST`, `REVERB_BRIDGE`).
+pub fn AudioEngine.set_acoustics_preset(a: AudioEngine, preset_id: u32) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.set_acoustics_preset(a.handle, preset_id) == 1u32
+}
+
+pub fn AudioEngine.clear_acoustics_scene(a: AudioEngine) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.clear_acoustics_scene(a.handle) == 1u32
+}
+
+/// Phase 6C: Uploads static acoustic geometry (canyon wall, terrain ridge, armored hull) to Steam Audio.
+pub fn AudioEngine.upload_acoustic_mesh(a: AudioEngine, verts_xyz: [f32], indices: [u32], material_id: u32) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.upload_acoustic_mesh(a.handle, verts_xyz, indices, material_id) == 1u32
+}
+
+pub fn AudioEngine.commit_acoustics(a: AudioEngine) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.commit_acoustics(a.handle) == 1u32
+}
+
+/// Phase 6C: Traces raytraced occlusion between listener and `source_pos` (`1.0` = clear, `0.0` = fully blocked).
+pub fn AudioEngine.query_occlusion(a: AudioEngine, source_pos: threert_math.Vec3) -> f32 needs { AudioHost } {
+    if a.handle == 0u64 { return 1.0f32 }
+    AudioHost.query_occlusion(a.handle, source_pos.x, source_pos.y, source_pos.z)
+}
+
+pub fn AudioEngine.acoustics_stats(a: AudioEngine) -> AcousticsStats needs { AudioHost } {
+    let st = AcousticsStats {
+        steam_audio_active: 0u32,
+        hrtf_active: 0u32,
+        reverb_preset: 0u32,
+        scene_meshes: 0u32,
+        scene_triangles: 0u32,
+        occluded_voices: 0u32,
+        rays_traced: 0u64,
+        last_occlusion: 1.0f32,
+        last_reverb_wet: 0.0f32,
+        last_dsp_us: 0u64,
+    }
+    if a.handle != 0u64 {
+        let _ = AudioHost.acoustics_stats(a.handle, mut st)
+    }
+    st
+}
+
+pub fn AudioEngine.close(mut a: AudioEngine) needs { AudioHost } {
+    if a.handle != 0u64 {
+        AudioHost.destroy(a.handle)
+        a.handle = 0u64
+    }
+}
+
+/// Synthesizes a clean mono f32 laser chirp / explosion pulse for testing or procedural fallback audio.
+pub fn synth_laser_pcm(sample_rate: u32, duration_sec: f32, f_start: f32, f_end: f32) -> Vec<f32> {
+    let n = (sample_rate.to_f32() * duration_sec).to_u64()
+    let out = Vec.with_capacity<f32>(n)
+    let phase: f32 = 0.0f32
+    let inv_sr = 1.0f32 / sample_rate.to_f32()
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f32() / n.to_f32()
+        let freq = f_start + (f_end - f_start) * t
+        phase = phase + std.f32.TAU * freq * inv_sr
+        let env = (1.0f32 - t) * (1.0f32 - t)
+        out.push(std.f32.sin(phase) * env * 0.65f32)
+        i = i + 1u64
+    }
+    out
+}

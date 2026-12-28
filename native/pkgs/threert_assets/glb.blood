@@ -1,0 +1,656 @@
+/// Pure-Blood Binary glTF 2.0 (`.GLB`) Mesh Loader -> `threert_gpu.MeshData`.
+namespace threert_assets
+
+pub struct GlbMesh {
+    pub name: str
+    pub mesh: threert_gpu.MeshData
+}
+
+priv struct AccSpan {
+    valid: bool
+    offset: u64
+    stride: u64
+    count: u64
+    comp_type: u64
+}
+
+priv fn read_accessor_span(root: std.json.Value, acc_idx: u64, default_elem_bytes: u64) -> AccSpan {
+    let empty = AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
+    let acc = match root.get_view("accessors") {
+        .Some(accs) => match accs.at_view(acc_idx) { .Some(a) => a, .None => return empty }
+        .None => return empty
+    }
+    let bv_idx = match acc.get_view("bufferView") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => return empty }
+        .None => return empty
+    }
+    let count = match acc.get_view("count") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => return empty }
+        .None => return empty
+    }
+    let comp_type = match acc.get_view("componentType") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => return empty }
+        .None => return empty
+    }
+    let acc_off = match acc.get_view("byteOffset") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => 0u64 }
+        .None => 0u64
+    }
+    let bv = match root.get_view("bufferViews") {
+        .Some(bvs) => match bvs.at_view(bv_idx) { .Some(b) => b, .None => return empty }
+        .None => return empty
+    }
+    let bv_off = match bv.get_view("byteOffset") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => 0u64 }
+        .None => 0u64
+    }
+    let stride = match bv.get_view("byteStride") {
+        .Some(v) => match v.as_u64() { .Some(u) => if u > 0u64 { u } else { default_elem_bytes }, .None => default_elem_bytes }
+        .None => default_elem_bytes
+    }
+    AccSpan { valid: true, offset: bv_off + acc_off, stride, count, comp_type }
+}
+
+/// Parses a binary glTF 2.0 (`.GLB`) file and extracts its first triangle mesh into `GlbMesh`.
+@overflow(wrap)
+pub fn parse_glb(data: [u8]) -> Option<GlbMesh> {
+    if data.len() < 20u64 { return .None }
+    if read_u32_le(data, 0u64) != 0x4654_6c67u32 { return .None } // "glTF"
+    if read_u32_le(data, 4u64) != 2u32 { return .None }
+
+    let json_off: u64 = 0u64
+    let json_len: u64 = 0u64
+    let bin_off: u64 = 0u64
+    let bin_len: u64 = 0u64
+
+    let p: u64 = 12u64
+    while p + 8u64 <= data.len() {
+        let clen = read_u32_le(data, p).to_u64()
+        let ctype = read_u32_le(data, p + 4u64)
+        let cs = p + 8u64
+        if clen > data.len() - cs { return .None }
+        if ctype == 0x4e4f_534au32 { // JSON
+            json_off = cs; json_len = clen
+        } else if ctype == 0x004e_4942u32 { // BIN
+            bin_off = cs; bin_len = clen
+        }
+        p = cs + clen
+    }
+    if json_len == 0u64 || bin_len == 0u64 { return .None }
+
+    let root = try { std.json.Value.parse_bytes(data[json_off..json_off + json_len])? } catch { std.json.Bad { .. } => return .None }
+    let meshes = match root.get_view("meshes") { .Some(m) => m, .None => return .None }
+    let mesh0 = match meshes.at_view(0u64) { .Some(m) => m, .None => return .None }
+    let name = match mesh0.get_view("name") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "glb_mesh" }
+        .None => "glb_mesh"
+    }
+    let prim = match mesh0.get_view("primitives") {
+        .Some(ps) => match ps.at_view(0u64) { .Some(p0) => p0, .None => return .None }
+        .None => return .None
+    }
+    let attrs = match prim.get_view("attributes") { .Some(a) => a, .None => return .None }
+    let pos_idx = match attrs.get_view("POSITION") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => return .None }
+        .None => return .None
+    }
+    let pos_sp = read_accessor_span(root, pos_idx, 12u64)
+    if !pos_sp.valid || pos_sp.count == 0u64 || pos_sp.comp_type != 5126u64 { return .None }
+    if pos_sp.offset + pos_sp.count * pos_sp.stride > bin_len { return .None }
+
+    let nrm_sp = match attrs.get_view("NORMAL") {
+        .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 12u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
+        .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
+    }
+    let uv_sp = match attrs.get_view("TEXCOORD_0") {
+        .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 8u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
+        .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
+    }
+
+    let bin = data[bin_off..bin_off + bin_len]
+    let verts = Vec.with_capacity<threert_wgpu.VertexGpu>(pos_sp.count)
+    let has_nrm = nrm_sp.valid && nrm_sp.comp_type == 5126u64 && nrm_sp.count >= pos_sp.count && nrm_sp.offset + pos_sp.count * nrm_sp.stride <= bin_len
+    let has_uv = uv_sp.valid && uv_sp.comp_type == 5126u64 && uv_sp.count >= pos_sp.count && uv_sp.offset + pos_sp.count * uv_sp.stride <= bin_len
+
+    let vi: u64 = 0u64
+    while vi < pos_sp.count {
+        let po = pos_sp.offset + vi * pos_sp.stride
+        let px = read_f32_le(bin, po)
+        let py = read_f32_le(bin, po + 4u64)
+        let pz = read_f32_le(bin, po + 8u64)
+        let nx = if has_nrm { read_f32_le(bin, nrm_sp.offset + vi * nrm_sp.stride) } else { 0.0f32 }
+        let ny = if has_nrm { read_f32_le(bin, nrm_sp.offset + vi * nrm_sp.stride + 4u64) } else { 1.0f32 }
+        let nz = if has_nrm { read_f32_le(bin, nrm_sp.offset + vi * nrm_sp.stride + 8u64) } else { 0.0f32 }
+        let u = if has_uv { read_f32_le(bin, uv_sp.offset + vi * uv_sp.stride) } else { 0.0f32 }
+        let v = if has_uv { read_f32_le(bin, uv_sp.offset + vi * uv_sp.stride + 4u64) } else { 0.0f32 }
+        verts.push(threert_wgpu.VertexGpu { pos: [px, py, pz], normal: [nx, ny, nz], uv: [u, v] })
+        vi = vi + 1u64
+    }
+
+    let indices = Vec.new<u32>()
+    match prim.get_view("indices") {
+        .Some(iv) => match iv.as_u64() {
+            .Some(i_idx) => {
+                let isp = read_accessor_span(root, i_idx, 2u64)
+                if isp.valid && isp.count > 0u64 {
+                    if isp.comp_type == 5123u64 && isp.offset + isp.count * 2u64 <= bin_len {
+                        let k: u64 = 0u64
+                        while k < isp.count {
+                            indices.push(read_u16_le(bin, isp.offset + k * 2u64).to_u32())
+                            k = k + 1u64
+                        }
+                    } else if isp.comp_type == 5125u64 && isp.offset + isp.count * 4u64 <= bin_len {
+                        let k: u64 = 0u64
+                        while k < isp.count {
+                            indices.push(read_u32_le(bin, isp.offset + k * 4u64))
+                            k = k + 1u64
+                        }
+                    } else if isp.comp_type == 5121u64 && isp.offset + isp.count <= bin_len {
+                        let k: u64 = 0u64
+                        while k < isp.count {
+                            indices.push(bin[isp.offset + k].to_u32())
+                            k = k + 1u64
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        .None => {
+            let k: u64 = 0u64
+            while k < pos_sp.count { indices.push(k.to_u32()); k = k + 1u64 }
+        }
+    }
+
+    if indices.len() < 3u64 { return .None }
+    .Some(GlbMesh { name, mesh: threert_gpu.MeshData { vertices: move verts, indices: move indices } })
+}
+
+priv fn json_f32(v: std.json.Value, def: f32) -> f32 {
+    match v.as_f64() {
+        .Some(f) => f.to_f32()
+        .None => match v.as_i64() {
+            .Some(i) => i.to_f32()
+            .None => def
+        }
+    }
+}
+
+priv fn json_vec3(v: std.json.Value, d0: f32, d1: f32, d2: f32) -> [f32; 3] {
+    let x = match v.at_view(0u64) { .Some(e) => json_f32(e, d0), .None => d0 }
+    let y = match v.at_view(1u64) { .Some(e) => json_f32(e, d1), .None => d1 }
+    let z = match v.at_view(2u64) { .Some(e) => json_f32(e, d2), .None => d2 }
+    [x, y, z]
+}
+
+priv fn json_vec4(v: std.json.Value, d0: f32, d1: f32, d2: f32, d3: f32) -> [f32; 4] {
+    let x = match v.at_view(0u64) { .Some(e) => json_f32(e, d0), .None => d0 }
+    let y = match v.at_view(1u64) { .Some(e) => json_f32(e, d1), .None => d1 }
+    let z = match v.at_view(2u64) { .Some(e) => json_f32(e, d2), .None => d2 }
+    let w = match v.at_view(3u64) { .Some(e) => json_f32(e, d3), .None => d3 }
+    [x, y, z, w]
+}
+
+priv fn glb_node_local_mat(node: std.json.Value) -> threert_math.Mat4 {
+    match node.get_view("matrix") {
+        .Some(mv) => {
+            if mv.len() >= 16u64 {
+                let m: [f32; 16] = [0.0f32; 16]
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    m[i] = match mv.at_view(i) { .Some(e) => json_f32(e, 0.0f32), .None => 0.0f32 }
+                    i = i + 1u64
+                }
+                return threert_math.Mat4 { m }
+            }
+        }
+        .None => {}
+    }
+    let tv = match node.get_view("translation") {
+        .Some(v) => {
+            let a = json_vec3(v, 0.0f32, 0.0f32, 0.0f32)
+            threert_math.Vec3.new(a[0u64], a[1u64], a[2u64])
+        }
+        .None => threert_math.Vec3.zero()
+    }
+    let rv = match node.get_view("rotation") {
+        .Some(v) => {
+            let a = json_vec4(v, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            threert_math.Quat { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] }.normalize()
+        }
+        .None => threert_math.Quat.identity()
+    }
+    let sv = match node.get_view("scale") {
+        .Some(v) => {
+            let a = json_vec3(v, 1.0f32, 1.0f32, 1.0f32)
+            threert_math.Vec3.new(a[0u64], a[1u64], a[2u64])
+        }
+        .None => threert_math.Vec3.one()
+    }
+    threert_math.Mat4.compose_trs(tv, rv, sv)
+}
+
+@overflow(wrap)
+priv fn pack_rgba8_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let ru = (std.f32.clamp(r, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    let gu = (std.f32.clamp(g, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    let bu = (std.f32.clamp(b, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    let au = (std.f32.clamp(a, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 255u32
+    ru | (gu << 8u32) | (bu << 16u32) | (au << 24u32)
+}
+
+priv fn read_color_rgba8(root: std.json.Value, bin: [u8], acc_idx: u64, count: u64) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(count)
+    let acc = match root.get_view("accessors") {
+        .Some(accs) => match accs.at_view(acc_idx) { .Some(a) => a, .None => return out }
+        .None => return out
+    }
+    let atype = match acc.get_view("type") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "VEC4" }
+        .None => "VEC4"
+    }
+    let comps: u64 = if atype == "VEC3" { 3u64 } else { 4u64 }
+    let ctype = match acc.get_view("componentType") {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => 5126u64 }
+        .None => 5126u64
+    }
+    let csize: u64 = if ctype == 5121u64 { 1u64 } else if ctype == 5123u64 { 2u64 } else { 4u64 }
+    let sp = read_accessor_span(root, acc_idx, comps * csize)
+    if !sp.valid || sp.count < count || sp.offset + count * sp.stride > bin.len() { return out }
+    let i: u64 = 0u64
+    while i < count {
+        let o = sp.offset + i * sp.stride
+        if ctype == 5121u64 {
+            let r = bin[o].to_u32()
+            let g = bin[o + 1u64].to_u32()
+            let b = bin[o + 2u64].to_u32()
+            let a = if comps >= 4u64 { bin[o + 3u64].to_u32() } else { 255u32 }
+            out.push(r | (g << 8u32) | (b << 16u32) | (a << 24u32))
+        } else if ctype == 5123u64 {
+            let r = read_u16_le(bin, o).to_f32() / 65535.0f32
+            let g = read_u16_le(bin, o + 2u64).to_f32() / 65535.0f32
+            let b = read_u16_le(bin, o + 4u64).to_f32() / 65535.0f32
+            let a = if comps >= 4u64 { read_u16_le(bin, o + 6u64).to_f32() / 65535.0f32 } else { 1.0f32 }
+            out.push(pack_rgba8_f32(r, g, b, a))
+        } else {
+            let r = read_f32_le(bin, o)
+            let g = read_f32_le(bin, o + 4u64)
+            let b = read_f32_le(bin, o + 8u64)
+            let a = if comps >= 4u64 { read_f32_le(bin, o + 12u64) } else { 1.0f32 }
+            out.push(pack_rgba8_f32(r, g, b, a))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn glb_transform_point_mat4(m: threert_math.Mat4, x: f32, y: f32, z: f32) -> [f32; 3] {
+    let a = m.m
+    [
+        a[0u64] * x + a[4u64] * y + a[8u64] * z + a[12u64],
+        a[1u64] * x + a[5u64] * y + a[9u64] * z + a[13u64],
+        a[2u64] * x + a[6u64] * y + a[10u64] * z + a[14u64],
+    ]
+}
+
+priv fn glb_transform_normal_mat4(m: threert_math.Mat4, nx: f32, ny: f32, nz: f32) -> [f32; 3] {
+    let a = m.m
+    let c0 = a[0u64] * a[0u64] + a[1u64] * a[1u64] + a[2u64] * a[2u64]
+    let c1 = a[4u64] * a[4u64] + a[5u64] * a[5u64] + a[6u64] * a[6u64]
+    let c2 = a[8u64] * a[8u64] + a[9u64] * a[9u64] + a[10u64] * a[10u64]
+    let i0 = if c0 > 1.0e-8f32 { 1.0f32 / c0 } else { 1.0f32 }
+    let i1 = if c1 > 1.0e-8f32 { 1.0f32 / c1 } else { 1.0f32 }
+    let i2 = if c2 > 1.0e-8f32 { 1.0f32 / c2 } else { 1.0f32 }
+    let rx = a[0u64] * i0 * nx + a[4u64] * i1 * ny + a[8u64] * i2 * nz
+    let ry = a[1u64] * i0 * nx + a[5u64] * i1 * ny + a[9u64] * i2 * nz
+    let rz = a[2u64] * i0 * nx + a[6u64] * i1 * ny + a[10u64] * i2 * nz
+    let l2 = rx * rx + ry * ry + rz * rz
+    if l2 > 1.0e-8f32 {
+        let il = 1.0f32 / std.f32.sqrt(l2)
+        [rx * il, ry * il, rz * il]
+    } else {
+        [0.0f32, 1.0f32, 0.0f32]
+    }
+}
+
+priv fn glb_append_mesh(
+    root: std.json.Value,
+    bin: [u8],
+    mesh_idx: u64,
+    world: threert_math.Mat4,
+    mut parts: Vec<TrmPart>,
+    mut part_mat_ids: Vec<i32>,
+) {
+    let mesh = match root.get_view("meshes") {
+        .Some(ms) => match ms.at_view(mesh_idx) { .Some(m) => m, .None => return }
+        .None => return
+    }
+    let prims = match mesh.get_view("primitives") { .Some(ps) => ps, .None => return }
+    let pi: u64 = 0u64
+    while pi < prims.len() {
+        let prim = match prims.at_view(pi) { .Some(p) => p, .None => { pi = pi + 1u64; continue } }
+        let attrs = match prim.get_view("attributes") { .Some(a) => a, .None => { pi = pi + 1u64; continue } }
+        let pos_idx = match attrs.get_view("POSITION") {
+            .Some(v) => match v.as_u64() { .Some(u) => u, .None => { pi = pi + 1u64; continue } }
+            .None => { pi = pi + 1u64; continue }
+        }
+        let pos_sp = read_accessor_span(root, pos_idx, 12u64)
+        if !pos_sp.valid || pos_sp.count == 0u64 || pos_sp.comp_type != 5126u64 || pos_sp.offset + pos_sp.count * pos_sp.stride > bin.len() {
+            pi = pi + 1u64
+            continue
+        }
+        let nrm_sp = match attrs.get_view("NORMAL") {
+            .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 12u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
+            .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
+        }
+        let uv_sp = match attrs.get_view("TEXCOORD_0") {
+            .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 8u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
+            .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
+        }
+        let uv2_sp = match attrs.get_view("TEXCOORD_1") {
+            .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 8u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
+            .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
+        }
+        let colors = match attrs.get_view("COLOR_0") {
+            .Some(v) => match v.as_u64() { .Some(u) => read_color_rgba8(root, bin, u, pos_sp.count), .None => Vec.new<u32>() }
+            .None => Vec.new<u32>()
+        }
+
+        let mat_id: i32 = match prim.get_view("material") {
+            .Some(v) => match v.as_i64() { .Some(i) => i.to_i32(), .None => -1i32 }
+            .None => -1i32
+        }
+
+        // Find or create merged TrmPart bucket for `mat_id`
+        let bucket: i64 = -1i64
+        let bi: u64 = 0u64
+        while bi < part_mat_ids.len() {
+            if part_mat_ids[bi] == mat_id { bucket = bi.to_i64(); break }
+            bi = bi + 1u64
+        }
+        if bucket < 0i64 {
+            let bc: [f32; 4] = [0.75f32, 0.75f32, 0.78f32, 1.0f32]
+            let em: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let met: f32 = 0.20f32
+            let rgh: f32 = 0.58f32
+            let pflags: u32 = if colors.len() == pos_sp.count { threert_wgpu.PBR_FLAG_VCOLOR } else { 0u32 }
+            if mat_id >= 0i32 {
+                match root.get_view("materials") {
+                    .Some(mats) => match mats.at_view(mat_id.to_u64()) {
+                        .Some(mval) => {
+                            match mval.get_view("pbrMetallicRoughness") {
+                                .Some(pbr) => {
+                                    match pbr.get_view("baseColorFactor") {
+                                        .Some(v) => {
+                                            let c = json_vec4(v, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+                                            bc = [c[0u64], c[1u64], c[2u64], 1.0f32]
+                                        }
+                                        .None => {}
+                                    }
+                                    match pbr.get_view("metallicFactor") { .Some(v) => { met = json_f32(v, met) }, .None => {} }
+                                    match pbr.get_view("roughnessFactor") { .Some(v) => { rgh = json_f32(v, rgh) }, .None => {} }
+                                }
+                                .None => {}
+                            }
+                            match mval.get_view("emissiveFactor") {
+                                .Some(v) => {
+                                    let e = json_vec3(v, 0.0f32, 0.0f32, 0.0f32)
+                                    let peak = std.f32.max(e[0u64], std.f32.max(e[1u64], e[2u64]))
+                                    if peak > 0.02f32 {
+                                        em = [e[0u64], e[1u64], e[2u64], 1.4f32]
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match mval.get_view("name") {
+                                .Some(nv) => match nv.as_str() {
+                                    .Some(mname) => {
+                                        if ascii_contains_ci(mname, "glass") || ascii_contains_ci(mname, "canopy") || ascii_contains_ci(mname, "visor") {
+                                            pflags = pflags | threert_wgpu.PBR_FLAG_GLASS
+                                        } else if ascii_contains_ci(mname, "glow") || ascii_contains_ci(mname, "thruster") || ascii_contains_ci(mname, "led") {
+                                            pflags = pflags | threert_wgpu.PBR_FLAG_THRUSTER
+                                            if em[3u64] < 0.1f32 { em = [bc[0u64], bc[1u64], bc[2u64], 1.6f32] }
+                                        } else if met >= 0.58f32 {
+                                            pflags = pflags | threert_wgpu.PBR_FLAG_BARE_METAL
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            bucket = parts.len().to_i64()
+            part_mat_ids.push(mat_id)
+            parts.push(TrmPart {
+                pbr_family_slot: 0u32
+                pbr_flags: pflags
+                uv_scale: 1.0f32
+                metallic: met
+                roughness: rgh
+                base_color: bc
+                emissive_rgb: em
+                vertices: Vec.new<threert_wgpu.PbrVertexGpu>()
+                indices: Vec.new<u32>()
+            })
+        }
+
+        let b_idx = bucket.to_u64()
+        let base_v = parts[b_idx].vertices.len().to_u32()
+        let has_nrm = nrm_sp.valid && nrm_sp.comp_type == 5126u64 && nrm_sp.count >= pos_sp.count && nrm_sp.offset + pos_sp.count * nrm_sp.stride <= bin.len()
+        let has_uv = uv_sp.valid && uv_sp.comp_type == 5126u64 && uv_sp.count >= pos_sp.count && uv_sp.offset + pos_sp.count * uv_sp.stride <= bin.len()
+        let has_uv2 = uv2_sp.valid && uv2_sp.comp_type == 5126u64 && uv2_sp.count >= pos_sp.count && uv2_sp.offset + pos_sp.count * uv2_sp.stride <= bin.len()
+        let has_col = colors.len() == pos_sp.count
+        if has_col {
+            parts[b_idx].pbr_flags = parts[b_idx].pbr_flags | threert_wgpu.PBR_FLAG_VCOLOR
+        }
+
+        let vi: u64 = 0u64
+        while vi < pos_sp.count {
+            let po = pos_sp.offset + vi * pos_sp.stride
+            let tp = glb_transform_point_mat4(world, read_f32_le(bin, po), read_f32_le(bin, po + 4u64), read_f32_le(bin, po + 8u64))
+            let tn = if has_nrm {
+                let no = nrm_sp.offset + vi * nrm_sp.stride
+                glb_transform_normal_mat4(world, read_f32_le(bin, no), read_f32_le(bin, no + 4u64), read_f32_le(bin, no + 8u64))
+            } else {
+                [0.0f32, 1.0f32, 0.0f32]
+            }
+            let u0 = if has_uv { read_f32_le(bin, uv_sp.offset + vi * uv_sp.stride) } else { 0.0f32 }
+            let v0 = if has_uv { read_f32_le(bin, uv_sp.offset + vi * uv_sp.stride + 4u64) } else { 0.0f32 }
+            let u2 = if has_uv2 { read_f32_le(bin, uv2_sp.offset + vi * uv2_sp.stride) } else { u0 }
+            let v2 = if has_uv2 { read_f32_le(bin, uv2_sp.offset + vi * uv2_sp.stride + 4u64) } else { v0 }
+            let col_u32 = if has_col { colors[vi] } else { 0xFFFF_FFFFu32 }
+            parts[b_idx].vertices.push(threert_wgpu.PbrVertexGpu {
+                pos: tp
+                normal: tn
+                uv: [u0, v0]
+                uv2: [u2, v2]
+                color: col_u32
+                pad: 0u32
+            })
+            vi = vi + 1u64
+        }
+
+        match prim.get_view("indices") {
+            .Some(iv) => match iv.as_u64() {
+                .Some(i_idx) => {
+                    let isp = read_accessor_span(root, i_idx, 2u64)
+                    if isp.valid && isp.count >= 3u64 {
+                        if isp.comp_type == 5123u64 && isp.offset + isp.count * 2u64 <= bin.len() {
+                            let k: u64 = 0u64
+                            while k < isp.count {
+                                parts[b_idx].indices.push(base_v + read_u16_le(bin, isp.offset + k * 2u64).to_u32())
+                                k = k + 1u64
+                            }
+                        } else if isp.comp_type == 5125u64 && isp.offset + isp.count * 4u64 <= bin.len() {
+                            let k: u64 = 0u64
+                            while k < isp.count {
+                                parts[b_idx].indices.push(base_v + read_u32_le(bin, isp.offset + k * 4u64))
+                                k = k + 1u64
+                            }
+                        } else if isp.comp_type == 5121u64 && isp.offset + isp.count <= bin.len() {
+                            let k: u64 = 0u64
+                            while k < isp.count {
+                                parts[b_idx].indices.push(base_v + bin[isp.offset + k].to_u32())
+                                k = k + 1u64
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            .None => {
+                let k: u64 = 0u64
+                while k < pos_sp.count {
+                    parts[b_idx].indices.push(base_v + k.to_u32())
+                    k = k + 1u64
+                }
+            }
+        }
+        pi = pi + 1u64
+    }
+}
+
+priv fn glb_walk_node(
+    root: std.json.Value,
+    bin: [u8],
+    node_idx: u64,
+    parent_mat: threert_math.Mat4,
+    depth: u32,
+    mut parts: Vec<TrmPart>,
+    mut part_mat_ids: Vec<i32>,
+) {
+    if depth > 32u32 { return }
+    let node = match root.get_view("nodes") {
+        .Some(ns) => match ns.at_view(node_idx) { .Some(n) => n, .None => return }
+        .None => return
+    }
+    let world = parent_mat.mul(glb_node_local_mat(node))
+    match node.get_view("mesh") {
+        .Some(mv) => match mv.as_u64() {
+            .Some(mid) => glb_append_mesh(root, bin, mid, world, mut parts, mut part_mat_ids)
+            .None => {}
+        }
+        .None => {}
+    }
+    match node.get_view("children") {
+        .Some(ch) => {
+            let ci: u64 = 0u64
+            while ci < ch.len() {
+                match ch.at_view(ci) {
+                    .Some(cv) => match cv.as_u64() {
+                        .Some(cid) => glb_walk_node(root, bin, cid, world, depth + 1u32, mut parts, mut part_mat_ids)
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                ci = ci + 1u64
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Parses a full multi-node, multi-material glTF 2.0 (`.GLB`) scene into a merged `TrmModel`
+/// preserving TRS/matrix node transforms, `TEXCOORD_0`, `TEXCOORD_1`, `COLOR_0`, and PBR material parameters.
+@overflow(wrap)
+pub fn parse_glb_scene(data: [u8]) -> Option<TrmModel> {
+    if data.len() < 20u64 { return .None }
+    if read_u32_le(data, 0u64) != 0x4654_6c67u32 { return .None }
+    if read_u32_le(data, 4u64) != 2u32 { return .None }
+
+    let json_off: u64 = 0u64
+    let json_len: u64 = 0u64
+    let bin_off: u64 = 0u64
+    let bin_len: u64 = 0u64
+    let p: u64 = 12u64
+    while p + 8u64 <= data.len() {
+        let clen = read_u32_le(data, p).to_u64()
+        let ctype = read_u32_le(data, p + 4u64)
+        let cs = p + 8u64
+        if clen > data.len() - cs { return .None }
+        if ctype == 0x4e4f_534au32 { json_off = cs; json_len = clen }
+        else if ctype == 0x004e_4942u32 { bin_off = cs; bin_len = clen }
+        p = cs + clen
+    }
+    if json_len == 0u64 || bin_len == 0u64 { return .None }
+    let root = try { std.json.Value.parse_bytes(data[json_off..json_off + json_len])? } catch { std.json.Bad { .. } => return .None }
+    let bin = data[bin_off..bin_off + bin_len]
+
+    let parts = Vec.new<TrmPart>()
+    let part_mat_ids = Vec.new<i32>()
+    let walked = false
+    match root.get_view("scenes") {
+        .Some(scenes) => {
+            let si = match root.get_view("scene") { .Some(v) => match v.as_u64() { .Some(u) => u, .None => 0u64 }, .None => 0u64 }
+            match scenes.at_view(si) {
+                .Some(sc) => match sc.get_view("nodes") {
+                    .Some(rnodes) => {
+                        let ri: u64 = 0u64
+                        while ri < rnodes.len() {
+                            match rnodes.at_view(ri) {
+                                .Some(nv) => match nv.as_u64() {
+                                    .Some(nid) => {
+                                        glb_walk_node(root, bin, nid, threert_math.Mat4.identity(), 0u32, mut parts, mut part_mat_ids)
+                                        walked = true
+                                    }
+                                    .None => {}
+                                }
+                                .None => {}
+                            }
+                            ri = ri + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !walked {
+        match root.get_view("meshes") {
+            .Some(ms) => {
+                let mi: u64 = 0u64
+                while mi < ms.len() {
+                    glb_append_mesh(root, bin, mi, threert_math.Mat4.identity(), mut parts, mut part_mat_ids)
+                    mi = mi + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if parts.len() == 0u64 { return .None }
+    let min_x: f32 = 1.0e9f32; let min_y: f32 = 1.0e9f32; let min_z: f32 = 1.0e9f32
+    let max_x: f32 = -1.0e9f32; let max_y: f32 = -1.0e9f32; let max_z: f32 = -1.0e9f32
+    let total_tris: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        total_tris = total_tris + (parts[pi].indices.len() / 3u64).to_u32()
+        let vi: u64 = 0u64
+        while vi < parts[pi].vertices.len() {
+            let vp = parts[pi].vertices[vi].pos
+            if vp[0u64] < min_x { min_x = vp[0u64] }
+            if vp[1u64] < min_y { min_y = vp[1u64] }
+            if vp[2u64] < min_z { min_z = vp[2u64] }
+            if vp[0u64] > max_x { max_x = vp[0u64] }
+            if vp[1u64] > max_y { max_y = vp[1u64] }
+            if vp[2u64] > max_z { max_z = vp[2u64] }
+            vi = vi + 1u64
+        }
+        pi = pi + 1u64
+    }
+    if total_tris == 0u32 { return .None }
+    .Some(TrmModel {
+        flags: 0u32
+        bbox_min: [min_x, min_y, min_z]
+        bbox_max: [max_x, max_y, max_z]
+        total_tris
+        parts: move parts
+    })
+}

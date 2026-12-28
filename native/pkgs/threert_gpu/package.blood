@@ -1,0 +1,11 @@
+/// High-level Three-Rattle Native GPU Renderer: procedural meshes, scene submission, shadows, bloom, and AgX/ACES.
+Package {
+    name: "threert_gpu"
+    deps: [
+        Dep { name: "threert_math" }
+        Dep { name: "threert_cull" }
+        Dep { name: "threert_scene" }
+        Dep { name: "threert_wgpu", allow_ffi: true }
+        Dep { name: "threert_rhi", allow_ffi: true }
+    ]
+}

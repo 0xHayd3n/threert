@@ -1,0 +1,96 @@
+namespace threert_cull.tests
+
+test "SIMD SoA and multi-core PoolTasks frustum culling achieve 100% bit-exact parity" {
+    let view = threert_math.Mat4.look_at(
+        threert_math.Vec3.new(0.0f32, 12.0f32, 32.0f32),
+        threert_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    )
+    let proj = threert_math.Mat4.perspective_zo(0.95f32, 16.0f32 / 9.0f32, 0.5f32, 120.0f32)
+    let fr = threert_math.Frustum.from_view_proj(proj.mul(view))
+
+    let n: u64 = 5000u64
+    let xs = Vec.with_capacity<f32>(n)
+    let ys = Vec.with_capacity<f32>(n)
+    let zs = Vec.with_capacity<f32>(n)
+    let rs = Vec.with_capacity<f32>(n)
+    let mask_s = Vec.with_capacity<u8>(n)
+    let mask_p = Vec.with_capacity<u8>(n)
+
+    let i: u64 = 0u64
+    while i < n {
+        let fi = i.to_f32()
+        xs.push(((i % 100u64).to_f32() - 50.0f32) * 3.0f32)
+        ys.push(((i % 17u64).to_f32() - 8.0f32) * 2.0f32)
+        zs.push(((i / 100u64).to_f32() - 25.0f32) * 4.0f32)
+        // Include unbounded sentinel & NaN edge cases
+        if i == 7u64 { rs.push(-1.0f32) }
+        else if i == 13u64 { rs.push(std.f32.NAN) }
+        else { rs.push(1.25f32 + (fi * 0.001f32)) }
+        mask_s.push(0u8)
+        mask_p.push(0u8)
+        i = i + 1u64
+    }
+
+    let vis_serial = threert_cull.cull_spheres_soa_simd(
+        fr.planes,
+        xs.view_of(), ys.view_of(), zs.view_of(), rs.view_of(),
+        mut mask_s.items.slice_mut(0u64, n),
+    )
+    let vis_par: i32 = 0i32
+    provide { std.tasks.PoolTasks } {
+        vis_par = threert_cull.cull_spheres_soa_parallel(
+            fr.planes,
+            xs.view_of(), ys.view_of(), zs.view_of(), rs.view_of(),
+            mut mask_p.items.slice_mut(0u64, n),
+        )
+    }
+
+    assert vis_serial > 0i32 && vis_serial < n.to_i32()
+    assert vis_serial == vis_par
+    assert mask_s[7u64] == 1u8
+    assert mask_s[13u64] == 0u8
+
+    let k: u64 = 0u64
+    while k < n {
+        assert mask_s[k] == mask_p[k]
+        k = k + 1u64
+    }
+}
+
+test "O(N) 3-pass radix sort orders draw keys and AABB raycast/box query find exact hits" {
+    let keys: [u32; 8] = [0x9000_0005u32, 42u32, 0xFFFF_FFF0u32, 7u32, 42u32, 1000000u32, 0u32, 314159u32]
+    let order: [u32; 8] = [0u32; 8]
+    let ka: [u32; 8] = [0u32; 8]
+    let kb: [u32; 8] = [0u32; 8]
+    let tmp_o: [u32; 8] = [0u32; 8]
+    let hist = Vec.with_capacity<u32>(2048u64)
+    let h: u64 = 0u64
+    while h < 2048u64 { hist.push(0u32); h = h + 1u64 }
+
+    let ok = threert_cull.radix_sort_u32(keys, mut order, mut ka, mut kb, mut tmp_o, mut hist.items.slice_mut(0u64, 2048u64))
+    assert ok
+    let i: u64 = 1u64
+    while i < 8u64 {
+        assert keys[order[i - 1u64].to_u64()] <= keys[order[i].to_u64()]
+        i = i + 1u64
+    }
+
+    // Two AABBs: box 0 at origin [-1..1], box 1 far off [10..12]
+    let boxes: [f32; 12] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        10.0f32, 10.0f32, 10.0f32, 12.0f32, 12.0f32, 12.0f32,
+    ]
+    let ray = threert_math.Ray { ox: 0.0f32, oy: 0.0f32, oz: 5.0f32, dx: 0.0f32, dy: 0.0f32, dz: -1.0f32 }
+    let hit_idx: [u32; 4] = [0u32; 4]
+    let hit_t: [f32; 4] = [0.0f32; 4]
+    let nhits = threert_cull.aabb_raycast_batch(ray, 50.0f32, boxes, mut hit_idx, mut hit_t)
+    assert nhits == 1u32
+    assert hit_idx[0u64] == 0u32
+    assert std.f32.abs(hit_t[0u64] - 4.0f32) < 1.0e-4f32
+
+    let qbox = threert_math.Aabb { min_x: 9.0f32, min_y: 9.0f32, min_z: 9.0f32, max_x: 11.0f32, max_y: 11.0f32, max_z: 11.0f32 }
+    let bhits = threert_cull.aabb_query_box(qbox, boxes, mut hit_idx)
+    assert bhits == 1u32
+    assert hit_idx[0u64] == 1u32
+}

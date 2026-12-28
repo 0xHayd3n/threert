@@ -1,0 +1,22 @@
+/// Native DirectX 12 / Vulkan 1.3 RHI (`threert_rhi`) built on NVIDIA NVRHI + DXC SM 6.6 + meshoptimizer.
+/// Zero hard external DLL imports: NVRHI & meshoptimizer are statically linked; Vulkan & vendor SDKs load dynamically.
+Package {
+    name: "threert_rhi"
+    deps: [
+        Dep { name: "threert_math" }
+        Dep { name: "threert_scene" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["tr_rhi_*"]
+        windows: Link {
+            include_dirs: ["cpp"]
+            lib_dirs: ["lib"]
+            libs: ["threert_rhi", "d3d12", "dxgi", "dxguid", "dcomp", "user32", "msvcprt"]
+        }
+        linux: Link {
+            include_dirs: ["cpp"]
+            lib_dirs: ["lib"]
+            libs: ["threert_rhi", "dl", "pthread", "m", "stdc++"]
+        }
+    } }
+}

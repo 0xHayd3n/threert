@@ -1,0 +1,686 @@
+/// Three-Rattle Native 3D Math Library (`threert_math`):
+/// - `@repr(C, nopad)` GPU-aligned `Vec2`, `Vec3`, `Vec4`, `Quat`, `Mat4`, `Plane`, `Frustum`, `Sphere`, `Aabb`, `Ray`
+/// - Hardware SIMD (`std.simd.f32x4`) matrix multiply, batch matrix multiply, and batch TRS -> Mat4
+/// - WebGPU `[0, 1]` clip-space perspective/orthographic projections and Gribb-Hartmann frustum extraction
+/// - Oklab perceptual color interpolation, easing curves, and unconditionally stable `SecondOrderDynamics`
+namespace threert_math
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Vec4 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 0.0f32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 1.0f32
+}
+
+/// Column-major 4x4 matrix matching WGSL `mat4x4<f32>` layout (`m[col * 4 + row]`).
+@repr(C, nopad) @derive(Copy)
+pub struct Mat4 {
+    pub m: [f32; 16]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Frustum {
+    /// Six normalized clip planes `[nx, ny, nz, d]` (left, right, bottom, top, near, far).
+    pub planes: [f32; 24]
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Sphere {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub r: f32 = 0.0f32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Aabb {
+    pub min_x: f32 = 0.0f32
+    pub min_y: f32 = 0.0f32
+    pub min_z: f32 = 0.0f32
+    pub max_x: f32 = 0.0f32
+    pub max_y: f32 = 0.0f32
+    pub max_z: f32 = 0.0f32
+}
+
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct Ray {
+    pub ox: f32 = 0.0f32
+    pub oy: f32 = 0.0f32
+    pub oz: f32 = 0.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+    pub dz: f32 = -1.0f32
+}
+
+// --- Vec3 ---
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.zero() -> Vec3 { Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.one() -> Vec3 { Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.len_sq(a: Vec3) -> f32 { a.x * a.x + a.y * a.y + a.z * a.z }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.len(a: Vec3) -> f32 { std.f32.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) }
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 1.0e-7f32 { a.scale(1.0f32 / l) } else { Vec3.zero() }
+}
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f32 { a.sub(b).len() }
+
+// --- Quat ---
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Quat.identity() -> Quat { Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l > 1.0e-7f32 {
+        let inv = 1.0f32 / l
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        Quat.identity()
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.from_axis_angle(axis: Vec3, angle_rad: f32) -> Quat {
+    let n = axis.normalize()
+    let half = angle_rad * 0.5f32
+    let (s, c) = std.f32.sin_cos(half)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+/// Yaw (Y) -> Pitch (X) -> Roll (Z) intrinsic Euler to unit quaternion.
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.from_euler_yxz(yaw: f32, pitch: f32, roll: f32) -> Quat {
+    let (sy, cy) = std.f32.sin_cos(yaw * 0.5f32)
+    let (sp, cp) = std.f32.sin_cos(pitch * 0.5f32)
+    let (sr, cr) = std.f32.sin_cos(roll * 0.5f32)
+    Quat {
+        x: cy * sp * cr + sy * cp * sr
+        y: sy * cp * cr - cy * sp * sr
+        z: cy * cp * sr - sy * sp * cr
+        w: cy * cp * cr + sy * sp * sr
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.conjugate(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0f32)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Quat.slerp(a: Quat, b_in: Quat, t: f32) -> Quat {
+    let dot = a.x * b_in.x + a.y * b_in.y + a.z * b_in.z + a.w * b_in.w
+    let b = if dot < 0.0f32 {
+        dot = -dot
+        Quat { x: -b_in.x, y: -b_in.y, z: -b_in.z, w: -b_in.w }
+    } else {
+        b_in
+    }
+    if dot > 0.9995f32 {
+        return Quat {
+            x: a.x + (b.x - a.x) * t
+            y: a.y + (b.y - a.y) * t
+            z: a.z + (b.z - a.z) * t
+            w: a.w + (b.w - a.w) * t
+        }.normalize()
+    }
+    let theta = std.f32.acos(std.f32.clamp(dot, -1.0f32, 1.0f32))
+    let sin_t = std.f32.sin(theta)
+    let w0 = std.f32.sin((1.0f32 - t) * theta) / sin_t
+    let w1 = std.f32.sin(t * theta) / sin_t
+    Quat {
+        x: a.x * w0 + b.x * w1
+        y: a.y * w0 + b.y * w1
+        z: a.z * w0 + b.z * w1
+        w: a.w * w0 + b.w * w1
+    }
+}
+
+// --- Mat4 (SIMD accelerated) ---
+
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Mat4.compose_trs(t: Vec3, q: Quat, s: Vec3) -> Mat4 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+
+    Mat4 {
+        m: [
+            (1.0f32 - (yy + zz)) * s.x,
+            (xy + wz) * s.x,
+            (xz - wy) * s.x,
+            0.0f32,
+
+            (xy - wz) * s.y,
+            (1.0f32 - (xx + zz)) * s.y,
+            (yz + wx) * s.y,
+            0.0f32,
+
+            (xz + wy) * s.z,
+            (yz - wx) * s.z,
+            (1.0f32 - (xx + yy)) * s.z,
+            0.0f32,
+
+            t.x,
+            t.y,
+            t.z,
+            1.0f32,
+        ]
+    }
+}
+
+/// Column-major 4x4 matrix multiply using 4-wide SIMD registers.
+@inline @budget(max_heap_allocs: 0)
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let a0 = std.simd.f32x4.from_array([a.m[0u64], a.m[1u64], a.m[2u64], a.m[3u64]])
+    let a1 = std.simd.f32x4.from_array([a.m[4u64], a.m[5u64], a.m[6u64], a.m[7u64]])
+    let a2 = std.simd.f32x4.from_array([a.m[8u64], a.m[9u64], a.m[10u64], a.m[11u64]])
+    let a3 = std.simd.f32x4.from_array([a.m[12u64], a.m[13u64], a.m[14u64], a.m[15u64]])
+
+    let c0 = std.simd.f32x4.to_array(std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b.m[0u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b.m[1u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b.m[2u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b.m[3u64])),
+        ),
+    ))
+    let c1 = std.simd.f32x4.to_array(std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b.m[4u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b.m[5u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b.m[6u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b.m[7u64])),
+        ),
+    ))
+    let c2 = std.simd.f32x4.to_array(std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b.m[8u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b.m[9u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b.m[10u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b.m[11u64])),
+        ),
+    ))
+    let c3 = std.simd.f32x4.to_array(std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b.m[12u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b.m[13u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b.m[14u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b.m[15u64])),
+        ),
+    ))
+
+    Mat4 {
+        m: [
+            c0[0u64], c0[1u64], c0[2u64], c0[3u64],
+            c1[0u64], c1[1u64], c1[2u64], c1[3u64],
+            c2[0u64], c2[1u64], c2[2u64], c2[3u64],
+            c3[0u64], c3[1u64], c3[2u64], c3[3u64],
+        ]
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Mat4.mul_vec4(mat: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: mat.m[0u64] * v.x + mat.m[4u64] * v.y + mat.m[8u64] * v.z + mat.m[12u64] * v.w
+        y: mat.m[1u64] * v.x + mat.m[5u64] * v.y + mat.m[9u64] * v.z + mat.m[13u64] * v.w
+        z: mat.m[2u64] * v.x + mat.m[6u64] * v.y + mat.m[10u64] * v.z + mat.m[14u64] * v.w
+        w: mat.m[3u64] * v.x + mat.m[7u64] * v.y + mat.m[11u64] * v.z + mat.m[15u64] * v.w
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Mat4.transform_point(mat: Mat4, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: mat.m[0u64] * p.x + mat.m[4u64] * p.y + mat.m[8u64] * p.z + mat.m[12u64]
+        y: mat.m[1u64] * p.x + mat.m[5u64] * p.y + mat.m[9u64] * p.z + mat.m[13u64]
+        z: mat.m[2u64] * p.x + mat.m[6u64] * p.y + mat.m[10u64] * p.z + mat.m[14u64]
+    }
+}
+
+/// Right-handed perspective projection into WebGPU clip depth `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn Mat4.perspective_zo(fovy_rad: f32, aspect: f32, zn: f32, zf: f32) -> Mat4 {
+    let f = 1.0f32 / std.f32.tan(fovy_rad * 0.5f32)
+    let inv_d = 1.0f32 / (zn - zf)
+    Mat4 {
+        m: [
+            f / aspect, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, f, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, zf * inv_d, -1.0f32,
+            0.0f32, 0.0f32, (zn * zf) * inv_d, 0.0f32,
+        ]
+    }
+}
+
+/// Right-handed orthographic projection into WebGPU clip depth `[0, 1]` (ideal for directional shadows).
+@budget(max_heap_allocs: 0)
+pub fn Mat4.ortho_zo(left: f32, right: f32, bottom: f32, top: f32, zn: f32, zf: f32) -> Mat4 {
+    let rml = 1.0f32 / (right - left)
+    let tmb = 1.0f32 / (top - bottom)
+    let fmn = 1.0f32 / (zf - zn)
+    Mat4 {
+        m: [
+            2.0f32 * rml, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 2.0f32 * tmb, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, -fmn, 0.0f32,
+            -(right + left) * rml, -(top + bottom) * tmb, -zn * fmn, 1.0f32,
+        ]
+    }
+}
+
+/// Right-handed view matrix looking from `eye` toward `target` with `up`.
+@budget(max_heap_allocs: 0)
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = target.sub(eye).normalize()
+    let s = f.cross(up).normalize()
+    let u = s.cross(f)
+    Mat4 {
+        m: [
+            s.x, u.x, -f.x, 0.0f32,
+            s.y, u.y, -f.y, 0.0f32,
+            s.z, u.z, -f.z, 0.0f32,
+            -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0f32,
+        ]
+    }
+}
+
+/// General 4x4 cofactor matrix inverse. Returns `.None` if singular.
+@budget(max_heap_allocs: 0)
+pub fn Mat4.invert(mat: Mat4) -> Option<Mat4> {
+    let m = mat.m
+    let i0 = m[5u64]*m[10u64]*m[15u64] - m[5u64]*m[11u64]*m[14u64] - m[9u64]*m[6u64]*m[15u64] + m[9u64]*m[7u64]*m[14u64] + m[13u64]*m[6u64]*m[11u64] - m[13u64]*m[7u64]*m[10u64]
+    let i4 = -m[4u64]*m[10u64]*m[15u64] + m[4u64]*m[11u64]*m[14u64] + m[8u64]*m[6u64]*m[15u64] - m[8u64]*m[7u64]*m[14u64] - m[12u64]*m[6u64]*m[11u64] + m[12u64]*m[7u64]*m[10u64]
+    let i8 = m[4u64]*m[9u64]*m[15u64] - m[4u64]*m[11u64]*m[13u64] - m[8u64]*m[5u64]*m[15u64] + m[8u64]*m[7u64]*m[13u64] + m[12u64]*m[5u64]*m[11u64] - m[12u64]*m[7u64]*m[9u64]
+    let i12 = -m[4u64]*m[9u64]*m[14u64] + m[4u64]*m[10u64]*m[13u64] + m[8u64]*m[5u64]*m[14u64] - m[8u64]*m[6u64]*m[13u64] - m[12u64]*m[5u64]*m[10u64] + m[12u64]*m[6u64]*m[9u64]
+
+    let det = m[0u64] * i0 + m[1u64] * i4 + m[2u64] * i8 + m[3u64] * i12
+    if std.f32.abs(det) < 1.0e-8f32 { return .None }
+    let r = 1.0f32 / det
+
+    let i1 = -m[1u64]*m[10u64]*m[15u64] + m[1u64]*m[11u64]*m[14u64] + m[9u64]*m[2u64]*m[15u64] - m[9u64]*m[3u64]*m[14u64] - m[13u64]*m[2u64]*m[11u64] + m[13u64]*m[3u64]*m[10u64]
+    let i5 = m[0u64]*m[10u64]*m[15u64] - m[0u64]*m[11u64]*m[14u64] - m[8u64]*m[2u64]*m[15u64] + m[8u64]*m[3u64]*m[14u64] + m[12u64]*m[2u64]*m[11u64] - m[12u64]*m[3u64]*m[10u64]
+    let i9 = -m[0u64]*m[9u64]*m[15u64] + m[0u64]*m[11u64]*m[13u64] + m[8u64]*m[1u64]*m[15u64] - m[8u64]*m[3u64]*m[13u64] - m[12u64]*m[1u64]*m[11u64] + m[12u64]*m[3u64]*m[9u64]
+    let i13 = m[0u64]*m[9u64]*m[14u64] - m[0u64]*m[10u64]*m[13u64] - m[8u64]*m[1u64]*m[14u64] + m[8u64]*m[2u64]*m[13u64] + m[12u64]*m[1u64]*m[10u64] - m[12u64]*m[2u64]*m[9u64]
+
+    let i2 = m[1u64]*m[6u64]*m[15u64] - m[1u64]*m[7u64]*m[14u64] - m[5u64]*m[2u64]*m[15u64] + m[5u64]*m[3u64]*m[14u64] + m[13u64]*m[2u64]*m[7u64] - m[13u64]*m[3u64]*m[6u64]
+    let i6 = -m[0u64]*m[6u64]*m[15u64] + m[0u64]*m[7u64]*m[14u64] + m[4u64]*m[2u64]*m[15u64] - m[4u64]*m[3u64]*m[14u64] - m[12u64]*m[2u64]*m[7u64] + m[12u64]*m[3u64]*m[6u64]
+    let i10 = m[0u64]*m[5u64]*m[15u64] - m[0u64]*m[7u64]*m[13u64] - m[4u64]*m[1u64]*m[15u64] + m[4u64]*m[3u64]*m[13u64] + m[12u64]*m[1u64]*m[7u64] - m[12u64]*m[3u64]*m[5u64]
+    let i14 = -m[0u64]*m[5u64]*m[14u64] + m[0u64]*m[6u64]*m[13u64] + m[4u64]*m[1u64]*m[14u64] - m[4u64]*m[2u64]*m[13u64] - m[12u64]*m[1u64]*m[6u64] + m[12u64]*m[2u64]*m[5u64]
+
+    let i3 = -m[1u64]*m[6u64]*m[11u64] + m[1u64]*m[7u64]*m[10u64] + m[5u64]*m[2u64]*m[11u64] - m[5u64]*m[3u64]*m[10u64] - m[9u64]*m[2u64]*m[7u64] + m[9u64]*m[3u64]*m[6u64]
+    let i7 = m[0u64]*m[6u64]*m[11u64] - m[0u64]*m[7u64]*m[10u64] - m[4u64]*m[2u64]*m[11u64] + m[4u64]*m[3u64]*m[10u64] + m[8u64]*m[2u64]*m[7u64] - m[8u64]*m[3u64]*m[6u64]
+    let i11 = -m[0u64]*m[5u64]*m[11u64] + m[0u64]*m[7u64]*m[9u64] + m[4u64]*m[1u64]*m[11u64] - m[4u64]*m[3u64]*m[9u64] - m[8u64]*m[1u64]*m[7u64] + m[8u64]*m[3u64]*m[5u64]
+    let i15 = m[0u64]*m[5u64]*m[10u64] - m[0u64]*m[6u64]*m[9u64] - m[4u64]*m[1u64]*m[10u64] + m[4u64]*m[2u64]*m[9u64] + m[8u64]*m[1u64]*m[6u64] - m[8u64]*m[2u64]*m[5u64]
+
+    .Some(Mat4 {
+        m: [
+            i0*r, i1*r, i2*r, i3*r,
+            i4*r, i5*r, i6*r, i7*r,
+            i8*r, i9*r, i10*r, i11*r,
+            i12*r, i13*r, i14*r, i15*r,
+        ]
+    })
+}
+
+/// Extracts 6 normalized inward-pointing frustum planes from a WebGPU `[0, 1]` clip-Z view-projection matrix.
+@budget(max_heap_allocs: 0)
+pub fn Frustum.from_view_proj(vp: Mat4) -> Frustum {
+    let m = vp.m
+    // Row r of column-major matrix is (m[r], m[4+r], m[8+r], m[12+r])
+    let raw: [f32; 24] = [
+        // Left:   row3 + row0
+        m[3u64] + m[0u64], m[7u64] + m[4u64], m[11u64] + m[8u64], m[15u64] + m[12u64],
+        // Right:  row3 - row0
+        m[3u64] - m[0u64], m[7u64] - m[4u64], m[11u64] - m[8u64], m[15u64] - m[12u64],
+        // Bottom: row3 + row1
+        m[3u64] + m[1u64], m[7u64] + m[5u64], m[11u64] + m[9u64], m[15u64] + m[13u64],
+        // Top:    row3 - row1
+        m[3u64] - m[1u64], m[7u64] - m[5u64], m[11u64] - m[9u64], m[15u64] - m[13u64],
+        // Near (WebGPU z >= 0): row2
+        m[2u64], m[6u64], m[10u64], m[14u64],
+        // Far  (WebGPU z <= w): row3 - row2
+        m[3u64] - m[2u64], m[7u64] - m[6u64], m[11u64] - m[10u64], m[15u64] - m[14u64],
+    ]
+    let out: [f32; 24] = [0.0f32; 24]
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let b = p * 4u64
+        let nx = raw[b]
+        let ny = raw[b + 1u64]
+        let nz = raw[b + 2u64]
+        let d = raw[b + 3u64]
+        let inv = 1.0f32 / std.f32.max(std.f32.sqrt(nx * nx + ny * ny + nz * nz), 1.0e-8f32)
+        out[b] = nx * inv
+        out[b + 1u64] = ny * inv
+        out[b + 2u64] = nz * inv
+        out[b + 3u64] = d * inv
+        p = p + 1u64
+    }
+    Frustum { planes: out }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Frustum.test_sphere(f: Frustum, s: Sphere) -> bool {
+    if s.r < 0.0f32 { return true }
+    let neg_r = -s.r
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let b = p * 4u64
+        if f.planes[b] * s.x + f.planes[b + 1u64] * s.y + f.planes[b + 2u64] * s.z + f.planes[b + 3u64] < neg_r {
+            return false
+        }
+        p = p + 1u64
+    }
+    true
+}
+
+// --- Batch SIMD matrix kernels ---
+
+/// Multiplies `out[o_base..o_base+16] = a[a_base..a_base+16] * b[b_base..b_base+16]` in SIMD4 registers.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn mat4_mul_slice_simd(a: [f32], a_base: u64, b: [f32], b_base: u64, mut out: [f32], o_base: u64) {
+    let a0 = std.simd.f32x4.load_slice(a, a_base)
+    let a1 = std.simd.f32x4.load_slice(a, a_base + 4u64)
+    let a2 = std.simd.f32x4.load_slice(a, a_base + 8u64)
+    let a3 = std.simd.f32x4.load_slice(a, a_base + 12u64)
+
+    let c0 = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 1u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 2u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 3u64])),
+        ),
+    )
+    let c1 = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 4u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 5u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 6u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 7u64])),
+        ),
+    )
+    let c2 = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 8u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 9u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 10u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 11u64])),
+        ),
+    )
+    let c3 = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a0, std.simd.f32x4.splat(b[b_base + 12u64])),
+            std.simd.f32x4.mul(a1, std.simd.f32x4.splat(b[b_base + 13u64])),
+        ),
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(a2, std.simd.f32x4.splat(b[b_base + 14u64])),
+            std.simd.f32x4.mul(a3, std.simd.f32x4.splat(b[b_base + 15u64])),
+        ),
+    )
+    std.simd.f32x4.store_slice(c0, mut out, o_base)
+    std.simd.f32x4.store_slice(c1, mut out, o_base + 4u64)
+    std.simd.f32x4.store_slice(c2, mut out, o_base + 8u64)
+    std.simd.f32x4.store_slice(c3, mut out, o_base + 12u64)
+}
+
+/// Batch column-major 4x4 matrix multiplier for packed `[unit_idx, local_idx, out_idx]` jobs.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn mat4_mul_batch_simd(units: [f32], locals: [f32], jobs: [u32], mut out: [f32]) -> i32 {
+    let job_count: u64 = jobs.len() / 3u64
+    if job_count == 0u64 { return 0i32 }
+    let u_cap = units.len() >> 4u64
+    let l_cap = locals.len() >> 4u64
+    let o_cap = out.len() >> 4u64
+    if u_cap == 0u64 || o_cap == 0u64 { return -1i32 }
+
+    let i: u64 = 0u64
+    while i < job_count {
+        let j = i * 3u64
+        let ui = jobs[j].to_u64()
+        let li = jobs[j + 1u64]
+        let oi = jobs[j + 2u64].to_u64()
+        if ui >= u_cap || oi >= o_cap { return -1i32 }
+        if li != 0xFFFF_FFFFu32 && li.to_u64() >= l_cap { return -1i32 }
+        i = i + 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < job_count {
+        let j = k * 3u64
+        let u_base = jobs[j].to_u64() << 4u64
+        let li = jobs[j + 1u64]
+        let o_base = jobs[j + 2u64].to_u64() << 4u64
+        if li == 0xFFFF_FFFFu32 {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base), mut out, o_base)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base + 4u64), mut out, o_base + 4u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base + 8u64), mut out, o_base + 8u64)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base + 12u64), mut out, o_base + 12u64)
+        } else {
+            mat4_mul_slice_simd(units, u_base, locals, li.to_u64() << 4u64, mut out, o_base)
+        }
+        k = k + 1u64
+    }
+    job_count.to_i32()
+}
+
+/// Converts `count` packed TRS 10-float tuples `[tx,ty,tz, qx,qy,qz,qw, sx,sy,sz]` into column-major Mat4s.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn trs_to_mat4_batch(trs: [f32], count: u32, mut out_mats: [f32]) -> i32 {
+    let n = count.to_u64()
+    if trs.len() < n * 10u64 || out_mats.len() < n * 16u64 { return -1i32 }
+    let i: u64 = 0u64
+    while i < n {
+        let tb = i * 10u64
+        let mb = i * 16u64
+        let m = Mat4.compose_trs(
+            Vec3 { x: trs[tb], y: trs[tb + 1u64], z: trs[tb + 2u64] },
+            Quat { x: trs[tb + 3u64], y: trs[tb + 4u64], z: trs[tb + 5u64], w: trs[tb + 6u64] },
+            Vec3 { x: trs[tb + 7u64], y: trs[tb + 8u64], z: trs[tb + 9u64] },
+        )
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([m.m[0u64], m.m[1u64], m.m[2u64], m.m[3u64]]), mut out_mats, mb)
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([m.m[4u64], m.m[5u64], m.m[6u64], m.m[7u64]]), mut out_mats, mb + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([m.m[8u64], m.m[9u64], m.m[10u64], m.m[11u64]]), mut out_mats, mb + 8u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([m.m[12u64], m.m[13u64], m.m[14u64], m.m[15u64]]), mut out_mats, mb + 12u64)
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+// --- Oklab perceptual color interpolation ---
+
+@budget(max_heap_allocs: 0)
+pub fn oklab_lerp_rgb(a: Vec3, b: Vec3, t_in: f32) -> Vec3 {
+    let t = std.f32.clamp(t_in, 0.0f32, 1.0f32)
+    let l1 = std.f32.cbrt(std.f32.max(0.4122214708f32 * a.x + 0.5363325363f32 * a.y + 0.0514459929f32 * a.z, 0.0f32))
+    let m1 = std.f32.cbrt(std.f32.max(0.2119034982f32 * a.x + 0.6806995451f32 * a.y + 0.1073969566f32 * a.z, 0.0f32))
+    let s1 = std.f32.cbrt(std.f32.max(0.0883024619f32 * a.x + 0.2817188376f32 * a.y + 0.6299787005f32 * a.z, 0.0f32))
+    let L1 = 0.2104542553f32 * l1 + 0.7936177850f32 * m1 - 0.0040720468f32 * s1
+    let A1 = 1.9779984951f32 * l1 - 2.4285922050f32 * m1 + 0.4505937099f32 * s1
+    let B1 = 0.0259040371f32 * l1 + 0.7827717662f32 * m1 - 0.8086757660f32 * s1
+
+    let l2 = std.f32.cbrt(std.f32.max(0.4122214708f32 * b.x + 0.5363325363f32 * b.y + 0.0514459929f32 * b.z, 0.0f32))
+    let m2 = std.f32.cbrt(std.f32.max(0.2119034982f32 * b.x + 0.6806995451f32 * b.y + 0.1073969566f32 * b.z, 0.0f32))
+    let s2 = std.f32.cbrt(std.f32.max(0.0883024619f32 * b.x + 0.2817188376f32 * b.y + 0.6299787005f32 * b.z, 0.0f32))
+    let L2 = 0.2104542553f32 * l2 + 0.7936177850f32 * m2 - 0.0040720468f32 * s2
+    let A2 = 1.9779984951f32 * l2 - 2.4285922050f32 * m2 + 0.4505937099f32 * s2
+    let B2 = 0.0259040371f32 * l2 + 0.7827717662f32 * m2 - 0.8086757660f32 * s2
+
+    let L = L1 + (L2 - L1) * t
+    let A = A1 + (A2 - A1) * t
+    let B = B1 + (B2 - B1) * t
+
+    let lc = L + 0.3963377774f32 * A + 0.2158037573f32 * B
+    let mc = L - 0.1055613458f32 * A - 0.0638541728f32 * B
+    let sc = L - 0.0894841775f32 * A - 1.2914855480f32 * B
+    let l3 = lc * lc * lc
+    let m3 = mc * mc * mc
+    let s3 = sc * sc * sc
+
+    Vec3 {
+        x: std.f32.clamp(4.0767416621f32 * l3 - 3.3077115913f32 * m3 + 0.2309699292f32 * s3, 0.0f32, 1.0f32)
+        y: std.f32.clamp(-1.2684380046f32 * l3 + 2.6097574011f32 * m3 - 0.3413193965f32 * s3, 0.0f32, 1.0f32)
+        z: std.f32.clamp(-0.0041960863f32 * l3 - 0.7034186147f32 * m3 + 1.7076147010f32 * s3, 0.0f32, 1.0f32)
+    }
+}
+
+// --- Unconditionally stable SecondOrderDynamics (camera / procedural springs) ---
+
+@derive(Copy)
+pub struct SecondOrderDynamics {
+    xp: f32
+    y: f32
+    yd: f32
+    k1: f32
+    k2: f32
+    k3: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SecondOrderDynamics.new(freq_hz: f32, zeta: f32, r: f32, x0: f32) -> SecondOrderDynamics {
+    let w = std.f32.TAU * std.f32.max(freq_hz, 0.01f32)
+    let k1 = zeta / (std.f32.PI * std.f32.max(freq_hz, 0.01f32))
+    let k2 = 1.0f32 / (w * w)
+    let k3 = (r * zeta) / w
+    SecondOrderDynamics { xp: x0, y: x0, yd: 0.0f32, k1, k2, k3 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SecondOrderDynamics.step(mut d: SecondOrderDynamics, dt: f32, target: f32) -> f32 {
+    if dt <= 1.0e-6f32 { return d.y }
+    let xd = (target - d.xp) / dt
+    d.xp = target
+    let k2_stable = std.f32.max(d.k2, std.f32.max(dt * dt * 0.5f32 + dt * d.k1 * 0.5f32, dt * d.k1))
+    d.y = d.y + dt * d.yd
+    d.yd = d.yd + dt * (target + d.k3 * xd - d.y - d.k1 * d.yd) / k2_stable
+    d.y
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SecondOrderDynamics.impulse(mut d: SecondOrderDynamics, dv: f32) {
+    d.yd = d.yd + dv
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SecondOrderDynamics.value(d: SecondOrderDynamics) -> f32 { d.y }

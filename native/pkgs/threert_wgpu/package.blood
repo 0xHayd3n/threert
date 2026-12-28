@@ -1,0 +1,17 @@
+/// Native WebGPU (`wgpu-native` over DX12 / Vulkan / Metal) FFI package for Three-Rattle.
+Package {
+    name: "threert_wgpu"
+    deps: [
+        Dep { name: "threert_scene" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["tr_wgpu_*"]
+        windows: Link {
+            c_sources: ["c/wgpu_shim.c"]
+            include_dirs: ["c", "vendor/wgpu-native/include"]
+            lib_dirs: ["vendor/wgpu-native/lib"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            libs: ["wgpu_native.dll", "user32"]
+        }
+    } }
+}

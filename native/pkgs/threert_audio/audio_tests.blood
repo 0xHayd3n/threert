@@ -1,0 +1,155 @@
+namespace threert_audio
+
+test "miniaudio 3d spatial engine pans left vs right and attenuates by distance" {
+    provide { AudioHost } {
+        let aud = AudioEngine.open(48000u32, true)
+        assert aud.is_open()
+        defer aud.close()
+
+        // Generate 440Hz sine tone (0.15s mono)
+        let pcm = synth_laser_pcm(48000u32, 0.15f32, 440.0f32, 440.0f32)
+        let frames = aud.load_pcm_f32(0u32, pcm.view_of(), 1u32, 48000u32)
+        assert frames == pcm.len().to_u32()
+
+        // Listener at origin facing -Z, up +Y -> +X is RIGHT ear, -X is LEFT ear
+        assert aud.set_listener(
+            threert_math.Vec3.zero(),
+            threert_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        )
+
+        // Play sound strongly to the RIGHT (+12, 0, -2)
+        assert aud.play_3d(0u32, threert_math.Vec3.new(12.0f32, 0.0f32, -2.0f32), 1.0f32, 1.0f32, 2.0f32, 200.0f32, false)
+        assert aud.active_voices() >= 1u32
+
+        let mix = Vec.with_capacity<f32>(2048u64 * 2u64)
+        for _i in 0u64..(2048u64 * 2u64) { mix.push(0.0f32) }
+        let got = aud.read_pcm_f32(mut mix.items.slice_mut(0u64, mix.len()))
+        assert got == 2048u32
+
+        let energy_l: f32 = 0.0f32
+        let energy_r: f32 = 0.0f32
+        let k: u64 = 0u64
+        while k < 2048u64 {
+            let l = mix[k * 2u64]
+            let r = mix[k * 2u64 + 1u64]
+            energy_l = energy_l + l * l
+            energy_r = energy_r + r * r
+            k = k + 1u64
+        }
+        // Sound at +X MUST have significantly higher energy in RIGHT channel than LEFT channel!
+        assert energy_r > energy_l * 1.8f32 && energy_r > 0.05f32
+
+        // Dedicated non-spatialized stereo music bus & 2D voiceover channel should output balanced L/R audio
+        let music_pcm = synth_laser_pcm(48000u32, 0.15f32, 330.0f32, 330.0f32)
+        assert aud.load_pcm_f32(30u32, music_pcm.view_of(), 1u32, 48000u32) == music_pcm.len().to_u32()
+        assert aud.play_music(30u32, 0.7f32, true)
+        aud.set_music_volume(0.8f32)
+        assert aud.play_2d(0u32, 0.5f32, 1.0f32)
+        let m_out = Vec.with_capacity<f32>(1024u64 * 2u64)
+        for _i in 0u64..(1024u64 * 2u64) { m_out.push(0.0f32) }
+        assert aud.read_pcm_f32(mut m_out.items.slice_mut(0u64, m_out.len())) == 1024u32
+        let ml: f32 = 0.0f32
+        let mr: f32 = 0.0f32
+        let j: u64 = 0u64
+        while j < 1024u64 {
+            ml = ml + m_out[j * 2u64] * m_out[j * 2u64]
+            mr = mr + m_out[j * 2u64 + 1u64] * m_out[j * 2u64 + 1u64]
+            j = j + 1u64
+        }
+        assert ml > 0.05f32 && mr > 0.05f32
+        aud.stop_music()
+    }
+}
+
+test "phase 6c steam audio raytraced occlusion, kemar hrtf, and canyon reverb tail" {
+    provide { AudioHost } {
+        let aud = AudioEngine.open(48000u32, true)
+        assert aud.is_open()
+        defer aud.close()
+
+        let st0 = aud.acoustics_stats()
+        assert st0.steam_audio_active == 1u32
+        assert st0.hrtf_active == 1u32
+
+        // Listener at origin facing -Z
+        assert aud.set_listener(
+            threert_math.Vec3.zero(),
+            threert_math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        )
+
+        // Upload a solid armored metal hull / canyon cliff wall at z = -5.0 (x in [-10, 10], y in [-10, 10])
+        let verts = Vec.with_capacity<f32>(12u64)
+        verts.push(-10.0f32); verts.push(-10.0f32); verts.push(-5.0f32)
+        verts.push( 10.0f32); verts.push(-10.0f32); verts.push(-5.0f32)
+        verts.push( 10.0f32); verts.push( 10.0f32); verts.push(-5.0f32)
+        verts.push(-10.0f32); verts.push( 10.0f32); verts.push(-5.0f32)
+        let idx = Vec.with_capacity<u32>(6u64)
+        idx.push(0u32); idx.push(1u32); idx.push(2u32)
+        idx.push(0u32); idx.push(2u32); idx.push(3u32)
+        assert aud.upload_acoustic_mesh(verts.view_of(), idx.view_of(), MAT_METAL)
+        assert aud.commit_acoustics()
+
+        // 1. Direct raytraced occlusion: clear in front of wall vs blocked behind wall!
+        let occ_clear   = aud.query_occlusion(threert_math.Vec3.new(0.0f32, 0.0f32, -2.5f32))
+        let occ_blocked = aud.query_occlusion(threert_math.Vec3.new(0.0f32, 0.0f32, -9.0f32))
+        assert occ_clear > 0.90f32
+        assert occ_blocked < 0.15f32
+
+        // 2. Measure actual rendered PCM energy: clear line-of-sight vs occluded behind hull wall (same distance = 7m)!
+        let pcm = synth_laser_pcm(48000u32, 0.08f32, 880.0f32, 440.0f32)
+        assert aud.load_pcm_f32(1u32, pcm.view_of(), 1u32, 48000u32) == pcm.len().to_u32()
+
+        // Clear source at (+7, 0, 0) — unoccluded, 7m away
+        assert aud.set_acoustics_preset(REVERB_OFF)
+        assert aud.play_3d(1u32, threert_math.Vec3.new(7.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32, 2.0f32, 200.0f32, false)
+        let buf_clear = Vec.with_capacity<f32>(4096u64 * 2u64)
+        for _i in 0u64..(4096u64 * 2u64) { buf_clear.push(0.0f32) }
+        assert aud.read_pcm_f32(mut buf_clear.items.slice_mut(0u64, buf_clear.len())) == 4096u32
+        let e_clear: f32 = 0.0f32
+        for k in 0u64..(4096u64 * 2u64) { e_clear = e_clear + buf_clear[k] * buf_clear[k] }
+
+        // Drain any remaining samples
+        let drain = Vec.with_capacity<f32>(4096u64 * 2u64)
+        for _i in 0u64..(4096u64 * 2u64) { drain.push(0.0f32) }
+        let _ = aud.read_pcm_f32(mut drain.items.slice_mut(0u64, drain.len()))
+
+        // Blocked source at (0, 0, -7) — same 7m distance, behind z=-5 metal wall!
+        assert aud.play_3d(1u32, threert_math.Vec3.new(0.0f32, 0.0f32, -7.0f32), 1.0f32, 1.0f32, 2.0f32, 200.0f32, false)
+        let buf_occ = Vec.with_capacity<f32>(4096u64 * 2u64)
+        for _i in 0u64..(4096u64 * 2u64) { buf_occ.push(0.0f32) }
+        assert aud.read_pcm_f32(mut buf_occ.items.slice_mut(0u64, buf_occ.len())) == 4096u32
+        let e_occ: f32 = 0.0f32
+        for k in 0u64..(4096u64 * 2u64) { e_occ = e_occ + buf_occ[k] * buf_occ[k] }
+
+        // Steam Audio occlusion + heavy metal transmission MUST dramatically attenuate energy (> 10x drop!)
+        assert e_clear > 1.0f32
+        assert e_occ < e_clear * 0.12f32
+
+        // 3. Canyon / Bridge Parametric Reverb Tail: after the 0.08s (3840 frames) dry blast finishes,
+        // frames 5000..12000 MUST contain real audible Steam Audio reverb tail energy!
+        let _ = aud.read_pcm_f32(mut drain.items.slice_mut(0u64, drain.len()))
+        assert aud.set_acoustics_preset(REVERB_CANYON)
+        assert aud.play_3d(1u32, threert_math.Vec3.new(3.0f32, 0.0f32, -1.0f32), 1.0f32, 1.0f32, 2.0f32, 200.0f32, false)
+        let rev_buf = Vec.with_capacity<f32>(16384u64 * 2u64)
+        for _i in 0u64..(16384u64 * 2u64) { rev_buf.push(0.0f32) }
+        assert aud.read_pcm_f32(mut rev_buf.items.slice_mut(0u64, rev_buf.len())) == 16384u32
+        let tail_energy: f32 = 0.0f32
+        let t: u64 = 5120u64
+        while t < 16384u64 {
+            let l = rev_buf[t * 2u64]
+            let r = rev_buf[t * 2u64 + 1u64]
+            tail_energy = tail_energy + l * l + r * r
+            t = t + 1u64
+        }
+        assert tail_energy > 0.02f32
+
+        let st1 = aud.acoustics_stats()
+        assert st1.scene_meshes == 1u32
+        assert st1.scene_triangles == 2u32
+        assert st1.occluded_voices >= 1u32
+        assert st1.rays_traced >= 5u64
+        assert st1.reverb_preset == REVERB_CANYON
+    }
+}

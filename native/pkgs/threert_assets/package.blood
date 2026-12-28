@@ -1,0 +1,11 @@
+Package {
+    name: "threert_assets"
+    deps: [
+        Dep { name: "threert_math" }
+        Dep { name: "threert_scene" }
+        Dep { name: "threert_wgpu" }
+        Dep { name: "threert_gpu" }
+        Dep { name: "threert_rig" }
+        Dep { name: "threert_atmosphere" }
+    ]
+}

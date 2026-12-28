@@ -1,0 +1,786 @@
+namespace threert_wgpu.tests
+
+test "wgpu-native DX12 multi-pass PBR engine uploads mesh, renders HDR+shadows+bloom+AgX, and benches pure GPU" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(320u32, 180u32, 256u32)
+        assert r.is_open()
+        defer r.close()
+
+        let info = r.adapter_info()
+        assert info.len() > 0u64
+
+        // Upload a single unit quad mesh in slot 0
+        let verts: [threert_wgpu.VertexGpu; 4] = [
+            threert_wgpu.VertexGpu { pos: [-2.0f32, -2.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 2.0f32, -2.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 2.0f32,  2.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32] },
+            threert_wgpu.VertexGpu { pos: [-2.0f32,  2.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32] },
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        assert r.upload_mesh(0u32, verts, idxs)
+
+        let id_mat: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+        let cam = threert_scene.Camera.orbit(0.0f32, 0.25f32, 10.0f32, threert_math.Vec3.zero(), 16.0f32 / 9.0f32)
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let fr = cam.frustum()
+
+        let params = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m
+            inv_view_proj: inv_vp.m
+            light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [0.5f32, 0.6f32, 0.6f32, 2.2f32]
+            fog_color_density: [0.08f32, 0.14f32, 0.24f32, 0.01f32]
+            post_params: [1.05f32, 0.35f32, 0.0f32, 1.1f32]
+            feature_flags: threert_wgpu.FEAT_SHADOWS | threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL | threert_wgpu.FEAT_LIGHTS
+            light_count: 1u32
+            total_instances: 1u32
+            time_sec: 1.0f32
+        }
+        let insts: [threert_scene.InstanceGpu; 1] = [
+            threert_scene.InstanceGpu {
+                model: id_mat
+                color_emissive: [0.2f32, 0.8f32, 1.0f32, 1.2f32]
+                mat_meta: [0.6f32, 0.25f32, 0.0f32, 0.0f32]
+            }
+        ]
+        let offsets: [u32; 16] = [0u32; 16]
+        let counts: [u32; 16] = [1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let lights: [threert_scene.PointLightGpu; 1] = [
+            threert_scene.PointLightGpu {
+                pos_radius: [0.0f32, 2.0f32, 3.0f32, 18.0f32]
+                color_intensity: [1.0f32, 0.7f32, 0.3f32, 8.0f32]
+            }
+        ]
+
+        let byte_len: u64 = 320u64 * 180u64 * 4u64
+        let pixels = Vec.with_capacity<u8>(byte_len)
+        for _i in 0u64..byte_len { pixels.push(0u8) }
+
+        let stats = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(params, fr.planes, insts, offsets, counts, lights, mut pixels.items.slice_mut(0u64, byte_len), mut stats)
+        assert stats.status == 0u32
+        assert stats.draw_calls >= 3u32
+
+        let bright: u64 = 0u64
+        let p: u64 = 0u64
+        while p < byte_len {
+            if pixels[p] > 100u8 || pixels[p + 1u64] > 100u8 || pixels[p + 2u64] > 100u8 { bright = bright + 1u64 }
+            p = p + 4u64
+        }
+        assert bright > 800u64
+
+        let bstats = threert_wgpu.FrameStats {}
+        assert r.bench_scene_gpu(15u32, params, fr.planes, insts, offsets, counts, lights, mut bstats)
+        assert bstats.status == 0u32
+        assert bstats.total_us > 0u64
+    }
+}
+
+test "wgpu-native DX12 supports 1024 meshes, 256 textures, 128 lights, and zero-readback HWND swapchain present" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(320u32, 180u32, 512u32)
+        assert r.is_open()
+        defer r.close()
+
+        // Upload mesh at slot 300 (> old 64 cap) and texture at layer 200 (> old 64 cap)
+        let verts: [threert_wgpu.VertexGpu; 4] = [
+            threert_wgpu.VertexGpu { pos: [-2.5f32, -2.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 2.5f32, -2.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 2.5f32,  2.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32] },
+            threert_wgpu.VertexGpu { pos: [-2.5f32,  2.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32] },
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        assert r.upload_mesh(300u32, verts, idxs)
+        assert !r.upload_mesh(2048u32, verts, idxs)
+
+        let tex = Vec.with_capacity<u8>(4u64 * 4u64 * 4u64)
+        for _p in 0u64..16u64 {
+            tex.push(255u8); tex.push(64u8); tex.push(24u8); tex.push(255u8)
+        }
+        assert r.upload_texture(200u32, 4u32, 4u32, tex.view_of())
+        assert !r.upload_texture(256u32, 4u32, 4u32, tex.view_of())
+
+        // Build 96 dynamic point lights (> old 64 cap)
+        let lights = Vec.with_capacity<threert_scene.PointLightGpu>(96u64)
+        let li: u64 = 0u64
+        while li < 96u64 {
+            let x = (li.to_f32() - 48.0f32) * 0.25f32
+            lights.push(threert_scene.PointLightGpu {
+                pos_radius: [x, 1.5f32, 3.0f32, 10.0f32]
+                color_intensity: [1.0f32, 0.75f32, 0.4f32, 1.5f32]
+            })
+            li = li + 1u64
+        }
+
+        let id_mat: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+        let cam = threert_scene.Camera.orbit(0.0f32, 0.2f32, 9.0f32, threert_math.Vec3.zero(), 16.0f32 / 9.0f32)
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let fr = cam.frustum()
+        let params = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m
+            inv_view_proj: inv_vp.m
+            light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [0.4f32, 0.6f32, 0.7f32, 2.0f32]
+            fog_color_density: [0.04f32, 0.06f32, 0.12f32, 0.005f32]
+            post_params: [1.05f32, 0.3f32, 0.0f32, 1.1f32]
+            feature_flags: threert_wgpu.FEAT_SHADOWS | threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL | threert_wgpu.FEAT_LIGHTS
+            light_count: 96u32
+            total_instances: 1u32
+            time_sec: 1.0f32
+        }
+        // Mesh slot 300, texture layer 200 encoded in mat_meta.w (bits 0..7)
+        let insts: [threert_scene.InstanceGpu; 1] = [
+            threert_scene.InstanceGpu {
+                model: id_mat
+                color_emissive: [1.0f32, 1.0f32, 1.0f32, 0.2f32]
+                mat_meta: [0.2f32, 0.45f32, 300.0f32, 200.0f32]
+            }
+        ]
+        let offsets: [u32; 1024] = [0u32; 1024]
+        let counts: [u32; 1024] = [0u32; 1024]
+        counts[300u64] = 1u32
+
+        let byte_len: u64 = 320u64 * 180u64 * 4u64
+        let pixels = Vec.with_capacity<u8>(byte_len)
+        for _i in 0u64..byte_len { pixels.push(0u8) }
+        let st_read = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(params, fr.planes, insts, offsets, counts, lights.view_of(), mut pixels.items.slice_mut(0u64, byte_len), mut st_read)
+        assert st_read.status == 0u32
+        assert st_read.draw_calls >= 3u32
+
+        // Confirm textured red-orange quad at mesh slot 300 / tex layer 200 actually rendered warm pixels
+        let warm_px: u64 = 0u64
+        let p: u64 = 0u64
+        while p < byte_len {
+            if pixels[p] > 140u8 && pixels[p] > pixels[p + 2u64] + 30u8 { warm_px = warm_px + 1u64 }
+            p = p + 4u64
+        }
+        assert warm_px > 400u64
+
+        // Attach a hidden native Win32 HWND DX12 swapchain and verify zero-readback presentation + resize!
+        let hwnd = threert_wgpu.create_hidden_hwnd(320u32, 180u32)
+        assert hwnd != 0u64
+        defer threert_wgpu.destroy_hidden_hwnd(hwnd)
+
+        assert r.attach_surface_hwnd(hwnd, 0u64, 320u32, 180u32, false)
+        assert r.surface_format() != 0u32
+        let st_pres = threert_wgpu.FrameStats {}
+        for _f in 0u32..3u32 {
+            assert r.render_scene_present(params, fr.planes, insts, offsets, counts, lights.view_of(), mut st_pres)
+            assert st_pres.status == 0u32
+            assert st_pres.readback_us == 0u64
+            assert st_pres.draw_calls >= 3u32
+        }
+        assert r.resize_surface(400u32, 240u32, true)
+        assert r.render_scene_present(params, fr.planes, insts, offsets, counts, lights.view_of(), mut st_pres)
+        assert st_pres.status == 0u32
+        assert st_pres.readback_us == 0u64
+        r.detach_surface()
+        assert r.surface_format() == 0u32
+    }
+}
+
+test "wgpu-native DX12 GPU vertex skeletal skinning updates pose via bone palette with zero mesh re-uploads" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(160u32, 120u32, 32u32)
+        assert r.is_open()
+        defer r.close()
+
+        // Quad bound to bone 0 (weight 0.5) and bone 1 (weight 0.5)
+        let verts: [threert_wgpu.SkinnedVertexGpu; 4] = [
+            threert_wgpu.SkinnedVertexGpu { pos: [-1.5f32, -1.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32], joints: [0u32, 1u32, 0u32, 0u32], weights: [0.5f32, 0.5f32, 0.0f32, 0.0f32] },
+            threert_wgpu.SkinnedVertexGpu { pos: [ 1.5f32, -1.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32], joints: [0u32, 1u32, 0u32, 0u32], weights: [0.5f32, 0.5f32, 0.0f32, 0.0f32] },
+            threert_wgpu.SkinnedVertexGpu { pos: [ 1.5f32,  1.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32], joints: [0u32, 1u32, 0u32, 0u32], weights: [0.5f32, 0.5f32, 0.0f32, 0.0f32] },
+            threert_wgpu.SkinnedVertexGpu { pos: [-1.5f32,  1.5f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32], joints: [0u32, 1u32, 0u32, 0u32], weights: [0.5f32, 0.5f32, 0.0f32, 0.0f32] },
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        assert r.upload_skinned_mesh(400u32, 5u32, 6.0f32, verts, idxs)
+        assert !r.upload_skinned_mesh(400u32, 32u32, 6.0f32, verts, idxs)
+
+        let id_mat: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+        let cam = threert_scene.Camera.orbit(0.0f32, 0.1f32, 11.0f32, threert_math.Vec3.zero(), 160.0f32 / 120.0f32)
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let fr = cam.frustum()
+        let params = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m
+            inv_view_proj: inv_vp.m
+            light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [0.2f32, 0.5f32, 0.8f32, 2.5f32]
+            fog_color_density: [0.02f32, 0.04f32, 0.08f32, 0.002f32]
+            post_params: [1.05f32, 0.25f32, 0.0f32, 1.1f32]
+            feature_flags: threert_wgpu.FEAT_SHADOWS | threert_wgpu.FEAT_GPU_CULL
+            light_count: 0u32
+            total_instances: 1u32
+            time_sec: 0.0f32
+        }
+        let insts: [threert_scene.InstanceGpu; 1] = [
+            threert_scene.InstanceGpu {
+                model: id_mat
+                color_emissive: [0.1f32, 0.9f32, 1.0f32, 1.4f32]
+                mat_meta: [0.2f32, 0.35f32, 400.0f32, 0.0f32]
+            }
+        ]
+        let offsets: [u32; 1024] = [0u32; 1024]
+        let counts: [u32; 1024] = [0u32; 1024]
+        counts[400u64] = 1u32
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+
+        let byte_len: u64 = 160u64 * 120u64 * 4u64
+        let px_a = Vec.with_capacity<u8>(byte_len)
+        let px_b = Vec.with_capacity<u8>(byte_len)
+        for _i in 0u64..byte_len { px_a.push(0u8); px_b.push(0u8) }
+        let st = threert_wgpu.FrameStats {}
+
+        // Frame A: identity bones (centered)
+        assert r.render_scene_rgba8(params, fr.planes, insts, offsets, counts, lights.view_of(), mut px_a.items.slice_mut(0u64, byte_len), mut st)
+        assert st.status == 0u32
+
+        // Frame B: shift bone 1 by +6.0 on X (blend weight 0.5 -> quad moves +3.0 right) via palette upload only!
+        let pal: [f32; 32] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            6.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+        assert r.update_skin_palette(5u32, pal)
+        assert r.render_scene_rgba8(params, fr.planes, insts, offsets, counts, lights.view_of(), mut px_b.items.slice_mut(0u64, byte_len), mut st)
+        assert st.status == 0u32
+
+        let diff_px: u64 = 0u64
+        let p: u64 = 0u64
+        while p < byte_len {
+            let dr = if px_a[p] > px_b[p] { px_a[p] - px_b[p] } else { px_b[p] - px_a[p] }
+            let dg = if px_a[p + 1u64] > px_b[p + 1u64] { px_a[p + 1u64] - px_b[p + 1u64] } else { px_b[p + 1u64] - px_a[p + 1u64] }
+            if dr > 25u8 || dg > 25u8 { diff_px = diff_px + 1u64 }
+            p = p + 4u64
+        }
+        assert diff_px > 500u64
+    }
+}
+
+test "wgpu_bc_dds_passthrough_and_normal_map_pbr_shading" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(128u32, 128u32, 16u32)
+        assert r.is_open()
+        defer r.close()
+
+        let has_bc = r.has_bc_compression()
+        // Construct minimal valid 512x512 DXT5 (BC3) and DXT1 (BC1) DDS buffers in memory
+        let blocks = 128u64 * 128u64
+        let dds_dxt5 = Vec.with_capacity<u8>(128u64 + blocks * 16u64)
+        let dds_dxt1 = Vec.with_capacity<u8>(128u64 + blocks * 8u64)
+        let z: u64 = 0u64
+        while z < 128u64 { dds_dxt5.push(0u8); dds_dxt1.push(0u8); z = z + 1u64 }
+        // "DDS " magic + dwSize=124 + height=512 + width=512 + pfFlags=4 (FOURCC)
+        dds_dxt5[0u64] = 68u8; dds_dxt5[1u64] = 68u8; dds_dxt5[2u64] = 83u8; dds_dxt5[3u64] = 32u8
+        dds_dxt5[4u64] = 124u8; dds_dxt5[13u64] = 2u8; dds_dxt5[17u64] = 2u8; dds_dxt5[80u64] = 4u8
+        dds_dxt5[84u64] = 68u8; dds_dxt5[85u64] = 88u8; dds_dxt5[86u64] = 84u8; dds_dxt5[87u64] = 53u8 // "DXT5"
+
+        dds_dxt1[0u64] = 68u8; dds_dxt1[1u64] = 68u8; dds_dxt1[2u64] = 83u8; dds_dxt1[3u64] = 32u8
+        dds_dxt1[4u64] = 124u8; dds_dxt1[13u64] = 2u8; dds_dxt1[17u64] = 2u8; dds_dxt1[80u64] = 4u8
+        dds_dxt1[84u64] = 68u8; dds_dxt1[85u64] = 88u8; dds_dxt1[86u64] = 84u8; dds_dxt1[87u64] = 49u8 // "DXT1"
+
+        // Fill DXT5 with uniform tilted normal (240, 128, 160, 220) -> c0=0xF414, c1=0xF414; DXT1 with opaque orange c0>c1
+        let bi: u64 = 0u64
+        while bi < blocks {
+            dds_dxt5.push(220u8); dds_dxt5.push(220u8)
+            dds_dxt5.push(0u8); dds_dxt5.push(0u8); dds_dxt5.push(0u8); dds_dxt5.push(0u8); dds_dxt5.push(0u8); dds_dxt5.push(0u8)
+            dds_dxt5.push(0x14u8); dds_dxt5.push(0xF4u8); dds_dxt5.push(0x14u8); dds_dxt5.push(0xF4u8)
+            dds_dxt5.push(0u8); dds_dxt5.push(0u8); dds_dxt5.push(0u8); dds_dxt5.push(0u8)
+
+            dds_dxt1.push(0x00u8); dds_dxt1.push(0xFAu8) // bright orange c0
+            dds_dxt1.push(0x00u8); dds_dxt1.push(0x80u8) // darker c1 (< c0 -> opaque)
+            dds_dxt1.push(0u8); dds_dxt1.push(0u8); dds_dxt1.push(0u8); dds_dxt1.push(0u8)
+            bi = bi + 1u64
+        }
+
+        let res_dxt1 = r.upload_dds_texture(12u32, false, dds_dxt1.view_of())
+        let res_dxt5 = r.upload_dds_texture(12u32, true, dds_dxt5.view_of())
+        if has_bc {
+            assert res_dxt1 == 2u32 && res_dxt5 == 2u32
+        } else {
+            assert res_dxt1 >= 1u32 && res_dxt5 >= 1u32
+        }
+
+        // Upload a 4x4 tilted tangent-space normal map via RGBA8 API too (slot 13)
+        let n_rgba = Vec.with_capacity<u8>(64u64)
+        let k: u64 = 0u64
+        while k < 16u64 {
+            n_rgba.push(250u8); n_rgba.push(128u8); n_rgba.push(145u8); n_rgba.push(230u8)
+            k = k + 1u64
+        }
+        assert r.upload_normal_texture(13u32, 4u32, 4u32, n_rgba.view_of())
+
+        // Render a front-facing quad without normal map vs with tilted normal map (slot 13) and verify shading shifts!
+        let verts: [threert_wgpu.VertexGpu; 4] = [
+            threert_wgpu.VertexGpu { pos: [-1.4f32, -1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 1.4f32, -1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 1.4f32,  1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32] },
+            threert_wgpu.VertexGpu { pos: [-1.4f32,  1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32] },
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        assert r.upload_mesh(15u32, verts, idxs)
+
+        let cam = threert_scene.Camera {
+            eye: threert_math.Vec3.new(0.0f32, 0.0f32, 4.0f32)
+            target: threert_math.Vec3.zero()
+            up: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            fovy_rad: 0.9f32
+            aspect: 1.0f32
+            near: 0.1f32
+            far: 50.0f32
+        }
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let fr = threert_math.Frustum.from_view_proj(vp)
+        let params = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m
+            inv_view_proj: inv_vp.m
+            light_vp: threert_math.Mat4.identity().m
+            cam_pos: [0.0f32, 0.0f32, 4.0f32, 1.0f32]
+            sun_dir_intensity: [0.85f32, 0.15f32, 0.50f32, 3.5f32]
+            fog_color_density: [0.02f32, 0.02f32, 0.04f32, 0.0f32]
+            post_params: [1.0f32, 0.0f32, 0.0f32, 2.0f32]
+            feature_flags: 0u32
+            light_count: 0u32
+            total_instances: 1u32
+            time_sec: 0.0f32
+        }
+        let scene = threert_scene.SoaScene.with_capacity(4u64)
+        let nid = scene.add_node(
+            -1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(),
+            15u32, 3.0f32, threert_math.Vec3.new(0.75f32, 0.75f32, 0.75f32), 0.0f32, 0.25f32, 0.45f32,
+        )
+        scene.set_tex_slot(nid, 12u32)
+        let sum0 = scene.prepare_frame_all()
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+        let byte_len: u64 = 128u64 * 128u64 * 4u64
+        let px0 = Vec.with_capacity<u8>(byte_len)
+        let px1 = Vec.with_capacity<u8>(byte_len)
+        for _pz in 0u64..byte_len { px0.push(0u8); px1.push(0u8) }
+        let st = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(params, fr.planes, scene.packed.view_of()[0u64..1u64], sum0.mesh_offsets, sum0.mesh_counts, lights.view_of(), mut px0.items.slice_mut(0u64, byte_len), mut st)
+
+        scene.set_normal_slot(nid, 13u32, true)
+        let sum1 = scene.prepare_frame_all()
+        assert r.render_scene_rgba8(params, fr.planes, scene.packed.view_of()[0u64..1u64], sum1.mesh_offsets, sum1.mesh_counts, lights.view_of(), mut px1.items.slice_mut(0u64, byte_len), mut st)
+
+        let diff_px: u64 = 0u64
+        let p: u64 = 0u64
+        while p < byte_len {
+            let dr = if px0[p] > px1[p] { px0[p] - px1[p] } else { px1[p] - px0[p] }
+            let dg = if px0[p + 1u64] > px1[p + 1u64] { px0[p + 1u64] - px1[p + 1u64] } else { px1[p + 1u64] - px0[p + 1u64] }
+            if dr > 8u8 || dg > 8u8 { diff_px = diff_px + 1u64 }
+            p = p + 4u64
+        }
+        assert diff_px > 500u64
+    }
+}
+
+test "wgpu_pbr_ext_mesh_material_wear_orm_and_studio_backdrop" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(160u32, 120u32, 16u32)
+        assert r.is_open()
+        defer r.close()
+
+        // Upload 4x4 PBR albedo (warm sand), normal (flat), ORM (ao=1, rough=0.4, met=0.2), and wear (red AO=0.8, G=0.5, B=0.2)
+        let alb = Vec.with_capacity<u8>(64u64)
+        let orm = Vec.with_capacity<u8>(64u64)
+        let wear = Vec.with_capacity<u8>(64u64)
+        for _k in 0u64..16u64 {
+            alb.push(235u8); alb.push(190u8); alb.push(125u8); alb.push(255u8)
+            orm.push(255u8); orm.push(110u8); orm.push(40u8);  orm.push(255u8)
+            wear.push(210u8); wear.push(128u8); wear.push(45u8); wear.push(255u8)
+        }
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 1u32, 4u32, 4u32, alb.view_of())
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_AUX, 1u32, 4u32, 4u32, orm.view_of())
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_AUX, 20u32, 4u32, 4u32, wear.view_of())
+
+        // Upload extended 48-byte PBR quad into high slot 700 (> old 512 cap!)
+        let verts: [threert_wgpu.PbrVertexGpu; 4] = [
+            threert_wgpu.PbrVertexGpu { pos: [-1.4f32, -1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 1.4f32, -1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32], uv2: [1.0f32, 0.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 1.4f32,  1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32], uv2: [1.0f32, 1.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [-1.4f32,  1.4f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32], uv2: [0.0f32, 1.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+        ]
+        let idxs: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        assert r.upload_pbr_mesh(700u32, verts, idxs)
+        let mat = threert_wgpu.MeshMaterialGpu {
+            pbr_albedo_slot: 1u32
+            pbr_normal_slot: 0u32
+            pbr_orm_slot: 1u32
+            pbr_wear_slot: 20u32
+            pbr_flags: threert_wgpu.PBR_FLAG_WEAR | threert_wgpu.PBR_FLAG_ORM | threert_wgpu.PBR_FLAG_HIRES_PBR
+            uv_scale: 1.0f32
+            metallic_override: 0.25f32
+            roughness_override: 0.45f32
+            base_color: [0.9f32, 0.3f32, 0.2f32, 1.0f32]
+            emissive_rgb: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        assert r.set_mesh_material(700u32, mat)
+
+        let cam = threert_scene.Camera {
+            eye: threert_math.Vec3.new(0.0f32, 0.0f32, 4.2f32)
+            target: threert_math.Vec3.zero()
+            up: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            fovy_rad: 0.85f32
+            aspect: 160.0f32 / 120.0f32
+            near: 0.1f32
+            far: 60.0f32
+        }
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let fr = threert_math.Frustum.from_view_proj(vp)
+        let params = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m
+            inv_view_proj: inv_vp.m
+            light_vp: threert_math.Mat4.identity().m
+            cam_pos: [0.0f32, 0.0f32, 4.2f32, 1.0f32]
+            sun_dir_intensity: [0.4f32, 0.6f32, 0.7f32, 2.4f32]
+            fog_color_density: [0.8f32, 0.8f32, 0.85f32, 0.0f32]
+            post_params: [1.05f32, 0.15f32, 0.0f32, 1.2f32]
+            feature_flags: threert_wgpu.FEAT_STUDIO_SKY | threert_wgpu.FEAT_GPU_CULL
+            light_count: 0u32
+            total_instances: 1u32
+            time_sec: 0.0f32
+        }
+        let scene = threert_scene.SoaScene.with_capacity(4u64)
+        let _nid = scene.add_node(
+            -1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(),
+            700u32, 3.0f32, threert_math.Vec3.one(), 0.0f32, 0.25f32, 0.45f32,
+        )
+        let sum = scene.prepare_frame_all()
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+        let byte_len: u64 = 160u64 * 120u64 * 4u64
+        let px = Vec.with_capacity<u8>(byte_len)
+        for _pz in 0u64..byte_len { px.push(0u8) }
+        let st = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(params, fr.planes, scene.packed.view_of()[0u64..1u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px.items.slice_mut(0u64, byte_len), mut st)
+        assert st.status == 0u32
+        // Center pixel should be warm red-orange (from base_color [0.9,0.3,0.2] * warm sand albedo), corner should be bright studio grey!
+        let c_off = (60u64 * 160u64 + 80u64) * 4u64
+        assert px[c_off] > px[c_off + 2u64] + 25u8
+        assert px[0u64] > 170u8 && px[1u64] > 170u8 && px[2u64] > 170u8
+    }
+}
+
+priv fn fill_rgba_solid(mut dst: Vec<u8>, n: u64, cr: u8, cg: u8, cb: u8, ca: u8) {
+    dst.clear()
+    for _i in 0u64..n {
+        dst.push(cr); dst.push(cg); dst.push(cb); dst.push(ca)
+    }
+}
+
+test "wgpu_phase_r2_splat_terrain_water_foliage_pmrem_and_3cascade_csm" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(160u32, 120u32, 64u32)
+        assert r.is_open()
+        defer r.close()
+
+        // Upload 4 distinct solid ground PBR layers (20..23) + 1 alpha-cutout foliage leaf layer (24)
+        let tex_buf = Vec.with_capacity<u8>(64u64 * 64u64 * 4u64)
+        let n_px: u64 = 64u64 * 64u64
+        fill_rgba_solid(mut tex_buf, n_px, 220u8, 185u8, 125u8, 180u8); assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 20u32, 64u32, 64u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px, 120u8, 175u8,  95u8, 160u8); assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 21u32, 64u32, 64u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px, 135u8, 120u8, 105u8, 140u8); assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 22u32, 64u32, 64u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px,  95u8,  85u8,  78u8, 220u8); assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 23u32, 64u32, 64u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px, 128u8, 128u8, 255u8, 215u8)
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_NORMAL, 20u32, 64u32, 64u32, tex_buf.view_of())
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_NORMAL, 21u32, 64u32, 64u32, tex_buf.view_of())
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_NORMAL, 22u32, 64u32, 64u32, tex_buf.view_of())
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_NORMAL, 23u32, 64u32, 64u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px,  75u8, 185u8,  65u8, 255u8); assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 24u32, 64u32, 64u32, tex_buf.view_of())
+
+        // Slot 710: 4-Layer Splat PBR Terrain Quad (vcolor = 50% layer0 + 50% layer1)
+        let tv: [threert_wgpu.PbrVertexGpu; 4] = [
+            threert_wgpu.PbrVertexGpu { pos: [-8.0f32, 0.0f32, -8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 0.0f32], uv2: [0.0f32, 1.0f32], color: 0x0000_8080u32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 8.0f32, 0.0f32, -8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [4.0f32, 0.0f32], uv2: [1.0f32, 1.0f32], color: 0x0000_8080u32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 8.0f32, 0.0f32,  8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [4.0f32, 4.0f32], uv2: [1.0f32, 1.0f32], color: 0x0000_8080u32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [-8.0f32, 0.0f32,  8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 4.0f32], uv2: [0.0f32, 1.0f32], color: 0x0000_8080u32, pad: 0u32 },
+        ]
+        let qi: [u32; 6] = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+        assert r.upload_pbr_mesh(710u32, tv, qi)
+        assert r.set_mesh_material(710u32, threert_wgpu.MeshMaterialGpu {
+            pbr_albedo_slot: 20u32, pbr_normal_slot: 21u32, pbr_orm_slot: 22u32, pbr_wear_slot: 23u32
+            pbr_flags: threert_wgpu.PBR_FLAG_TERRAIN_SPLAT
+            uv_scale: 1.0f32, metallic_override: 0.02f32, roughness_override: 0.85f32
+            base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], emissive_rgb: [0.0f32; 4]
+        })
+
+        // Slot 711: Reflective Animated Water Quad
+        let wv: [threert_wgpu.PbrVertexGpu; 4] = [
+            threert_wgpu.PbrVertexGpu { pos: [-6.0f32, 0.4f32, -2.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32], color: 0xFF00_00C0u32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 6.0f32, 0.4f32, -2.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 0.0f32], uv2: [1.0f32, 0.0f32], color: 0xFF00_00C0u32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 6.0f32, 0.4f32,  6.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 1.0f32], uv2: [1.0f32, 1.0f32], color: 0xFF00_00C0u32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [-6.0f32, 0.4f32,  6.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 1.0f32], uv2: [0.0f32, 1.0f32], color: 0xFF00_00C0u32, pad: 0u32 },
+        ]
+        assert r.upload_pbr_mesh(711u32, wv, qi)
+        assert r.set_mesh_material(711u32, threert_wgpu.MeshMaterialGpu {
+            pbr_albedo_slot: 0u32, pbr_normal_slot: 0u32, pbr_orm_slot: 0u32, pbr_wear_slot: 0u32
+            pbr_flags: threert_wgpu.PBR_FLAG_WATER
+            uv_scale: 1.0f32, metallic_override: 0.0f32, roughness_override: 0.08f32
+            base_color: [0.03f32, 0.14f32, 0.22f32, 1.0f32], emissive_rgb: [0.0f32; 4]
+        })
+
+        // Slot 712: Wind-Swayed Alpha-Cutout Foliage Card (casts real CSM shadow onto terrain/water!)
+        let fv: [threert_wgpu.PbrVertexGpu; 4] = [
+            threert_wgpu.PbrVertexGpu { pos: [-1.5f32, 0.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32], uv2: [0.0f32, 1.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 1.5f32, 0.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32], uv2: [1.0f32, 1.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 1.5f32, 3.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32], uv2: [1.0f32, 0.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [-1.5f32, 3.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+        ]
+        assert r.upload_pbr_mesh(712u32, fv, qi)
+        assert r.set_mesh_material(712u32, threert_wgpu.MeshMaterialGpu {
+            pbr_albedo_slot: 24u32, pbr_normal_slot: 0u32, pbr_orm_slot: 0u32, pbr_wear_slot: 0u32
+            pbr_flags: threert_wgpu.PBR_FLAG_FOLIAGE | threert_wgpu.PBR_FLAG_VCOLOR
+            uv_scale: 1.0f32, metallic_override: 0.0f32, roughness_override: 0.72f32
+            base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32], emissive_rgb: [0.0f32; 4]
+        })
+
+        let cam = threert_scene.Camera.orbit(0.45f32, 0.55f32, 10.0f32, threert_math.Vec3.new(0.0f32, 0.8f32, 0.0f32), 160.0f32 / 120.0f32)
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let sun = threert_math.Vec3.new(0.55f32, 0.65f32, 0.52f32).normalize()
+        let lview = threert_math.Mat4.look_at(sun.scale(40.0f32), threert_math.Vec3.zero(), threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let lvp0 = threert_math.Mat4.ortho_zo(-12.0f32, 12.0f32, -12.0f32, 12.0f32, 1.0f32, 90.0f32).mul(lview)
+        let lvp1 = threert_math.Mat4.ortho_zo(-32.0f32, 32.0f32, -32.0f32, 32.0f32, 1.0f32, 90.0f32).mul(lview)
+        let lvp2 = threert_math.Mat4.ortho_zo(-90.0f32, 90.0f32, -90.0f32, 90.0f32, 1.0f32, 140.0f32).mul(lview)
+        let fr = threert_math.Frustum.from_view_proj(vp)
+
+        let params = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m, inv_view_proj: inv_vp.m, light_vp: lvp0.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [sun.x, sun.y, sun.z, 3.0f32]
+            fog_color_density: [0.55f32, 0.68f32, 0.84f32, 0.002f32]
+            post_params: [1.05f32, 0.25f32, 0.0f32, 1.25f32]
+            feature_flags: threert_wgpu.FEAT_SHADOWS | threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL
+            light_count: 0u32, total_instances: 3u32, time_sec: 1.25f32
+            light_vp1: lvp1.m, light_vp2: lvp2.m, csm_splits: [14.0f32, 36.0f32, 98.0f32, 1.0f32]
+        }
+        let scene = threert_scene.SoaScene.with_capacity(8u64)
+        let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(), 710u32, 16.0f32, threert_math.Vec3.one(), 0.0f32, 0.02f32, 0.85f32)
+        let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(), 711u32, 12.0f32, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.08f32)
+        let _ = scene.add_node(-1i32, threert_math.Vec3.new(0.0f32, 0.0f32, -2.5f32), threert_math.Quat.identity(), threert_math.Vec3.one(), 712u32, 5.0f32, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.72f32)
+        let sum = scene.prepare_frame_all()
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+        let byte_len: u64 = 160u64 * 120u64 * 4u64
+        let px = Vec.with_capacity<u8>(byte_len)
+        for _pz in 0u64..byte_len { px.push(0u8) }
+        let st = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(params, fr.planes, scene.packed.view_of()[0u64..3u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px.items.slice_mut(0u64, byte_len), mut st)
+        assert st.status == 0u32
+        // Verify non-black rendered output across terrain, water, and foliage!
+        let non_zero: u64 = 0u64
+        for p in 0u64..(160u64 * 120u64) {
+            if px[p * 4u64] > 10u8 || px[p * 4u64 + 1u64] > 10u8 || px[p * 4u64 + 2u64] > 10u8 { non_zero = non_zero + 1u64 }
+        }
+        assert non_zero > 18000u64
+    }
+}
+
+test "wgpu-native DX12 Phase R3 Bruneton sky, moving volumetric clouds, and orbital planet terminator" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(160u32, 120u32, 32u32)
+        assert r.is_open()
+        defer r.close()
+
+        let tex_buf = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+        let n_px: u64 = 32u64 * 32u64
+        fill_rgba_solid(mut tex_buf, n_px, 72u8, 118u8, 168u8, 255u8)
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_ALBEDO, 48u32, 32u32, 32u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px, 128u8, 128u8, 255u8, 200u8)
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_NORMAL, 48u32, 32u32, 32u32, tex_buf.view_of())
+        fill_rgba_solid(mut tex_buf, n_px, 240u8, 244u8, 248u8, 140u8)
+        assert r.upload_pbr_rgba(threert_wgpu.PBR_BANK_AUX, 48u32, 32u32, 32u32, tex_buf.view_of())
+
+        let qv: [threert_wgpu.PbrVertexGpu; 4] = [
+            threert_wgpu.PbrVertexGpu { pos: [-4.0f32, -4.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32], uv2: [0.0f32, 1.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 4.0f32, -4.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32], uv2: [1.0f32, 1.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [ 4.0f32,  4.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32], uv2: [1.0f32, 0.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+            threert_wgpu.PbrVertexGpu { pos: [-4.0f32,  4.0f32, 0.0f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32], uv2: [0.0f32, 0.0f32], color: 0xFFFF_FFFFu32, pad: 0u32 },
+        ]
+        let qi: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        assert r.upload_pbr_mesh(720u32, qv, qi)
+        assert r.set_mesh_material(720u32, threert_wgpu.MeshMaterialGpu {
+            pbr_albedo_slot: 48u32, pbr_normal_slot: 48u32, pbr_orm_slot: 48u32, pbr_wear_slot: 0u32
+            pbr_flags: threert_wgpu.PBR_FLAG_HIRES_PBR | threert_wgpu.PBR_FLAG_PLANET_ORBITAL
+            uv_scale: 1.0f32, metallic_override: 0.0f32, roughness_override: 0.65f32
+            base_color: [0.35f32, 0.65f32, 1.0f32, 1.0f32]
+            emissive_rgb: [1.0f32, 0.72f32, 0.30f32, 1.25f32]
+        })
+
+        let cam = threert_scene.Camera {
+            eye: threert_math.Vec3.new(0.0f32, 2.0f32, 14.0f32)
+            target: threert_math.Vec3.new(0.0f32, 5.5f32, 0.0f32)
+            up: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            fovy_rad: 0.85f32, aspect: 160.0f32 / 120.0f32, near: 0.2f32, far: 400.0f32
+        }
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let sun = threert_math.Vec3.new(0.45f32, 0.35f32, -0.82f32).normalize()
+        let fr = threert_math.Frustum.from_view_proj(vp)
+        let scene = threert_scene.SoaScene.with_capacity(4u64)
+        let _ = scene.add_node(-1i32, threert_math.Vec3.new(0.0f32, -1.5f32, -2.0f32), threert_math.Quat.identity(), threert_math.Vec3.one(), 720u32, 8.0f32, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.65f32)
+        let sum = scene.prepare_frame_all()
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+        let byte_len: u64 = 160u64 * 120u64 * 4u64
+        let px0 = Vec.with_capacity<u8>(byte_len)
+        let px1 = Vec.with_capacity<u8>(byte_len)
+        for _pz in 0u64..byte_len { px0.push(0u8); px1.push(0u8) }
+
+        let p0 = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m, inv_view_proj: inv_vp.m, light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [sun.x, sun.y, sun.z, 3.2f32]
+            fog_color_density: [0.45f32, 0.65f32, 0.88f32, 0.0015f32]
+            post_params: [1.05f32, 0.22f32, 0.0f32, 1.25f32]
+            feature_flags: threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL | threert_wgpu.FEAT_ATMO_SKY
+            light_count: 0u32, total_instances: 1u32, time_sec: 0.0f32
+            atmo_rayleigh: [5.802f32, 13.558f32, 33.1f32, 0.08f32]
+            atmo_mie_clouds: [1.25f32, 0.78f32, 0.62f32, 2.5f32]
+            atmo_ground_tint: [0.20f32, 0.24f32, 0.18f32, 26.0f32]
+        }
+        let p1 = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m, inv_view_proj: inv_vp.m, light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [sun.x, sun.y, sun.z, 3.2f32]
+            fog_color_density: [0.45f32, 0.65f32, 0.88f32, 0.0015f32]
+            post_params: [1.05f32, 0.22f32, 0.0f32, 1.25f32]
+            feature_flags: threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL | threert_wgpu.FEAT_ATMO_SKY
+            light_count: 0u32, total_instances: 1u32, time_sec: 14.0f32
+            atmo_rayleigh: [5.802f32, 13.558f32, 33.1f32, 0.08f32]
+            atmo_mie_clouds: [1.25f32, 0.78f32, 0.62f32, 2.5f32]
+            atmo_ground_tint: [0.20f32, 0.24f32, 0.18f32, 26.0f32]
+        }
+        let st0 = threert_wgpu.FrameStats {}
+        let st1 = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(p0, fr.planes, scene.packed.view_of()[0u64..1u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px0.items.slice_mut(0u64, byte_len), mut st0)
+        assert r.render_scene_rgba8(p1, fr.planes, scene.packed.view_of()[0u64..1u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px1.items.slice_mut(0u64, byte_len), mut st1)
+        assert st0.status == 0u32 && st1.status == 0u32
+        let moved_px: u64 = 0u64
+        for i in 0u64..(160u64 * 120u64) {
+            let b = i * 4u64
+            let dr = if px0[b] > px1[b] { px0[b] - px1[b] } else { px1[b] - px0[b] }
+            let dg = if px0[b + 1u64] > px1[b + 1u64] { px0[b + 1u64] - px1[b + 1u64] } else { px1[b + 1u64] - px0[b + 1u64] }
+            if dr > 2u8 || dg > 2u8 { moved_px = moved_px + 1u64 }
+        }
+        assert moved_px > 400u64
+    }
+}
+
+test "wgpu-native DX12 Phase R4 compute GTAO contact darkening and volumetric shield/explosion/scorch VFX" {
+    provide { threert_wgpu.WgpuHost } {
+        let r = threert_wgpu.Renderer.open(160u32, 120u32, 16u32)
+        assert r.is_open()
+        defer r.close()
+
+        // Concave L-corner (floor + vertical wall) to verify Horizon-Based Compute GTAO darkens crevices!
+        let verts: [threert_wgpu.VertexGpu; 8] = [
+            // Horizontal floor at y=0
+            threert_wgpu.VertexGpu { pos: [-8.0f32, 0.0f32, -8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 8.0f32, 0.0f32, -8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 8.0f32, 0.0f32,  8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 1.0f32] },
+            threert_wgpu.VertexGpu { pos: [-8.0f32, 0.0f32,  8.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 1.0f32] },
+            // Vertical back wall at z=-1.5 meeting the floor at y=0
+            threert_wgpu.VertexGpu { pos: [-8.0f32, 0.0f32, -1.5f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 8.0f32, 0.0f32, -1.5f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 0.0f32] },
+            threert_wgpu.VertexGpu { pos: [ 8.0f32, 6.0f32, -1.5f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [1.0f32, 1.0f32] },
+            threert_wgpu.VertexGpu { pos: [-8.0f32, 6.0f32, -1.5f32], normal: [0.0f32, 0.0f32, 1.0f32], uv: [0.0f32, 1.0f32] },
+        ]
+        let idxs: [u32; 12] = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32, 4u32, 5u32, 6u32, 4u32, 6u32, 7u32]
+        assert r.upload_mesh(0u32, verts, idxs)
+
+        let cam = threert_scene.Camera {
+            eye: threert_math.Vec3.new(0.0f32, 3.2f32, 5.5f32)
+            target: threert_math.Vec3.new(0.0f32, 0.6f32, -1.5f32)
+            up: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            fovy_rad: 0.85f32, aspect: 160.0f32 / 120.0f32, near: 0.1f32, far: 120.0f32
+        }
+        let vp = cam.view_proj_mat()
+        let inv_vp = match vp.invert() { .Some(m) => m, .None => threert_math.Mat4.identity() }
+        let fr = threert_math.Frustum.from_view_proj(vp)
+        let scene = threert_scene.SoaScene.with_capacity(4u64)
+        let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(), threert_math.Vec3.one(), 0u32, 12.0f32, threert_math.Vec3.new(0.75f32, 0.72f32, 0.68f32), 0.0f32, 0.0f32, 0.85f32)
+        let sum = scene.prepare_frame_all()
+        let lights = Vec.new<threert_scene.PointLightGpu>()
+        let byte_len: u64 = 160u64 * 120u64 * 4u64
+        let px_off = Vec.with_capacity<u8>(byte_len)
+        let px_on = Vec.with_capacity<u8>(byte_len)
+        let px_vfx = Vec.with_capacity<u8>(byte_len)
+        for _pz in 0u64..byte_len { px_off.push(0u8); px_on.push(0u8); px_vfx.push(0u8) }
+
+        let base_p = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m, inv_view_proj: inv_vp.m, light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [0.35f32, 0.72f32, 0.60f32, 2.2f32]
+            fog_color_density: [0.55f32, 0.62f32, 0.74f32, 0.001f32]
+            post_params: [1.05f32, 0.20f32, 0.0f32, 1.20f32]
+            feature_flags: threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL
+            light_count: 0u32, total_instances: 1u32, time_sec: 1.5f32
+        }
+        let gtao_p = threert_wgpu.SceneParamsGpu {
+            view_proj: vp.m, inv_view_proj: inv_vp.m, light_vp: vp.m
+            cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+            sun_dir_intensity: [0.35f32, 0.72f32, 0.60f32, 2.2f32]
+            fog_color_density: [0.55f32, 0.62f32, 0.74f32, 0.001f32]
+            post_params: [1.05f32, 0.20f32, 0.0f32, 1.20f32]
+            feature_flags: threert_wgpu.FEAT_BLOOM | threert_wgpu.FEAT_GPU_CULL | threert_wgpu.FEAT_GTAO
+            light_count: 0u32, total_instances: 1u32, time_sec: 1.5f32
+        }
+        let st0 = threert_wgpu.FrameStats {}
+        let st1 = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(base_p, fr.planes, scene.packed.view_of()[0u64..1u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px_off.items.slice_mut(0u64, byte_len), mut st0)
+        assert r.render_scene_rgba8(gtao_p, fr.planes, scene.packed.view_of()[0u64..1u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px_on.items.slice_mut(0u64, byte_len), mut st1)
+        assert st0.status == 0u32 && st1.status == 0u32
+        let darker_px: u64 = 0u64
+        for i in 0u64..(160u64 * 120u64) {
+            let b = i * 4u64
+            if px_off[b] > px_on[b] + 4u8 { darker_px = darker_px + 1u64 }
+        }
+        assert darker_px > 250u64
+
+        // Now render all 3 new Volumetric VFX primitives (Hex-Ripple Shield, Volumetric Fireball, Scorch Decal)!
+        let vfx: [threert_wgpu.VfxInstanceGpu; 3] = [
+            threert_wgpu.VfxInstanceGpu { p0_rad: [-1.8f32, 1.6f32, 0.4f32, 1.4f32], p1_kind: [0.0f32, 1.0f32, 0.0f32, threert_wgpu.VFX_SHIELD_RIPPLE], color_intensity: [0.22f32, 0.78f32, 1.0f32, 1.65f32] },
+            threert_wgpu.VfxInstanceGpu { p0_rad: [ 1.6f32, 1.5f32, 0.4f32, 1.4f32], p1_kind: [0.0f32, 1.0f32, 0.0f32, threert_wgpu.VFX_EXPLOSION],     color_intensity: [1.0f32, 0.42f32, 0.08f32, 2.20f32] },
+            threert_wgpu.VfxInstanceGpu { p0_rad: [ 0.0f32, 0.08f32, 1.2f32, 1.8f32], p1_kind: [0.0f32, 1.0f32, 0.0f32, threert_wgpu.VFX_SCORCH_DECAL], color_intensity: [1.0f32, 0.34f32, 0.06f32, 1.85f32] },
+        ]
+        assert r.set_vfx(vfx)
+        let st2 = threert_wgpu.FrameStats {}
+        assert r.render_scene_rgba8(gtao_p, fr.planes, scene.packed.view_of()[0u64..1u64], sum.mesh_offsets, sum.mesh_counts, lights.view_of(), mut px_vfx.items.slice_mut(0u64, byte_len), mut st2)
+        assert st2.status == 0u32
+        let vfx_bright_px: u64 = 0u64
+        for i in 0u64..(160u64 * 120u64) {
+            let b = i * 4u64
+            let d_r = if px_vfx[b] > px_on[b] { px_vfx[b] - px_on[b] } else { 0u8 }
+            let d_b = if px_vfx[b + 2u64] > px_on[b + 2u64] { px_vfx[b + 2u64] - px_on[b + 2u64] } else { 0u8 }
+            if d_r > 12u8 || d_b > 12u8 { vfx_bright_px = vfx_bright_px + 1u64 }
+        }
+        assert vfx_bright_px > 600u64
+    }
+}

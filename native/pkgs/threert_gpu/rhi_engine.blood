@@ -1,0 +1,481 @@
+/// NVRHI DX12 Engine Renderer (`RhiEngineRenderer`) — Phase 1 drop-in parity over `threert_rhi`.
+/// Uses NVIDIA NVRHI + DXC SM 6.6 + DirectComposition/Flip-Model HDR with zero `wgpu-native` dependency.
+namespace threert_gpu
+
+pub struct RhiEngineRenderer {
+    pub rhi: threert_rhi.Renderer
+    pub width: u32
+    pub height: u32
+}
+
+priv fn upload_mesh_data_rhi(rhi: threert_rhi.Renderer, slot: u32, mesh: MeshData) -> bool needs { threert_rhi.RhiHost } {
+    let n = mesh.vertices.len()
+    let verts = Vec.with_capacity<threert_rhi.VertexGpu>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let v = mesh.vertices[i]
+        verts.push(threert_rhi.VertexGpu { pos: v.pos, normal: v.normal, uv: v.uv })
+        i = i + 1u64
+    }
+    rhi.upload_mesh(slot, verts.view_of(), mesh.indices.view_of())
+}
+
+/// Opens the native NVRHI DX12 GPU renderer and pre-uploads all 5 built-in procedural 3D meshes into slots `0..4`.
+pub fn RhiEngineRenderer.open(width: u32, height: u32, instance_cap: u32) -> RhiEngineRenderer needs { threert_rhi.RhiHost } {
+    let rhi = threert_rhi.Renderer.open(width, height, instance_cap)
+    if rhi.is_open() {
+        let _ = upload_mesh_data_rhi(rhi, MESH_WEDGE_HULL, mesh_wedge_hull())
+        let _ = upload_mesh_data_rhi(rhi, MESH_SPHERE_CORE, mesh_uv_sphere(18u32, 12u32, 1.0f32))
+        let _ = upload_mesh_data_rhi(rhi, MESH_BASTION_TOWER, mesh_bastion_tower())
+        let _ = upload_mesh_data_rhi(rhi, MESH_TORUS_RING, mesh_torus_ring(36u32, 14u32, 4.2f32, 0.45f32))
+        let _ = upload_mesh_data_rhi(rhi, MESH_TERRAIN_PAD, mesh_terrain_pad(48u32, 65.0f32))
+    }
+    RhiEngineRenderer { rhi: move rhi, width, height }
+}
+
+/// Phase 6D: Opens the native NVRHI Vulkan 1.3 GPU renderer over SPIR-V and pre-uploads built-in meshes `0..4`.
+pub fn RhiEngineRenderer.open_vulkan(width: u32, height: u32, instance_cap: u32) -> RhiEngineRenderer needs { threert_rhi.RhiHost } {
+    let rhi = threert_rhi.Renderer.open_vulkan(width, height, instance_cap)
+    if rhi.is_open() {
+        let _ = upload_mesh_data_rhi(rhi, MESH_WEDGE_HULL, mesh_wedge_hull())
+        let _ = upload_mesh_data_rhi(rhi, MESH_SPHERE_CORE, mesh_uv_sphere(18u32, 12u32, 1.0f32))
+        let _ = upload_mesh_data_rhi(rhi, MESH_BASTION_TOWER, mesh_bastion_tower())
+        let _ = upload_mesh_data_rhi(rhi, MESH_TORUS_RING, mesh_torus_ring(36u32, 14u32, 4.2f32, 0.45f32))
+        let _ = upload_mesh_data_rhi(rhi, MESH_TERRAIN_PAD, mesh_terrain_pad(48u32, 65.0f32))
+    }
+    RhiEngineRenderer { rhi: move rhi, width, height }
+}
+
+pub fn RhiEngineRenderer.is_open(e: RhiEngineRenderer) -> bool { e.rhi.is_open() }
+pub fn RhiEngineRenderer.caps(e: RhiEngineRenderer) -> threert_rhi.RhiCaps needs { threert_rhi.RhiHost } { e.rhi.caps() }
+pub fn RhiEngineRenderer.adapter_info(e: RhiEngineRenderer) -> str needs { threert_rhi.RhiHost } { e.rhi.adapter_info() }
+pub fn RhiEngineRenderer.backend_name(e: RhiEngineRenderer) -> str needs { threert_rhi.RhiHost } {
+    threert_rhi.backend_name(e.rhi.backend_id())
+}
+pub fn RhiEngineRenderer.has_bc_compression(e: RhiEngineRenderer) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.has_bc_compression()
+}
+pub fn RhiEngineRenderer.close(mut e: RhiEngineRenderer) needs { threert_rhi.RhiHost } { e.rhi.close() }
+
+pub fn RhiEngineRenderer.upload_mesh(e: RhiEngineRenderer, slot: u32, mesh: MeshData) -> bool needs { threert_rhi.RhiHost } {
+    upload_mesh_data_rhi(e.rhi, slot, mesh)
+}
+
+pub fn RhiEngineRenderer.upload_skinned_mesh(
+    e: RhiEngineRenderer,
+    slot: u32,
+    skin_slot: u32,
+    bound_radius: f32,
+    vertices: [threert_rhi.SkinnedVertexGpu],
+    indices: [u32],
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.upload_skinned_mesh(slot, skin_slot, bound_radius, vertices, indices)
+}
+
+pub fn RhiEngineRenderer.update_skin_palette(e: RhiEngineRenderer, skin_slot: u32, mat_floats: [f32]) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.update_skin_palette(skin_slot, mat_floats)
+}
+
+pub fn RhiEngineRenderer.upload_texture(e: RhiEngineRenderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.upload_texture(slot, width, height, rgba)
+}
+
+pub fn RhiEngineRenderer.upload_normal_texture(e: RhiEngineRenderer, slot: u32, width: u32, height: u32, rgba: [u8]) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.upload_normal_texture(slot, width, height, rgba)
+}
+
+pub fn RhiEngineRenderer.upload_dds_albedo(e: RhiEngineRenderer, slot: u32, dds_bytes: [u8]) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.upload_dds_texture(slot, false, dds_bytes)
+}
+
+pub fn RhiEngineRenderer.upload_dds_normal(e: RhiEngineRenderer, slot: u32, dds_bytes: [u8]) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.upload_dds_texture(slot, true, dds_bytes)
+}
+
+pub fn RhiEngineRenderer.upload_pbr_mesh(
+    e: RhiEngineRenderer,
+    slot: u32,
+    vertices: [threert_rhi.PbrVertexGpu],
+    indices: [u32],
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.upload_pbr_mesh(slot, vertices, indices)
+}
+
+pub fn RhiEngineRenderer.set_mesh_material(
+    e: RhiEngineRenderer,
+    slot: u32,
+    mat: threert_rhi.MeshMaterialGpu,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.set_mesh_material(slot, mat)
+}
+
+pub fn RhiEngineRenderer.upload_pbr_bc3_mips(
+    e: RhiEngineRenderer,
+    bank: u32,
+    slot: u32,
+    mip_count: u32,
+    bc3_bytes: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.upload_pbr_bc3_mips(bank, slot, mip_count, bc3_bytes)
+}
+
+pub fn RhiEngineRenderer.upload_pbr_rgba(
+    e: RhiEngineRenderer,
+    bank: u32,
+    slot: u32,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.upload_pbr_rgba(bank, slot, width, height, rgba)
+}
+
+pub fn RhiEngineRenderer.set_vfx(e: RhiEngineRenderer, vfx: [threert_rhi.VfxInstanceGpu]) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.set_vfx(vfx)
+}
+
+pub fn RhiEngineRenderer.attach_surface_hwnd(
+    e: RhiEngineRenderer,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    hdr_mode: u32,
+    vsync: bool,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.attach_surface_hwnd(hwnd, width, height, hdr_mode, vsync)
+}
+
+pub fn RhiEngineRenderer.attach_dcomp_hwnd(
+    e: RhiEngineRenderer,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    hdr_mode: u32,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.attach_dcomp_hwnd(hwnd, width, height, hdr_mode)
+}
+
+pub fn RhiEngineRenderer.resize_surface(e: RhiEngineRenderer, width: u32, height: u32, vsync: bool) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.resize_surface(width, height, vsync)
+}
+
+pub fn RhiEngineRenderer.detach_surface(e: RhiEngineRenderer) needs { threert_rhi.RhiHost } {
+    e.rhi.detach_surface()
+}
+
+pub fn RhiEngineRenderer.surface_format(e: RhiEngineRenderer) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.surface_format()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_rhi_scene_params(
+    cam: threert_scene.Camera,
+    settings: RenderSettings,
+    light_count: u32,
+    total_instances: u32,
+    time_sec: f32,
+) -> (threert_rhi.SceneParamsGpu, threert_math.Frustum) {
+    let vp = cam.view_proj_mat()
+    let inv_vp = match vp.invert() {
+        .Some(m) => m
+        .None => threert_math.Mat4.identity()
+    }
+    let fr = threert_math.Frustum.from_view_proj(vp)
+
+    let sun = settings.sun_dir.normalize()
+    let ext = settings.shadow_extent
+    let ext0 = std.f32.max(ext * 0.34f32, 10.0f32)
+    let ext1 = std.f32.max(ext, 24.0f32)
+    let tight_sh = settings.space_sky || settings.low_orbit
+    let ext2 = if tight_sh { ext1 } else { std.f32.max(ext * 2.85f32, 96.0f32) }
+    let sun_up = if std.f32.abs(sun.y) > 0.96f32 {
+        threert_math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    } else {
+        threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    }
+    let lview0 = threert_math.Mat4.look_at(cam.target.add(sun.scale(78.0f32)), cam.target, sun_up)
+    let lview2 = if tight_sh { lview0 } else { threert_math.Mat4.look_at(cam.target.add(sun.scale(150.0f32)), cam.target, sun_up) }
+    let far2 = if tight_sh { 185.0f32 } else { 340.0f32 }
+    let lvp0 = threert_math.Mat4.ortho_zo(-ext0, ext0, -ext0, ext0, 4.0f32, 185.0f32).mul(lview0)
+    let lvp1 = threert_math.Mat4.ortho_zo(-ext1, ext1, -ext1, ext1, 4.0f32, 185.0f32).mul(lview0)
+    let lvp2 = threert_math.Mat4.ortho_zo(-ext2, ext2, -ext2, ext2, 4.0f32, far2).mul(lview2)
+
+    let bits: u32 =
+        (if settings.shadows { threert_rhi.FEAT_SHADOWS } else { 0u32 })
+        | (if settings.bloom { threert_rhi.FEAT_BLOOM } else { 0u32 })
+        | (if settings.gpu_cull { threert_rhi.FEAT_GPU_CULL } else { 0u32 })
+        | (if settings.dynamic_lights { threert_rhi.FEAT_LIGHTS } else { 0u32 })
+        | (if settings.terrain_grid { threert_rhi.FEAT_GRID } else { 0u32 })
+        | (if settings.space_sky { threert_rhi.FEAT_SPACE_SKY } else { 0u32 })
+        | (if settings.studio_sky { threert_rhi.FEAT_STUDIO_SKY } else { 0u32 })
+        | (if settings.atmo_sky { threert_rhi.FEAT_ATMO_SKY } else { 0u32 })
+        | (if settings.low_orbit { threert_rhi.FEAT_LOW_ORBIT } else { 0u32 })
+        | (if settings.gtao { threert_rhi.FEAT_GTAO } else { 0u32 })
+        | (if settings.galaxy_sky { threert_rhi.FEAT_GALAXY_SKY } else { 0u32 })
+        | (if settings.hiz_occlusion { threert_rhi.FEAT_HIZ_OCCLUSION } else { 0u32 })
+        | (if settings.meshlets { threert_rhi.FEAT_MESHLETS } else { 0u32 })
+        | (if settings.vsm { threert_rhi.FEAT_VSM } else { 0u32 })
+        | (if settings.clustered_lights { threert_rhi.FEAT_CLUSTERED_LIGHTS } else { 0u32 })
+        | (if settings.gi { threert_rhi.FEAT_GI } else { 0u32 })
+        | (if settings.volumetrics { threert_rhi.FEAT_VOLUMETRICS } else { 0u32 })
+        | (if settings.rt_reflections { threert_rhi.FEAT_RT_REFLECTIONS } else { 0u32 })
+        | (if settings.rt_shadows { threert_rhi.FEAT_RT_SHADOWS } else { 0u32 })
+        | (if settings.rt_gi { threert_rhi.FEAT_RT_GI } else { 0u32 })
+    let tm_f = match settings.tonemap {
+        .AgX => 0.0f32
+        .Aces => 1.0f32
+    }
+
+    let params = threert_rhi.SceneParamsGpu {
+        view_proj: vp.m
+        inv_view_proj: inv_vp.m
+        light_vp: lvp0.m
+        cam_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0f32]
+        sun_dir_intensity: [sun.x, sun.y, sun.z, settings.sun_intensity]
+        fog_color_density: [settings.fog_color.x, settings.fog_color.y, settings.fog_color.z, settings.fog_density]
+        post_params: [settings.exposure, settings.bloom_strength, tm_f, settings.bloom_threshold]
+        feature_flags: bits
+        light_count
+        total_instances
+        time_sec
+        light_vp1: lvp1.m
+        light_vp2: lvp2.m
+        csm_splits: [ext0 * 1.15f32, ext1 * 1.15f32, ext2 * 1.15f32, 1.0f32]
+        atmo_rayleigh: [settings.atmo_rayleigh.x, settings.atmo_rayleigh.y, settings.atmo_rayleigh.z, settings.atmo_altitude_km]
+        atmo_mie_clouds: [settings.atmo_mie_density, settings.atmo_mie_g, settings.cloud_coverage, settings.cloud_speed]
+        atmo_ground_tint: [settings.atmo_ground_albedo.x, settings.atmo_ground_albedo.y, settings.atmo_ground_albedo.z, settings.cloud_altitude]
+    }
+    (params, fr)
+}
+
+pub fn RhiEngineRenderer.render_scene_rgba8(
+    e: RhiEngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut rgba_out: [u8],
+    mut stats_out: threert_rhi.FrameStats,
+) -> bool needs { threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if scene.packed_entity_ids.len() >= n {
+        e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+    }
+    e.rhi.render_scene_rgba8(
+        params, fr.planes, inst_slice,
+        summary.mesh_offsets, summary.mesh_counts,
+        lights, mut rgba_out, mut stats_out,
+    )
+}
+
+pub fn RhiEngineRenderer.render_scene_present(
+    e: RhiEngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_rhi.FrameStats,
+) -> bool needs { threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if scene.packed_entity_ids.len() >= n {
+        e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+    }
+    e.rhi.render_scene_present(
+        params, fr.planes, inst_slice,
+        summary.mesh_offsets, summary.mesh_counts,
+        lights, mut stats_out,
+    )
+}
+
+pub fn RhiEngineRenderer.bench_scene_gpu(
+    e: RhiEngineRenderer,
+    frames: u32,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_rhi.FrameStats,
+) -> bool needs { threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if scene.packed_entity_ids.len() >= n {
+        e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+    }
+    e.rhi.bench_scene_gpu(
+        frames, params, fr.planes, inst_slice,
+        summary.mesh_offsets, summary.mesh_counts,
+        lights, mut stats_out,
+    )
+}
+
+pub fn RhiEngineRenderer.upload_dds_bindless(e: RhiEngineRenderer, dds_bytes: [u8], is_srgb: bool) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.upload_dds_bindless(dds_bytes, is_srgb)
+}
+
+pub fn RhiEngineRenderer.upload_compressed_bindless(
+    e: RhiEngineRenderer,
+    format_id: u32,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    data: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.upload_compressed_bindless(format_id, width, height, mip_count, data)
+}
+
+pub fn RhiEngineRenderer.upload_rgba_bindless(
+    e: RhiEngineRenderer,
+    width: u32,
+    height: u32,
+    is_srgb: bool,
+    gen_mips: bool,
+    rgba: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.upload_rgba_bindless(width, height, is_srgb, gen_mips, rgba)
+}
+
+pub fn RhiEngineRenderer.bindless_stats(e: RhiEngineRenderer) -> threert_rhi.BindlessStats needs { threert_rhi.RhiHost } {
+    e.rhi.bindless_stats()
+}
+
+pub fn RhiEngineRenderer.mega_mesh_stats(e: RhiEngineRenderer) -> threert_rhi.MegaMeshStats needs { threert_rhi.RhiHost } {
+    e.rhi.mega_mesh_stats()
+}
+
+pub fn RhiEngineRenderer.render_scene_present_dynamic(
+    e: RhiEngineRenderer,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DynamicDrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_rhi.FrameStats,
+) -> bool needs { threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let m = summary.mesh_slot_count.to_u64()
+    let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if scene.packed_entity_ids.len() >= n {
+        e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+    }
+    e.rhi.render_scene_present(
+        params, fr.planes, inst_slice,
+        summary.mesh_offsets.view_of()[0u64..m],
+        summary.mesh_counts.view_of()[0u64..m],
+        lights, mut stats_out,
+    )
+}
+
+pub fn RhiEngineRenderer.bench_scene_gpu_dynamic(
+    e: RhiEngineRenderer,
+    frames: u32,
+    scene: threert_scene.SoaScene,
+    summary: threert_scene.DynamicDrawSummary,
+    cam: threert_scene.Camera,
+    lights: [threert_scene.PointLightGpu],
+    settings: RenderSettings,
+    time_sec: f32,
+    mut stats_out: threert_rhi.FrameStats,
+) -> bool needs { threert_rhi.RhiHost } {
+    let n = summary.visible_count.to_u64()
+    let m = summary.mesh_slot_count.to_u64()
+    let (params, fr) = build_rhi_scene_params(cam, settings, lights.len().to_u32(), summary.visible_count, time_sec)
+    let inst_slice = scene.packed.view_of()[0u64..n]
+    if scene.packed_entity_ids.len() >= n {
+        e.rhi.set_instance_ids(scene.packed_entity_ids.view_of()[0u64..n])
+    }
+    e.rhi.bench_scene_gpu(
+        frames, params, fr.planes, inst_slice,
+        summary.mesh_offsets.view_of()[0u64..m],
+        summary.mesh_counts.view_of()[0u64..m],
+        lights, mut stats_out,
+    )
+}
+
+pub fn RhiEngineRenderer.configure_temporal(e: RhiEngineRenderer, cfg: threert_rhi.TemporalConfig) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.configure_temporal(cfg)
+}
+
+pub fn RhiEngineRenderer.reset_temporal_history(e: RhiEngineRenderer) needs { threert_rhi.RhiHost } {
+    let _ = e.rhi.reset_temporal_history()
+}
+
+pub fn RhiEngineRenderer.temporal_stats(e: RhiEngineRenderer) -> threert_rhi.TemporalStats needs { threert_rhi.RhiHost } {
+    e.rhi.temporal_stats()
+}
+
+pub fn RhiEngineRenderer.reflex_sleep(e: RhiEngineRenderer) needs { threert_rhi.RhiHost } {
+    let _ = e.rhi.reflex_sleep()
+}
+
+pub fn RhiEngineRenderer.configure_lighting(e: RhiEngineRenderer, cfg: threert_rhi.LightingConfig) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.configure_lighting(cfg)
+}
+
+pub fn RhiEngineRenderer.lighting_stats(e: RhiEngineRenderer) -> threert_rhi.LightingStats needs { threert_rhi.RhiHost } {
+    e.rhi.lighting_stats()
+}
+
+pub fn RhiEngineRenderer.configure_raytracing(e: RhiEngineRenderer, cfg: threert_rhi.RayTracingConfig) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.configure_raytracing(cfg)
+}
+
+pub fn RhiEngineRenderer.raytracing_stats(e: RhiEngineRenderer) -> threert_rhi.RayTracingStats needs { threert_rhi.RhiHost } {
+    e.rhi.raytracing_stats()
+}
+
+pub fn RhiEngineRenderer.stream_submit_file_dds(
+    e: RhiEngineRenderer,
+    path: str,
+    file_offset: u64,
+    file_bytes: u32,
+    is_srgb: bool,
+) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.stream_submit_file_dds(path, file_offset, file_bytes, is_srgb)
+}
+
+pub fn RhiEngineRenderer.stream_submit_memory_texture(
+    e: RhiEngineRenderer,
+    format_id: u32,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    compression_fmt: u32,
+    uncompressed_bytes: u32,
+    data: [u8],
+) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.stream_submit_memory_texture(format_id, width, height, mip_count, compression_fmt, uncompressed_bytes, data)
+}
+
+pub fn RhiEngineRenderer.stream_gdeflate_compress(
+    e: RhiEngineRenderer,
+    src: [u8],
+    mut dst_out: [u8],
+    mut out_len: u64,
+) -> bool needs { threert_rhi.RhiHost } {
+    e.rhi.stream_gdeflate_compress(src, mut dst_out, mut out_len)
+}
+
+pub fn RhiEngineRenderer.stream_poll(e: RhiEngineRenderer) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.stream_poll()
+}
+
+pub fn RhiEngineRenderer.stream_flush(e: RhiEngineRenderer) -> u32 needs { threert_rhi.RhiHost } {
+    e.rhi.stream_flush()
+}
+
+pub fn RhiEngineRenderer.stream_stats(e: RhiEngineRenderer) -> threert_rhi.StreamStats needs { threert_rhi.RhiHost } {
+    e.rhi.stream_stats()
+}

@@ -1,0 +1,426 @@
+namespace threert_assets
+
+priv fn push_chunk(mut out: Vec<u8>, ctype: u32, container: bool, payload: [u8]) {
+    write_u32_le(mut out, ctype)
+    let raw_sz = payload.len().to_u32() | (if container { 0x8000_0000u32 } else { 0u32 })
+    write_u32_le(mut out, raw_sz)
+    let i: u64 = 0u64
+    while i < payload.len() { out.push(payload[i]); i = i + 1u64 }
+}
+
+priv fn push_mini(mut out: Vec<u8>, mtype: u8, payload: [u8]) {
+    out.push(mtype)
+    out.push(payload.len().to_u8())
+    let i: u64 = 0u64
+    while i < payload.len() { out.push(payload[i]); i = i + 1u64 }
+}
+
+priv fn str_cbytes(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0u8)
+    out
+}
+
+/// Builds a synthetic 8x8 DXT1 (BC1) DDS checkerboard image (red vs cyan blocks).
+priv fn make_test_dds_bc1() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(160u64)
+    write_u32_le(mut out, 0x2053_4444u32) // "DDS "
+    write_u32_le(mut out, 124u32)
+    write_u32_le(mut out, 0x1007u32)
+    write_u32_le(mut out, 8u32) // height
+    write_u32_le(mut out, 8u32) // width
+    let k: u64 = 0u64
+    while k < 14u64 { write_u32_le(mut out, 0u32); k = k + 1u64 }
+    write_u32_le(mut out, 32u32)
+    write_u32_le(mut out, 4u32)
+    write_u32_le(mut out, 0x3154_5844u32) // DXT1
+    while out.len() < 128u64 { out.push(0u8) }
+
+    let b: u32 = 0u32
+    while b < 4u32 {
+        let is_red = (b == 0u32 || b == 3u32)
+        let c0: u16 = if is_red { 0xf800u16 } else { 0x07ffu16 }
+        write_u16_le(mut out, c0)
+        write_u16_le(mut out, 0u16)
+        write_u32_le(mut out, 0u32)
+        b = b + 1u32
+    }
+    out
+}
+
+test "dds bc1 tga and hdr decoders" {
+    let dds_bc1 = make_test_dds_bc1()
+    let img = match decode_dds(dds_bc1.view_of()) {
+        .Some(i) => i
+        .None => { assert(false); return }
+    }
+    assert(img.width == 8u32 && img.height == 8u32)
+    assert(img.pixels[0u64] > 240u8 && img.pixels[1u64] < 10u8 && img.pixels[2u64] < 10u8)
+    let p40 = 4u64 * 4u64
+    assert(img.pixels[p40] < 10u8 && img.pixels[p40 + 1u64] > 240u8 && img.pixels[p40 + 2u64] > 240u8)
+
+    // TGA uncompressed 2x2 BGR24 top-down
+    let tga = Vec.new<u8>()
+    let t0: u64 = 0u64
+    while t0 < 18u64 { tga.push(0u8); t0 = t0 + 1u64 }
+    tga[2u64] = 2u8
+    tga[12u64] = 2u8
+    tga[14u64] = 2u8
+    tga[16u64] = 24u8
+    tga[17u64] = 0x20u8
+    let p: u32 = 0u32
+    while p < 4u32 { tga.push(10u8); tga.push(200u8); tga.push(50u8); p = p + 1u32 }
+    let t_img = match decode_texture_auto(tga.view_of()) {
+        .Some(i) => i
+        .None => { assert(false); return }
+    }
+    assert(t_img.width == 2u32 && t_img.height == 2u32)
+    assert(t_img.pixels[0u64] == 50u8 && t_img.pixels[1u64] == 200u8 && t_img.pixels[2u64] == 10u8 && t_img.pixels[3u64] == 255u8)
+
+    // Radiance RGBE HDR flat 2x1
+    let hdr_buf = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n")
+    hdr_buf.push(128u8); hdr_buf.push(64u8); hdr_buf.push(32u8); hdr_buf.push(129u8)
+    hdr_buf.push(128u8); hdr_buf.push(64u8); hdr_buf.push(32u8); hdr_buf.push(129u8)
+    let hdr = match decode_hdr_rgbe(hdr_buf.view_of()) {
+        .Some(h) => h
+        .None => { assert(false); return }
+    }
+    assert(hdr.width == 2u32 && hdr.height == 1u32)
+    assert(hdr.rgb[0u64] > 0.9f32 && hdr.rgb[0u64] < 1.1f32 && hdr.rgb[1u64] > 0.45f32 && hdr.rgb[1u64] < 0.55f32)
+}
+
+test "meg archive build index and binary search lookup" {
+    let p0 = Vec.new<u8>(); p0.push(1u8); p0.push(2u8); p0.push(3u8)
+    let p1 = Vec.new<u8>(); p1.push(9u8); p1.push(8u8)
+    let paths: [str; 2] = ["DATA\\ART\\MODELS\\SHIP.ALO", "data/art/textures/hull.dds"]
+    let payloads: [Vec<u8>; 2] = [move p0, move p1]
+    let meg_bytes = build_meg_v1(paths, payloads)
+
+    let arch = match MegArchive.parse_index_bytes("mem.meg", meg_bytes.len(), meg_bytes.view_of()) {
+        .Some(a) => a
+        .None => { assert(false); return }
+    }
+    assert(arch.entries.len() == 2u64)
+    let e0 = match arch.find_entry("data/art/models/ship.alo") {
+        .Some(e) => e
+        .None => { assert(false); return }
+    }
+    assert(e0.size == 3u64 && meg_bytes[e0.start] == 1u8 && meg_bytes[e0.start + 2u64] == 3u8)
+    let e1 = match arch.find_entry("DATA\\ART\\TEXTURES\\HULL.DDS") {
+        .Some(e) => e
+        .None => { assert(false); return }
+    }
+    assert(e1.size == 2u64 && meg_bytes[e1.start] == 9u8)
+}
+
+test "alo binary model parse with bone transform and texture extraction" {
+    let bone_data = Vec.new<u8>()
+    let bn = str_cbytes("ROOT_BONE")
+    push_chunk(mut bone_data, 0x203u32, false, bn.view_of())
+    let bmat = Vec.new<u8>()
+    write_u32_le(mut bmat, 0xffff_ffffu32)
+    write_u32_le(mut bmat, 1u32)
+    write_f32_le(mut bmat, 1.0f32); write_f32_le(mut bmat, 0.0f32); write_f32_le(mut bmat, 0.0f32); write_f32_le(mut bmat, 0.0f32)
+    write_f32_le(mut bmat, 0.0f32); write_f32_le(mut bmat, 1.0f32); write_f32_le(mut bmat, 0.0f32); write_f32_le(mut bmat, 0.0f32)
+    write_f32_le(mut bmat, 0.0f32); write_f32_le(mut bmat, 0.0f32); write_f32_le(mut bmat, 1.0f32); write_f32_le(mut bmat, 10.0f32)
+    push_chunk(mut bone_data, 0x205u32, false, bmat.view_of())
+    let skel_body = Vec.new<u8>()
+    push_chunk(mut skel_body, 0x202u32, true, bone_data.view_of())
+
+    let mat_body = Vec.new<u8>()
+    let sh = str_cbytes("MeshGloss.fx")
+    push_chunk(mut mat_body, 0x10101u32, false, sh.view_of())
+    let tex_param = Vec.new<u8>()
+    let tp1 = str_cbytes("BaseTexture")
+    let tp2 = str_cbytes("HULL_ALBEDO.DDS")
+    push_mini(mut tex_param, 1u8, tp1.view_of())
+    push_mini(mut tex_param, 2u8, tp2.view_of())
+    push_chunk(mut mat_body, 0x10105u32, false, tex_param.view_of())
+
+    let geo_body = Vec.new<u8>()
+    let counts = Vec.new<u8>()
+    write_u32_le(mut counts, 3u32)
+    write_u32_le(mut counts, 1u32)
+    push_chunk(mut geo_body, 0x10001u32, false, counts.view_of())
+    let fmt_b = str_cbytes("alD3dVertNU2")
+    push_chunk(mut geo_body, 0x10002u32, false, fmt_b.view_of())
+    let idx_bytes = Vec.new<u8>()
+    write_u16_le(mut idx_bytes, 0u16); write_u16_le(mut idx_bytes, 1u16); write_u16_le(mut idx_bytes, 2u16)
+    push_chunk(mut geo_body, 0x10004u32, false, idx_bytes.view_of())
+    let vbytes = Vec.with_capacity<u8>(3u64 * 128u64)
+    let vi: u32 = 0u32
+    while vi < 3u32 {
+        let start = vbytes.len()
+        write_f32_le(mut vbytes, vi.to_f32()); write_f32_le(mut vbytes, 0.0f32); write_f32_le(mut vbytes, 0.0f32)
+        write_f32_le(mut vbytes, 0.0f32); write_f32_le(mut vbytes, 0.0f32); write_f32_le(mut vbytes, 1.0f32)
+        write_f32_le(mut vbytes, vi.to_f32() * 0.5f32); write_f32_le(mut vbytes, 0.5f32)
+        while vbytes.len() < start + 128u64 { vbytes.push(0u8) }
+        vi = vi + 1u32
+    }
+    push_chunk(mut geo_body, 0x10005u32, false, vbytes.view_of())
+
+    let mesh_body = Vec.new<u8>()
+    let mn = str_cbytes("HULL_MAIN")
+    push_chunk(mut mesh_body, 0x401u32, false, mn.view_of())
+    push_chunk(mut mesh_body, 0x10100u32, true, mat_body.view_of())
+    push_chunk(mut mesh_body, 0x10000u32, true, geo_body.view_of())
+
+    let link_mini = Vec.new<u8>()
+    let z4 = Vec.new<u8>(); write_u32_le(mut z4, 0u32)
+    push_mini(mut link_mini, 1u8, z4.view_of())
+    push_mini(mut link_mini, 2u8, z4.view_of())
+    let conn_body = Vec.new<u8>()
+    push_chunk(mut conn_body, 0x602u32, false, link_mini.view_of())
+
+    let alo = Vec.new<u8>()
+    push_chunk(mut alo, 0x200u32, true, skel_body.view_of())
+    push_chunk(mut alo, 0x400u32, true, mesh_body.view_of())
+    push_chunk(mut alo, 0x600u32, true, conn_body.view_of())
+
+    let parsed = match parse_alo(alo.view_of(), true) {
+        .Some(m) => m
+        .None => { assert(false); return }
+    }
+    assert(parsed.bones.len() == 1u64 && parsed.submeshes.len() == 1u64)
+    assert(parsed.submeshes[0u64].base_texture == "HULL_ALBEDO.DDS")
+    let y0 = parsed.submeshes[0u64].mesh.vertices[0u64].pos[1u64]
+    assert(std.f32.abs(y0 - 10.0f32) < 0.01f32)
+}
+
+test "ted terrain heightfield parse and mesh generation" {
+    let hdr_minis = Vec.new<u8>()
+    let k1 = Vec.new<u8>(); write_u32_le(mut k1, 1u32)
+    let pl = Vec.new<u8>(); write_u32_le(mut pl, 2u32)
+    push_mini(mut hdr_minis, 1u8, k1.view_of())
+    push_mini(mut hdr_minis, 2u8, pl.view_of())
+
+    let thdr = Vec.new<u8>()
+    let g4 = Vec.new<u8>(); write_u32_le(mut g4, 4u32)
+    push_mini(mut thdr, 0u8, g4.view_of())
+    push_mini(mut thdr, 1u8, g4.view_of())
+
+    let grid = Vec.new<u8>()
+    let i: u32 = 0u32
+    while i < 16u32 {
+        write_u16_le(mut grid, (i * 64u32).to_u16())
+        grid.push(0u8)
+        grid.push(254u8)
+        i = i + 1u32
+    }
+
+    let t_body = Vec.new<u8>()
+    push_chunk(mut t_body, 0u32, false, thdr.view_of())
+    push_chunk(mut t_body, 5u32, false, grid.view_of())
+
+    // Placed map object chunk 0x44c (with 0x476 initial build CRC, 0x482 hint, and 0x459->0x4b0 transform/CRC)
+    let b476_leaf = Vec.new<u8>()
+    let icrc = Vec.new<u8>(); write_u32_le(mut icrc, 0xCAFE_BEEFu32)
+    push_mini(mut b476_leaf, 2u8, icrc.view_of())
+    let b476 = Vec.new<u8>()
+    push_chunk(mut b476, 1u32, false, b476_leaf.view_of())
+
+    let b482_leaf = Vec.new<u8>()
+    let hstr = str_cbytes("PAD_NORTH")
+    push_mini(mut b482_leaf, 1u8, hstr.view_of())
+    let b482 = Vec.new<u8>()
+    push_chunk(mut b482, 1u32, false, b482_leaf.view_of())
+
+    let b4b0 = Vec.new<u8>()
+    let oid = Vec.new<u8>(); write_u32_le(mut oid, 77u32)
+    let ocrc = Vec.new<u8>(); write_u32_le(mut ocrc, 0x1234_5678u32)
+    let oown = Vec.new<u8>(); write_u32_le(mut oown, 0u32)
+    let oscl = Vec.new<u8>(); write_f32_le(mut oscl, 1.0f32)
+    let opos = Vec.new<u8>(); write_f32_le(mut opos, 30.0f32); write_f32_le(mut opos, 30.0f32); write_f32_le(mut opos, 0.0f32)
+    let orot = Vec.new<u8>(); write_f32_le(mut orot, 0.0f32); write_f32_le(mut orot, 0.0f32); write_f32_le(mut orot, 1.5f32)
+    push_mini(mut b4b0, 0u8, oid.view_of())
+    push_mini(mut b4b0, 1u8, ocrc.view_of())
+    push_mini(mut b4b0, 2u8, oown.view_of())
+    push_mini(mut b4b0, 3u8, oscl.view_of())
+    push_mini(mut b4b0, 4u8, opos.view_of())
+    push_mini(mut b4b0, 5u8, orot.view_of())
+    let b459 = Vec.new<u8>()
+    push_chunk(mut b459, 0x4b0u32, false, b4b0.view_of())
+
+    let obj44c = Vec.new<u8>()
+    push_chunk(mut obj44c, 0x476u32, true, b476.view_of())
+    push_chunk(mut obj44c, 0x482u32, true, b482.view_of())
+    push_chunk(mut obj44c, 0x459u32, true, b459.view_of())
+
+    let root_body = Vec.new<u8>()
+    push_chunk(mut root_body, 0x101u32, true, t_body.view_of())
+    push_chunk(mut root_body, 0x44cu32, true, obj44c.view_of())
+
+    let ted = Vec.new<u8>()
+    push_chunk(mut ted, 0u32, false, hdr_minis.view_of())
+    push_chunk(mut ted, 1u32, true, root_body.view_of())
+
+    let map = match parse_ted(ted.view_of()) {
+        .Some(m) => m
+        .None => { assert(false); return }
+    }
+    assert(map.kind == 1i32 && map.size == 4u32 && map.heights.len() == 16u64)
+    assert(map.object_count == 1u32 && map.objects.len() == 1u64)
+    assert(map.objects[0u64].id == 77u32 && map.objects[0u64].crc == 0x1234_5678u32 && map.objects[0u64].initial_build_crc == 0xCAFE_BEEFu32 && map.objects[0u64].hint == "PAD_NORTH")
+    let (wx_o, wz_o) = map.object_to_world_xz(map.objects[0u64].x, map.objects[0u64].y, 40.0f32)
+    assert(std.f32.abs(wx_o) < 0.05f32 && std.f32.abs(wz_o) < 0.05f32)
+    let mesh = map.to_mesh(32u32, 40.0f32, 1.0f32, 4.0f32)
+    assert(mesh.vertices.len() == 16u64 && mesh.indices.len() == 54u64)
+    let mh = map.mean_height()
+    let h_corner = map.sample_height(-20.0f32, -20.0f32, 40.0f32, 1.0f32, mh)
+    assert(std.f32.abs(h_corner - mesh.vertices[0u64].pos[1u64]) < 1.0e-3f32)
+}
+
+test "ala animation clip track decoding and pose interpolation" {
+    // Build a 2-frame 30fps ALA clip translating bone 0 from (0,0,0) -> (0,0,10)
+    let hdr = Vec.new<u8>()
+    let f2 = Vec.new<u8>(); write_u32_le(mut f2, 2u32)
+    let fps30 = Vec.new<u8>(); write_f32_le(mut fps30, 30.0f32)
+    push_mini(mut hdr, 1u8, f2.view_of())
+    push_mini(mut hdr, 2u8, fps30.view_of())
+
+    let tmeta = Vec.new<u8>()
+    let bname = str_cbytes("ROOT")
+    let bi0 = Vec.new<u8>(); write_u32_le(mut bi0, 0u32)
+    let off0 = Vec.new<u8>(); write_f32_le(mut off0, 0.0f32); write_f32_le(mut off0, 0.0f32); write_f32_le(mut off0, 0.0f32)
+    let scl1 = Vec.new<u8>(); write_f32_le(mut scl1, 0.0f32); write_f32_le(mut scl1, 0.0f32); write_f32_le(mut scl1, 1.0f32)
+    push_mini(mut tmeta, 4u8, bname.view_of())
+    push_mini(mut tmeta, 5u8, bi0.view_of())
+    push_mini(mut tmeta, 6u8, off0.view_of())
+    push_mini(mut tmeta, 7u8, scl1.view_of())
+
+    let tkeys = Vec.new<u8>()
+    write_u16_le(mut tkeys, 0u16); write_u16_le(mut tkeys, 0u16); write_u16_le(mut tkeys, 0u16)
+    write_u16_le(mut tkeys, 0u16); write_u16_le(mut tkeys, 0u16); write_u16_le(mut tkeys, 10u16)
+
+    let tr_body = Vec.new<u8>()
+    push_chunk(mut tr_body, 0x1003u32, false, tmeta.view_of())
+    push_chunk(mut tr_body, 0x1004u32, false, tkeys.view_of())
+
+    let root_body = Vec.new<u8>()
+    push_chunk(mut root_body, 0x1001u32, false, hdr.view_of())
+    push_chunk(mut root_body, 0x1002u32, true, tr_body.view_of())
+
+    let ala = Vec.new<u8>()
+    push_chunk(mut ala, 0x1000u32, true, root_body.view_of())
+
+    let clip = match parse_ala(ala.view_of()) {
+        .Some(c) => c
+        .None => { assert(false); return }
+    }
+    assert(clip.frames == 2u32 && clip.tracks.len() == 1u64 && clip.tracks[0u64].has_trans)
+    let bones: [AloBone; 1] = [AloBone {
+        name: "ROOT"
+        parent: -1i32
+        visible: true
+        local_mat: threert_math.Mat4.identity()
+        world_mat: threert_math.Mat4.identity()
+        inv_bind_mat: threert_math.Mat4.identity()
+    }]
+    // Sample midpoint (frame 0.5 -> t = 0.5 / 30s) -> z should be ~5.0
+    let worlds = clip.sample_world_mats(bones, 0.5f32 / 30.0f32, false)
+    assert(worlds.len() == 1u64 && std.f32.abs(worlds[0u64].m[14u64] - 5.0f32) < 0.05f32)
+}
+
+test "glb bpack and xml native loaders" {
+    let bin = Vec.new<u8>()
+    write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 0.0f32)
+    write_f32_le(mut bin, 1.0f32); write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 0.0f32)
+    write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 1.0f32); write_f32_le(mut bin, 0.0f32)
+    write_u16_le(mut bin, 0u16); write_u16_le(mut bin, 1u16); write_u16_le(mut bin, 2u16)
+    write_u16_le(mut bin, 0u16)
+
+    let js = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"name\":\"tri\",\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}]}"
+    let jb = std.bytes.of_str(js)
+    while (jb.len() & 3u64) != 0u64 { jb.push(32u8) }
+
+    let total = 12u64 + 8u64 + jb.len() + 8u64 + bin.len()
+    let glb = Vec.with_capacity<u8>(total)
+    write_u32_le(mut glb, 0x4654_6c67u32)
+    write_u32_le(mut glb, 2u32)
+    write_u32_le(mut glb, total.to_u32())
+    write_u32_le(mut glb, jb.len().to_u32())
+    write_u32_le(mut glb, 0x4e4f_534au32)
+    let k: u64 = 0u64
+    while k < jb.len() { glb.push(jb[k]); k = k + 1u64 }
+    write_u32_le(mut glb, bin.len().to_u32())
+    write_u32_le(mut glb, 0x004e_4942u32)
+    k = 0u64
+    while k < bin.len() { glb.push(bin[k]); k = k + 1u64 }
+
+    let gm = match parse_glb(glb.view_of()) {
+        .Some(g) => g
+        .None => { assert(false); return }
+    }
+    assert(gm.name == "tri" && gm.mesh.vertices.len() == 3u64 && gm.mesh.indices.len() == 3u64)
+
+    let b0 = Vec.new<u8>(); b0.push(42u8); b0.push(99u8)
+    let b1 = Vec.new<u8>(); b1.push(7u8)
+    let bp_paths: [str; 2] = ["assets/a.bin", "assets/b.bin"]
+    let bp_data: [Vec<u8>; 2] = [move b0, move b1]
+    let pack = build_bpack(bp_paths, bp_data)
+    let hdr = match bpack_validate(pack.view_of()) {
+        .Some(h) => h
+        .None => { assert(false); return }
+    }
+    assert(hdr.entry_count == 2u32)
+    let hit = match bpack_lookup(pack.view_of(), "ASSETS\\A.BIN") {
+        .Some(m) => m
+        .None => { assert(false); return }
+    }
+    assert(hit.payload_len == 2u32 && pack[hit.payload_off.to_u64()] == 42u8)
+
+    let xml_b = std.bytes.of_str("<?xml version=\"1.0\"?><!-- comment --><Mega_Files><File>DATA\\MODELS.MEG</File><File>DATA\\TEXTURES.MEG</File></Mega_Files>")
+    let root = match parse_xml(xml_b.view_of()) {
+        .Some(r) => r
+        .None => { assert(false); return }
+    }
+    assert(root.tag == "Mega_Files")
+    let files = root.children_named("File")
+    assert(files.len() == 2u64 && files[0u64] == "DATA\\MODELS.MEG")
+}
+
+test "trm1 multi-part pbr mesh roundtrip and glb multi-node scene parser" {
+    // 1. Multi-node, multi-material GLB with translation + COLOR_0 -> parse_glb_scene
+    let bin = Vec.new<u8>()
+    // 3 vertices (0..36)
+    write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 0.0f32)
+    write_f32_le(mut bin, 2.0f32); write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 0.0f32)
+    write_f32_le(mut bin, 0.0f32); write_f32_le(mut bin, 2.0f32); write_f32_le(mut bin, 0.0f32)
+    // 3 uint8 RGBA colors (36..48)
+    bin.push(200u8); bin.push(180u8); bin.push(160u8); bin.push(255u8)
+    bin.push(128u8); bin.push(128u8); bin.push(128u8); bin.push(255u8)
+    bin.push(255u8); bin.push(255u8); bin.push(255u8); bin.push(255u8)
+    // 3 u16 indices + 2 pad (48..56)
+    write_u16_le(mut bin, 0u16); write_u16_le(mut bin, 1u16); write_u16_le(mut bin, 2u16); write_u16_le(mut bin, 0u16)
+
+    let js = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0,\"translation\":[10,0,0]},{\"mesh\":1,\"translation\":[-4,2,0]}],\"materials\":[{\"name\":\"hull\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.2,0.1,1],\"metallicFactor\":0.4,\"roughnessFactor\":0.5}},{\"name\":\"canopy_glass\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.02,0.03,0.05,1],\"metallicFactor\":0.1,\"roughnessFactor\":0.1}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"COLOR_0\":1},\"indices\":2,\"material\":0}]},{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":2,\"material\":1}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\",\"normalized\":true},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":6}]}"
+    let jb = std.bytes.of_str(js)
+    while (jb.len() & 3u64) != 0u64 { jb.push(32u8) }
+    let total = 12u64 + 8u64 + jb.len() + 8u64 + bin.len()
+    let glb = Vec.with_capacity<u8>(total)
+    write_u32_le(mut glb, 0x4654_6c67u32); write_u32_le(mut glb, 2u32); write_u32_le(mut glb, total.to_u32())
+    write_u32_le(mut glb, jb.len().to_u32()); write_u32_le(mut glb, 0x4e4f_534au32)
+    for k in 0u64..jb.len() { glb.push(jb[k]) }
+    write_u32_le(mut glb, bin.len().to_u32()); write_u32_le(mut glb, 0x004e_4942u32)
+    for k in 0u64..bin.len() { glb.push(bin[k]) }
+
+    let sc = match parse_glb_scene(glb.view_of()) {
+        .Some(m) => m
+        .None => { assert(false); return }
+    }
+    assert(sc.parts.len() == 2u64 && sc.total_tris == 2u32)
+    assert(std.f32.abs(sc.parts[0u64].vertices[0u64].pos[0u64] - 10.0f32) < 0.01f32)
+    assert((sc.parts[0u64].pbr_flags & threert_wgpu.PBR_FLAG_VCOLOR) != 0u32)
+    assert((sc.parts[1u64].pbr_flags & threert_wgpu.PBR_FLAG_GLASS) != 0u32)
+    assert(std.f32.abs(sc.bbox_min[0u64] - (-4.0f32)) < 0.01f32 && std.f32.abs(sc.bbox_max[0u64] - 12.0f32) < 0.01f32)
+
+    // 2. TRM1 serialize + parse roundtrip
+    let trm_bytes = build_trm1(sc)
+    let rt = match parse_trm1(trm_bytes.view_of()) {
+        .Some(m) => m
+        .None => { assert(false); return }
+    }
+    assert(rt.parts.len() == 2u64 && rt.total_tris == 2u32)
+    assert(std.f32.abs(rt.parts[0u64].base_color[0u64] - 0.8f32) < 0.01f32)
+    assert((rt.parts[1u64].pbr_flags & threert_wgpu.PBR_FLAG_GLASS) != 0u32)
+}

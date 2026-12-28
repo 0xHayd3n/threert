@@ -1,0 +1,22 @@
+/// Deterministic Pure-Blood 3D Physics + Phase 6B Multithreaded Jolt Physics v5.3.0 (`threert_physics`).
+/// Zero external DLLs: Jolt Physics is statically linked (`threert_jolt.lib` / `libthreert_jolt.a`).
+Package {
+    name: "threert_physics"
+    deps: [
+        Dep { name: "threert_math" }
+        Dep { name: "threert_assets" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["tr_jolt_*"]
+        windows: Link {
+            include_dirs: ["cpp"]
+            lib_dirs: ["lib"]
+            libs: ["threert_jolt", "msvcprt"]
+        }
+        linux: Link {
+            include_dirs: ["cpp"]
+            lib_dirs: ["lib"]
+            libs: ["threert_jolt", "pthread", "m", "stdc++"]
+        }
+    } }
+}
