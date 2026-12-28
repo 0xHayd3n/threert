@@ -362,7 +362,8 @@ export class Object3D extends Disposable.EventSource {
     this.layers = new Layers(); this.frustumCulled = true;
     this._mpx = NaN; this._mpy = 0; this._mpz = 0;
     this._mqx = 0; this._mqy = 0; this._mqz = 0; this._mqw = 1;
-    this._msx = 1; this._msy = 1; this._msz = 1; this._mParent = null; this._mIdent = false;
+    this._msx = 1; this._msy = 1; this._msz = 1; this._mParent = null; this._mIdent = false; this._mwIdent = true;
+    this._mwVer = 0; this._mParentVer = -1;
   }
   onBeforeRender() {}
   onAfterRender() {}
@@ -397,9 +398,38 @@ export class Object3D extends Disposable.EventSource {
   getWorldPosition(out = new Vector3()) { this.updateWorldMatrix(true,false); return out.setFromMatrixPosition(this.matrixWorld); }
   getWorldQuaternion(out = new Quaternion()) {
     this.updateWorldMatrix(true,false);
-    const {x,y} = transformScratch();
-    try { this.matrixWorld.decompose(x,out,y); return out; }
-    finally { transformDepth--; }
+    const e = this.matrixWorld.elements;
+    if (e[15]!==1 || e[3]!==0 || e[7]!==0 || e[11]!==0) {
+      const {x,y} = transformScratch();
+      try { this.matrixWorld.decompose(x,out,y); return out; }
+      finally { transformDepth--; }
+    }
+    const e0=e[0], e1=e[1], e2=e[2], e4=e[4], e5=e[5], e6=e[6], e8=e[8], e9=e[9], e10=e[10];
+    const sx2 = e0*e0+e1*e1+e2*e2, sy2 = e4*e4+e5*e5+e6*e6, sz2 = e8*e8+e9*e9+e10*e10;
+    const lo = Number.MIN_VALUE/Number.EPSILON;
+    let sx = sx2>=lo && sx2<Infinity ? Math.sqrt(sx2) : Math.hypot(e0,e1,e2);
+    const sy = sy2>=lo && sy2<Infinity ? Math.sqrt(sy2) : Math.hypot(e4,e5,e6);
+    const sz = sz2>=lo && sz2<Infinity ? Math.sqrt(sz2) : Math.hypot(e8,e9,e10);
+    if (e0*(e5*e10-e6*e9)-e4*(e1*e10-e2*e9)+e8*(e1*e6-e2*e5) < 0) sx = -sx;
+    const ix = 1/sx, iy = 1/sy, iz = 1/sz;
+    const m11 = e0*ix, m21 = e1*ix, m31 = e2*ix;
+    const m12 = e4*iy, m22 = e5*iy, m32 = e6*iy;
+    const m13 = e8*iz, m23 = e9*iz, m33 = e10*iz;
+    const t = m11+m22+m33;
+    if (t>0) {
+      const s = 0.5/Math.sqrt(t+1);
+      return out.set((m32-m23)*s,(m13-m31)*s,(m21-m12)*s,0.25/s);
+    }
+    if (m11>m22 && m11>m33) {
+      const s = 2*Math.sqrt(1+m11-m22-m33);
+      return out.set(0.25*s,(m21+m12)/s,(m31+m13)/s,(m32-m23)/s);
+    }
+    if (m22>m33) {
+      const s = 2*Math.sqrt(1+m22-m11-m33);
+      return out.set((m12+m21)/s,0.25*s,(m32+m23)/s,(m13-m31)/s);
+    }
+    const s = 2*Math.sqrt(1+m33-m11-m22);
+    return out.set((m13+m31)/s,(m23+m32)/s,0.25*s,(m21-m12)/s);
   }
   getWorldScale(out = new Vector3()) {
     this.updateWorldMatrix(true,false);
@@ -433,14 +463,14 @@ export class Object3D extends Disposable.EventSource {
     }
     if (src.bonePalette) this.bonePalette = src.bonePalette.slice();
     if (recursive) for (const child of src.children) this.add(child.clone());
-    this._mpx = NaN;
+    this._mpx = NaN; this._mwIdent = false;
     return this;
   }
   add(...nodes) {
     for (const node of nodes) {
       for (let p = this; p; p = p.parent) if (node === p) throw new Error('Cyclic scene graph');
       node.parent?.remove(node); node.parent = this; this.children.push(node);
-      node._mpx = NaN;
+      node._mpx = NaN; node._mwIdent = false;
       node.dispatchEvent?.({type:'added'}); this.dispatchEvent({type:'childadded',child:node});
     }
     return this;
@@ -448,7 +478,7 @@ export class Object3D extends Disposable.EventSource {
   remove(...nodes) {
     for (const node of nodes) if (node.parent === this) {
       this.children.splice(this.children.indexOf(node),1); node.parent = null;
-      node._mpx = NaN;
+      node._mpx = NaN; node._mwIdent = false;
       node.dispatchEvent?.({type:'removed'}); this.dispatchEvent({type:'childremoved',child:node});
     }
     return this;
@@ -477,21 +507,53 @@ export class Object3D extends Disposable.EventSource {
     this.matrixWorldNeedsUpdate = true;
   }
   updateWorldMatrix(updateParents,updateChildren) {
-    if (updateParents) this.parent?.updateWorldMatrix(true,false);
-    updateTransform(this);
+    if (updateParents) {
+      const parent = this.parent;
+      if (parent && !(parent.updateWorldMatrix===baseUpdateWorld && parent.isScene && !parent.parent &&
+          parent.matrixAutoUpdate && parent._mwIdent && !parent.matrixWorldNeedsUpdate &&
+          parent.position.x===0 && parent.position.y===0 && parent.position.z===0 &&
+          parent.quaternion._x===0 && parent.quaternion._y===0 && parent.quaternion._z===0 && parent.quaternion._w===1 &&
+          parent.scale.x===1 && parent.scale.y===1 && parent.scale.z===1)) {
+        parent.updateWorldMatrix(true,false);
+      }
+    }
+    updateTransform(this,false);
     if (updateChildren) {
       const children = this.children;
       for (let i=0;i<children.length;i++) children[i].updateWorldMatrix(false,true);
     }
   }
   updateMatrixWorld(force = false) {
-    let need = force || this.matrixWorldNeedsUpdate;
+    if (force) {
+      if (this.updateMatrixWorld===baseUpdateMatrixWorld && this.updateWorldMatrix===baseUpdateWorld &&
+          this.updateMatrix===baseUpdateMatrix && this.matrixAutoUpdate && this.matrixWorldAutoUpdate) {
+        forceUpdateSubtree(this);
+        return;
+      }
+      if (this.updateWorldMatrix===baseUpdateWorld) updateTransform(this,true);
+      else this.updateWorldMatrix(false,false);
+      this.matrixWorldNeedsUpdate = false;
+      const children = this.children;
+      for (let i=0;i<children.length;i++) {
+        const child = children[i];
+        if (child.updateMatrixWorld===baseUpdateMatrixWorld && child.updateWorldMatrix===baseUpdateWorld &&
+            child.updateMatrix===baseUpdateMatrix && child.matrixAutoUpdate && child.matrixWorldAutoUpdate) {
+          forceUpdateSubtree(child);
+        } else {
+          child.updateMatrixWorld(true);
+        }
+      }
+      return;
+    }
+    let need = this.matrixWorldNeedsUpdate;
     if (!need && this.matrixAutoUpdate) {
       if ((this.updateWorldMatrix===baseUpdateWorld || this.updateWorldMatrix===baseCameraUpdateWorld) && this.updateMatrix===baseUpdateMatrix && this.matrixWorldAutoUpdate) {
         const p = this.position, q = this.quaternion, s = this.scale;
+        const parent = this.parent;
         if (p.x!==this._mpx || p.y!==this._mpy || p.z!==this._mpz ||
             q._x!==this._mqx || q._y!==this._mqy || q._z!==this._mqz || q._w!==this._mqw ||
-            s.x!==this._msx || s.y!==this._msy || s.z!==this._msz || this._mParent!==this.parent) {
+            s.x!==this._msx || s.y!==this._msy || s.z!==this._msz || this._mParent!==parent ||
+            (parent && this._mParentVer!==parent._mwVer)) {
           need = true;
         }
       } else {
@@ -500,20 +562,38 @@ export class Object3D extends Disposable.EventSource {
     }
     if (need) {
       // An unmoved identity root Scene must not force=true every static subtree beneath it.
-      if (!force && !this.parent && this.isScene && this.matrixAutoUpdate && !this.matrixWorldNeedsUpdate &&
+      if (!this.parent && this.isScene && this.matrixAutoUpdate && !this.matrixWorldNeedsUpdate &&
           this.updateWorldMatrix===baseUpdateWorld && isIdentityScene(this)) {
-        // Already identity; leave force=false so matrixAutoUpdate=false subtrees skip work.
+        // Cache identity TRS so subsequent frames skip isIdentityScene's 32-float scan.
+        this._mpx = 0; this._mpy = 0; this._mpz = 0;
+        this._mqx = 0; this._mqy = 0; this._mqz = 0; this._mqw = 1;
+        this._msx = 1; this._msy = 1; this._msz = 1;
+        this._mParent = null; this._mParentVer = 0; this._mIdent = true; this._mwIdent = true;
       } else {
         // Cameras, skinned meshes and user overrides also update derived state.
-        if (this.updateWorldMatrix===baseUpdateWorld) updateTransform(this);
+        if (this.updateWorldMatrix===baseUpdateWorld) updateTransform(this,false);
         else this.updateWorldMatrix(false,false);
         this.matrixWorldNeedsUpdate = false; force = true;
       }
     }
     const children = this.children;
-    for (let i=0;i<children.length;i++) {
-      const child = children[i];
-      if (child.matrixWorldAutoUpdate===true || force===true) child.updateMatrixWorld(force);
+    const n = children.length;
+    if (n===0) return;
+    if (force) {
+      for (let i=0;i<n;i++) {
+        const child = children[i];
+        if (child.updateMatrixWorld===baseUpdateMatrixWorld && child.updateWorldMatrix===baseUpdateWorld &&
+            child.updateMatrix===baseUpdateMatrix && child.matrixAutoUpdate && child.matrixWorldAutoUpdate) {
+          forceUpdateSubtree(child);
+        } else {
+          child.updateMatrixWorld(true);
+        }
+      }
+    } else {
+      for (let i=0;i<n;i++) {
+        const child = children[i];
+        if (child.matrixWorldAutoUpdate===true) child.updateMatrixWorld(false);
+      }
     }
   }
   lookAt(x, y, z) {
@@ -534,6 +614,7 @@ export class Object3D extends Disposable.EventSource {
 }
 const baseUpdateWorld = Object3D.prototype.updateWorldMatrix;
 const baseUpdateMatrix = Object3D.prototype.updateMatrix;
+const baseUpdateMatrixWorld = Object3D.prototype.updateMatrixWorld;
 function isIdentityMatrix(e) {
   return e[0]===1 && e[5]===1 && e[10]===1 && e[15]===1 &&
     e[1]===0 && e[2]===0 && e[3]===0 && e[4]===0 && e[6]===0 && e[7]===0 &&
@@ -546,8 +627,79 @@ function isIdentityScene(node) {
     s.x===1 && s.y===1 && s.z===1 &&
     isIdentityMatrix(node.matrix.elements) && isIdentityMatrix(node.matrixWorld.elements);
 }
-function updateTransform(node) {
+let mwSeq = 0;
+function copyMat4Elements(t, a) {
+  t[0]=a[0]; t[1]=a[1]; t[2]=a[2]; t[3]=a[3];
+  t[4]=a[4]; t[5]=a[5]; t[6]=a[6]; t[7]=a[7];
+  t[8]=a[8]; t[9]=a[9]; t[10]=a[10]; t[11]=a[11];
+  t[12]=a[12]; t[13]=a[13]; t[14]=a[14]; t[15]=a[15];
+}
+function mulMat4Elements(te, x, y) {
+  if (x[15]!==1 || y[15]!==1 || x[3]!==0 || x[7]!==0 || x[11]!==0 || y[3]!==0 || y[7]!==0 || y[11]!==0) {
+    multiplyProjective(te, x, y);
+    return;
+  }
+  const a11=x[0], a12=x[4], a13=x[8], a14=x[12], b11=y[0], b12=y[4], b13=y[8], b14=y[12];
+  const a21=x[1], a22=x[5], a23=x[9], a24=x[13], b21=y[1], b22=y[5], b23=y[9], b24=y[13];
+  const a31=x[2], a32=x[6], a33=x[10], a34=x[14], b31=y[2], b32=y[6], b33=y[10], b34=y[14];
+  te[0]=a11*b11+a12*b21+a13*b31; te[1]=a21*b11+a22*b21+a23*b31; te[2]=a31*b11+a32*b21+a33*b31; te[3]=0;
+  te[4]=a11*b12+a12*b22+a13*b32; te[5]=a21*b12+a22*b22+a23*b32; te[6]=a31*b12+a32*b22+a33*b32; te[7]=0;
+  te[8]=a11*b13+a12*b23+a13*b33; te[9]=a21*b13+a22*b23+a23*b33; te[10]=a31*b13+a32*b23+a33*b33; te[11]=0;
+  te[12]=a11*b14+a12*b24+a13*b34+a14; te[13]=a21*b14+a22*b24+a23*b34+a24; te[14]=a31*b14+a32*b24+a33*b34+a34; te[15]=1;
+}
+function forceUpdateSubtree(node) {
+  const p = node.position, q = node.quaternion, s = node.scale;
   let isIdent = false;
+  if (p.x===node._mpx && p.y===node._mpy && p.z===node._mpz &&
+      q._x===node._mqx && q._y===node._mqy && q._z===node._mqz && q._w===node._mqw &&
+      s.x===node._msx && s.y===node._msy && s.z===node._msz) {
+    isIdent = node._mIdent;
+  } else {
+    if (p.x===0 && p.y===0 && p.z===0 && q._x===0 && q._y===0 && q._z===0 && q._w===1 && s.x===1 && s.y===1 && s.z===1) {
+      isIdent = true;
+      if (!isIdentityMatrix(node.matrix.elements)) node.matrix.identity();
+    } else {
+      node.matrix.compose(p,q,s);
+    }
+    node._mpx = p.x; node._mpy = p.y; node._mpz = p.z;
+    node._mqx = q._x; node._mqy = q._y; node._mqz = q._z; node._mqw = q._w;
+    node._msx = s.x; node._msy = s.y; node._msz = s.z;
+    node._mIdent = isIdent;
+  }
+  const parent = node.parent;
+  const parentVer = parent ? parent._mwVer : 0;
+  const skipParent = !parent || (parent.isScene && !parent.parent &&
+    (parent._mwIdent && parent.matrixAutoUpdate ? true : isIdentityMatrix(parent.matrixWorld.elements)));
+  if (!skipParent) {
+    if (isIdent) {
+      copyMat4Elements(node.matrixWorld.elements, parent.matrixWorld.elements);
+      node._mwIdent = !!parent._mwIdent;
+    } else {
+      mulMat4Elements(node.matrixWorld.elements, parent.matrixWorld.elements, node.matrix.elements);
+      node._mwIdent = false;
+    }
+  } else {
+    copyMat4Elements(node.matrixWorld.elements, node.matrix.elements);
+    node._mwIdent = isIdent;
+  }
+  node.matrixWorldNeedsUpdate = false;
+  node._mParent = parent;
+  node._mParentVer = parentVer;
+  node._mwVer = ++mwSeq;
+  const children = node.children;
+  for (let i=0,n=children.length;i<n;i++) {
+    const child = children[i];
+    if (child.updateMatrixWorld===baseUpdateMatrixWorld && child.updateWorldMatrix===baseUpdateWorld &&
+        child.updateMatrix===baseUpdateMatrix && child.matrixAutoUpdate && child.matrixWorldAutoUpdate) {
+      forceUpdateSubtree(child);
+    } else {
+      child.updateMatrixWorld(true);
+    }
+  }
+}
+function updateTransform(node, force = false) {
+  let isIdent = false;
+  let localDirty = force;
   if (node.matrixAutoUpdate) {
     if (node.updateMatrix===baseUpdateMatrix) {
       const p = node.position, q = node.quaternion, s = node.scale;
@@ -566,17 +718,40 @@ function updateTransform(node) {
         node._mqx = q._x; node._mqy = q._y; node._mqz = q._z; node._mqw = q._w;
         node._msx = s.x; node._msy = s.y; node._msz = s.z;
         node._mIdent = isIdent;
+        localDirty = true;
       }
-      node.matrixWorldNeedsUpdate = true;
-    } else node.updateMatrix();
+    } else {
+      node.updateMatrix();
+      localDirty = true;
+    }
+  } else {
+    localDirty = true;
   }
   if (node.matrixWorldAutoUpdate) {
     const parent = node.parent;
-    if (parent && !(parent.isScene && !parent.parent && isIdentityMatrix(parent.matrixWorld.elements))) {
-      if (isIdent) node.matrixWorld.copy(parent.matrixWorld);
-      else node.matrixWorld.multiplyMatrices(parent.matrixWorld,node.matrix);
-    } else node.matrixWorld.copy(node.matrix);
+    const parentVer = parent ? parent._mwVer : 0;
+    if (!localDirty && !node.matrixWorldNeedsUpdate && node._mParent===parent &&
+        node._mParentVer===parentVer && (!parent || parent.matrixWorldAutoUpdate)) {
+      return;
+    }
+    const skipParent = !parent || (parent.isScene && !parent.parent &&
+      (parent._mwIdent && parent.matrixAutoUpdate ? true : isIdentityMatrix(parent.matrixWorld.elements)));
+    if (!skipParent) {
+      if (isIdent) {
+        copyMat4Elements(node.matrixWorld.elements, parent.matrixWorld.elements);
+        node._mwIdent = !!parent._mwIdent;
+      } else {
+        mulMat4Elements(node.matrixWorld.elements, parent.matrixWorld.elements, node.matrix.elements);
+        node._mwIdent = false;
+      }
+    } else {
+      copyMat4Elements(node.matrixWorld.elements, node.matrix.elements);
+      node._mwIdent = isIdent;
+    }
+    node.matrixWorldNeedsUpdate = false;
     node._mParent = parent;
+    node._mParentVer = parentVer;
+    node._mwVer = ++mwSeq;
   }
 }
 export class Group extends Object3D { isGroup = true; }

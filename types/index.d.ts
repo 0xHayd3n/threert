@@ -2233,6 +2233,7 @@ export interface RendererOptions<C extends RendererCanvas = RendererCanvas> exte
   preserveDrawingBuffer?: boolean;
   stencil?: boolean;
   autoClear?: boolean;
+  frustumCulling?: boolean;
   antialias?: boolean;
   dpr?: number;
   composer?: ComposerOptions;

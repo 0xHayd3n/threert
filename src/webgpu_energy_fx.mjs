@@ -151,14 +151,15 @@ fn rtAnamorphicTap(uv: vec2f) -> vec3f {
   return c * smoothstep(0.60, 1.05, peak);
 }
 @fragment fn fs(v: VOut) -> @location(0) vec4f {
-  var sum = 0.14 * rtAnamorphicTap(v.vUv);
-  for (var i: i32 = 1; i <= 8; i = i + 1) {
-    let k = f32(i) / 8.0;
-    let d = vec2f(k * k * 0.028, 0.0);
+  var sum = 0.12 * rtAnamorphicTap(v.vUv);
+  for (var i: i32 = 1; i <= 12; i = i + 1) {
+    let k = f32(i) / 12.0;
+    let d = vec2f(k * 0.034, 0.0);
     let wings = rtAnamorphicTap(v.vUv - d) + rtAnamorphicTap(v.vUv + d);
+    let wTap = exp(-k * 2.15) * 0.088;
     // Subtle optical anamorphic lens tinting on outer flare wings (crisp blue-cyan tint)
-    let lensTint = mix(vec3f(1.0), vec3f(0.74, 0.90, 1.18), k * 0.62);
-    sum += wings * lensTint * (0.115 - 0.088 * k);
+    let lensTint = mix(vec3f(1.0), vec3f(0.68, 0.88, 1.24), k * 0.65);
+    sum += wings * lensTint * wTap;
   }
   return vec4f(sum, 1.0);
 }`;
@@ -170,13 +171,14 @@ vec3 rtAnamorphicTap(vec2 uv) {
   return c * smoothstep(0.60, 1.05, peak);
 }
 void main() {
-  vec3 sum = 0.14 * rtAnamorphicTap(vUv);
-  for (int i = 1; i <= 8; i++) {
-    float k = float(i) / 8.0;
-    vec2 d = vec2(k * k * 0.028, 0.0);
+  vec3 sum = 0.12 * rtAnamorphicTap(vUv);
+  for (int i = 1; i <= 12; i++) {
+    float k = float(i) / 12.0;
+    vec2 d = vec2(k * 0.034, 0.0);
     vec3 wings = rtAnamorphicTap(vUv - d) + rtAnamorphicTap(vUv + d);
-    vec3 lensTint = mix(vec3(1.0), vec3(0.74, 0.90, 1.18), k * 0.62);
-    sum += wings * lensTint * (0.115 - 0.088 * k);
+    float wTap = exp(-k * 2.15) * 0.088;
+    vec3 lensTint = mix(vec3(1.0), vec3(0.68, 0.88, 1.24), k * 0.65);
+    sum += wings * lensTint * wTap;
   }
   gl_FragColor = vec4(sum, 1.0);
 }`;

@@ -50,7 +50,7 @@ void main() {
     ivec2 xy = ivec2(index%width,index/width); float weight = morphWeights[k/4][k%4];
     pos += weight*texelFetch(uMorph,xy,0).xyz; norm += weight*texelFetch(uMorph,xy+ivec2(1,0),0).xyz;
   }
-  vUV = uv*uvNormal.xy;
+  vUV = uv*uvNormal.xy+extra.zw;
   if (surface.y!=0. || surface.z!=0.) pos += normalize(norm)*(textureLod(uDisplacement,vUV,0.).r*surface.y+surface.z);
   vec4 world = m*vec4(pos,1.);
   vWorld = world.xyz; vNormal = transpose(inverse(mat3(m)))*normalize(norm);
@@ -75,7 +75,7 @@ uniform highp sampler2D uBase, uAlpha;
 in vec3 vWorld;
 in vec2 vUV;
 void main() {
-  if (base.a*texture(uBase,vUV).a*texture(uAlpha,vUV).g<maps.w) discard;
+  if (maps.w>0. && base.a*texture(uBase,vUV).a*texture(uAlpha,vUV).g<maps.w) discard;
   fogVisibility(vWorld);
   Light light = lights[uLightIndex];
   gl_FragDepth = light.posKind.w==1. ? clamp((distance(vWorld,light.posKind.xyz)-light.shadow.x)/(light.shadow.y-light.shadow.x),0.,1.) : gl_FragCoord.z;
@@ -209,13 +209,29 @@ void main() {
   vec3 lightMap = texture(uLight,vUV).rgb*maps.y, specMap = texture(uAux,vUV).rgb;
   vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
   vec3 geom = normalize(surface.x>0. ? cross(dx,dy) : vNormal*(gl_FrontFacing ? 1. : -1.));
-  vec3 n = perturb(geom), v = normalize(atlas.w>0. ? vec3(view[0].z,view[1].z,view[2].z) : eyeShadow.xyz-vWorld);
-  vec3 tu = dx*dFdy(vUV.y)-dy*dFdx(vUV.y), tangent = tu-n*dot(n,tu);
-  vec3 fallback = cross(n,abs(n.y)>.99 ? vec3(1,0,0) : vec3(0,1,0));
-  vec3 t = normalize(dot(tangent,tangent)<1e-16 ? fallback : tangent);
-  vec3 rotated = cos(extra.x)*t+sin(extra.x)*cross(n,t);
+  vec3 n = (uvNormal.z!=0. || uvNormal.w!=0. || maps.z!=0.) ? perturb(geom) : geom;
+  vec3 v = normalize(atlas.w>0. ? vec3(view[0].z,view[1].z,view[2].z) : eyeShadow.xyz-vWorld);
+  vec3 rotated = vec3(0.);
+  if (velvet.w>0.) {
+    vec3 tu = dx*dFdy(vUV.y)-dy*dFdx(vUV.y), tangent = tu-n*dot(n,tu);
+    vec3 fallback = cross(n,abs(n.y)>.99 ? vec3(1,0,0) : vec3(0,1,0));
+    vec3 t = normalize(dot(tangent,tangent)<1e-16 ? fallback : tangent);
+    rotated = cos(extra.x)*t+sin(extra.x)*cross(n,t);
+  }
   if (alpha<maps.w) discard;
   float visible = fogVisibility(vWorld), mode = effects.w;
+  if (mode==1.) {
+    vec3 color = albedo.rgb*(vec3(1.)+lightMap)*ao;
+    if (options.z>0.) {
+      vec3 refl = reflect(-v,n);
+      vec2 tc = vec2(atan(refl.z,refl.x)*.159154943,asin(clamp(refl.y,-1.,1.))*INV_PI)+.5;
+      color *= (options.z==2. ? textureLod(uPmrem,refl,rough*4.).rgb : textureLod(uEnv,tc,rough*4.).rgb)*options.w;
+    }
+    float edge = effects.y*pow(1.-clamp(dot(n,v),.001,1.),2.2); alpha = clamp(alpha+edge*.22,0.,1.);
+    vec3 shaded = mix(fx[0].rgb,color+emission+albedo.rgb*edge,visible);
+    outColor = vec4(uHDR ? min(shaded,vec3(60000.)) : toneMap(shaded),alpha);
+    return;
+  }
   vec3 viewN = normalize(mat3(view)*n);
   if (mode==5.) { outColor = vec4(viewN*.5+.5,alpha); return; }
   if (mode==6.) { outColor = options.y==3201. ? packedDepth(gl_FragCoord.z) : vec4(vec3(1.-gl_FragCoord.z),alpha); return; }

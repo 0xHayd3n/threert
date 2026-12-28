@@ -2,3 +2,12 @@
 *.tgz
 tools/rt2rs/out/
 tools/blood-wasm-poc/out/
+native/third_party/
+native/pkgs/*/vendor/
+native/out/
+native/.blood/
+native/pkgs/*/lib/*.lib
+native/pkgs/*/lib/*.dll
+native/pkgs/*/lib/*.pdb
+native/pkgs/*/lib/*.exp
+native/pkgs/*/build/

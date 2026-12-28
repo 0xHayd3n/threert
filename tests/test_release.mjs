@@ -234,11 +234,16 @@ test('release files including binary contain no local path markers', async () =>
   // Ignore checkout metadata and locally installed tooling, never distribution files.
   const files = [];
   async function collect(directory) {
+    const normDir = String(directory).replaceAll('\\', '/');
+    const inNativePkgLib = /native\/pkgs\/[^/]+\/lib$/.test(normDir);
     for (const file of await readdir(directory, { withFileTypes: true })) {
-      if (file.isFile()) files.push(file);
-      else if (file.isDirectory() && !['.git', 'node_modules'].includes(file.name) &&
-          !(file.name === 'out' && String(directory).replaceAll('\\', '/').endsWith('tools/rt2rs')) &&
-          !(file.name === 'media' && String(directory).replaceAll('\\', '/').endsWith('docs'))) {
+      if (file.isFile()) {
+        if (inNativePkgLib && /\.(?:lib|dll|pdb|exp|exe)$/i.test(file.name)) continue;
+        files.push(file);
+      } else if (file.isDirectory() && !['.git', 'node_modules', '.blood', 'third_party', 'vendor'].includes(file.name) &&
+          !(file.name === 'out' && /(?:tools\/rt2rs|native)$/.test(normDir)) &&
+          !(file.name === 'build' && /native\/pkgs\/[^/]+$/.test(normDir)) &&
+          !(file.name === 'media' && normDir.endsWith('docs'))) {
         await collect(`${file.parentPath}/${file.name}`);
       }
     }

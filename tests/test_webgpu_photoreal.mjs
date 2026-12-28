@@ -77,6 +77,9 @@ test('Photoreal Color Science: AgX WGSL/GLSL + CPU monotonicity & highlight hue 
 
   const skyGlsl = spaceSkyHelpersGLSL();
   const skyWgsl = spaceSkyHelpersWGSL();
+  // Verify no reversed smoothstep(hi, lo, dist) undefined behavior in GLSL or WGSL.
+  assert.ok(!/smoothstep\(\s*0\.3[024]\s*,\s*0\.0?[6814]/.test(skyGlsl), 'GLSL space sky must not use reversed smoothstep');
+  assert.ok(!/smoothstep\(\s*0\.3[024]\s*,\s*0\.0?[6814]/.test(skyWgsl), 'WGSL space sky must not use reversed smoothstep');
   assert.match(skyGlsl, /vec3 rtEvalPhotorealSpaceSky/);
   assert.match(skyWgsl, /fn rtEvalPhotorealSpaceSky/);
   const hotStar = blackbodyStarRgb(1.0);
@@ -120,6 +123,13 @@ test('Photoreal WebGpuIblSystem: generates BRDF LUT once, caches procedural sky 
   assert.equal(ibl.updateProceduralSky(encoder, { sunDir: [-0.3, 0.4, 0.85], nightFactor: 0.9 }), true);
   assert.equal(dispatches.length, 3);
   assert.equal(dispatches[2].label, 'rt-ibl-sky');
+
+  // Weather-aware cloud cover / lightning / volcanic glow changes trigger PMREM refresh cleanly.
+  assert.equal(ibl.updateProceduralSky(encoder, {
+    sunDir: [-0.3, 0.4, 0.85], nightFactor: 0.9, cloudCover: 0.85, lightningFlash: 1.1, volcanicGlow: 0.4, flashDir: [0.3, 0.4, 0.8],
+  }), true);
+  assert.equal(dispatches.length, 4);
+  assert.equal(dispatches[3].label, 'rt-ibl-sky');
 
   ibl.dispose();
   assert.ok(buffers.every(b => b.destroyed), 'All IBL GPUBuffers must be destroyed on dispose');
@@ -174,7 +184,11 @@ test('Photoreal WebGpuVolumetricFog: dispatches CSM shadow-mapped froxel inject 
     csmEnabled: true,
     csmMatrices: [id16, id16, id16],
     sunDir: [0.4, -0.5, 0.75],
-    blasts: [{ x: 10, y: 20, z: 5, radius: 40, r: 1, g: 0.6, b: 0.2, intensity: 1.8 }]
+    blasts: [{ x: 10, y: 20, z: 5, radius: 40, r: 1, g: 0.6, b: 0.2, intensity: 1.8 }],
+    wakes: [{ x: 4, y: 8, z: 2, radius: 18 }],
+    boltColumn: { x: -20, y: 15, z: 10, flash: 0.9 },
+    cloudCover: 0.6,
+    volcanicGlow: 0.25,
   });
   assert.equal(ok, true);
   assert.deepEqual(dispatches.map(d => d.label), ['froxel-inject', 'froxel-integrate']);

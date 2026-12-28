@@ -1,4 +1,5 @@
 import { FRAME_FLOATS, OBJECT_FLOATS, MAX_LIGHTS, MAX_FACES, SHADOW_SIZE, finishFrame, frameFor, geometryData, geometryVersion, objectData, instancesFor, mapsFor, projectionZeroToOne, toneIndex, vogelDisk, GpuMedian, RendererSettings } from './renderer_common.mjs';
+import { Object3D } from './scene.impl.mjs';
 import { environmentData } from './ibl.mjs';
 import { ssaoShader, bilateralShader } from './webgpu_ssao.mjs';
 import { webgpuProgrammable, effectsWGSL } from './webgpu_programmable.mjs';
@@ -58,8 +59,11 @@ fn perturb(n: vec3f, p: vec3f, uv: vec2f, texel: vec3f) -> vec3f {
   let t = a*du.x + b*dv.x; let s = a*du.y + b*dv.y;
   let invLen = inverseSqrt(max(max(dot(t,t),dot(s,s)),1e-16));
   let det = dot(dx,a);
-  let height = textureSample(bumpTex,texSampler,uv).r*obj.maps.z;
-  let bump = (a*dpdx(height)+b*dpdy(height))*sign(det)/max(abs(det),1e-12);
+  var bump = vec3f(0.);
+  if (obj.maps.z != 0.) {
+    let height = textureSample(bumpTex,texSampler,uv).r*obj.maps.z;
+    bump = (a*dpdx(height)+b*dpdy(height))*sign(det)/max(abs(det),1e-12);
+  }
   return normalize(n*max(texel.z,0.01)+(t*texel.x*obj.uvNormal.z+s*texel.y*obj.uvNormal.w)*invLen*sign(det)-bump);
 }
 fn cubeFace(d:vec3f) -> u32 {
@@ -163,26 +167,67 @@ fn anisotropic(l:vec3f,v:vec3f,h:vec3f,n:vec3f,t:vec3f,rough:f32) -> f32 {
 }
 struct Lighting { @location(0) hdr: vec4f, @location(1) ambient: vec4f }
 fn shade(i: Surface, front: bool) -> Lighting {
-  let uv = i.uv * obj.uvNormal.xy;
+  let uv = i.uv * obj.uvNormal.xy + obj.extra.zw;
+  let mode = obj.effects.w;
+  // Fast uniform-gated path for MeshBasicMaterial (skips normal/bump/IBL/light/shadow loops).
+  if (mode == 1.) {
+    let base = textureSample(albedoTex,texSampler,uv)*obj.base*i.tint;
+    var alpha = base.a*textureSample(alphaTex,texSampler,uv).g;
+    var ao = 1.;
+    if (obj.maps.x != 0.) {
+      ao = mix(1.,textureSample(ormTex,texSampler,uv).r*textureSample(aoTex,texSampler,uv).r,obj.maps.x);
+    }
+    var lightMap = vec3f(0.);
+    if (obj.maps.y != 0.) { lightMap = textureSample(lightTex,texSampler,uv).rgb*obj.maps.y; }
+    var emissive = vec3f(0.);
+    if (any(obj.glowRough.rgb != vec3f(0.))) { emissive = textureSample(emissiveTex,texSampler,uv).rgb*obj.glowRough.rgb; }
+    if (alpha<obj.maps.w) { discard; }
+    let visible = fogVisibility(i.world);
+    var color = base.rgb*(vec3f(1)+lightMap)*ao;
+    let v = normalize(select(frame.eyeShadow.xyz-i.world,vec3f(frame.view[0].z,frame.view[1].z,frame.view[2].z),frame.atlas.w>0.));
+    let n = normalize(i.normal*select(-1.,1.,front));
+    if (obj.options.z>0.) {
+      let reflection = reflect(-v,n);
+      let tc = vec2f(atan2(reflection.z,reflection.x)*.159154943,asin(clamp(reflection.y,-1.,1.))*INV_PI)+.5;
+      var radiance = textureSampleLevel(envTex,linearSampler,tc,obj.glowRough.w*4.).rgb;
+      if (obj.options.z==2.) { radiance = textureSampleLevel(pmremCube,pmremSampler,reflection,obj.glowRough.w*4.).rgb; }
+      color *= radiance*obj.options.w;
+    }
+    let nv = clamp(dot(n,v),.001,1.);
+    let edge = obj.effects.y*pow(1.-nv,2.2); alpha = saturate(alpha+edge*.22);
+    let shaded = mix(obj.fx[0].rgb,color+emissive+base.rgb*edge,visible);
+    return Lighting(vec4f(min(shaded,vec3f(60000.0)),alpha),vec4f(0.,0.,0.,alpha));
+  }
   let base = textureSample(albedoTex,texSampler,uv)*obj.base*i.tint;
   var alpha = base.a*textureSample(alphaTex,texSampler,uv).g;
   let orm = textureSample(ormTex,texSampler,uv).rgb;
-  let emissive = textureSample(emissiveTex,texSampler,uv).rgb*obj.glowRough.rgb;
+  var emissive = vec3f(0.);
+  if (any(obj.glowRough.rgb != vec3f(0.))) { emissive = textureSample(emissiveTex,texSampler,uv).rgb*obj.glowRough.rgb; }
   let rough = clamp(orm.g*obj.glowRough.w*textureSample(roughnessTex,texSampler,uv).g,.065,1.);
   let metal = orm.b*obj.lobes.x*textureSample(metalnessTex,texSampler,uv).b;
-  let ao = mix(1.,orm.r*textureSample(aoTex,texSampler,uv).r,obj.maps.x);
-  let lightMap = textureSample(lightTex,texSampler,uv).rgb*obj.maps.y;
-  let specMap = textureSample(auxTex,texSampler,uv).rgb;
-  let dx = dpdx(i.world); let dy = dpdy(i.world);
+  var ao = 1.;
+  if (obj.maps.x != 0.) { ao = mix(1.,orm.r*textureSample(aoTex,texSampler,uv).r,obj.maps.x); }
+  var lightMap = vec3f(0.);
+  if (obj.maps.y != 0.) { lightMap = textureSample(lightTex,texSampler,uv).rgb*obj.maps.y; }
+  var specMap = vec3f(1.);
+  if (mode == 3.) { specMap = textureSample(auxTex,texSampler,uv).rgb; }
+  var dx = vec3f(0.); var dy = vec3f(0.);
+  if (obj.surface.x > 0. || obj.velvet.w > 0.) { dx = dpdx(i.world); dy = dpdy(i.world); }
   let geomN = normalize(select(i.normal*select(-1.,1.,front),cross(dy,dx),obj.surface.x>0.));
-  let n = perturb(geomN,i.world,uv,textureSample(normalTex,texSampler,uv).xyz*2.-1.);
+  var n = geomN;
+  if (obj.uvNormal.z != 0. || obj.uvNormal.w != 0. || obj.maps.z != 0.) {
+    n = perturb(geomN,i.world,uv,textureSample(normalTex,texSampler,uv).xyz*2.-1.);
+  }
   let v = normalize(select(frame.eyeShadow.xyz-i.world,vec3f(frame.view[0].z,frame.view[1].z,frame.view[2].z),frame.atlas.w>0.));
-  let tu = dx*dpdy(uv.y)-dy*dpdx(uv.y); let tangent = tu-n*dot(n,tu);
-  let fallback = cross(n,select(vec3f(0,1,0),vec3f(1,0,0),abs(n.y)>.99));
-  let t = normalize(select(tangent,fallback,dot(tangent,tangent)<1e-16));
-  let rotated = cos(obj.extra.x)*t+sin(obj.extra.x)*cross(n,t);
+  var rotated = vec3f(0.);
+  if (obj.velvet.w > 0.) {
+    let tu = dx*dpdy(uv.y)-dy*dpdx(uv.y); let tangent = tu-n*dot(n,tu);
+    let fallback = cross(n,select(vec3f(0,1,0),vec3f(1,0,0),abs(n.y)>.99));
+    let t = normalize(select(tangent,fallback,dot(tangent,tangent)<1e-16));
+    rotated = cos(obj.extra.x)*t+sin(obj.extra.x)*cross(n,t);
+  }
   if (alpha<obj.maps.w) { discard; }
-  let visible = fogVisibility(i.world); let mode = obj.effects.w;
+  let visible = fogVisibility(i.world);
   let viewN = normalize((frame.view*vec4f(n,0.)).xyz);
   if (mode==5.) { return Lighting(vec4f(viewN*.5+.5,alpha),vec4f(0)); }
   if (mode==6.) { return Lighting(select(vec4f(vec3f(1.-i.clip.z),alpha),packedDepth(i.clip.z),obj.options.y==3201.),vec4f(0)); }
@@ -198,8 +243,12 @@ fn shade(i: Surface, front: bool) -> Lighting {
   var ambient = diffuse*hemi*ao;
   if (mode==0. && frame.ground.w>=0. && obj.options.z==0.) {
     let spec = specularIBL(reflection,nv,rough,f0);
-    let top = specularIBL(reflection,nv,coatRough,vec3f(.04));
-    ambient = (ambient+ao*(spec+obj.lobes.w*obj.velvet.rgb*rim))*(1.-coat*(.04+.96*rim))+ao*coat*top;
+    if (coat > 0.) {
+      let top = specularIBL(reflection,nv,coatRough,vec3f(.04));
+      ambient = (ambient+ao*(spec+obj.lobes.w*obj.velvet.rgb*rim))*(1.-coat*(.04+.96*rim))+ao*coat*top;
+    } else {
+      ambient = ambient+ao*(spec+obj.lobes.w*obj.velvet.rgb*rim);
+    }
   }
   var color = ambient; var shadow = 1.;
   for (var j = 0u; j < u32(frame.skyCount.w); j++) {
@@ -218,11 +267,20 @@ fn shade(i: Surface, front: bool) -> Lighting {
     let h = normalize(l+v); let nh = saturate(dot(n,h)); let fh = pow5(1.-saturate(dot(v,h)));
     var direct = diffuse*nl;
     if (mode==0.) {
-      let f = f0+(1.-f0)*fh; let fc = coat*(.04+.96*fh);
+      let f = f0+(1.-f0)*fh;
       var spec = ggx(nl,nv,nh,rough);
       if (obj.velvet.w>0.) { spec = anisotropic(l,v,h,n,rotated,rough); }
-      let inv = 1./max(.07,obj.absorb.w); let sheen = (2.+inv)*pow(max(1.-nh*nh,0.),.5*inv)*.5*INV_PI;
-      direct = (((1.-f)*diffuse+f*spec)*(1.-fc)+fc*ggx(nl,nv,nh,coatRough)+obj.lobes.w*obj.velvet.rgb*sheen)*nl;
+      var lobe = (1.-f)*diffuse+f*spec;
+      if (coat > 0.) {
+        let fc = coat*(.04+.96*fh);
+        lobe = lobe*(1.-fc)+fc*ggx(nl,nv,nh,coatRough);
+      }
+      if (obj.lobes.w > 0.) {
+        let inv = 1./max(.07,obj.absorb.w);
+        let sheen = (2.+inv)*pow(max(1.-nh*nh,0.),.5*inv)*.5*INV_PI;
+        lobe += obj.lobes.w*obj.velvet.rgb*sheen;
+      }
+      direct = lobe*nl;
     } else if (mode==3.) {
       direct += obj.spec.rgb*specMap*pow(nh,max(.0001,obj.spec.a));
     } else if (mode==4.) {
@@ -235,7 +293,6 @@ fn shade(i: Surface, front: bool) -> Lighting {
     }
     color += direct*light.rgbRange.rgb*atten*lit;
   }
-  if (mode==1.) { color = base.rgb*(vec3f(1)+lightMap)*ao; ambient = vec3f(0); }
   if (mode==8.) {
     let vv = (frame.view*vec4f(v,0.)).xyz; let x = normalize(vec3f(vv.z,0.,-vv.x)); let y = cross(vv,x);
     let tc = vec2f(dot(x,viewN),dot(y,viewN))*.495+.5;
@@ -247,8 +304,7 @@ fn shade(i: Surface, front: bool) -> Lighting {
     var radiance = textureSampleLevel(envTex,linearSampler,tc,rough*4.).rgb;
     if (obj.options.z==2.) { radiance = textureSampleLevel(pmremCube,pmremSampler,reflection,rough*4.).rgb; }
     radiance *= obj.options.w;
-    if (mode==1.) { color *= radiance; }
-    else if (mode==3.) { color += specMap*radiance; }
+    if (mode==3.) { color += specMap*radiance; }
     else { color += radiance*ao*(f0+(1.-f0)*rim+coat*.04); }
   }
   if (obj.effects.x>0.) {
@@ -273,9 +329,11 @@ fn shade(i: Surface, front: bool) -> Lighting {
 }
 struct ShadowVertex { @builtin(position) clip:vec4f, @location(0) world:vec3f, @location(1) uv:vec2f }
 @fragment fn shadowDepth(i:ShadowVertex) -> @builtin(frag_depth) f32 {
-  let uv = i.uv*obj.uvNormal.xy;
-  let opacity = textureSample(albedoTex,texSampler,uv).a*textureSample(alphaTex,texSampler,uv).g*obj.base.a;
-  if (opacity<obj.maps.w) { discard; }
+  if (obj.maps.w > 0.) {
+    let uv = i.uv*obj.uvNormal.xy+obj.extra.zw;
+    let opacity = textureSample(albedoTex,texSampler,uv).a*textureSample(alphaTex,texSampler,uv).g*obj.base.a;
+    if (opacity<obj.maps.w) { discard; }
+  }
   _ = fogVisibility(i.world);
   let light = frame.lights[face.y];
   return select(i.clip.z,radial(light,i.world),light.posKind.w==1.);
@@ -298,7 +356,7 @@ function vertex(kind, shadow, colored = false) {
     pos += weight*textureLoad(morphTex,xy,0).xyz; norm += weight*textureLoad(morphTex,xy+vec2i(1,0),0).xyz;
   }
   if (obj.surface.y!=0. || obj.surface.z!=0.) {
-    pos += normalize(norm)*(textureSampleLevel(displacementTex,texSampler,uv*obj.uvNormal.xy,0.).r*obj.surface.y+obj.surface.z);
+    pos += normalize(norm)*(textureSampleLevel(displacementTex,texSampler,uv*obj.uvNormal.xy+obj.extra.zw,0.).r*obj.surface.y+obj.surface.z);
   }
   let world = m*vec4f(pos,1.);
   ${shadow ? 'return ShadowVertex(frame.shadowVP[face.x]*world,world.xyz,uv);' : `return Surface(frame.vp*world,world.xyz,normalFor(m,normalize(norm)),uv,${inst ? 'fleet[id].color*' : ''}${colored ? 'select(vec4f(1),color,obj.fx[1].w>0.)' : 'vec4f(1)'});`}
@@ -363,7 +421,7 @@ fn agx(c: vec3f) -> vec3f {
   var x = source + bloom*settings.strength;
   if (settings.ssao > 0.5) {
     let indirect = textureLoad(ambientTex,vec2i(i.pos.xy),0).rgb;
-    let ao = textureLoad(occlusionTex,vec2i(i.pos.xy),0).r;
+    let ao = textureSampleLevel(occlusionTex,samp,i.uv,0.0).r;
     x -= indirect*(1.0-ao);
   }
   x = max(x,vec3f(0.0));
@@ -468,10 +526,11 @@ async function initialize(device,ctx,options,gpu,onError) {
   const upload = (buf,data) => renderer.writeBuffer(buf,data);
   const layout = entries => device.createBindGroupLayout({ entries: entries.map((e,binding) => ({ binding,...e })) });
   const group = (layout,resources) => device.createBindGroup({ layout,entries: resources.map((r,binding) => ({ binding,resource: r instanceof GPUBuffer ? { buffer:r } : r })) });
-  const uniform = { visibility: V|F, buffer: {} }, storage = { visibility: V, buffer: { type: 'read-only-storage' } };
+  const uniform = { visibility: V|F, buffer: {} }, dynUniform = { visibility: V|F, buffer: { type: 'uniform', hasDynamicOffset: true } };
+  const storage = { visibility: V, buffer: { type: 'read-only-storage' } };
   const tex = { visibility: F, texture: {} }, filtering = { visibility: F, sampler: {} };
   const globals = layout([uniform,uniform]);
-  const objects = layout([uniform,storage,storage,{visibility:V|F,sampler:{}},tex,tex,
+  const objects = layout([dynUniform,storage,storage,{visibility:V|F,sampler:{}},tex,tex,
     {visibility:V,texture:{}},{visibility:V,texture:{sampleType:'unfilterable-float'}}]);
   const textures = layout([...Array(10).fill(tex),{visibility:F,texture:{sampleType:'depth'}},
     {visibility:F,texture:{viewDimension:'cube'}},filtering,tex,filtering,tex]);
@@ -581,7 +640,7 @@ async function initialize(device,ctx,options,gpu,onError) {
     const msaa = sampleCount > 1 ? attachment(HDR,sampleCount) : null;
     const ping = attachment(HDR,1,true), pong = attachment(HDR,1,true);
     const ambient = ssao && attachment(HDR), ambientMS = ssao && sampleCount > 1 && attachment(HDR,sampleCount);
-    const raw = ssao && attachment('rg16float'), temp = ssao && attachment('rg16float');
+    const raw = ssao && attachment('rg16float',1,true), temp = ssao && attachment('rg16float',1,true);
     const display = fxaa && attachment('rgba8unorm');
     const screen = (src,aux = src) => group(passes,[src,linear,aux,postBuffer,ambient || src,raw || src]);
     targets = { w,h,width:w,height:h,format:HDR,hdrTexture,ssao,fxaa,depth,hdr,msaa,ping,pong,ambient,ambientMS,raw,temp,display,
@@ -589,11 +648,51 @@ async function initialize(device,ctx,options,gpu,onError) {
       ao:ssao && group(aoLayout,[depth,projectionBuffer]),aoH:ssao && group(mips,[raw,linear]),aoV:ssao && group(mips,[temp,linear]),
       present:fxaa && group(mips,[display,linear]),dispose:() => allocated.forEach(t => t.destroy()) };
   }
-  const geometries = new Map(), images = new Map(), draws = new Map(), {memory} = renderer.info;
+  const geometries = new Map(), images = new Map(), draws = new Map(), matGroups = new Map(), {memory} = renderer.info;
+  // Packed dynamic-offset object uniform slab: 1 single writeBuffer upload per frame for only dirty range!
+  const objAlign = Math.max(256, device.limits?.minUniformBufferOffsetAlignment || 256);
+  const objByteSize = OBJECT_FLOATS * 4;
+  const objStrideBytes = Math.ceil(objByteSize / objAlign) * objAlign;
+  const objStrideFloats = objStrideBytes >> 2;
+  let objCapacity = 256;
+  let objSlabBuf = buffer(objCapacity * objStrideBytes, B.UNIFORM);
+  let objSlabF32 = new Float32Array(objCapacity * objStrideFloats);
+  let objSlabU32 = new Uint32Array(objSlabF32.buffer);
+  const objScratchF32 = new Float32Array(OBJECT_FLOATS);
+  const objScratchU32 = new Uint32Array(objScratchF32.buffer);
+  memory.buffers++;
+  const freeSlots = [];
+  let highWaterSlot = 0;
+  let bundleEpoch = 1;
+  let renderFrameId = 0;
+  const canBundle = typeof device.createRenderBundleEncoder === 'function';
+  let opaqueBundle = null;
+  const shadowBundles = [];
+  const defaultAfterRender = Object3D.prototype.onAfterRender;
+  const projUniformScratch = new Float32Array(8), postUniformScratch = new Float32Array(8);
+  let projZ01Mat = null;
+  function ensureObjSlab(minSlots) {
+    if (minSlots <= objCapacity) return;
+    let nextCap = objCapacity * 2;
+    while (nextCap < minSlots) nextCap *= 2;
+    const nextF32 = new Float32Array(nextCap * objStrideFloats);
+    nextF32.set(objSlabF32);
+    commands.destroy(objSlabBuf);
+    objSlabBuf = buffer(nextCap * objStrideBytes, B.UNIFORM);
+    objSlabF32 = nextF32;
+    objSlabU32 = new Uint32Array(nextF32.buffer);
+    objCapacity = nextCap;
+    bundleEpoch++;
+  }
   function geometry(g) {
     let res = geometries.get(g);
-    if (res?.version === geometryVersion(g)) return res;
-    res?.dispose();
+    if (res) {
+      if (res.frame === renderFrameId || res.version === geometryVersion(g)) {
+        res.frame = renderFrameId;
+        return res;
+      }
+      res.dispose();
+    }
     const { vertices,indices,version,morph } = geometryData(g);
     let morphTexture;
     if (morph) {
@@ -607,9 +706,9 @@ async function initialize(device,ctx,options,gpu,onError) {
     const dispose = () => {
       if (morphTexture) { commands.destroy(morphTexture); memory.textures--; }
       commands.destroy(vertex); commands.destroy(index); geometries.delete(g); g._cleanup.delete(dispose);
-      memory.geometries--; memory.buffers -= 2;
+      memory.geometries--; memory.buffers -= 2; bundleEpoch++;
     };
-    res = { vertex,index,version,count:indices.length,morph:morphTexture?.createView(),dispose }; g.onDispose(renderer,dispose); geometries.set(g,res); return res;
+    res = { vertex,index,version,frame:renderFrameId,count:indices.length,morph:morphTexture?.createView(),dispose }; g.onDispose(renderer,dispose); geometries.set(g,res); bundleEpoch++; return res;
   }
   function textureView(t,srgb,encoder) {
     if (t.isData3DTexture) throw new TypeError('Use a texture_3d shader binding for volume data, not a 2D material map');
@@ -640,32 +739,88 @@ async function initialize(device,ctx,options,gpu,onError) {
     for (let i = 1; i < mipLevelCount; i++) fullscreenPass(encoder,'blit',level(i),group(mips,[level(i-1),linear]),fmt);
     const view = texture.createView(); pair.set(srgb,{texture,view,version:t.version}); return view;
   }
-  const mapScratch = new Array(13), viewScratch = new Array(16);
+  const mapScratch = new Array(13), viewScratch = new Array(15);
+  // Per-frame material texture & BindGroup cache: resolves mapsFor + 13 textureView calls
+  // ONCE per unique Material per frame and shares the group(2) textures BindGroup across meshes!
+  function materialViews(material,encoder) {
+    let entry = matGroups.get(material);
+    if (entry && entry.frame === renderFrameId) return entry;
+    if (!entry) {
+      entry = { frame: 0, env: null, views: new Array(15), textures: null, albedo: null, alpha: null, disp: null };
+      entry.dispose = () => { matGroups.delete(material); material._cleanup.delete(entry.dispose); bundleEpoch++; };
+      material.onDispose(renderer, entry.dispose);
+      matGroups.set(material, entry);
+    }
+    const maps = mapsFor(material, mapScratch);
+    for (let i = 0; i < 13; i++) viewScratch[i] = textureView(maps[i],i===0 || i===3,encoder);
+    const cube = material.envMap?.isCubeTexture && !material.envMap.isDisposed ? programmable.targets.image(material.envMap) : env.cube;
+    const background = material.transmission>0 ? capture.view : env.lut;
+    viewScratch[13] = cube; viewScratch[14] = background;
+    let changed = !entry.textures || entry.env !== env;
+    if (!changed) for (let i = 0; i < 15; i++) if (viewScratch[i] !== entry.views[i]) { changed = true; break; }
+    if (changed) {
+      for (let i = 0; i < 15; i++) entry.views[i] = viewScratch[i];
+      entry.env = env;
+      entry.albedo = viewScratch[0]; entry.alpha = viewScratch[7]; entry.disp = viewScratch[12];
+      entry.textures = group(textures,[viewScratch[1],viewScratch[2],viewScratch[3],viewScratch[4],viewScratch[5],viewScratch[6],
+        viewScratch[8],viewScratch[9],viewScratch[10],viewScratch[11],shadowView,cube,pmremSampler,env.lut,linear,background]);
+      bundleEpoch++;
+    }
+    entry.frame = renderFrameId;
+    return entry;
+  }
+  let dirtySlotMin = Infinity, dirtySlotMax = 0;
   function prepare(mesh,encoder,settings,scene,camera) {
     let r = draws.get(mesh);
     const {geometry:source,material} = mesh;
     if (r && (r.source !== source || r.material !== material)) { r.dispose(); r = null; }
     if (!r) {
-      r = { source,material,uniform:buffer(OBJECT_FLOATS*4,B.UNIFORM),params:new Float32Array(OBJECT_FLOATS),
-        views:new Array(16) };
-      memory.buffers++;
+      const slot = freeSlots.length ? freeSlots.pop() : highWaterSlot++;
+      ensureObjSlab(slot + 1);
+      r = { source,material,slot,dynOffset:[slot * objStrideBytes],slabBuf:null,fresh:true,
+        albedo:null,alpha:null,disp:null,morph:null,textures:null,
+        pipeMainKey:-1,pipeMain:null,pipeShadowKey:-1,pipeShadow:null };
       r.dispose = () => {
-        for (const name of ['uniform','bones','instances','commands']) if (r[name]) { commands.destroy(r[name]); memory.buffers--; }
+        for (const name of ['bones','instances','commands']) if (r[name]) { commands.destroy(r[name]); memory.buffers--; }
+        freeSlots.push(r.slot); bundleEpoch++;
         source._cleanup.delete(r.dispose); material._cleanup.delete(r.dispose); draws.delete(mesh);
       };
       source.onDispose(renderer,r.dispose); material.onDispose(renderer,r.dispose); draws.set(mesh,r);
     }
-    r.geo = geometry(mesh.geometry); r.kind = mesh.isSkinnedMesh ? 'skin' : mesh.isInstancedMesh || mesh.isBatchedMesh ? 'instance' : 'mesh';
-    upload(r.uniform,objectData(mesh,r.params,settings,scene,camera));
+    const prevGeo = r.geo;
+    r.geo = geometry(mesh.geometry);
+    if (prevGeo && prevGeo !== r.geo) bundleEpoch++;
+    const kindIdx = mesh.isSkinnedMesh ? 2 : mesh.isInstancedMesh || mesh.isBatchedMesh ? 1 : 0;
+    r.kindIdx = kindIdx;
+    r.kind = kindIdx === 2 ? 'skin' : kindIdx === 1 ? 'instance' : 'mesh';
+    objectData(mesh,objScratchF32,settings,scene,camera);
+    const baseOff = r.slot * objStrideFloats;
+    let objDirty = r.fresh || r.slabBuf !== objSlabBuf;
+    if (objDirty) {
+      objSlabU32.set(objScratchU32, baseOff);
+      r.fresh = false;
+    } else {
+      for (let i = 0; i < OBJECT_FLOATS; i++) {
+        const w = objScratchU32[i];
+        if (objSlabU32[baseOff + i] !== w) {
+          objSlabU32[baseOff + i] = w;
+          objDirty = true;
+        }
+      }
+    }
+    if (objDirty) {
+      if (r.slot < dirtySlotMin) dirtySlotMin = r.slot;
+      if (r.slot + 1 > dirtySlotMax) dirtySlotMax = r.slot + 1;
+    }
     function dynamic(name,src,usage) {
       if (!r[name] || r[name].size < src.byteLength) {
         if (r[name]) commands.destroy(r[name]); else memory.buffers++;
-        r[name] = buffer(Math.max(src.byteLength,96),usage); r.bind = null;
+        r[name] = buffer(Math.max(src.byteLength,96),usage); r.bind = null; bundleEpoch++;
       }
       upload(r[name],src);
     }
-    if (mesh.isSkinnedMesh) dynamic('bones',mesh.getPalette(),B.STORAGE);
-    if (r.kind==='instance') {
+    if (kindIdx === 2) dynamic('bones',mesh.getPalette(),B.STORAGE);
+    if (kindIdx === 1) {
       const staticInst = mesh.isInstancedMesh && !mesh.indirect &&
         (mesh.instanceMatrix.version > 0 || mesh.instanceColor.version > 0);
       const src = instancesFor(mesh);
@@ -679,23 +834,38 @@ async function initialize(device,ctx,options,gpu,onError) {
       }
     }
     if (mesh.indirect) dynamic('commands',mesh.indirect.commands,B.INDIRECT);
-    const maps = mapsFor(material, mapScratch);
-    for (let i = 0; i < 13; i++) viewScratch[i] = textureView(maps[i],i===0 || i===3,encoder);
-    const cube = material.envMap?.isCubeTexture && !material.envMap.isDisposed ? programmable.targets.image(material.envMap) : env.cube;
-    const background = material.transmission>0 ? capture.view : env.lut;
-    viewScratch[13] = cube; viewScratch[14] = background; viewScratch[15] = r.geo.morph;
-    let changed = !r.bind || r.env !== env;
-    if (!changed) for (let i = 0; i < 16; i++) if (viewScratch[i] !== r.views[i]) { changed = true; break; }
-    if (changed) {
-      for (let i = 0; i < 16; i++) r.views[i] = viewScratch[i];
-      r.env = env;
-      r.bind = group(objects,[r.uniform,r.instances || dummy,r.bones || dummy,sampler,viewScratch[0],viewScratch[7],viewScratch[12],r.geo.morph || env.lut]);
-      r.textures = group(textures,[viewScratch[1],viewScratch[2],viewScratch[3],viewScratch[4],viewScratch[5],viewScratch[6],
-        viewScratch[8],viewScratch[9],viewScratch[10],viewScratch[11],shadowView,cube,pmremSampler,env.lut,linear,background]);
+    const mv = materialViews(material, encoder);
+    r.textures = mv.textures;
+    const morphView = r.geo.morph || env.lut;
+    if (!r.bind || r.slabBuf !== objSlabBuf || r.albedo !== mv.albedo || r.alpha !== mv.alpha ||
+        r.disp !== mv.disp || r.morph !== morphView) {
+      r.slabBuf = objSlabBuf; r.albedo = mv.albedo; r.alpha = mv.alpha; r.disp = mv.disp; r.morph = morphView;
+      r.bind = group(objects,[{buffer:objSlabBuf,offset:0,size:objByteSize},r.instances || dummy,r.bones || dummy,sampler,mv.albedo,mv.alpha,mv.disp,morphView]);
+      bundleEpoch++;
     }
+  }
+  function fastScenePipeline(r,mesh,depth,alpha,aoFlag,target) {
+    const colored = mesh.geometry.attributes.color ? 1 : 0;
+    if (!target && !alpha) {
+      const pKey = (r.kindIdx << 4) | (mesh.material.side << 2) | (colored << 1) | (aoFlag ? 1 : 0);
+      if (depth) {
+        if (r.pipeShadowKey !== pKey) {
+          r.pipeShadowKey = pKey;
+          r.pipeShadow = scenePipeline(r.kind,mesh.material.side,true,false,false,null,!!colored);
+        }
+        return r.pipeShadow;
+      }
+      if (r.pipeMainKey !== pKey) {
+        r.pipeMainKey = pKey;
+        r.pipeMain = scenePipeline(r.kind,mesh.material.side,false,false,aoFlag,null,!!colored);
+      }
+      return r.pipeMain;
+    }
+    return scenePipeline(r.kind,mesh.material.side,depth,alpha,aoFlag,target,!!colored);
   }
   function render(scene,camera,settings = renderer) {
     if (renderer.isDisposed || renderer.isContextLost) return renderer.stats;
+    renderFrameId++;
     updateEnvironment();
     const {pmrem = true,ssao = true,fxaa = sampleCount === 1} = settings;
     if (!renderer._inFrame) renderer._startFrame();
@@ -714,31 +884,141 @@ async function initialize(device,ctx,options,gpu,onError) {
     }
     if (f.all.length) upload(frameBuffer,f.data);
     if (!direct && ssao) {
-      const p = projectionZeroToOne(camera).elements;
-      upload(projectionBuffer,new Float32Array([p[0],p[5],p[12],p[13],p[10],p[11],p[14],p[15]]));
+      projZ01Mat ??= camera.projectionMatrix.clone();
+      const p = projectionZeroToOne(camera, projZ01Mat).elements;
+      projUniformScratch[0] = p[0]; projUniformScratch[1] = p[5]; projUniformScratch[2] = p[12]; projUniformScratch[3] = p[13];
+      projUniformScratch[4] = p[10]; projUniformScratch[5] = p[11]; projUniformScratch[6] = p[14]; projUniformScratch[7] = p[15];
+      upload(projectionBuffer,projUniformScratch);
     }
-    if (!direct) upload(postBuffer,new Float32Array([settings.bloomThreshold,settings.bloom ? settings.bloomStrength : 0,
-      settings.toneMappingExposure,toneIndex(settings.toneMapping),+ssao]));
-    for (const mesh of f.all) prepare(mesh,enc,settings,scene,camera);
-    function draw(pass,list,depth,alpha,target) {
-      if (list.length && !depth) pass.setBindGroup(0,frameGroup);
-      for (const mesh of list) {
+    if (!direct) {
+      postUniformScratch[0] = settings.bloomThreshold;
+      postUniformScratch[1] = settings.bloom ? settings.bloomStrength : 0;
+      postUniformScratch[2] = settings.toneMappingExposure;
+      postUniformScratch[3] = toneIndex(settings.toneMapping);
+      postUniformScratch[4] = +ssao;
+      upload(postBuffer,postUniformScratch);
+    }
+    const extraCasters = f.updateShadows && f.offscreenCasters?.length ? f.offscreenCasters : null;
+    if (f.all.length || extraCasters) {
+      // Pre-reserve slab capacity upfront so objSlabBuf never reallocates mid-prepare.
+      let neededNew = 0;
+      for (let i = 0; i < f.all.length; i++) if (!draws.has(f.all[i])) neededNew++;
+      if (extraCasters) for (let i = 0; i < extraCasters.length; i++) if (!draws.has(extraCasters[i])) neededNew++;
+      if (neededNew > freeSlots.length) ensureObjSlab(highWaterSlot + (neededNew - freeSlots.length));
+      dirtySlotMin = Infinity; dirtySlotMax = 0;
+      for (let i = 0; i < f.all.length; i++) prepare(f.all[i],enc,settings,scene,camera);
+      if (extraCasters) for (let i = 0; i < extraCasters.length; i++) prepare(extraCasters[i],enc,settings,scene,camera);
+      if (dirtySlotMax > dirtySlotMin) {
+        renderer.writeBuffer(
+          objSlabBuf,
+          objSlabF32.subarray(dirtySlotMin * objStrideFloats, dirtySlotMax * objStrideFloats),
+          dirtySlotMin * objStrideBytes
+        );
+      }
+    }
+    function emitDraws(encPass,list,depth,alpha,target,recordStats) {
+      let lastPipe = null, lastGeo = null, lastTex = null, shadowDraws = 0, indirectDraws = 0;
+      const aoFlag = ssao && !depth && !target;
+      for (let idx = 0; idx < list.length; idx++) {
+        const mesh = list[idx];
         const r = draws.get(mesh);
-        pass.setPipeline(scenePipeline(r.kind,mesh.material.side,depth,alpha,ssao && !depth && !target,target,!!mesh.geometry.attributes.color));
-        pass.setBindGroup(1,r.bind); if (!depth) pass.setBindGroup(2,r.textures);
-        pass.setVertexBuffer(0,r.geo.vertex); pass.setIndexBuffer(r.geo.index,'uint32');
+        const pipe = fastScenePipeline(r,mesh,depth,alpha,aoFlag,target);
+        if (pipe !== lastPipe) { encPass.setPipeline(pipe); lastPipe = pipe; }
+        encPass.setBindGroup(1,r.bind,r.dynOffset);
+        if (!depth && r.textures !== lastTex) { encPass.setBindGroup(2,r.textures); lastTex = r.textures; }
+        if (r.geo !== lastGeo) {
+          encPass.setVertexBuffer(0,r.geo.vertex);
+          encPass.setIndexBuffer(r.geo.index,'uint32');
+          lastGeo = r.geo;
+        }
         if (mesh.isBatchedMesh) {
           for (const range of mesh.batchRanges) {
-            pass.drawIndexed(range.count,range.instanceCount,range.start,0,range.firstInstance);
-            if (depth) info.shadowDraws++;
+            encPass.drawIndexed(range.count,range.instanceCount,range.start,0,range.firstInstance);
+            if (depth) shadowDraws++;
           }
         } else if (mesh.indirect) {
           for (let i = 0; i < mesh.indirect.commands.byteLength; i += 20) {
-            pass.drawIndexedIndirect(r.commands,i);
-            if (depth) info.shadowDraws++; else info.indirectDraws++;
+            encPass.drawIndexedIndirect(r.commands,i);
+            if (depth) shadowDraws++; else indirectDraws++;
           }
-        } else { pass.drawIndexed(mesh.range?.count ?? r.geo.count,mesh.count ?? 1,mesh.range?.start ?? 0); if (depth) info.shadowDraws++; }
-        if (!depth) afterFixed(mesh,settings,scene,camera);
+        } else {
+          encPass.drawIndexed(mesh.range?.count ?? r.geo.count,mesh.count ?? 1,mesh.range?.start ?? 0);
+          if (depth) shadowDraws++;
+        }
+        if (recordStats && !depth) afterFixed(mesh,settings,scene,camera);
+      }
+      if (recordStats) { info.shadowDraws += shadowDraws; info.indirectDraws += indirectDraws; }
+      return { shadowDraws, indirectDraws };
+    }
+    function runBundled(pass,list,depth,bind0,cache,setCache) {
+      const len = list.length;
+      if (!canBundle || len < 4) return false;
+      const aoFlag = ssao && !depth;
+      const bundleKey = depth ? (bind0===frameGroup ? 100 : 101) : (aoFlag ? 10 + sampleCount : sampleCount);
+      let canUse = true, hasAfter = false;
+      let hit = !!(cache && cache.epoch === bundleEpoch && cache.key === bundleKey && cache.bind0 === bind0 && cache.len === len);
+      for (let i = 0; i < len; i++) {
+        const m = list[i];
+        if (m.isBatchedMesh) { canUse = false; break; }
+        const o = m.sourceObject ?? m;
+        if (!depth && o.onAfterRender && o.onAfterRender !== defaultAfterRender) hasAfter = true;
+        if (hit) {
+          const r = draws.get(m);
+          const pipe = fastScenePipeline(r,m,depth,false,aoFlag,null);
+          const indLen = m.indirect ? m.indirect.commands.byteLength : -1;
+          if (cache.meshes[i] !== m || cache.pipes[i] !== pipe || cache.slots[i] !== r.slot ||
+              cache.counts[i] !== (m.count ?? 1) || cache.starts[i] !== (m.range?.start ?? 0) ||
+              cache.rcounts[i] !== (m.range?.count ?? r.geo.count) || cache.indLens[i] !== indLen) {
+            hit = false;
+          }
+        }
+      }
+      if (!canUse) return false;
+      if (hit) {
+        pass.executeBundles([cache.bundle]);
+        info.shadowDraws += cache.shadowDraws;
+        info.indirectDraws += cache.indirectDraws;
+        if (hasAfter) for (let i = 0; i < len; i++) afterFixed(list[i],settings,scene,camera);
+        return true;
+      }
+      const colorFormats = depth ? [] : (aoFlag ? [HDR, HDR] : [HDR]);
+      const bundleEnc = device.createRenderBundleEncoder({
+        colorFormats,
+        depthStencilFormat: depth ? 'depth32float' : 'depth24plus',
+        sampleCount: depth ? 1 : sampleCount,
+      });
+      bundleEnc.setBindGroup(0, bind0);
+      const { shadowDraws, indirectDraws } = emitDraws(bundleEnc,list,depth,false,null,false);
+      const bundle = bundleEnc.finish();
+      const meshes = new Array(len), pipes = new Array(len), slots = new Int32Array(len);
+      const counts = new Int32Array(len), starts = new Int32Array(len), rcounts = new Int32Array(len), indLens = new Int32Array(len);
+      for (let i = 0; i < len; i++) {
+        const m = list[i], r = draws.get(m);
+        meshes[i] = m;
+        pipes[i] = fastScenePipeline(r,m,depth,false,aoFlag,null);
+        slots[i] = r.slot;
+        counts[i] = m.count ?? 1;
+        starts[i] = m.range?.start ?? 0;
+        rcounts[i] = m.range?.count ?? r.geo.count;
+        indLens[i] = m.indirect ? m.indirect.commands.byteLength : -1;
+      }
+      setCache({ epoch: bundleEpoch, key: bundleKey, bind0, len, bundle, shadowDraws, indirectDraws, meshes, pipes, slots, counts, starts, rcounts, indLens });
+      pass.executeBundles([bundle]);
+      info.shadowDraws += shadowDraws;
+      info.indirectDraws += indirectDraws;
+      if (hasAfter) for (let i = 0; i < len; i++) afterFixed(list[i],settings,scene,camera);
+      return true;
+    }
+    function draw(pass,list,depth,alpha,target,faceIndex = -1,bind0 = frameGroup) {
+      if (list.length) {
+        if (!target && !alpha && runBundled(pass,list,depth,bind0,depth ? shadowBundles[faceIndex] : opaqueBundle, c => {
+          if (depth) shadowBundles[faceIndex] = c; else opaqueBundle = c;
+        })) {
+          if (!target && !depth) pass.end();
+          return;
+        }
+        if (!depth) pass.setBindGroup(0,bind0);
+        emitDraws(pass,list,depth,alpha,target,true);
       }
       if (!target && !depth) pass.end();
     }
@@ -747,7 +1027,7 @@ async function initialize(device,ctx,options,gpu,onError) {
       const pass = enc.beginRenderPass({label:'Shadow atlas',timestampWrites:timing?.start,colorAttachments:[],depthStencilAttachment:{
         view:shadowView,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
       for (const {index,x,y,size} of f.faces) {
-        pass.setViewport(x,y,size,size,0,1); pass.setBindGroup(0,bindings[index]); draw(pass,f.casters,true,false);
+        pass.setViewport(x,y,size,size,0,1); pass.setBindGroup(0,bindings[index]); draw(pass,f.casters,true,false,null,index,bindings[index]);
       }
       pass.end();
     }
@@ -804,11 +1084,13 @@ async function initialize(device,ctx,options,gpu,onError) {
     if (renderer.isDisposed) return;
     RendererSettings.prototype.dispose.call(renderer);
     device.removeEventListener('uncapturederror',onError);
-    for (const cache of [draws,images,geometries]) for (const item of cache.values()) item.dispose();
+    for (const cache of [draws,images,geometries,matGroups]) for (const item of cache.values()) item.dispose();
     pipelines.clear(); programmable.dispose();
     timer?.dispose(); env.dispose(); renderer._releaseTargets(); shadow.destroy();
     for (const entry of faceGroups) entry.selector.destroy();
     frameBuffer.destroy(); postBuffer.destroy(); projectionBuffer.destroy(); dummy.destroy();
+    objSlabBuf?.destroy(); objSlabBuf = null; memory.buffers--;
+    opaqueBundle = null; shadowBundles.length = 0;
     ctx.unconfigure(); device.destroy();
   }
   renderer.pendingPipelines = () => programmable.pendingPipelines();

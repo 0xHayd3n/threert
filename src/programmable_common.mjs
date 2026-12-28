@@ -1,10 +1,18 @@
-import {BufferAttribute, BufferGeometry, Matrix3, Matrix4, Vector3, ShaderMaterial, BC1Format, BC3Format, BC4Format, BC5Format, BC7Format} from './scene.impl.mjs';
+import {BufferAttribute, BufferGeometry, Matrix3, Matrix4, Vector3, ShaderMaterial, BC1Format, BC2Format, BC3Format, BC4Format, BC5Format, BC7Format} from './scene.impl.mjs';
 import {RGBAFormat, RedFormat, RGBA16FFormat, R16FFormat, RGBA32FFormat, HalfFloatType, FloatType,
   Data3DTexture, float32ToFloat16Array} from './render_targets.mjs';
 import {decodeCompressedBlock, asBytes} from './engine_abi.mjs';
 import {instanceCount,checkLayer,effectData,geometryVersion,orderedDraws} from './renderer_common.mjs';
 
-export const bcFormats = [BC1Format,BC3Format,BC4Format,BC5Format,BC7Format];
+export const bcFormats = [BC1Format,BC2Format,BC3Format,BC4Format,BC5Format,BC7Format];
+const THREE_BC_FORMATS = {
+  33776: BC1Format, 33777: BC1Format,
+  33778: BC2Format,
+  33779: BC3Format,
+  36283: BC4Format,
+  36285: BC5Format,
+  36492: BC7Format
+};
 export const pixelBytes = {rgba8unorm:4,rgba16float:8,rg16float:4,r16float:2,r8unorm:1,rgba32float:16,r32float:4};
 // A missing volume must still occupy its own sampler unit/binding. The normal
 // image caches lazily allocate and release its zero texel per renderer.
@@ -14,6 +22,7 @@ export const emptyVolume = new Data3DTexture(new Uint8Array(4));
 // Three-style RGBA/Red plus an explicit type is equivalent to the sized format.
 export function textureFormat(t) {
   const {format = RGBAFormat} = t;
+  if (THREE_BC_FORMATS[format]) return THREE_BC_FORMATS[format];
   if (format===RGBAFormat || format===RedFormat) {
     // Sized formats already fix storage; avoid the inferred type/image getter.
     const type = t.type;

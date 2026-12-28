@@ -47,6 +47,7 @@ import { GpuHdrProbeSystem } from 'three-rattle/gpu-pmrem';
 import { GpuComputeParticles, GpuSkinBlender } from 'three-rattle/gpu-skin-particles';
 import { GPUWeatherField, createSeededWeatherParticles } from 'three-rattle/weather-gpu';
 import { spatialFragment, spatialShader } from 'three-rattle/spatial-upscale';
+import { WebGpuBloomCompute } from 'three-rattle/bloom';
 
 // Value-level equivalence in both directions, independent of erased interfaces.
 const entries: [typeof T, typeof GPU, typeof GL, typeof Graph] = [GPU, GL, Graph, T];
@@ -532,6 +533,7 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   const gpuParticles = new GpuComputeParticles(null); gpuParticles.dispose();
   const weatherPts: Float32Array = createSeededWeatherParticles(64, 100, 100, 50);
   const weatherField = new GPUWeatherField(null); weatherField.dispose();
+  const bloomComp = new WebGpuBloomCompute(null); bloomComp.dispose();
   const easuWgsl: string = spatialShader('wgsl', 'easu');
   const rcasFrag: string = spatialFragment('rcas');
   const gridMap = new GridNavMap(8, { cellSize: 2 }).setBlocked(4, 4, true);

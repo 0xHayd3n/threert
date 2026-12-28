@@ -223,16 +223,25 @@ export class Quaternion {
     return this.set(u*ax+v*bx,u*ay+v*by,u*az+v*bz,u*aw+v*bw);
   }
   setFromRotationMatrix(m) {
-    const e = m.elements, t = e[0]+e[5]+e[10];
-    if (t>0) {
-      const s = 2*Math.sqrt(t+1);
-      return this.set((e[6]-e[9])/s,(e[8]-e[2])/s,(e[1]-e[4])/s,s/4);
+    const e = m.elements;
+    const m11 = e[0], m21 = e[1], m31 = e[2];
+    const m12 = e[4], m22 = e[5], m32 = e[6];
+    const m13 = e[8], m23 = e[9], m33 = e[10];
+    const t = m11 + m22 + m33;
+    if (t > 0) {
+      const s = 0.5 / Math.sqrt(t + 1);
+      return this.set((m32 - m23) * s, (m13 - m31) * s, (m21 - m12) * s, 0.25 / s);
     }
-    const i = e[0]>e[5] && e[0]>e[10] ? 0 : e[5]>e[10] ? 1 : 2;
-    const j = (i+1)%3, k = (i+2)%3, s = 2*Math.sqrt(1+e[5*i]-e[5*j]-e[5*k]);
-    const q = [];
-    q[i] = s/4; q[j] = (e[4*i+j]+e[4*j+i])/s; q[k] = (e[4*i+k]+e[4*k+i])/s;
-    return this.set(...q,(e[4*j+k]-e[4*k+j])/s);
+    if (m11 > m22 && m11 > m33) {
+      const s = 2 * Math.sqrt(1 + m11 - m22 - m33);
+      return this.set(0.25 * s, (m21 + m12) / s, (m31 + m13) / s, (m32 - m23) / s);
+    }
+    if (m22 > m33) {
+      const s = 2 * Math.sqrt(1 + m22 - m11 - m33);
+      return this.set((m12 + m21) / s, 0.25 * s, (m32 + m23) / s, (m13 - m31) / s);
+    }
+    const s = 2 * Math.sqrt(1 + m33 - m11 - m22);
+    return this.set((m13 + m31) / s, (m23 + m32) / s, 0.25 * s, (m21 - m12) / s);
   }
 }
 const rotation = new Quaternion();

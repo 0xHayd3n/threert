@@ -99,7 +99,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let V = normalize(-vp0);
 
   // Screen-space radius scaled cleanly for RTS tactical camera altitude.
-  let isSpace = U.flags.w > 0.5;
+  let modeBits = u32(round(U.flags.w));
+  let isSpace = (modeBits & 1u) != 0u;
+  let qTier = modeBits >> 1u; // 0=high/ultra (4 slices, 10 SSCS), 1=balanced (3 slices, 6 SSCS), 2=performance (2 slices, 4 SSCS)
   let maxSpan = max(4.0, U.terrainMask.y);
   let worldRadius = clamp(z0 * select(0.048, 0.032, isSpace), select(2.4, 6.0, isSpace), select(34.0, 95.0, isSpace));
   let pxRadius = clamp(worldRadius / max(z0 * U.projParams.w * 2.0 / f32(fullDim.y), 1e-4), 4.0, maxSpan * 1.65);
@@ -111,7 +113,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var aoSum = 0.0;
   var giSum = vec3f(0.0);
   var giW = 0.0;
-  let slices = 4u;
+  let slices = select(select(4u, 3u, qTier == 1u), 2u, qTier >= 2u);
   let stepsPerSide = 3u;
   let zBand = max(worldRadius * 2.2, z0 * 0.085);
 
@@ -143,15 +145,19 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         if (side == 0) { maxCosPos = max(maxCosPos, hCos); }
         else { maxCosNeg = max(maxCosNeg, hCos); }
 
-        // Colored SSGI bounce from nearby sunlit/emissive surfaces within thickness band.
+        // Colored SSGI bounce from nearby sunlit/emissive surfaces within thickness band (Land + Space).
         let dz = abs(z0 - sz);
-        if (!isSpace && dz < zBand && dLen < worldRadius * 3.2) {
-          let sc = clamp(textureLoad(sceneColor, sp, 0).rgb, vec3f(0.0), vec3f(3.0));
+        if (dz < zBand && dLen < worldRadius * 3.2) {
+          let sc = clamp(textureLoad(sceneColor, sp, 0).rgb, vec3f(0.0), vec3f(4.0));
           let mx = max(sc.r, max(sc.g, sc.b));
           let mn = min(sc.r, min(sc.g, sc.b));
-          // Emissive bolts/explosions/windows bounce stronger colored light onto nearby faces.
-          let emBoost = 1.0 + 2.4 * smoothstep(0.35, 1.15, mx) * (0.45 + 0.55 * U.flags.z)
-                            + 1.6 * smoothstep(0.22, 0.70, mx - mn) * U.flags.z;
+          // Emissive bolts/explosions/engines/windows bounce stronger colored light onto nearby faces.
+          let emBoost = select(
+            1.0 + 2.4 * smoothstep(0.35, 1.15, mx) * (0.45 + 0.55 * U.flags.z)
+                + 1.6 * smoothstep(0.22, 0.70, mx - mn) * U.flags.z,
+            0.65 + 3.2 * smoothstep(0.45, 1.35, mx) + 2.2 * smoothstep(0.20, 0.65, mx - mn),
+            isSpace
+          );
           let facingW = clamp(ndotH * 0.65 + 0.35, 0.08, 1.0) * (1.0 - dz / zBand) * (0.35 + 0.65 * falloff);
           giSum += sc * (facingW * emBoost);
           giW += facingW;
@@ -189,9 +195,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let rayDirPx = sunDelta / sunLen;
         let footprint = max(0.18, z0 * U.projParams.w * 2.0 / f32(fullDim.y));
         let distFade = select(1.0 - smoothstep(580.0, 1180.0, z0), 1.0, isSpace);
+        let sscsSteps = select(select(10, 6, qTier == 1u), 4, qTier >= 2u);
+        let invSscs = 1.0 / f32(sscsSteps);
         var hit = 0.0;
-        for (var k = 1; k <= 10; k++) {
-          let f = (f32(k) - 0.15 - 0.70 * stepJitter) * 0.10;
+        for (var k = 1; k <= sscsSteps; k++) {
+          let f = (f32(k) - 0.15 - 0.70 * stepJitter) * invSscs;
           let cp = p0 + vec2i(round(rayDirPx * (rayPx * f)));
           if (cp.x < 1 || cp.y < 1 || cp.x >= fullDim.x - 1 || cp.y >= fullDim.y - 1) { break; }
           let cd = loadDepthAt(cp, fullDim);
@@ -215,15 +223,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let aoVis = clamp(rawGtao * sunContact, 0.18, 1.0);
   var ssgi = vec3f(0.0);
-  if (!isSpace && giW > 0.001) {
+  if (giW > 0.001) {
     let avgBounce = giSum / giW;
-    let distFade = 1.0 - smoothstep(240.0, 620.0, z0);
+    let distFade = select(1.0 - smoothstep(240.0, 620.0, z0), 1.0 - smoothstep(750.0, 2200.0, z0), isSpace);
     let basePeak = max(centerCol.r, max(centerCol.g, centerCol.b));
-    // Gate bounce tightly to shadowed pockets in linear HDR so sunlit terrain stays crisp & high-contrast.
+    // Gate bounce tightly to shadowed pockets in linear HDR so sunlit hulls/terrain stay crisp & high-contrast.
     let shadowGate = 1.0 - smoothstep(0.05, 0.24, basePeak);
-    let nightGain = 1.0 + 0.85 * U.flags.z;
+    let nightGain = select(1.0 + 0.85 * U.flags.z, 1.18, isSpace);
     ssgi = avgBounce * (0.24 + 0.76 * clamp(centerCol.rgb, vec3f(0.0), vec3f(1.0)))
-         * (0.11 * nightGain * U.projOffset.w * distFade * (0.15 + 0.85 * shadowGate));
+         * (select(0.11, 0.095, isSpace) * nightGain * U.projOffset.w * distFade * (0.18 + 0.82 * shadowGate));
   }
 
   var curVal = vec4f(clamp(ssgi, vec3f(0.0), vec3f(1.5)), aoVis);
@@ -382,7 +390,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let z0 = linZ(d0);
   let farZ = U.projParams.y;
-  let isSpace = U.flags.w > 0.5;
+  let isSpace = (u32(round(U.flags.w)) & 1u) != 0u;
   let maxDist = select(580.0, 1400.0, isSpace);
   if (z0 >= maxDist || z0 >= farZ * 0.94) {
     textureStore(ssrOut, vec2i(gid.xy), vec4f(0.0));
@@ -423,9 +431,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let puddleQ = worldP0.xy * 0.032;
   let puddleWave = 0.5 + 0.5 * sin(puddleQ.x + sin(puddleQ.y * 0.85) * 1.4) * cos(puddleQ.y - sin(puddleQ.x * 0.78) * 1.3);
   let rainPuddle = (0.22 + 0.78 * smoothstep(0.44, 0.86, puddleWave)) * smoothstep(0.12, 0.65, wet);
+  let hullGlint = clamp(0.14 + 0.44 * fresnel, 0.0, 0.52);
   let surfaceReflect = select(
     max(rainPuddle * 0.62, max(nearWater * 0.78, U.flags.z * smoothstep(0.65, 0.92, puddleWave) * 0.24)),
-    0.0,
+    hullGlint,
     isSpace
   );
   if (surfaceReflect <= 0.03) {
@@ -636,6 +645,15 @@ export class WebGpuLightingCompute {
     this.ping = 0;
     this.frameIdx = 0;
     this.hasHistory = false;
+    this._lastCam = new Float32Array(3);
+    this._hasLastCam = false;
+    this._bgCache = null;
+    this._ssrCleared = false;
+    this._ssrValid = false;
+    this._ssrFrame = 0;
+    this._aeFrame = 0;
+    this._aeAccumDt = 0;
+    this._aeInitialized = false;
     this.uniformData = new Float32Array(LIGHTING_UNIFORM_BYTES / 4);
     this.prevVp = new Float32Array(16);
     this.gtaoPipes = new Map();
@@ -790,19 +808,91 @@ export class WebGpuLightingCompute {
     this.giViews = [this.giTex[0].createView(), this.giTex[1].createView()];
     this.denoiseTex = mk('rt-gtao-denoise');
     this.outputView = this.denoiseTex.createView();
-    this.ssrTex = [mk('rt-ssr-a'), mk('rt-ssr-b')];
-    this.ssrViews = [this.ssrTex[0].createView(), this.ssrTex[1].createView()];
-    this.ssrView = this.ssrViews[0];
+    // Keep a single stable output texture/view for SSR so downstream RenderBundles & BindGroups
+    // never invalidate on frame-to-frame ping-pong! Copy output -> ssrPrevTex on GPU after write.
+    this.ssrTex = d.createTexture({
+      label: 'rt-ssr-out',
+      size: [hw, hh, 1],
+      format: 'rgba16float',
+      usage: T.STORAGE_BINDING | T.TEXTURE_BINDING | T.COPY_SRC | T.COPY_DST
+    });
+    this.ssrPrevTex = d.createTexture({
+      label: 'rt-ssr-prev',
+      size: [hw, hh, 1],
+      format: 'rgba16float',
+      usage: T.TEXTURE_BINDING | T.COPY_DST
+    });
+    this.ssrView = this.ssrTex.createView();
+    this.ssrPrevView = this.ssrPrevTex.createView();
+    this.ssrViews = [this.ssrView, this.ssrPrevView];
+    this._bgCache = null;
+    this._ssrCleared = false;
+    this._ssrValid = false;
+    this._ssrFrame = 0;
     this.width = fullW;
     this.height = fullH;
     this.halfW = hw;
     this.halfH = hh;
     this.hasHistory = false;
+    this._hasLastCam = false;
     this.frameIdx = 0;
+  }
+
+  _ensureBindGroups(key, depthView, colorView) {
+    const c = this._bgCache;
+    if (c && c.key === key && c.depthView === depthView && c.colorView === colorView && c.halfW === this.halfW && c.halfH === this.halfH) {
+      return c;
+    }
+    const d = this.device;
+    const gtao = this.gtaoPipes.get(key);
+    const dn = this.denoisePipes.get(key);
+    const ssr = this.ssrPipes.get(key);
+    const gtaoBGs = [0, 1].map(cur => d.createBindGroup({
+      layout: gtao.bgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: colorView },
+        { binding: 3, resource: this.giViews[1 - cur] },
+        { binding: 4, resource: this.linearSampler },
+        { binding: 5, resource: this.giViews[cur] }
+      ]
+    }));
+    const denoiseBGs = [0, 1].map(cur => d.createBindGroup({
+      layout: dn.bgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: this.giViews[cur] },
+        { binding: 3, resource: this.outputView }
+      ]
+    }));
+    const ssrBG = d.createBindGroup({
+      layout: ssr.bgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: colorView },
+        { binding: 3, resource: this.ssrPrevView },
+        { binding: 4, resource: this.linearSampler },
+        { binding: 5, resource: this.ssrView }
+      ]
+    });
+    const histBG = d.createBindGroup({
+      layout: this.histBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 1, resource: colorView },
+        { binding: 2, resource: { buffer: this.histBuf } }
+      ]
+    });
+    return (this._bgCache = { key, depthView, colorView, halfW: this.halfW, halfH: this.halfH, gtaoBGs, denoiseBGs, ssrBG, histBG });
   }
 
   resetHistory() {
     this.hasHistory = false;
+    this._hasLastCam = false;
+    this._ssrValid = false;
   }
 
   // Dispatch GTAO + SSGI + Denoise + Hi-Z SSR + 256-Bin Auto-Exposure in one compute sequence.
@@ -815,12 +905,28 @@ export class WebGpuLightingCompute {
     const vp = opts.viewProj;
     if (!invVp || !vp) return false;
     const camPos = opts.cameraPosition || [0, 0, 0];
+    const cx = camPos[0] ?? 0, cy = camPos[1] ?? 0, cz = camPos[2] ?? 0;
     let camCut = !this.hasHistory || opts.resetHistory;
-    if (!camCut && this._lastCam) {
-      const jump = Math.hypot(camPos[0] - this._lastCam[0], camPos[1] - this._lastCam[1], camPos[2] - this._lastCam[2]);
+    if (!camCut && this._hasLastCam) {
+      const jump = Math.hypot(cx - this._lastCam[0], cy - this._lastCam[1], cz - this._lastCam[2]);
       if (jump > 65) camCut = true;
     }
-    this._lastCam = [camPos[0], camPos[1], camPos[2]];
+    this._lastCam[0] = cx; this._lastCam[1] = cy; this._lastCam[2] = cz;
+    this._hasLastCam = true;
+
+    const quality = opts.quality || 'high';
+    const qTier = quality === 'performance' ? 2 : quality === 'balanced' ? 1 : 0;
+    const isSpace = !!opts.space;
+    const wet = opts.wetFactor ?? 0;
+    const nightFactor = opts.nightFactor ?? 0;
+    const waterLevel = Number.isFinite(opts.waterLevel) ? opts.waterLevel : -1e8;
+    const dt = Math.max(0.001, Math.min(0.25, opts.dt ?? 0.016));
+    const aeCadence = Math.max(1, (opts.autoExposureCadence ?? 2) | 0);
+    const runAutoExp = opts.autoExposure !== false && (camCut || !this._aeInitialized || (this._aeFrame % aeCadence) === 0);
+    this._aeFrame++;
+    this._aeAccumDt = Math.min(0.25, this._aeAccumDt + dt);
+    const effectiveAeDt = runAutoExp ? this._aeAccumDt : dt;
+    if (runAutoExp) { this._aeAccumDt = 0; this._aeInitialized = true; }
 
     const u = this.uniformData;
     u.set(invVp, 0);
@@ -844,108 +950,90 @@ export class WebGpuLightingCompute {
 
     const sunV = opts.sunView || [0, 0, 1, 0];
     u[40] = sunV[0]; u[41] = sunV[1]; u[42] = sunV[2]; u[43] = sunV[3] ?? 0;
-    u[44] = camPos[0]; u[45] = camPos[1]; u[46] = camPos[2]; u[47] = opts.wetFactor ?? 0;
+    u[44] = cx; u[45] = cy; u[46] = cz; u[47] = wet;
     u[48] = this.halfW; u[49] = this.halfH; u[50] = fullW; u[51] = fullH;
     const allowTemporal = opts.temporal !== false;
     u[52] = allowTemporal ? (this.frameIdx++ % 64) : 0;
     u[53] = (!allowTemporal || camCut) ? 0.0 : (opts.temporalAlpha ?? 0.72);
-    u[54] = opts.nightFactor ?? 0;
-    u[55] = opts.space ? 1 : 0;
+    u[54] = nightFactor;
+    u[55] = (isSpace ? 1 : 0) + (qTier << 1);
     u[56] = opts.terrainContactMask ?? 1;
     u[57] = opts.maxSpanPx ?? 16;
-    u[58] = Number.isFinite(opts.waterLevel) ? opts.waterLevel : -1e8;
-    u[59] = opts.ssrGain ?? (opts.space ? 0.42 : 0.78);
-    u[60] = Math.max(0.001, Math.min(0.25, opts.dt ?? 0.016));
+    u[58] = waterLevel;
+    u[59] = opts.ssrGain ?? (isSpace ? 0.42 : 0.78);
+    u[60] = effectiveAeDt;
     u[61] = opts.minExposure ?? 0.84;
     u[62] = opts.maxExposure ?? 1.14;
-    u[63] = opts.keyValue ?? (opts.space ? 0.16 : 0.18);
+    u[63] = opts.keyValue ?? (isSpace ? 0.16 : 0.18);
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
 
     const cur = this.ping;
-    const prev = 1 - cur;
-    this.ping = prev;
-    const d = this.device;
+    this.ping = 1 - cur;
     const ts = opts.timestampWrites;
     const wgX = Math.ceil(this.halfW / 8);
     const wgY = Math.ceil(this.halfH / 8);
+    const bgs = this._ensureBindGroups(key, depthView, colorView);
 
     // 1. GTAO + Contact Micro-Shadow + SSGI
     if (opts.gtao !== false) {
-      const { bgl, pipe } = this.gtaoPipes.get(key);
-      const bg = d.createBindGroup({
-        layout: bgl,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: depthView },
-          { binding: 2, resource: colorView },
-          { binding: 3, resource: this.giViews[prev] },
-          { binding: 4, resource: this.linearSampler },
-          { binding: 5, resource: this.giViews[cur] }
-        ]
-      });
+      const gtao = this.gtaoPipes.get(key);
       const tw = ts?.('rt-gtao-ssgi');
       const p1 = encoder.beginComputePass(tw ? { label: 'rt-gtao-ssgi', timestampWrites: tw } : { label: 'rt-gtao-ssgi' });
-      p1.setPipeline(pipe);
-      p1.setBindGroup(0, bg);
+      p1.setPipeline(gtao.pipe);
+      p1.setBindGroup(0, bgs.gtaoBGs[cur]);
       p1.dispatchWorkgroups(wgX, wgY, 1);
       p1.end();
 
       // 2. Bilateral Spatial Denoise
       const dn = this.denoisePipes.get(key);
-      const dnBg = d.createBindGroup({
-        layout: dn.bgl,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: depthView },
-          { binding: 2, resource: this.giViews[cur] },
-          { binding: 3, resource: this.outputView }
-        ]
-      });
       const twD = ts?.('rt-gtao-denoise');
       const p2 = encoder.beginComputePass(twD ? { label: 'rt-gtao-denoise', timestampWrites: twD } : { label: 'rt-gtao-denoise' });
       p2.setPipeline(dn.pipe);
-      p2.setBindGroup(0, dnBg);
+      p2.setBindGroup(0, bgs.denoiseBGs[cur]);
       p2.dispatchWorkgroups(wgX, wgY, 1);
       p2.end();
     }
 
-    // 3. Hi-Z / Adaptive Compute SSR
+    // 3. Adaptive Compute SSR with exact early-out when guaranteed zero (space & dry daytime maps)
+    //    and stable ssrView + cached bind group.
     if (opts.ssr !== false && u[59] > 0.001) {
-      const ssr = this.ssrPipes.get(key);
-      const ssrBg = d.createBindGroup({
-        layout: ssr.bgl,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: depthView },
-          { binding: 2, resource: colorView },
-          { binding: 3, resource: this.ssrViews[prev] },
-          { binding: 4, resource: this.linearSampler },
-          { binding: 5, resource: this.ssrViews[cur] }
-        ]
-      });
-      const twS = ts?.('rt-ssr');
-      const p3 = encoder.beginComputePass(twS ? { label: 'rt-ssr', timestampWrites: twS } : { label: 'rt-ssr' });
-      p3.setPipeline(ssr.pipe);
-      p3.setBindGroup(0, ssrBg);
-      p3.dispatchWorkgroups(wgX, wgY, 1);
-      p3.end();
-      this.ssrView = this.ssrViews[cur];
+      const ssrActive = !isSpace && (wet >= 0.12 || waterLevel > -1e6 || nightFactor >= 0.05);
+      const ssrCadence = Math.max(1, (opts.ssrCadence ?? (qTier >= 1 ? 2 : 1)) | 0);
+      if (ssrActive) {
+        const runSsr = camCut || !this._ssrValid || (this._ssrFrame % ssrCadence) === 0;
+        this._ssrFrame++;
+        if (runSsr) {
+          const ssr = this.ssrPipes.get(key);
+          const twS = ts?.('rt-ssr');
+          const p3 = encoder.beginComputePass(twS ? { label: 'rt-ssr', timestampWrites: twS } : { label: 'rt-ssr' });
+          p3.setPipeline(ssr.pipe);
+          p3.setBindGroup(0, bgs.ssrBG);
+          p3.dispatchWorkgroups(wgX, wgY, 1);
+          p3.end();
+          encoder.copyTextureToTexture?.({ texture: this.ssrTex }, { texture: this.ssrPrevTex }, [this.halfW, this.halfH, 1]);
+          this._ssrValid = true;
+          this._ssrCleared = false;
+        }
+      } else if (!this._ssrCleared) {
+        // One-shot zero clear via shader early-out, then 0.00 ms on all subsequent frames.
+        const ssr = this.ssrPipes.get(key);
+        const p3 = encoder.beginComputePass({ label: 'rt-ssr-clear' });
+        p3.setPipeline(ssr.pipe);
+        p3.setBindGroup(0, bgs.ssrBG);
+        p3.dispatchWorkgroups(wgX, wgY, 1);
+        p3.end();
+        encoder.copyTextureToTexture?.({ texture: this.ssrTex }, { texture: this.ssrPrevTex }, [this.halfW, this.halfH, 1]);
+        this._ssrCleared = true;
+        this._ssrValid = false;
+      }
     }
 
-    // 4. 256-Bin Log-Luminance Histogram Auto-Exposure
-    if (opts.autoExposure !== false) {
-      const histBg = d.createBindGroup({
-        layout: this.histBGL,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: colorView },
-          { binding: 2, resource: { buffer: this.histBuf } }
-        ]
-      });
+    // 4. 256-Bin Log-Luminance Histogram Auto-Exposure (cadence-amortized with exact dt compensation)
+    if (runAutoExp) {
       const twH = ts?.('rt-autoexp');
       const p4 = encoder.beginComputePass(twH ? { label: 'rt-autoexp-hist', timestampWrites: twH } : { label: 'rt-autoexp-hist' });
       p4.setPipeline(this.histPipe);
-      p4.setBindGroup(0, histBg);
+      p4.setBindGroup(0, bgs.histBG);
       p4.dispatchWorkgroups(Math.ceil(fullW / 64), Math.ceil(fullH / 64), 1);
       p4.end();
 
@@ -963,10 +1051,13 @@ export class WebGpuLightingCompute {
     this.giTex?.[0]?.destroy();
     this.giTex?.[1]?.destroy();
     this.denoiseTex?.destroy();
-    this.ssrTex?.[0]?.destroy();
-    this.ssrTex?.[1]?.destroy();
+    this.ssrTex?.destroy();
+    this.ssrPrevTex?.destroy();
     this.giTex = this.giViews = this.denoiseTex = this.outputView = null;
-    this.ssrTex = this.ssrViews = this.ssrView = null;
+    this.ssrTex = this.ssrPrevTex = this.ssrViews = this.ssrView = this.ssrPrevView = null;
+    this._bgCache = null;
+    this._ssrCleared = false;
+    this._ssrValid = false;
   }
 
   dispose() {

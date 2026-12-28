@@ -293,6 +293,9 @@ export class ClusteredForwardSystem {
     this.lastNear = 1;
     this.lastFar = 5000;
     this.lastLogInv = 1 / Math.log(5000);
+    this._dataVersion = 0;
+    this._lastDispatchedDataVer = -1;
+    this._lastUniform = null;
     this.init();
   }
 
@@ -366,13 +369,23 @@ export class ClusteredForwardSystem {
     if (!this.enabled || this.disposed) return 0;
     const n = Math.min(list?.length || 0, MAX_CLUSTERED_LIGHTS);
     const f = this.lightData;
+    let changed = n !== this.lightCount;
     for (let i = 0; i < n; i++) {
       const L = list[i], o = i * 8;
-      f[o] = L.x; f[o + 1] = L.y; f[o + 2] = L.z; f[o + 3] = Math.max(0, L.radius || 0);
-      f[o + 4] = L.r; f[o + 5] = L.g; f[o + 6] = L.b; f[o + 7] = L.spot ?? 0;
+      const v0 = Math.fround(L.x), v1 = Math.fround(L.y), v2 = Math.fround(L.z), v3 = Math.fround(Math.max(0, L.radius || 0));
+      const v4 = Math.fround(L.r), v5 = Math.fround(L.g), v6 = Math.fround(L.b), v7 = Math.fround(L.spot ?? 0);
+      if (f[o] !== v0 || f[o + 1] !== v1 || f[o + 2] !== v2 || f[o + 3] !== v3 ||
+          f[o + 4] !== v4 || f[o + 5] !== v5 || f[o + 6] !== v6 || f[o + 7] !== v7) {
+        f[o] = v0; f[o + 1] = v1; f[o + 2] = v2; f[o + 3] = v3;
+        f[o + 4] = v4; f[o + 5] = v5; f[o + 6] = v6; f[o + 7] = v7;
+        changed = true;
+      }
     }
     this.lightCount = n;
-    if (n > 0) this.device.queue.writeBuffer(this.lightBuf, 0, f, 0, n * 8);
+    if (changed) {
+      this._dataVersion++;
+      if (n > 0) this.device.queue.writeBuffer(this.lightBuf, 0, f, 0, n * 8);
+    }
     return n;
   }
 
@@ -381,20 +394,33 @@ export class ClusteredForwardSystem {
     if (!this.enabled || this.disposed) return 0;
     const n = Math.min(list?.length || 0, MAX_CLUSTERED_DECALS);
     const f = this.decalData;
+    let changed = n !== this.decalCount;
     for (let i = 0; i < n; i++) {
       const D = list[i], o = i * 28;
-      f.set(D.invMat, o);
-      f[o + 16] = D.x; f[o + 17] = D.y; f[o + 18] = D.z; f[o + 19] = D.boundRadius;
-      f[o + 20] = D.r; f[o + 21] = D.g; f[o + 22] = D.b; f[o + 23] = D.heat ?? 0;
-      f[o + 24] = D.opacity ?? 0.85; f[o + 25] = D.roughnessDelta ?? 0.35;
-      f[o + 26] = D.kind ?? 0; f[o + 27] = D.seed ?? 0;
+      const im = D.invMat;
+      for (let j = 0; j < 16; j++) {
+        const mv = Math.fround(im[j]);
+        if (f[o + j] !== mv) { f[o + j] = mv; changed = true; }
+      }
+      const vals = [
+        D.x, D.y, D.z, D.boundRadius,
+        D.r, D.g, D.b, D.heat ?? 0,
+        D.opacity ?? 0.85, D.roughnessDelta ?? 0.35, D.kind ?? 0, D.seed ?? 0
+      ];
+      for (let j = 0; j < 12; j++) {
+        const mv = Math.fround(vals[j]);
+        if (f[o + 16 + j] !== mv) { f[o + 16 + j] = mv; changed = true; }
+      }
     }
     this.decalCount = n;
-    if (n > 0) this.device.queue.writeBuffer(this.decalBuf, 0, f, 0, n * 28);
+    if (changed) {
+      this._dataVersion++;
+      if (n > 0) this.device.queue.writeBuffer(this.decalBuf, 0, f, 0, n * 28);
+    }
     return n;
   }
 
-  dispatch(encoder, camera, { timestampWrites = null } = {}) {
+  dispatch(encoder, camera, { timestampWrites = null, forceDispatch = false } = {}) {
     if (!this.enabled || this.disposed || (!this.lightCount && !this.decalCount)) return false;
     camera.updateMatrixWorld();
     const near = Math.max(0.1, camera.near || 1);
@@ -415,6 +441,16 @@ export class ClusteredForwardSystem {
     u32[37] = this.decalCount >>> 0;
     u32[38] = CLUSTER_X;
     u32[39] = CLUSTER_Y;
+
+    let unchanged = !forceDispatch && this._lastDispatchedDataVer === this._dataVersion && this._lastUniform;
+    if (unchanged) {
+      const prev = this._lastUniform;
+      for (let i = 0; i < u.length; i++) if (prev[i] !== u[i]) { unchanged = false; break; }
+    }
+    if (unchanged) return true;
+    (this._lastUniform ??= new Float32Array(u.length)).set(u);
+    this._lastDispatchedDataVer = this._dataVersion;
+
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
 
     const tw = timestampWrites?.('clustered-fwd-assign');
@@ -430,6 +466,8 @@ export class ClusteredForwardSystem {
     this.disposed = true;
     this.enabled = false;
     this.lightCount = this.decalCount = 0;
+    this._lastDispatchedDataVer = -1;
+    this._lastUniform = null;
     for (const k of ['uniformBuf', 'lightBuf', 'decalBuf', 'gridBuf', 'indexBuf']) {
       this[k]?.destroy();
       this[k] = null;

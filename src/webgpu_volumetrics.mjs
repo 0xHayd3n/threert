@@ -14,7 +14,7 @@ export const VOLUMETRIC_DEFAULTS = Object.freeze({
   far: 1600
 });
 
-// Uniform layout (200 floats = 800 bytes, 16-byte aligned):
+// Uniform layout (212 floats = 848 bytes, 16-byte aligned):
 //   0..15   invViewProj: mat4x4f
 //   16..31  prevViewProj: mat4x4f
 //   32..79  csmMatrices[3]: array<mat4x4f, 3>
@@ -31,7 +31,10 @@ export const VOLUMETRIC_DEFAULTS = Object.freeze({
 //   148..179 blastCol[8]: array<vec4f, 8>
 //   180..183 stormExtra: vec4f(stormPower, gustWave, lightningFlash, stormMode)
 //   184..187 csmFlags: vec4f(csmEnabled, shaftGain, ambientWeight, sunWeight)
-export const VOLUMETRIC_UNIFORM_BYTES = 752;
+//   188..191 boltColumn: vec4f(strikeX, strikeY, strikeZ, strikeFlash)
+//   192..207 wakes[4]: array<vec4f, 4> (x, y, z, radius) — dynamic motion fog-carving wakes
+//   208..211 wakeMeta: vec4f(wakeCount, cloudCover, volcanicGlow, 0)
+export const VOLUMETRIC_UNIFORM_BYTES = 848;
 
 const UNIFORM_STRUCT_WGSL = /* wgsl */ `
 struct VolUniforms {
@@ -51,6 +54,9 @@ struct VolUniforms {
   blastCol: array<vec4f, 8>,
   stormExtra: vec4f,
   csmFlags: vec4f,
+  boltColumn: vec4f,
+  wakes: array<vec4f, 4>,
+  wakeMeta: vec4f,
 }
 `;
 
@@ -123,7 +129,7 @@ fn sampleWorldSdf(p: vec3f) -> f32 {
 }
 
 fn sampleCsmVisibility(wp: vec3f) -> f32 {
-  if (U.csmFlags.x < 0.5) { return 1.0; }
+  if ((u32(round(U.csmFlags.x)) & 1u) == 0u) { return 1.0; }
   for (var c = 0; c < 3; c++) {
     let p = (U.csmMatrices[c] * vec4f(wp, 1.0)).xyz;
     if (p.x > 0.01 && p.x < 0.99 && p.y > 0.01 && p.y < 0.99 && p.z > 0.0 && p.z < 1.0) {
@@ -170,6 +176,33 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let dist = mix(z0, z1, 0.25 + 0.50 * jitter);
   let worldPos = U.cameraNear.xyz + rayDir * dist;
 
+  // World-locked temporal reprojection + 3D checkerboard temporal amortization:
+  // On steady frames, alternate 50% of froxels reproject history directly (1 trilinear tap),
+  // cutting 3D noise + CSM + SDF raymarch cost in half while preserving full temporal stability.
+  let csmBits = u32(round(U.csmFlags.x));
+  let checkerSkip = ((csmBits & 2u) != 0u) && (((gid.x + gid.y + gid.z + u32(U.windExtra.w)) & 1u) == 1u);
+  let alpha = clamp(U.windExtra.y, 0.0, 0.90);
+  var hasHist = false;
+  var prevVal = vec4f(0.0);
+  if (alpha > 0.001) {
+    let prevClip = U.prevViewProj * vec4f(worldPos, 1.0);
+    if (prevClip.w > U.cameraNear.w && prevClip.w < U.sunFar.w) {
+      let prevNdc = prevClip.xy / prevClip.w;
+      let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+      let nearZ = max(U.cameraNear.w, 0.1);
+      let farZ = max(U.sunFar.w, nearZ + 1.0);
+      let prevSlice = log(clamp(prevClip.w, nearZ, farZ) / nearZ) / log(farZ / nearZ);
+      if (all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) && prevSlice >= 0.0 && prevSlice <= 1.0) {
+        prevVal = textureSampleLevel(scatterPrev, linearS, vec3f(prevUv, prevSlice), 0.0);
+        hasHist = true;
+      }
+    }
+  }
+  if (checkerSkip && hasHist) {
+    textureStore(scatterOut, vec3i(gid), prevVal);
+    return;
+  }
+
   var airOpen = 1.0;
   if (U.windExtra.z > 0.5) {
     airOpen = smoothstep(-3.5, 5.5, sampleWorldSdf(worldPos));
@@ -185,18 +218,46 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let groundSkirt = 1.0 + stormPower * skirtScale * exp(-hAbove * skirtFall);
   var density = U.fogParams.x * exp(-hAbove * U.fogParams.y) * billow * groundSkirt * airOpen;
 
+  // Dynamic motion wakes carve localized channels through low-lying mist & spindrift.
+  let wakeN = u32(U.wakeMeta.x);
+  var wakeCarve = 1.0;
+  for (var wi = 0u; wi < 4u; wi++) {
+    if (wi >= wakeN) { break; }
+    let wk = U.wakes[wi];
+    let dxy = length(worldPos.xy - wk.xy);
+    let dz = abs(worldPos.z - wk.z);
+    if (dxy < wk.w && dz < 26.0) {
+      let radial = 1.0 - dxy / max(wk.w, 1.0);
+      let vert = 1.0 - dz / 26.0;
+      wakeCarve *= (1.0 - 0.58 * radial * radial * vert);
+    }
+  }
+  density *= clamp(wakeCarve, 0.25, 1.0);
+
   let sunDir = normalize(U.sunFar.xyz);
   let phase = dualLobeMie(dot(rayDir, sunDir), U.sunColorG.w);
-  // Real 3D shadow-mapped god rays! Combine live 3-cascade CSM visibility with coarse SDF shadow.
+  // Real 3D shadow-mapped god rays: combine live 3-cascade CSM visibility, SDF shadow, and cloud breaks.
   let csmVis = sampleCsmVisibility(worldPos);
   let sdfVis = sdfSunTransmittance(worldPos, sunDir);
-  let sunVis = csmVis * mix(1.0, sdfVis, 0.65);
+  let cloudCover = clamp(U.wakeMeta.y, 0.0, 1.0);
+  let cloudBreak = mix(1.0, smoothstep(0.28, 0.78, vnoise3(vec3f((worldPos.xy + windXY * U.fogParams.w * 28.0) * 0.0012, 0.5))), cloudCover * 0.65);
+  let sunVis = csmVis * mix(1.0, sdfVis, 0.65) * cloudBreak;
 
-  let flashBoost = vec3f(0.76, 0.88, 1.18) * (U.stormExtra.z * (0.45 + 0.55 * billow));
-  let ashGlow = select(vec3f(0.0), vec3f(0.86, 0.25, 0.06) * (exp(-hAbove * 0.032) * stormPower * (0.55 + 0.45 * billow)), sMode > 3.5 && sMode < 4.5);
+  let volcGlow = clamp(U.wakeMeta.z, 0.0, 1.0);
+  let flashTint = mix(vec3f(0.74, 0.90, 1.32), vec3f(1.26, 0.62, 0.94), volcGlow);
+  let flashBoost = flashTint * (U.stormExtra.z * (0.45 + 0.62 * billow));
+  var boltColGlow = vec3f(0.0);
+  if (U.boltColumn.w > 0.01) {
+    let bdx = worldPos.xy - U.boltColumn.xy;
+    let bRad = length(bdx);
+    let bVert = smoothstep(U.boltColumn.z - 25.0, U.boltColumn.z + 15.0, worldPos.z);
+    let bFall = exp(-bRad * 0.0095) * bVert;
+    boltColGlow = flashTint * (U.boltColumn.w * bFall * 2.8);
+  }
+  let ashGlow = select(vec3f(0.0), vec3f(1.05, 0.24, 0.04) * (exp(-hAbove * 0.026) * max(stormPower, volcGlow * 0.65) * (0.55 + 0.55 * billow)), (sMode > 3.5 && sMode < 4.5) || volcGlow > 0.35);
   let ambWeight = U.csmFlags.z;
   let sunWeight = U.csmFlags.w * U.csmFlags.y;
-  var scatter = U.fogTintWind.rgb * ambWeight + U.sunColorG.rgb * (phase * sunWeight * sunVis) + flashBoost + ashGlow;
+  var scatter = U.fogTintWind.rgb * ambWeight + U.sunColorG.rgb * (phase * sunWeight * sunVis) + flashBoost + boltColGlow + ashGlow;
 
   let bCount = u32(U.dimsCount.w);
   var blastCarve = 1.0;
@@ -216,22 +277,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   density *= clamp(blastCarve, 0.28, 1.0);
 
   let curVal = vec4f(scatter * density, density);
-  var blended = curVal;
-  let alpha = clamp(U.windExtra.y, 0.0, 0.90);
-  if (alpha > 0.001) {
-    let prevClip = U.prevViewProj * vec4f(worldPos, 1.0);
-    if (prevClip.w > U.cameraNear.w && prevClip.w < U.sunFar.w) {
-      let prevNdc = prevClip.xy / prevClip.w;
-      let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-      let nearZ = max(U.cameraNear.w, 0.1);
-      let farZ = max(U.sunFar.w, nearZ + 1.0);
-      let prevSlice = log(clamp(prevClip.w, nearZ, farZ) / nearZ) / log(farZ / nearZ);
-      if (all(prevUv >= vec2f(0.0)) && all(prevUv <= vec2f(1.0)) && prevSlice >= 0.0 && prevSlice <= 1.0) {
-        let prevVal = textureSampleLevel(scatterPrev, linearS, vec3f(prevUv, prevSlice), 0.0);
-        blended = mix(curVal, prevVal, alpha);
-      }
-    }
-  }
+  let blended = select(curVal, mix(curVal, prevVal, alpha), hasHist);
   textureStore(scatterOut, vec3i(gid), blended);
 }
 `;
@@ -287,7 +333,8 @@ export class WebGpuVolumetricFog {
     this.disposed = false;
     this.ping = 0;
     this.frameIdx = 0;
-    this.lastCamPos = null;
+    this.lastCamPos = new Float32Array(3);
+    this.hasLastCam = false;
     this.sdfMeta = null;
     this.sdfView = null;
     this.csmView = null;
@@ -428,13 +475,15 @@ export class WebGpuVolumetricFog {
   dispatch(encoder, invViewProj, viewProj, camPos, opts = {}) {
     if (!this.enabled || this.disposed || !invViewProj || !viewProj) return false;
     const cx = camPos[0] ?? 0, cy = camPos[1] ?? 0, cz = camPos[2] ?? 0;
-    let camCut = this.frameIdx === 0 || !this.lastCamPos || !this.hasPrevVp;
+    let camCut = this.frameIdx === 0 || !this.hasLastCam || !this.hasPrevVp;
     if (!camCut) {
       const jump = Math.hypot(cx - this.lastCamPos[0], cy - this.lastCamPos[1], cz - this.lastCamPos[2]);
       if (jump > 65) camCut = true;
     }
-    this.lastCamPos = [cx, cy, cz];
+    this.lastCamPos[0] = cx; this.lastCamPos[1] = cy; this.lastCamPos[2] = cz;
+    this.hasLastCam = true;
     const temporalAlpha = camCut ? 0.0 : (opts.temporalAlpha ?? 0.72);
+    const checkerOn = !camCut && temporalAlpha > 0.05 && opts.checkerboard !== false;
 
     const u = this.uniformData;
     u.set(invViewProj, 0);
@@ -493,10 +542,31 @@ export class WebGpuVolumetricFog {
     u[181] = opts.gustWave ?? 0.5;
     u[182] = opts.lightningFlash ?? 0;
     u[183] = opts.stormMode ?? 0;
-    u[184] = csmActive ? 1.0 : 0.0;
-    u[185] = opts.shaftGain ?? (csmActive ? 1.45 : 1.0);
+    u[184] = (csmActive ? 1.0 : 0.0) + (checkerOn ? 2.0 : 0.0);
+    u[185] = opts.shaftGain ?? (csmActive ? 1.55 : 1.0);
     u[186] = opts.ambientWeight ?? (0.28 + 0.28 * stormPower);
-    u[187] = opts.sunWeight ?? (0.95 - 0.55 * stormPower);
+    u[187] = opts.sunWeight ?? (0.95 - 0.50 * stormPower);
+    const bc = opts.boltColumn;
+    if (bc && bc.flash > 0.01) {
+      u[188] = bc.x; u[189] = bc.y; u[190] = bc.z; u[191] = bc.flash;
+    } else {
+      u[188] = u[189] = u[190] = u[191] = 0;
+    }
+    const wakes = opts.wakes || [];
+    const wakeN = Math.min(4, wakes.length);
+    for (let i = 0; i < 4; i++) {
+      const wOff = 192 + i * 4;
+      const wk = i < wakeN ? wakes[i] : null;
+      if (wk) {
+        u[wOff] = wk.x; u[wOff + 1] = wk.y; u[wOff + 2] = wk.z; u[wOff + 3] = Math.max(8, wk.radius || 22);
+      } else {
+        u[wOff] = u[wOff + 1] = u[wOff + 2] = u[wOff + 3] = 0;
+      }
+    }
+    u[208] = wakeN;
+    u[209] = Math.max(0, Math.min(1, opts.cloudCover ?? 0));
+    u[210] = Math.max(0, Math.min(1, opts.volcanicGlow ?? 0));
+    u[211] = 0;
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
 
     const cur = this.ping;

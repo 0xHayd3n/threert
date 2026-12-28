@@ -49,41 +49,45 @@ fn rtEvalVolumetricNebula(
   let viewDir = viewVec / camDist;
   let nLen = length(worldNormal);
   let nrm = select(vec3f(0.0, 0.0, 1.0), worldNormal / nLen, nLen > 0.001);
-  // Soft grazing-angle dissolve kills harsh 2006 flat nebula ribbon cutouts with smooth zero rolloff!
-  let edgeSoft = smoothstep(0.04, 0.34, abs(dot(nrm, -viewDir)));
+  // Soft grazing-angle & close fly-through dissolve kills flat 2006 nebula sheet edges when ships fly inside!
+  let edgeSoft = smoothstep(0.04, 0.34, abs(dot(nrm, -viewDir))) * smoothstep(26.0, 145.0, camDist);
   let srcPeak = max(baseRgb.r, max(baseRgb.g, baseRgb.b));
   let srcMask = smoothstep(0.0, 0.22, srcPeak);
 
-  // 5-slice volumetric ray-parallax through the nebula sheet thickness
+  // P13: 7-slice self-shadowing 3D volumetric ray-parallax through curl-warped nebula gas clouds
   let drift = vec3f(time * 0.006, -time * 0.004, time * 0.003);
   let baseCoord = worldPos * 0.00115 + drift;
-  let stepVec = viewDir * 0.16;
+  let stepVec = viewDir * 0.135;
+  let lightDir = normalize(vec3f(0.45, 0.32, 0.83));
   var accColor = vec3f(0.0);
   var trans = 1.0;
-  for (var s: i32 = 0; s < 5; s = s + 1) {
-    let k = (f32(s) - 2.0);
+  for (var s: i32 = 0; s < 7; s = s + 1) {
+    let k = (f32(s) - 3.0);
     let q = baseCoord + stepVec * k;
     let warp = vec3f(rtNebNoise3(q * 0.72 + vec3f(2.1, -1.7, 3.4)), rtNebNoise3(q * 0.72 + vec3f(-3.3, 4.1, 1.2)), rtNebNoise3(q * 0.72 + vec3f(1.5, 2.7, -4.3))) - vec3f(0.5);
-    let gas = rtNebFbm3(q + warp * 0.92);
+    let gas = rtNebFbm3(q + warp * 0.96);
     let ridge = clamp(1.0 - abs(gas * 2.0 - 1.0), 0.0, 1.0);
     let filament = ridge * ridge * ridge * sqrt(max(ridge, 0.0001));
+    // Directional self-shadowing tap along primary illumination axis for sculptural 3D pillar relief
+    let shGas = rtNebFbm3(q + warp * 0.65 + lightDir * 0.24);
+    let selfLit = mix(0.42, 1.28, clamp(1.0 - smoothstep(0.28, 0.84, shGas) * 0.78, 0.0, 1.0));
     // Dark foreground molecular dust lane absorbs light from rear gas slices
-    let dustLane = smoothstep(0.50, 0.80, rtNebFbm3(q * 1.48 + vec3f(13.1, -9.4, 6.2))) * (0.45 + 0.55 * step(0.0, -k));
-    let sliceDensity = clamp((smoothstep(0.24, 0.84, gas) * 0.62 + filament * 0.58) * (1.0 - 0.70 * dustLane), 0.0, 1.0);
+    let dustLane = smoothstep(0.49, 0.79, rtNebFbm3(q * 1.48 + vec3f(13.1, -9.4, 6.2))) * (0.45 + 0.55 * step(0.0, -k));
+    let sliceDensity = clamp((smoothstep(0.22, 0.84, gas) * 0.62 + filament * 0.62) * (1.0 - 0.72 * dustLane), 0.0, 1.0);
     // Keep filament luminance strictly proportional to authored baseRgb/srcPeak so dark cloud holes never clip!
-    let hotCore = mix(baseRgb, vec3f(1.0, 0.94, 0.86) * srcPeak, 0.44);
-    let sliceTint = mix(baseRgb * (0.58 + 0.72 * gas), hotCore * 1.38, filament * 0.60);
-    let depthWeight = 1.0 - abs(k) * 0.18;
-    accColor += sliceTint * (sliceDensity * depthWeight * 0.36 * trans);
-    trans *= clamp(1.0 - dustLane * 0.40 - sliceDensity * 0.16, 0.16, 1.0);
+    let hotCore = mix(baseRgb, vec3f(1.0, 0.94, 0.86) * srcPeak, 0.46);
+    let sliceTint = mix(baseRgb * (0.56 + 0.74 * gas), hotCore * 1.44, filament * 0.62) * selfLit;
+    let depthWeight = 1.0 - abs(k) * 0.135;
+    accColor += sliceTint * (sliceDensity * depthWeight * 0.30 * trans);
+    trans *= clamp(1.0 - dustLane * 0.34 - sliceDensity * 0.13, 0.14, 1.0);
   }
   // Subtle embedded bright star-nursery pinpoints twinkling deep inside the gas pillars
   let cell = floor(worldPos * 0.0085);
   let rnd = rtNebHash3(cell);
   let knot = step(0.968, rnd) * exp(-dot(fract(worldPos * 0.0085) - vec3f(0.5), fract(worldPos * 0.0085) - vec3f(0.5)) * 42.0);
-  let nursery = mix(baseRgb, vec3f(1.0, 0.96, 0.90) * srcPeak, 0.72) * knot * srcMask * 1.25;
-  // Blend volumetric 3D structure with authored map palette and dynamic combat blast/laser scatter
-  let litCloud = max(vec3f(0.0), (accColor * srcMask * 1.05 + baseRgb * (0.34 * trans) + nursery) * (vec3f(1.0) + combatGlow * 1.45));
+  let nursery = mix(baseRgb, vec3f(1.0, 0.96, 0.90) * srcPeak, 0.72) * knot * srcMask * 1.30;
+  // Blend volumetric 3D structure with authored map palette and strong live combat/engine light scatter
+  let litCloud = max(vec3f(0.0), (accColor * srcMask * 1.12 + baseRgb * (0.30 * trans) + nursery) * (vec3f(1.0) + combatGlow * 1.85));
   return max(vec3f(0.0), litCloud * shade * edgeSoft);
 }
 `;
@@ -126,36 +130,39 @@ vec3 rtEvalVolumetricNebula(
   vec3 viewDir = viewVec / camDist;
   float nLen = length(worldNormal);
   vec3 nrm = nLen > 0.001 ? worldNormal / nLen : vec3(0.0, 0.0, 1.0);
-  float edgeSoft = smoothstep(0.04, 0.34, abs(dot(nrm, -viewDir)));
+  float edgeSoft = smoothstep(0.04, 0.34, abs(dot(nrm, -viewDir))) * smoothstep(26.0, 145.0, camDist);
   float srcPeak = max(baseRgb.r, max(baseRgb.g, baseRgb.b));
   float srcMask = smoothstep(0.0, 0.22, srcPeak);
 
   vec3 drift = vec3(time * 0.006, -time * 0.004, time * 0.003);
   vec3 baseCoord = worldPos * 0.00115 + drift;
-  vec3 stepVec = viewDir * 0.16;
+  vec3 stepVec = viewDir * 0.135;
+  vec3 lightDir = normalize(vec3(0.45, 0.32, 0.83));
   vec3 accColor = vec3(0.0);
   float trans = 1.0;
-  for (int s = 0; s < 5; s++) {
-    float k = float(s) - 2.0;
+  for (int s = 0; s < 7; s++) {
+    float k = float(s) - 3.0;
     vec3 q = baseCoord + stepVec * k;
     vec3 warp = vec3(rtNebNoise3(q * 0.72 + vec3(2.1, -1.7, 3.4)), rtNebNoise3(q * 0.72 + vec3(-3.3, 4.1, 1.2)), rtNebNoise3(q * 0.72 + vec3(1.5, 2.7, -4.3))) - vec3(0.5);
-    float gas = rtNebFbm3(q + warp * 0.92);
+    float gas = rtNebFbm3(q + warp * 0.96);
     float ridge = clamp(1.0 - abs(gas * 2.0 - 1.0), 0.0, 1.0);
     float filament = ridge * ridge * ridge * sqrt(max(ridge, 0.0001));
-    float dustLane = smoothstep(0.50, 0.80, rtNebFbm3(q * 1.48 + vec3(13.1, -9.4, 6.2))) * (0.45 + 0.55 * step(0.0, -k));
-    float sliceDensity = clamp((smoothstep(0.24, 0.84, gas) * 0.62 + filament * 0.58) * (1.0 - 0.70 * dustLane), 0.0, 1.0);
-    vec3 hotCore = mix(baseRgb, vec3(1.0, 0.94, 0.86) * srcPeak, 0.44);
-    vec3 sliceTint = mix(baseRgb * (0.58 + 0.72 * gas), hotCore * 1.38, filament * 0.60);
-    float depthWeight = 1.0 - abs(k) * 0.18;
-    accColor += sliceTint * (sliceDensity * depthWeight * 0.36 * trans);
-    trans *= clamp(1.0 - dustLane * 0.40 - sliceDensity * 0.16, 0.16, 1.0);
+    float shGas = rtNebFbm3(q + warp * 0.65 + lightDir * 0.24);
+    float selfLit = mix(0.42, 1.28, clamp(1.0 - smoothstep(0.28, 0.84, shGas) * 0.78, 0.0, 1.0));
+    float dustLane = smoothstep(0.49, 0.79, rtNebFbm3(q * 1.48 + vec3(13.1, -9.4, 6.2))) * (0.45 + 0.55 * step(0.0, -k));
+    float sliceDensity = clamp((smoothstep(0.22, 0.84, gas) * 0.62 + filament * 0.62) * (1.0 - 0.72 * dustLane), 0.0, 1.0);
+    vec3 hotCore = mix(baseRgb, vec3(1.0, 0.94, 0.86) * srcPeak, 0.46);
+    vec3 sliceTint = mix(baseRgb * (0.56 + 0.74 * gas), hotCore * 1.44, filament * 0.62) * selfLit;
+    float depthWeight = 1.0 - abs(k) * 0.135;
+    accColor += sliceTint * (sliceDensity * depthWeight * 0.30 * trans);
+    trans *= clamp(1.0 - dustLane * 0.34 - sliceDensity * 0.13, 0.14, 1.0);
   }
   vec3 cell = floor(worldPos * 0.0085);
   float rnd = rtNebHash3(cell);
   vec3 fCell = fract(worldPos * 0.0085) - vec3(0.5);
   float knot = step(0.968, rnd) * exp(-dot(fCell, fCell) * 42.0);
-  vec3 nursery = mix(baseRgb, vec3(1.0, 0.96, 0.90) * srcPeak, 0.72) * knot * srcMask * 1.25;
-  vec3 litCloud = max(vec3(0.0), (accColor * srcMask * 1.05 + baseRgb * (0.34 * trans) + nursery) * (vec3(1.0) + combatGlow * 1.45));
+  vec3 nursery = mix(baseRgb, vec3(1.0, 0.96, 0.90) * srcPeak, 0.72) * knot * srcMask * 1.30;
+  vec3 litCloud = max(vec3(0.0), (accColor * srcMask * 1.12 + baseRgb * (0.30 * trans) + nursery) * (vec3(1.0) + combatGlow * 1.85));
   return max(vec3(0.0), litCloud * shade * edgeSoft);
 }
 `;

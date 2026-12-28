@@ -1121,6 +1121,9 @@ export function webgpuProgrammable(renderer,ctx,format) {
   commands.onBeforeSubmit(() => { vSlab.flush(); uSlab.flush(); iSlab.flush(); });
   function releaseSlot(slot) {
     commands.unlinkBundle(slot);
+    if (slot.owner && slot.owner.alt===slot) slot.owner.alt = null;
+    if (slot.alt && slot.alt.owner===slot) slot.alt.owner = null;
+    slot.alt = null; slot.owner = null; slot.isAlt = false;
     slot.valid = false; slot.streak = 0; slot.gpuBundle = null; slot.records = null; slot.fp = null; slot.staticStats = null;
     const inFlight = commands.inSubmission && slot.submitEpoch===commands.submitEpoch;
     if (slot.uBuf) {
@@ -1180,7 +1183,7 @@ export function webgpuProgrammable(renderer,ctx,format) {
   function findBundleSlot(arr,formatKey,first,blockedEpoch) {
     for (let i=0;i<arr.length;i++) {
       const s = arr[i];
-      if (s.formatKey===formatKey && s.firstObj===first.object &&
+      if (!s.isAlt && s.formatKey===formatKey && s.firstObj===first.object &&
           s.firstMat===first.material && s.firstGeo===first.geometry && s.submitEpoch!==blockedEpoch) return s;
     }
     return null;
@@ -1190,6 +1193,13 @@ export function webgpuProgrammable(renderer,ctx,format) {
     if (slot) {
       if (slot.len!==len) {
         commands.unlinkBundle(slot);
+        if (slot.alt) {
+          const oldAlt = slot.alt;
+          slot.alt = null; oldAlt.owner = null;
+          const idx = arr.indexOf(oldAlt);
+          if (idx>=0) arr.splice(idx,1);
+          releaseSlot(oldAlt);
+        }
         slot.len = len; slot.valid = false; slot.streak = 0; slot.gpuBundle = null; slot.records = null; slot.fp = null;
       }
       return slot;
@@ -1206,6 +1216,12 @@ export function webgpuProgrammable(renderer,ctx,format) {
     if (stale>=0) {
       slot = arr[stale];
       commands.unlinkBundle(slot);
+      if (slot.owner && slot.owner.alt===slot) slot.owner.alt = null;
+      if (slot.alt && slot.alt.owner===slot) {
+        commands.unlinkBundle(slot.alt);
+        slot.alt.valid = false; slot.alt.owner = null; slot.alt.isAlt = false;
+      }
+      slot.alt = null; slot.owner = null; slot.isAlt = false;
       slot.formatKey = formatKey; slot.len = len;
       slot.firstObj = first.object; slot.firstMat = first.material; slot.firstGeo = first.geometry;
       slot.valid = false; slot.streak = 0; slot.gpuBundle = null; slot.records = null; slot.fp = null;
@@ -1214,7 +1230,7 @@ export function webgpuProgrammable(renderer,ctx,format) {
     }
     if (arr.length>=MAX_TARGET_SLOTS) return null;
     slot = {formatKey,len,firstObj:first.object,firstMat:first.material,firstGeo:first.geometry,flip:false,
-      valid:false,streak:0,lastFrame:0,submitEpoch:0,gpuBundle:null,
+      valid:false,streak:0,isAlt:false,alt:null,owner:null,lastFrame:0,submitEpoch:0,gpuBundle:null,
       uBuf:null,uOffset:0,uCapacity:0,uGen:0,uniformBytes:0,measuredUniformBytes:0,
       iBuf:null,iOffset:0,iCapacity:0,iGen:0,indirectWords:0,dynamicCounts:false,
       staticStats:null,fp:null,records:null,links:[]};
@@ -1822,7 +1838,7 @@ export function webgpuProgrammable(renderer,ctx,format) {
       }
       return true;
     }
-    function recordBundleChunk(slot,pos,len) {
+    function recordBundleChunk(slot,pos,len,skipFirstBeforeHook = false) {
       ensureSlotUniforms(slot,slot.measuredUniformBytes);
       let hasDynamic = false;
       for (let k=0;k<len;k++) {
@@ -1927,7 +1943,7 @@ export function webgpuProgrammable(renderer,ctx,format) {
       };
       for (let k=0;k<len;k++) {
         const item = list[pos+k], o = item.object, g = item.geometry, m = item.material;
-        if (!item.reflectionPrepared) o.onBeforeRender?.(settings,scene,camera,g,m,item.group);
+        if (!item.reflectionPrepared && !(skipFirstBeforeHook && k===0)) o.onBeforeRender?.(settings,scene,camera,g,m,item.group);
         const d = fillDrawScratch(item,m);
         const p = program(m,g);
         const bindings = m.bindings ?? p.family?.bindings, pack = m.packUniforms ?? p.family?.packUniforms;
@@ -2294,6 +2310,50 @@ export function webgpuProgrammable(renderer,ctx,format) {
           pos = end;
           continue;
         }
+        const replayHit = (s, indDirty) => {
+          const st = s.staticStats;
+          if (st) {
+            f.info.drawCalls += st.drawCalls;
+            f.info.triangles += st.triangles;
+            if (st.lines) f.info.lines = (f.info.lines || 0)+st.lines;
+            if (st.points) f.info.points = (f.info.points || 0)+st.points;
+            if (st.indirectDraws) f.info.indirectDraws += st.indirectDraws;
+          }
+          if (s.uniformBytes>0 && s.uBuf) {
+            if (uDirty.hi>uDirty.lo) uSlab.markDirty(uDirty.lo,uDirty.hi);
+            else bundleStats.uniformUploadSkips++;
+            s.submitEpoch = commands.submitEpoch;
+          }
+          if (s.indirectWords>0 && s.iBuf) {
+            if (indDirty) iSlab.markDirty(s.iOffset,s.iOffset+(s.indirectWords<<2));
+            s.submitEpoch = commands.submitEpoch;
+          }
+          s.lastFrame = currentFrame;
+          bundleStats.hits++;
+          bundleStats.bundledDraws += len;
+          pendingBundles.push(s.gpuBundle);
+        };
+        const trySingleAlt = (alt, item) => {
+          if (!alt || !alt.valid || !alt.gpuBundle || alt.submitEpoch===blockedEpoch) return false;
+          if ((alt.uniformBytes && alt.uGen!==uSlab.gen) || (alt.indirectWords && alt.iGen!==iSlab.gen)) return false;
+          if (!matchFingerprint(list,pos,1,alt.records,flip,alt.flip,alt)) return false;
+          uDirty.lo = Infinity; uDirty.hi = 0;
+          const recA = alt.records[0];
+          if (!validateAndStage(recA,item,uSlab.bytes,uSlab.u32,uDirty)) return false;
+          let indDirty = false;
+          const wi = recA.dynIndWord;
+          if (wi>=0) {
+            const indU32 = iSlab.u32;
+            if (indU32[wi]!==item.count || indU32[wi+1]!==item.instanceCount || indU32[wi+2]!==item.start) {
+              indU32[wi] = item.count; indU32[wi+1] = item.instanceCount; indU32[wi+2] = item.start;
+              indDirty = true;
+            }
+          }
+          if (item.object.onAfterRender) item.object.onAfterRender(settings,scene,camera,item.geometry,item.material,item.group);
+          if (!alt.staticStats) recordDrawStats(f.info,item);
+          replayHit(alt,indDirty);
+          return true;
+        };
         if (slot.valid && slot.gpuBundle && (!slot.uniformBytes || slot.uGen===uSlab.gen) &&
             (!slot.indirectWords || slot.iGen===iSlab.gen) && matchFingerprint(list,pos,len,slot.records,flip,slot.flip,slot)) {
           // Fast replay path: Phase A passed! Run hooks + Phase B validation & uniform staging.
@@ -2316,26 +2376,14 @@ export function webgpuProgrammable(renderer,ctx,format) {
             if (!st) recordDrawStats(f.info,item);
           }
           if (failedAt<0) {
-            if (st) {
-              f.info.drawCalls += st.drawCalls;
-              f.info.triangles += st.triangles;
-              if (st.lines) f.info.lines = (f.info.lines || 0)+st.lines;
-              if (st.points) f.info.points = (f.info.points || 0)+st.points;
-              if (st.indirectDraws) f.info.indirectDraws += st.indirectDraws;
-            }
-            if (slot.uniformBytes>0 && slot.uBuf) {
-              if (uDirty.hi>uDirty.lo) uSlab.markDirty(uDirty.lo,uDirty.hi);
-              else bundleStats.uniformUploadSkips++;
-              slot.submitEpoch = commands.submitEpoch;
-            }
-            if (slot.indirectWords>0 && slot.iBuf) {
-              if (indDirty) iSlab.markDirty(slot.iOffset,slot.iOffset+(slot.indirectWords<<2));
-              slot.submitEpoch = commands.submitEpoch;
-            }
+            replayHit(slot,indDirty);
+            pos = end;
+            continue;
+          }
+          // Single-draw ping-pong fast path (e.g. final screen pass reading alternating TAA targets):
+          // try companion alt bundle without re-running onBeforeRender.
+          if (len===1 && slot.alt && trySingleAlt(slot.alt,list[pos])) {
             slot.lastFrame = currentFrame;
-            bundleStats.hits++;
-            bundleStats.bundledDraws += len;
-            pendingBundles.push(slot.gpuBundle);
             pos = end;
             continue;
           }
@@ -2344,8 +2392,30 @@ export function webgpuProgrammable(renderer,ctx,format) {
           bundleStats.phaseBMisses++;
           const endBytes = failedAt>0 ? records[failedAt-1].uniformEnd : 0;
           replayFallback(records,failedAt,slot,endBytes,list,pos);
-          commands.unlinkBundle(slot);
-          slot.valid = false; slot.streak = 0; slot.lastFrame = currentFrame;
+          // Preserve a live len===1 bundle as a ping-pong companion slot on Phase-B miss
+          // (replacing any stale companion when a secondary binding changes) so alternating
+          // render-target inputs (e.g. taaA <-> taaB) converge to 100% bundle hits.
+          if (len===1 && targetSlots.length<MAX_TARGET_SLOTS) {
+            if (slot.alt) {
+              const oldAlt = slot.alt;
+              slot.alt = null; oldAlt.owner = null;
+              const idx = targetSlots.indexOf(oldAlt);
+              if (idx>=0) targetSlots.splice(idx,1);
+              releaseSlot(oldAlt);
+            }
+            slot.isAlt = true;
+            const fresh = {formatKey,len:1,firstObj:slot.firstObj,firstMat:slot.firstMat,firstGeo:slot.firstGeo,flip,
+              valid:false,streak:1,isAlt:false,alt:slot,owner:null,lastFrame:currentFrame,submitEpoch:0,gpuBundle:null,
+              uBuf:null,uOffset:0,uCapacity:0,uGen:0,uniformBytes:0,measuredUniformBytes:slot.measuredUniformBytes,
+              iBuf:null,iOffset:0,iCapacity:0,iGen:0,indirectWords:0,dynamicCounts:slot.dynamicCounts,
+              staticStats:null,fp:captureFingerprint(list,pos,1,slot.dynamicCounts),records:null,links:[]};
+            slot.owner = fresh;
+            targetSlots.push(fresh);
+            allBundleSlots.add(fresh);
+          } else {
+            commands.unlinkBundle(slot);
+            slot.valid = false; slot.streak = 0; slot.lastFrame = currentFrame;
+          }
           const itemF = list[pos+failedAt];
           encode(fillDrawScratch(itemF,itemF.material));
           itemF.object.onAfterRender?.(settings,scene,camera,itemF.geometry,itemF.material,itemF.group);
@@ -2355,8 +2425,22 @@ export function webgpuProgrammable(renderer,ctx,format) {
           pos = end;
           continue;
         }
+        // Single-draw companion check while primary slot is warming up for the alternate ping-pong phase.
+        let skippedFirstHook = false;
+        if (len===1 && slot.alt && slot.alt.valid) {
+          const item0 = list[pos];
+          if (!item0.reflectionPrepared) {
+            item0.object.onBeforeRender?.(settings,scene,camera,item0.geometry,item0.material,item0.group);
+            skippedFirstHook = true;
+          }
+          if (trySingleAlt(slot.alt,item0)) {
+            slot.lastFrame = currentFrame;
+            pos = end;
+            continue;
+          }
+        }
         if (!slot.valid && slot.streak>=1 && matchFingerprint(list,pos,len,slot.fp,flip,slot.flip,slot)) {
-          recordBundleChunk(slot,pos,len);
+          recordBundleChunk(slot,pos,len,skippedFirstHook);
           pos = end;
           continue;
         }
@@ -2369,7 +2453,18 @@ export function webgpuProgrammable(renderer,ctx,format) {
           measured = Math.ceil(measured/uniformAlign)*uniformAlign + size;
         });
         try {
-          for (let k=0;k<len;k++) emitDirectItem(list[pos+k]);
+          for (let k=0;k<len;k++) {
+            const it = list[pos+k];
+            if (skippedFirstHook && k===0) {
+              const d0 = fillDrawScratch(it,it.material);
+              encode(d0);
+              it.object.onAfterRender?.(settings,scene,camera,it.geometry,it.material,it.group);
+              bundleStats.directDraws++;
+              recordDrawStats(f.info,it,false);
+            } else {
+              emitDirectItem(it);
+            }
+          }
         } finally { commands.setUniformMeasure(null); }
         commands.unlinkBundle(slot);
         slot.valid = false;

@@ -73,12 +73,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // lighting parameters (matching the exact SKY_FACES & materialSky 6x3 layout).
 export const PROCEDURAL_SKY_PMREM_WGSL = /* wgsl */ `
 struct SkyPmremU {
-  sunDirMode: vec4f,   // xyz = normalized sun dir (Z-up), w = mode (0=land atmo, 1=space)
-  sunColorGain: vec4f, // rgb = linear sun color, w = sun disk intensity
-  zenithNight: vec4f,  // rgb = linear zenith sky color, w = nightFactor [0..1]
-  horizonHaze: vec4f,  // rgb = linear horizon/fog color, w = haze/cloud softness
-  groundWet: vec4f,    // rgb = linear ground bounce albedo, w = wet/ambient boost
-  dims: vec4u,         // x = faceSize, y = samples, z = 0, w = 0
+  sunDirMode: vec4f,    // xyz = normalized sun dir (Z-up), w = mode (0=land atmo, 1=space)
+  sunColorGain: vec4f,  // rgb = linear sun color, w = sun disk intensity
+  zenithNight: vec4f,   // rgb = linear zenith sky color, w = nightFactor [0..1]
+  horizonHaze: vec4f,   // rgb = linear horizon/fog color, w = haze/cloud softness
+  groundWet: vec4f,     // rgb = linear ground bounce albedo, w = wet/ambient boost
+  weatherMeta: vec4f,   // x = cloudCover [0..1], y = lightningFlash [0..1.6], z = stormMode [0..5], w = volcanicGlow [0..1]
+  flashDirPad: vec4f,   // xyz = lightning strike sky dir, w = unused
+  dims: vec4u,          // x = faceSize, y = samples, z = 0, w = 0
 }
 @group(0) @binding(0) var<uniform> U: SkyPmremU;
 @group(0) @binding(1) var dstAtlas: texture_storage_2d<rgba16float, write>;
@@ -110,18 +112,36 @@ fn evalSkyRadiance(dir: vec3f, rough: f32) -> vec3f {
     return max(vacuumBg + planetBounce + U.sunColorGain.rgb * (sunLobe + sunBroad), vec3f(0.0));
   }
   let nightK = clamp(U.zenithNight.w, 0.0, 1.0);
+  let cloudCover = clamp(U.weatherMeta.x, 0.0, 1.0);
+  let lightningFlash = max(U.weatherMeta.y, 0.0);
+  let volcanicGlow = clamp(U.weatherMeta.w, 0.0, 1.0);
   let elev = dir.z;
   let horizonBand = pow(1.0 - clamp(abs(elev), 0.0, 1.0), mix(3.2, 1.4, rough));
   let skyGrad = mix(U.horizonHaze.rgb, U.zenithNight.rgb, smoothstep(0.0, mix(0.68, 0.92, rough), max(elev, 0.0)));
-  // Forward Mie solar aureole + crisp HDR sun disk (broadens with PMREM roughness band).
+  // Storm-aware cloud deck modulation so wet surfaces, water & metals reflect overcast cloud banks.
+  let cWave = 0.5 + 0.5 * sin(dir.x * 5.2 + dir.y * 3.7) * cos(dir.y * 4.9 - dir.x * 2.8);
+  let stormBelly = mix(U.zenithNight.rgb * 0.42, U.horizonHaze.rgb * 0.55, 0.45 + 0.35 * cWave);
+  let cloudedSky = mix(skyGrad, mix(stormBelly, U.horizonHaze.rgb * 0.88, 0.35 * cWave), cloudCover * smoothstep(-0.04, 0.32, elev) * 0.72);
+  // Attenuate harsh sun disk under thick overcast / storm clouds.
+  let sunVis = clamp(1.0 - cloudCover * 0.86, 0.08, 1.0);
   let miePower = mix(28.0, 3.0, rough);
-  let mieHalo = pow(max(cosSun, 0.0), miePower) * mix(0.65, 0.22, rough);
+  let mieHalo = pow(max(cosSun, 0.0), miePower) * mix(0.65, 0.22, rough) * (0.28 + 0.72 * sunVis);
   let diskSharp = mix(180.0, 8.0, rough);
-  let sunDisk = pow(max(cosSun, 0.0), diskSharp) * mix(3.6, 0.42, rough) * U.sunColorGain.w * (1.0 - 0.72 * nightK);
-  let skyCol = skyGrad + U.horizonHaze.rgb * (horizonBand * 0.22) + U.sunColorGain.rgb * (mieHalo + sunDisk) * smoothstep(-0.18, 0.12, elev);
-  // Lower hemisphere: sunlit ground/soil bounce tinted by ambient sky + sun elevation.
+  let sunDisk = pow(max(cosSun, 0.0), diskSharp) * mix(3.6, 0.42, rough) * U.sunColorGain.w * sunVis * (1.0 - 0.72 * nightK);
+  // Optional volcanic / magma horizon underbelly reflection glow.
+  let magmaBand = vec3f(1.05, 0.24, 0.04) * (volcanicGlow * pow(1.0 - clamp(abs(elev - 0.08), 0.0, 1.0), 2.4) * 0.58);
+  // Optional directional sheet-lightning flash in the sky reflection hemisphere.
+  var flashTerm = vec3f(0.0);
+  if (lightningFlash > 0.01) {
+    let fDir = normalize(U.flashDirPad.xyz + vec3f(0.0, 0.0, 0.01));
+    let fCos = max(dot(dir, fDir), 0.0);
+    let fTint = mix(vec3f(0.74, 0.90, 1.35), vec3f(1.28, 0.68, 0.96), volcanicGlow);
+    flashTerm = fTint * (lightningFlash * (0.35 + 1.35 * pow(fCos, mix(4.5, 1.4, rough))) * smoothstep(-0.15, 0.25, elev));
+  }
+  let skyCol = cloudedSky + U.horizonHaze.rgb * (horizonBand * 0.22) + U.sunColorGain.rgb * (mieHalo + sunDisk) * smoothstep(-0.18, 0.12, elev) + magmaBand + flashTerm;
+  // Lower hemisphere: sunlit ground/soil bounce tinted by ambient sky + sun elevation + magma glow.
   let sunElev = clamp(sunDir.z, 0.08, 1.0);
-  let groundLit = U.groundWet.rgb * (U.zenithNight.rgb * 0.55 + U.sunColorGain.rgb * (sunElev * 0.72 * (1.0 - 0.85 * nightK)) + vec3f(0.02));
+  let groundLit = U.groundWet.rgb * (U.zenithNight.rgb * 0.55 + U.sunColorGain.rgb * (sunElev * 0.72 * sunVis * (1.0 - 0.85 * nightK)) + vec3f(0.02)) + vec3f(0.45, 0.10, 0.02) * (volcanicGlow * 0.45);
   let groundCol = mix(U.horizonHaze.rgb * 0.65, groundLit, smoothstep(0.0, -0.45, elev));
   let blendW = mix(0.04, 0.36, rough);
   return max(mix(groundCol, skyCol, smoothstep(-blendW, blendW, elev)), vec3f(0.0));
@@ -254,7 +274,7 @@ export class WebGpuIblSystem {
     this.brdfGenerated = false;
     this.skyDirty = true;
     this._lastSkySig = '';
-    this._skyBuf = new Float32Array(24);
+    this._skyBuf = new Float32Array(32);
     this._skyU32 = new Uint32Array(this._skyBuf.buffer);
     this._pmremU32 = new Uint32Array(4);
     this.init();
@@ -282,7 +302,7 @@ export class WebGpuIblSystem {
       });
       this.skyAtlasView = this.skyAtlasTex.createView();
 
-      this.skyUniform = d.createBuffer({ label: 'rt-ibl-sky-u', size: 96, usage: B.UNIFORM | B.COPY_DST });
+      this.skyUniform = d.createBuffer({ label: 'rt-ibl-sky-u', size: 128, usage: B.UNIFORM | B.COPY_DST });
       this.pmremUniform = d.createBuffer({ label: 'rt-ibl-pmrem-u', size: 16, usage: B.UNIFORM | B.COPY_DST });
 
       this.brdfBGL = d.createBindGroupLayout({
@@ -367,9 +387,14 @@ export class WebGpuIblSystem {
     const nightFactor = Math.max(0, Math.min(1, Number(opts.nightFactor) || 0));
     const sunGain = Number(opts.sunGain ?? 1.0);
     const wet = Math.max(0, Math.min(1, Number(opts.wetFactor) || 0));
+    const cloudCover = Math.max(0, Math.min(1, Number(opts.cloudCover) || 0));
+    const lightningFlash = Math.max(0, Math.min(1.6, Number(opts.lightningFlash) || 0));
+    const stormMode = Number(opts.stormMode) || 0;
+    const volcanicGlow = Math.max(0, Math.min(1, Number(opts.volcanicGlow) || 0));
+    const flashDir = opts.flashDir || [0, 0, 1];
 
     const q = v => Math.round((Number(v) || 0) * 50);
-    const sig = `${isSpace}:${q(sunDir[0])},${q(sunDir[1])},${q(sunDir[2])}:${q(sunCol[0])},${q(sunCol[1])},${q(sunCol[2])}:${q(zenith[0])},${q(zenith[1])},${q(zenith[2])}:${q(horizon[0])},${q(horizon[1])},${q(horizon[2])}:${q(ground[0])},${q(ground[1])},${q(ground[2])}:${q(nightFactor)}:${q(wet)}`;
+    const sig = `${isSpace}:${q(sunDir[0])},${q(sunDir[1])},${q(sunDir[2])}:${q(sunCol[0])},${q(sunCol[1])},${q(sunCol[2])}:${q(zenith[0])},${q(zenith[1])},${q(zenith[2])}:${q(horizon[0])},${q(horizon[1])},${q(horizon[2])}:${q(ground[0])},${q(ground[1])},${q(ground[2])}:${q(nightFactor)}:${q(wet)}:${q(cloudCover)}:${q(lightningFlash)}:${stormMode}:${q(volcanicGlow)}`;
     if (!this.skyDirty && sig === this._lastSkySig) return true;
     this._lastSkySig = sig;
     this.skyDirty = false;
@@ -380,10 +405,12 @@ export class WebGpuIblSystem {
     u[8] = zenith[0]; u[9] = zenith[1]; u[10] = zenith[2]; u[11] = nightFactor;
     u[12] = horizon[0]; u[13] = horizon[1]; u[14] = horizon[2]; u[15] = Number(opts.haze ?? 0.35);
     u[16] = ground[0]; u[17] = ground[1]; u[18] = ground[2]; u[19] = wet;
-    this._skyU32[20] = this.skyFaceSize;
-    this._skyU32[21] = IBL_PMREM_SAMPLES;
-    this._skyU32[22] = 0;
-    this._skyU32[23] = 0;
+    u[20] = cloudCover; u[21] = lightningFlash; u[22] = stormMode; u[23] = volcanicGlow;
+    u[24] = flashDir[0]; u[25] = flashDir[1]; u[26] = flashDir[2]; u[27] = 0;
+    this._skyU32[28] = this.skyFaceSize;
+    this._skyU32[29] = IBL_PMREM_SAMPLES;
+    this._skyU32[30] = 0;
+    this._skyU32[31] = 0;
     this.device.queue.writeBuffer(this.skyUniform, 0, u);
 
     const tw = opts.timestampWrites?.('rt-ibl-sky');

@@ -72,6 +72,6 @@ export declare class ClusteredForwardSystem {
   init(): void;
   setLights(list: readonly ClusteredLightSpec[]): number;
   setDecals(list: readonly ProjectedDecal[]): number;
-  dispatch(encoder: unknown, camera: Camera, options?: { timestampWrites?: unknown }): boolean;
+  dispatch(encoder: unknown, camera: Camera, options?: { timestampWrites?: unknown; forceDispatch?: boolean }): boolean;
   dispose(): void;
 }

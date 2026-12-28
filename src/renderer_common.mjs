@@ -71,6 +71,7 @@ export class RendererSettings {
     const opts = normalizeCanvasOptions(options);
     this.alpha = opts.alpha; this.isOffscreen = opts.offscreenCanvas;
     this.autoClear = options.autoClear ?? true;
+    this.frustumCulling = options.frustumCulling ?? false;
     this.outputColorSpace = options.outputColorSpace ?? 'srgb';
     this.clippingPlanes = options.clippingPlanes ?? [];
     this.localClippingEnabled = options.localClippingEnabled ?? false;
@@ -233,7 +234,9 @@ export function checkLayer(rt,face,mip = 0) {
 const morphIds = new WeakMap();
 let morphId = 0;
 export function geometryVersion(g) {
-  const version = g.version + (g.index?.version || 0) + Object.values(g.attributes).reduce((v,a) => v+a.version, 0);
+  let version = g.version + (g.index ? g.index.version : 0);
+  const attrs = g.attributes;
+  for (const k in attrs) version += attrs[k].version;
   const morph = g.morphAttributes;
   if (!morph?.position?.length) return version;
   const key = a => {
@@ -329,7 +332,20 @@ export function instancesFor(mesh) {
 // Common std140 / WGSL tail for fixed meshes and the built-in primitive shaders.
 // The negative view Z row gives eye depth for both perspective and orthographic cameras.
 export function effectData(m,renderer,scene,camera,data = new Float32Array(40),offset = 0) {
-  const fog = m.fog!==false && scene?.fog, color = fog?.color;
+  const fog = m.fog!==false ? scene?.fog : null;
+  const globalPlanes = renderer?.clippingPlanes;
+  const localPlanes = renderer?.localClippingEnabled ? m.clippingPlanes : null;
+  const hasGlobal = !!(globalPlanes && globalPlanes.length);
+  const hasLocal = !!(localPlanes && localPlanes.length);
+  if (!fog && !hasGlobal && !hasLocal) {
+    data[offset] = 0; data[offset+1] = 0; data[offset+2] = 0; data[offset+3] = 0;
+    data[offset+4] = 1; data[offset+5] = 1000; data[offset+6] = .00025;
+    data[offset+7] = +(m.vertexColors===true);
+    data[offset+8] = 0; data[offset+9] = 0; data[offset+10] = 0; data[offset+11] = 0;
+    data[offset+12] = 0; data[offset+13] = +(m.clipIntersection===true); data[offset+14] = 0; data[offset+15] = 0;
+    return data;
+  }
+  const color = fog?.color;
   const e = camera?.matrixWorldInverse.elements;
   data[offset] = color?.r ?? 0; data[offset+1] = color?.g ?? 0; data[offset+2] = color?.b ?? 0;
   data[offset+3] = fog?.isFogExp2 ? 2 : fog?.isFog ? 1 : 0;
@@ -337,13 +353,11 @@ export function effectData(m,renderer,scene,camera,data = new Float32Array(40),o
   data[offset+6] = fog?.density ?? .00025; data[offset+7] = +(m.vertexColors===true);
   if (e) { data[offset+8] = -e[2]; data[offset+9] = -e[6]; data[offset+10] = -e[10]; data[offset+11] = -e[14]; }
   let count = 0;
-  const globalPlanes = renderer?.clippingPlanes;
-  if (globalPlanes) for (let i = 0; i < globalPlanes.length && count < 6; i++) {
+  if (hasGlobal) for (let i = 0; i < globalPlanes.length && count < 6; i++) {
     const {normal,constant} = globalPlanes[i], p = offset+16+4*count++;
     data[p] = normal.x; data[p+1] = normal.y; data[p+2] = normal.z; data[p+3] = constant;
   }
-  const localPlanes = renderer?.localClippingEnabled && m.clippingPlanes;
-  if (localPlanes) for (let i = 0; i < localPlanes.length && count < 6; i++) {
+  if (hasLocal) for (let i = 0; i < localPlanes.length && count < 6; i++) {
     const {normal,constant} = localPlanes[i], p = offset+16+4*count++;
     data[p] = normal.x; data[p+1] = normal.y; data[p+2] = normal.z; data[p+3] = constant;
   }
@@ -351,9 +365,21 @@ export function effectData(m,renderer,scene,camera,data = new Float32Array(40),o
   return data;
 }
 const tempColor = new Color();
+function writeRgb(data, value, w, offset) {
+  if (value == null) { data[offset] = 1; data[offset + 1] = 1; data[offset + 2] = 1; }
+  else {
+    const c = value instanceof Color ? value : tempColor.set(value);
+    data[offset] = c.r; data[offset + 1] = c.g; data[offset + 2] = c.b;
+  }
+  data[offset + 3] = w;
+}
 export function objectData(mesh, data = new Float32Array(OBJECT_FLOATS), renderer, scene, camera) {
-  const m = mesh.material;
-  mesh.matrixWorld.toArray(data); m.color.toArray(data,16); data[19] = m.opacity;
+  const m = mesh.material, mw = mesh.matrixWorld.elements, mc = m.color;
+  data[0] = mw[0]; data[1] = mw[1]; data[2] = mw[2]; data[3] = mw[3];
+  data[4] = mw[4]; data[5] = mw[5]; data[6] = mw[6]; data[7] = mw[7];
+  data[8] = mw[8]; data[9] = mw[9]; data[10] = mw[10]; data[11] = mw[11];
+  data[12] = mw[12]; data[13] = mw[13]; data[14] = mw[14]; data[15] = mw[15];
+  data[16] = mc.r; data[17] = mc.g; data[18] = mc.b; data[19] = m.opacity;
   const em = m.emissive, ei = m.emissiveIntensity;
   data[20] = em.r*ei; data[21] = em.g*ei; data[22] = em.b*ei; data[23] = m.roughness;
   data[24] = m.metalness; data[25] = m.clearcoat; data[26] = m.clearcoatRoughness; data[27] = m.sheen;
@@ -362,44 +388,43 @@ export function objectData(mesh, data = new Float32Array(OBJECT_FLOATS), rendere
     m.isMeshDistanceMaterial ? 7 : m.isMeshMatcapMaterial ? 8 : m.isShadowMaterial ? 9 : 0;
   data[28] = m.transmission; data[29] = m.rim; data[30] = +mesh.receiveShadow; data[31] = kind;
   const hasNorm = live(m.normalMap);
-  data[32] = m.map?.repeat.x ?? 1; data[33] = m.map?.repeat.y ?? 1;
+  const uvTex = live(m.map) ? m.map : hasNorm ? m.normalMap : live(m.emissiveMap) ? m.emissiveMap : live(m.roughnessMap) ? m.roughnessMap : null;
+  data[32] = uvTex ? uvTex.repeat.x : 1; data[33] = uvTex ? uvTex.repeat.y : 1;
   data[34] = hasNorm ? m.normalScale.x : 0; data[35] = hasNorm ? m.normalScale.y : 0;
   effectData(m,renderer,scene,camera,data,36);
   // Each row is one vec4, in ObjectData order on both backends.
-  function rgb(value,w,offset) {
-    if (value==null) { data[offset] = 1; data[offset+1] = 1; data[offset+2] = 1; }
-    else {
-      const c = value instanceof Color ? value : tempColor.set(value);
-      data[offset] = c.r; data[offset+1] = c.g; data[offset+2] = c.b;
-    }
-    data[offset+3] = w;
-  }
   const disp = live(m.displacementMap), env = live(m.envMap) && m.envMap;
-  rgb(kind===3 ? m.specular : m.specularColor,kind===3 ? m.shininess : m.specularIntensity ?? 1,76);
+  writeRgb(data,kind===3 ? m.specular : m.specularColor,kind===3 ? m.shininess : m.specularIntensity ?? 1,76);
   data[80] = m.aoMapIntensity ?? 1; data[81] = live(m.lightMap) ? m.lightMapIntensity ?? 1 : 0;
   data[82] = live(m.bumpMap) ? m.bumpScale ?? 1 : 0; data[83] = m.alphaTest ?? 0;
   data[84] = +!!m.flatShading; data[85] = disp ? m.displacementScale ?? 1 : 0;
   data[86] = disp ? m.displacementBias ?? 0 : 0; data[87] = +!!live(auxiliary(m));
-  data[88] = m.referencePosition?.x ?? 0; data[89] = m.referencePosition?.y ?? 0;
-  data[90] = m.referencePosition?.z ?? 0; data[91] = m.nearDistance ?? 1;
+  const refP = m.referencePosition;
+  data[88] = refP ? refP.x : 0; data[89] = refP ? refP.y : 0;
+  data[90] = refP ? refP.z : 0; data[91] = m.nearDistance ?? 1;
   data[92] = m.farDistance ?? 1000; data[93] = m.depthPacking ?? 3200;
-  data[94] = env ? env.isCubeTexture ? 2 : 1 : 0; data[95] = m.envMapIntensity ?? m.reflectivity ?? 1;
+  data[94] = env ? (env.isCubeTexture ? 2 : 1) : 0; data[95] = m.envMapIntensity ?? m.reflectivity ?? 1;
   data[96] = m.ior ?? 1.5; data[97] = m.thickness ?? 0; data[98] = m.dispersion ?? 0;
   data[99] = Number.isFinite(m.attenuationDistance) ? m.attenuationDistance : 0;
-  rgb(m.attenuationColor,m.sheenRoughness ?? 1,100); rgb(m.sheenColor ?? m.color,m.anisotropy ?? 0,104);
+  writeRgb(data,m.attenuationColor,m.sheenRoughness ?? 1,100); writeRgb(data,m.sheenColor ?? mc,m.anisotropy ?? 0,104);
   data[108] = m.iridescence ?? 0; data[109] = m.iridescenceIOR ?? 1.3;
-  data[110] = m.iridescenceThicknessRange?.[0] ?? 100; data[111] = m.iridescenceThicknessRange?.[1] ?? 400;
-  data[112] = m.anisotropyRotation ?? 0; data[113] = 0; data[114] = 0; data[115] = 0;
-  const influences = mesh.morphTargetInfluences, targets = mesh.geometry?.morphAttributes?.position;
-  if (targets?.length && influences) {
+  const iridR = m.iridescenceThicknessRange;
+  data[110] = iridR ? iridR[0] : 100; data[111] = iridR ? iridR[1] : 400;
+  data[112] = m.anisotropyRotation ?? 0; data[113] = 0; data[114] = uvTex ? uvTex.offset.x : 0; data[115] = uvTex ? uvTex.offset.y : 0;
+  const targets = mesh.geometry?.morphAttributes?.position;
+  if (targets && targets.length && mesh.morphTargetInfluences) {
+    const influences = mesh.morphTargetInfluences;
     const active = targets.map((_,i) => i).filter(i => influences[i]).sort((a,b) => Math.abs(influences[b])-Math.abs(influences[a])).slice(0,8);
     data[113] = active.length;
-    active.forEach((index,i) => { data[116+i] = influences[index]; data[124+i] = index*mesh.geometry.attributes.position.count; });
+    const vCount = mesh.geometry.attributes.position.count;
+    for (let i = 0; i < active.length; i++) { data[116+i] = influences[active[i]]; data[124+i] = active[i]*vCount; }
   }
   return data;
 }
-const positionOf = node => new Vector3().setFromMatrixPosition(node.matrixWorld);
-function targetOf(light) { return light.target.parent ? positionOf(light.target) : light.target.position; }
+const lightPosScratch = new Vector3(), lightTargetScratch = new Vector3(), lightAxisScratch = new Vector3(), shadowTargetScratch = new Vector3();
+const shadowMatrixScratch = new Matrix4(), projScratch = new Matrix4();
+const positionInto = (node, out) => out.setFromMatrixPosition(node.matrixWorld);
+function targetInto(light, out) { return light.target.parent ? positionInto(light.target, out) : out.copy(light.target.position); }
 function addColor(data, i, c, intensity) {
   data[i] += c.r*intensity; data[i+1] += c.g*intensity; data[i+2] += c.b*intensity;
 }
@@ -420,9 +445,9 @@ export function collectScene(scene,camera,renderer = null) {
 // faces are ordered +X,-X,+Y,-Y,+Z,-Z; the fragment shader chooses the dominant axis.
 // Built-in PBR and shadow passes use [0,1] clip depth on both APIs; GL converts
 // [0,1] -> [-1,1] in its vertex shader. Map [-1,1] cameras cleanly at the boundary.
-export function projectionZeroToOne(camera) {
-  if (camera.depthClip === 'zero-to-one') return camera.projectionMatrix;
-  const m = camera.projectionMatrix.clone(), e = m.elements;
+export function projectionZeroToOne(camera, out = null) {
+  if (camera.depthClip === 'zero-to-one') return out ? out.copy(camera.projectionMatrix) : camera.projectionMatrix;
+  const m = out ? out.copy(camera.projectionMatrix) : camera.projectionMatrix.clone(), e = m.elements;
   for (let i = 2; i < 16; i += 4) e[i] = .5*(e[i]+e[i+1]);
   return m;
 }
@@ -436,27 +461,46 @@ function shadowFaces(light,kind,position,index,faces,data,offset) {
     camera.far = far; camera.aspect = 1;
   }
   camera.position.copy(position); camera.updateProjectionMatrix();
-  data.set([faces.length+1,shadow.bias ?? -.00008],offset+14);
-  data.set([near,far,shadow.normalBias ?? .009,shadow.intensity ?? 1],offset+24);
+  data[offset+14] = faces.length+1; data[offset+15] = shadow.bias ?? -.00008;
+  data[offset+24] = near; data[offset+25] = far; data[offset+26] = shadow.normalBias ?? .009; data[offset+27] = shadow.intensity ?? 1;
   for (let face=0;face<(point ? 6 : 1);face++) {
     if (point) camera.up.set(0,Math.abs(axes[face][1]) ? 0 : 1,Math.abs(axes[face][1]));
-    camera.lookAt(point ? new Vector3(...axes[face]).add(position) : targetOf(light)); camera.updateMatrixWorld();
-    const matrix = new Matrix4().multiplyMatrices(projectionZeroToOne(camera),camera.matrixWorldInverse);
-    shadow.matrix?.copy(matrix);
-    matrix.toArray(data,MATRICES+faces.length*16); faces.push({index:faces.length,light:index});
+    if (point) shadowTargetScratch.set(axes[face][0]+position.x,axes[face][1]+position.y,axes[face][2]+position.z);
+    else targetInto(light,shadowTargetScratch);
+    camera.lookAt(shadowTargetScratch); camera.updateMatrixWorld();
+    shadowMatrixScratch.multiplyMatrices(projectionZeroToOne(camera,projScratch),camera.matrixWorldInverse);
+    shadow.matrix?.copy(shadowMatrixScratch);
+    shadowMatrixScratch.toArray(data,MATRICES+faces.length*16); faces.push({index:faces.length,light:index});
   }
 }
 // Called after prepareGroups so ranged and mixed-material meshes participate too.
 export function finishFrame(f,settings) {
   const {shadowMap} = settings;
-  f.casters = f.faces.length ? f.all.filter(o => o.castShadow) : [];
-  f.info.shadows = !!f.casters.length; f.data[35] = +f.info.shadows;
+  const all = f.all, hasFaces = f.faces.length > 0;
+  let casters = f.casters, hasTrans = false;
+  if (f._castersReady && all.length === f._baseAllLen) {
+    hasTrans = f._hasTransmission;
+  } else {
+    casters = [];
+    for (let i = 0; i < all.length; i++) {
+      const o = all[i];
+      if (hasFaces && o.castShadow) casters.push(o);
+      if (o.material.transmission > 0) hasTrans = true;
+    }
+    f.casters = casters;
+  }
+  f.info.shadows = !!casters.length; f.data[35] = +f.info.shadows;
   f.updateShadows = f.info.shadows && (shadowMap.autoUpdate!==false || shadowMap.needsUpdate);
   if (f.updateShadows) shadowMap.needsUpdate = false;
-  f.hasTransmission = f.all.some(o => o.material.transmission>0);
-  if (f.hasTransmission) {
-    f.transmission = f.opaque.filter(o => o.material.transmission>0);
-    f.opaque = f.opaque.filter(o => !(o.material.transmission>0));
+  f.hasTransmission = hasTrans;
+  if (hasTrans) {
+    const trans = [], opq = [];
+    for (let i = 0; i < f.opaque.length; i++) {
+      const o = f.opaque[i];
+      if (o.material.transmission > 0) trans.push(o); else opq.push(o);
+    }
+    f.transmission = trans;
+    f.opaque = opq;
     // Transparent glass still belongs to the back-to-front alpha pass. Only
     // opaque programmable draws should appear in the refraction source.
     f.opaquePrograms = {info:f.info}; f.transparentPrograms = {info:f.info};
@@ -478,28 +522,86 @@ export function orderedDraws(list,copy=false) {
   }
   return list;
 }
-const vpScratch = new Matrix4(), posScratch = new Vector3();
+const vpScratch = new Matrix4(), posScratch = new Vector3(), defaultBeforeRender = Object3D.prototype.onBeforeRender;
+const traverseStack = [], frustumPlanes = new Float32Array(24);
+function extractZ01Frustum(m, out) {
+  const setP = (idx, a, b, c, d) => {
+    const inv = 1 / (Math.hypot(a, b, c) || 1);
+    out[idx] = a * inv; out[idx + 1] = b * inv; out[idx + 2] = c * inv; out[idx + 3] = d * inv;
+  };
+  setP(0,  m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]); // left
+  setP(4,  m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]); // right
+  setP(8,  m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]); // bottom
+  setP(12, m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]); // top
+  setP(16, m[2],        m[6],        m[10],         m[14]);         // near (z >= 0)
+  setP(20, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]); // far  (z <= w)
+}
+function meshInFrustum(o, geometry, material, planes) {
+  if (o.frustumCulled === false || o.isInstancedMesh || o.isSkinnedMesh || o.isBatchedMesh) return true;
+  const pos = geometry.attributes?.position;
+  if (!pos || geometry.morphAttributes?.position?.length || material?.displacementMap) return true;
+  if (!geometry.boundingSphere || geometry._bsVer !== pos.version) {
+    geometry.computeBoundingSphere();
+    geometry._bsVer = pos.version;
+  }
+  const bs = geometry.boundingSphere;
+  if (!bs || !(bs.radius > 0)) return true;
+  const e = o.matrixWorld.elements, c = bs.center;
+  const wx = e[0]*c.x + e[4]*c.y + e[8]*c.z + e[12];
+  const wy = e[1]*c.x + e[5]*c.y + e[9]*c.z + e[13];
+  const wz = e[2]*c.x + e[6]*c.y + e[10]*c.z + e[14];
+  const s0 = e[0]*e[0] + e[1]*e[1] + e[2]*e[2];
+  const s1 = e[4]*e[4] + e[5]*e[5] + e[6]*e[6];
+  const s2 = e[8]*e[8] + e[9]*e[9] + e[10]*e[10];
+  const r = bs.radius * Math.sqrt(Math.max(s0, s1, s2));
+  for (let p = 0; p < 24; p += 4) {
+    if (planes[p]*wx + planes[p+1]*wy + planes[p+2]*wz + planes[p+3] < -r) return false;
+  }
+  return true;
+}
 export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, deferHooks = false, programmableOnly = false) {
   if (scene.matrixWorldAutoUpdate !== false) scene.updateMatrixWorld();
   if (!camera.parent) camera.updateMatrixWorld();
   else if (camera.parent !== scene) camera.updateWorldMatrix(true,false);
-  const data = programmableOnly ? null : new Float32Array(FRAME_FLOATS), direct = [], opaque = [], transparent = [];
+  let data = null;
+  if (!programmableOnly) {
+    if (renderer) {
+      data = renderer._frameData ??= new Float32Array(FRAME_FLOATS);
+      data.fill(0, 36, MATRICES);
+    } else data = new Float32Array(FRAME_FLOATS);
+  }
+  const direct = [], opaque = [], transparent = [], offscreenCasters = [];
   const shaderDraws = [], groupedDraws = [], points = [], lines = [], sprites = [];
+  const doFrustumCull = !programmableOnly && !!renderer?.frustumCulling;
   if (data) {
     data[43] = maxMip; // ground.w: negative disables specular IBL in both backends.
-    vpScratch.multiplyMatrices(projectionZeroToOne(camera), camera.matrixWorldInverse).toArray(data);
+    vpScratch.multiplyMatrices(projectionZeroToOne(camera,projScratch), camera.matrixWorldInverse).toArray(data);
+    if (doFrustumCull) extractZ01Frustum(vpScratch.elements, frustumPlanes);
     camera.matrixWorldInverse.toArray(data,16);
     posScratch.setFromMatrixPosition(camera.matrixWorld).toArray(data,32);
   }
-  scene.traverseVisible(o => {
+  const isWebGPU = renderer?.backend === 'webgpu';
+  const camMask = camera.layers.mask;
+  traverseStack.length = 0;
+  if (scene.visible !== false) traverseStack.push(scene);
+  while (traverseStack.length) {
+    const o = traverseStack.pop();
+    const ch = o.children;
+    for (let ci = ch.length - 1; ci >= 0; ci--) if (ch[ci].visible !== false) traverseStack.push(ch[ci]);
     if (o.isLOD && o.autoUpdate!==false && typeof o.update==='function') o.update(camera);
-    if (o.layers && !o.layers.test(camera.layers)) return;
+    if (o.layers && (o.layers.mask & camMask) === 0) continue;
     if (o.isMesh || o.isPoints || o.isLine || o.isLineLoop || o.isSprite) {
       const {material,geometry} = o;
-      if (!material || material.isDisposed || material.visible === false || geometry?.isDisposed) return;
-      const instances = o.isBatchedMesh ? collectBatch(o) : instanceCount(o);
-      if (instances <= 0 || geometry?.drawRange?.count === 0) return;
-      if (!programmableOnly) {
+      if (!material || material.isDisposed || material.visible === false || geometry?.isDisposed) continue;
+      const instances = o.isInstancedMesh ? o.count : (o.isBatchedMesh ? collectBatch(o) : (geometry?.isInstancedBufferGeometry ? instanceCount(o) : 1));
+      if (instances <= 0 || geometry?.drawRange?.count === 0) continue;
+      if (doFrustumCull && o.isMesh && !Array.isArray(material) && !material.isShaderMaterial &&
+          !meshInFrustum(o, geometry, material, frustumPlanes)) {
+        if (shadows && o.castShadow) offscreenCasters.push(o);
+        continue;
+      }
+      const hasBefore = o.onBeforeRender && o.onBeforeRender !== defaultBeforeRender;
+      if (!programmableOnly && (!isWebGPU || hasBefore || material.isShaderMaterial || Array.isArray(material))) {
         o.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse,o.matrixWorld);
         o.normalMatrix.getNormalMatrix(o.modelViewMatrix);
       }
@@ -514,7 +616,7 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
           if (count!==undefined) {
             if (count>0 && Number.isFinite(count)) shaderDraws.push({object:o,mesh:o,geometry,group:null,material,
               materialIndex:0,start:0,count,instanceCount:instances});
-            return;
+            continue;
           }
         }
         for (const draw of geometry.drawGroups(material)) {
@@ -523,7 +625,7 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
           list.push({object:o,mesh:o,geometry,...draw,instanceCount:instances});
         }
       } else {
-        if (!deferHooks || o.isMesh) o.onBeforeRender?.(renderer,scene,camera,geometry,material,null);
+        if ((!deferHooks || o.isMesh) && hasBefore) o.onBeforeRender(renderer,scene,camera,geometry,material,null);
         if (o.isPoints) points.push(o);
         else if (o.isLine || o.isLineLoop) lines.push(o);
         else if (o.isSprite) sprites.push(o);
@@ -531,9 +633,9 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
           o._depth = -posScratch.setFromMatrixPosition(o.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z; transparent.push(o);
         } else opaque.push(o);
       }
-      return;
+      continue;
     }
-    if (!data || !o.isLight) return;
+    if (!data || !o.isLight) continue;
     if (o.isLightProbe) {
       o.sh.coefficients.forEach(({x,y,z},i) => {
         const j = PROBE+4*i; data[j] += x*o.intensity; data[j+1] += y*o.intensity; data[j+2] += z*o.intensity;
@@ -541,7 +643,7 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
     } else if (o.isHemisphereLight || o.isAmbientLight) {
       addColor(data,36,o.color,o.intensity); addColor(data,40,o.groundColor || o.color,o.intensity);
     } else direct.push(o);
-  });
+  }
   if (transparent.length>1) transparent.sort(byDepth);
   if (opaque.length>1) opaque.sort(byOrder);
   if (points.length>1) points.sort(byOrder);
@@ -552,31 +654,40 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
   if (data) {
     data[39] = Math.min(MAX_LIGHTS,direct.length);
     for (let i = 0; i < data[39]; i++) {
-      const l = direct[i], p = positionOf(l), offset = 44+i*LIGHT_FLOATS;
+      const l = direct[i], p = positionInto(l,lightPosScratch), offset = 44+i*LIGHT_FLOATS;
       const kind = l.isDirectionalLight ? 0 : l.isSpotLight ? 2 : l.isRectAreaLight ? 3 : 1;
-      const axis = l.target ? p.clone().sub(targetOf(l)).normalize() : new Vector3().fromArray(l.matrixWorld.elements,8).normalize();
-      (kind === 0 ? axis : p).toArray(data,offset); data[offset+3] = kind;
+      if (l.target) lightAxisScratch.copy(p).sub(targetInto(l,lightTargetScratch)).normalize();
+      else lightAxisScratch.fromArray(l.matrixWorld.elements,8).normalize();
+      (kind === 0 ? lightAxisScratch : p).toArray(data,offset); data[offset+3] = kind;
       addColor(data,offset+4,l.color,l.intensity); data[offset+7] = l.distance || 0;
-      axis.toArray(data,offset+8); data[offset+11] = Math.cos(l.angle ?? 0);
+      lightAxisScratch.toArray(data,offset+8); data[offset+11] = Math.cos(l.angle ?? 0);
       data[offset+12] = l.isSpotLight ? Math.cos(l.angle*(1-l.penumbra)) : 0;
       data[offset+13] = l.decay ?? 2;
       if (kind===3) {
-        for (const [j,size] of [l.width,l.height].entries()) {
-          new Vector3().fromArray(l.matrixWorld.elements,4*j).normalize().multiplyScalar(size*.5).toArray(data,offset+16+4*j);
+        for (let j = 0; j < 2; j++) {
+          const sz = j === 0 ? l.width : l.height;
+          lightTargetScratch.fromArray(l.matrixWorld.elements,4*j).normalize().multiplyScalar(sz*.5).toArray(data,offset+16+4*j);
         }
       } else if (shadows && l.castShadow) shadowFaces(l,kind,p,i,faces,data,offset);
     }
     const grid = Math.ceil(Math.sqrt(faces.length)) || 1, tile = Math.floor(SHADOW_SIZE/grid);
-    data.set([renderer?.shadowMapType ?? renderer?.shadowMap?.type ?? 1,grid,tile,+!!camera.isOrthographicCamera],ATLAS);
+    data[ATLAS] = renderer?.shadowMapType ?? renderer?.shadowMap?.type ?? 1;
+    data[ATLAS+1] = grid; data[ATLAS+2] = tile; data[ATLAS+3] = +!!camera.isOrthographicCamera;
     for (const face of faces) {
       face.x = face.index%grid*tile; face.y = Math.floor(face.index/grid)*tile; face.size = tile;
     }
   }
-  const all = opaque.concat(transparent), casters = faces.length ? all.filter(o => o.castShadow) : [];
+  const all = transparent.length ? opaque.concat(transparent) : opaque.slice();
+  const casters = [];
+  let hasTrans = false;
   const info = { drawCalls: 0, triangles: 0, shadowDraws: 0, indirectDraws: 0, skinnedDraws: 0,
-    transparency: !!transparent.length, skinning: all.some(o => o.isSkinnedMesh), shadows: !!casters.length, bloom: false };
-  for (const o of all) {
-    if (o.isSkinnedMesh) info.skinnedDraws++;
+    transparency: !!transparent.length, skinning: false, shadows: false, bloom: false };
+  const hasFaces = faces.length > 0;
+  for (let idx = 0; idx < all.length; idx++) {
+    const o = all[idx];
+    if (hasFaces && o.castShadow) casters.push(o);
+    if (o.material.transmission > 0) hasTrans = true;
+    if (o.isSkinnedMesh) { info.skinnedDraws++; info.skinning = true; }
     if (o.isBatchedMesh) {
       for (const range of o.batchRanges) {
         info.triangles += range.count*range.instanceCount/3; info.drawCalls++;
@@ -586,15 +697,20 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
       for (let i = 0; i < cmd.byteLength; i += 20) info.triangles += view.getUint32(i,true)*view.getUint32(i+4,true)/3;
       info.drawCalls += cmd.byteLength/20;
     } else {
-      info.triangles += (o.geometry.index?.count ?? o.geometry.attributes.position.count)*(o.count ?? 1)/3;
+      info.triangles += (o.geometry.index ? o.geometry.index.count : o.geometry.attributes.position.count)*(o.count ?? 1)/3;
       info.drawCalls++;
     }
   }
-  if (data) data[35] = +!!casters.length;
+  if (hasFaces && offscreenCasters.length) {
+    for (let i = 0; i < offscreenCasters.length; i++) casters.push(offscreenCasters[i]);
+  }
+  info.shadows = !!casters.length;
+  if (data) data[35] = +info.shadows;
   const bg = scene.background, backdrop = bg?.isTexture || bg?.isCubeTexture ? bg : null;
   const background = bg?.r!==undefined ? [bg.r,bg.g,bg.b] : bg?.toArray?.() ?? null;
-  return { data, opaque, transparent, all, casters, faces, info, background, backdrop,
-    shaderDraws, groupedDraws, points, lines, sprites };
+  return { data, opaque, transparent, all, casters, offscreenCasters, faces, info, background, backdrop,
+    shaderDraws, groupedDraws, points, lines, sprites,
+    _castersReady: true, _baseAllLen: all.length, _hasTransmission: hasTrans };
 }
 
 const emptyList = Object.freeze([]);

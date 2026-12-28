@@ -732,3 +732,76 @@ test('GPURenderBundle replay skips GPU writeBuffer uploads when uniform bytes ar
     gpu.restore();
   }
 });
+
+test('GPURenderBundle ping-pong single-draw companion converges to 100% hits and recovers when a secondary texture swaps', () => {
+  const gpu = makeMockWebGPU();
+  try {
+    const engine = Object.assign(new RendererSettings(), { backend: 'webgpu', device: gpu.device, domElement: { width: 128, height: 128 } });
+    const pipeline = webgpuProgrammable(engine, {}, 'rgba8unorm');
+    const wgsl = `
+      @group(0) @binding(0) var srcT: texture_2d<f32>;
+      @group(0) @binding(1) var srcS: sampler;
+      @group(0) @binding(2) var auxT: texture_2d<f32>;
+      @vertex fn vs(@location(0) position: vec3f) -> @builtin(position) vec4f { return vec4f(position, 1.0); }
+      @fragment fn fs() -> @location(0) vec4f { return textureSample(srcT, srcS, vec2f(0.5)) + textureSample(auxT, srcS, vec2f(0.5)); }
+    `;
+    const texA = new T.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+    const texB = new T.DataTexture(new Uint8Array([0, 255, 0, 255]), 1, 1);
+    const aux1 = new T.DataTexture(new Uint8Array([0, 0, 255, 255]), 1, 1);
+    const aux2 = new T.DataTexture(new Uint8Array([255, 255, 0, 255]), 1, 1);
+    let curAux = aux1;
+    const mat = new T.ShaderMaterial({ wgsl });
+    mat.bindings = { srcT: texA, srcS: undefined, auxT: curAux };
+    const g = new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(new Float32Array([0,0,0, 1,0,0, 0,1,0]), 3)).setIndex([0,1,2]);
+    const quad = new T.Mesh(g, mat);
+    let phase = 0, hookCalls = 0;
+    quad.onBeforeRender = () => {
+      hookCalls++;
+      mat.bindings.srcT = (phase & 1) === 0 ? texA : texB;
+      mat.bindings.auxT = curAux;
+      mat.bindingRevision++;
+    };
+    const scene = new T.Scene();
+    scene.add(quad);
+    const camera = new T.PerspectiveCamera();
+    const rt = new T.RenderTarget(64, 64);
+    const target = { format: 'rgba8unorm', samples: 1, depth: false, rt };
+    const runQuad = () => {
+      engine.beginFrame();
+      const f = frameFor(scene, camera, false, -1, engine, true, true);
+      const pass = gpu.makePass();
+      pipeline.draw(pass, target, f, engine, scene, camera);
+      engine.endFrame();
+      phase++;
+      return pass;
+    };
+    for (let i = 0; i < 6; i++) runQuad();
+    const rec6 = pipeline.bundleStats.records, pb6 = pipeline.bundleStats.phaseBMisses, hit6 = pipeline.bundleStats.hits;
+    for (let i = 0; i < 8; i++) {
+      const p = runQuad();
+      assert.equal(p.calls.executeBundles, 1, `ping-pong steady frame ${i} must execute cached bundle`);
+    }
+    assert.equal(pipeline.bundleStats.records, rec6, 'ping-pong companion eliminates further bundle re-records');
+    assert.equal(pipeline.bundleStats.phaseBMisses, pb6, 'ping-pong companion eliminates further Phase-B misses');
+    assert.equal(pipeline.bundleStats.hits, hit6 + 8, 'every ping-pong steady frame hits');
+    assert.equal(hookCalls, 14, 'onBeforeRender runs exactly once per frame across primary and alt slots');
+
+    // Swap secondary texture (e.g. occluded-glow mask turning on after warmup): stale alt is replaced and re-converges to 100% hits!
+    curAux = aux2;
+    for (let i = 0; i < 6; i++) runQuad();
+    const rec2 = pipeline.bundleStats.records, pb2 = pipeline.bundleStats.phaseBMisses, hit2 = pipeline.bundleStats.hits;
+    for (let i = 0; i < 8; i++) {
+      const p = runQuad();
+      assert.equal(p.calls.executeBundles, 1, `post-swap ping-pong frame ${i} must execute cached bundle`);
+    }
+    assert.equal(pipeline.bundleStats.records, rec2, 'post-swap companion re-converges with zero extra records');
+    assert.equal(pipeline.bundleStats.phaseBMisses, pb2, 'post-swap companion re-converges with zero extra Phase-B misses');
+    assert.equal(pipeline.bundleStats.hits, hit2 + 8, 'every post-swap steady frame hits');
+    assert.equal(hookCalls, 28, 'onBeforeRender stays strictly once per frame');
+
+    rt.dispose();
+    pipeline.dispose();
+  } finally {
+    gpu.restore();
+  }
+});

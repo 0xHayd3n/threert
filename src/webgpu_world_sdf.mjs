@@ -446,6 +446,7 @@ export class WorldSdfLighting {
     }
     this.sdf.dirtyZMin = 0;
     this.sdf.dirtyZMax = sdf.nz - 1;
+    this._hasDispatched = false;
     this.uploadDirty();
     return true;
   }
@@ -493,7 +494,7 @@ export class WorldSdfLighting {
       });
       this.soilView = view;
     }
-    this.uploadDirty();
+    const hadDirty = this.uploadDirty();
     const u = this.uniformData;
     const s = this.sdf;
     u[0] = s.origin[0]; u[1] = s.origin[1]; u[2] = s.origin[2]; u[3] = s.sdfMin;
@@ -523,6 +524,18 @@ export class WorldSdfLighting {
         u[cOff] = u[cOff + 1] = u[cOff + 2] = u[cOff + 3] = 0;
       }
     }
+    let unchanged = !hadDirty && this._hasDispatched && !opts.forceDispatch && this._lastSoilView === view && this._lastUniform;
+    if (unchanged) {
+      const prev = this._lastUniform;
+      for (let i = 0; i < u.length; i++) if (prev[i] !== u[i]) { unchanged = false; break; }
+    }
+    if (unchanged) {
+      this.localSoil = local;
+      return true;
+    }
+    (this._lastUniform ??= new Float32Array(u.length)).set(u);
+    this._lastSoilView = view;
+    this._hasDispatched = true;
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
     const tw = opts.timestampWrites?.('world-sdf-gi');
     const pass = encoder.beginComputePass(tw ? { label: 'world-sdf-gi', timestampWrites: tw } : { label: 'world-sdf-gi' });
@@ -537,6 +550,9 @@ export class WorldSdfLighting {
   dispose() {
     this.disposed = true;
     this.enabled = false;
+    this._hasDispatched = false;
+    this._lastSoilView = null;
+    this._lastUniform = null;
     this.uniformBuf?.destroy();
     this.sdfTex?.destroy();
     this.giTex?.destroy();

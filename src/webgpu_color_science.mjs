@@ -264,12 +264,8 @@ struct PhotorealMicroResult {
   albedoScale: f32,
 }
 
-// Rotation-invariant Mikkelsen screen-space height-gradient perturbation (uniform control flow).
-fn rtPerturbFromHeight(nIn: vec3f, worldPos: vec3f, h: f32, strength: f32) -> vec3f {
-  let dPdx = dpdx(worldPos);
-  let dPdy = dpdy(worldPos);
-  let dHdx = dpdx(h);
-  let dHdy = dpdy(h);
+// Rotation-invariant Mikkelsen screen-space height-gradient perturbation from precomputed derivatives.
+fn rtPerturbFromGrad(nIn: vec3f, dPdx: vec3f, dPdy: vec3f, dHdx: f32, dHdy: f32, strength: f32) -> vec3f {
   let r1 = cross(dPdy, nIn);
   let r2 = cross(nIn, dPdx);
   let det = dot(dPdx, r1);
@@ -280,28 +276,50 @@ fn rtPerturbFromHeight(nIn: vec3f, worldPos: vec3f, h: f32, strength: f32) -> ve
   return select(nIn, nPerturbed, dot(nPerturbed, nIn) > 0.25);
 }
 
-// Object-space triplanar durasteel hull/armor micro-normal, seam cavity AO, and roughness tone.
+// Rotation-invariant Mikkelsen screen-space height-gradient perturbation (uniform control flow).
+fn rtPerturbFromHeight(nIn: vec3f, worldPos: vec3f, h: f32, strength: f32) -> vec3f {
+  let dPdx = dpdx(worldPos);
+  let dPdy = dpdy(worldPos);
+  let dHdx = dpdx(h);
+  let dHdy = dpdy(h);
+  return rtPerturbFromGrad(nIn, dPdx, dPdy, dHdx, dHdy, strength);
+}
+
+// Object-space triplanar metal hull/armor micro-normal, seam cavity AO, and roughness tone.
 // 100% locked to rotating/instanced meshes via object-space triplanar + Mikkelsen surfGrad.
+// Derivative ops stay strictly in uniform control flow while distant & grazing planes skip ALU.
 fn evalHullMicroDetail(objPos: vec3f, worldPos: vec3f, nIn: vec3f, panelScale: f32, strength: f32) -> PhotorealMicroResult {
   let p = objPos * panelScale;
   let fp = fwidth(p);
-  let maxFp = max(fp.x, max(fp.y, fp.z));
-  let fade = (1.0 - smoothstep(0.05, 0.24, maxFp)) * strength;
-  // Compute object-space face normal in uniform control flow for rotation-invariant triplanar weights.
+  let dPdx = dpdx(worldPos);
+  let dPdy = dpdy(worldPos);
   let dOdx = dpdx(objPos);
   let dOdy = dpdy(objPos);
-  let objN = normalize(cross(dOdx, dOdy) + vec3f(1e-6, 1e-6, 1e-5));
-  let wRaw = pow(max(abs(objN), vec3f(0.001)), vec3f(4.0));
-  let w = wRaw / max(wRaw.x + wRaw.y + wRaw.z, 0.001);
-
-  let px = rtEvalPlatePlane(p.yz, fp.yz);
-  let py = rtEvalPlatePlane(p.xz, fp.xz);
-  let pz = rtEvalPlatePlane(p.xy, fp.xy);
-
-  let h = (px.x * w.x + py.x * w.y + pz.x * w.z) * fade;
-  let nOut = rtPerturbFromHeight(nIn, worldPos, h, 0.36 * fade);
-  let cavity = mix(1.0, px.y * w.x + py.y * w.y + pz.y * w.z, fade);
-  let tone = (px.z * w.x + py.z * w.y + pz.z * w.z) * fade;
+  let maxFp = max(fp.x, max(fp.y, fp.z));
+  let fade = (1.0 - smoothstep(0.05, 0.24, maxFp)) * strength;
+  var h = 0.0;
+  var cavRaw = 1.0;
+  var toneRaw = 0.0;
+  if (fade > 0.005) {
+    let objN = normalize(cross(dOdx, dOdy) + vec3f(1e-6, 1e-6, 1e-5));
+    let wRaw = pow(max(abs(objN), vec3f(0.001)), vec3f(4.0));
+    let w = wRaw / max(wRaw.x + wRaw.y + wRaw.z, 0.001);
+    var acc = vec3f(0.0);
+    var wSum = 0.0;
+    if (w.x > 0.04) { acc += rtEvalPlatePlane(p.yz, fp.yz) * w.x; wSum += w.x; }
+    if (w.y > 0.04) { acc += rtEvalPlatePlane(p.xz, fp.xz) * w.y; wSum += w.y; }
+    if (w.z > 0.04) { acc += rtEvalPlatePlane(p.xy, fp.xy) * w.z; wSum += w.z; }
+    let avg = acc / max(wSum, 0.001);
+    h = avg.x * fade;
+    cavRaw = avg.y;
+    toneRaw = avg.z;
+  }
+  let dHdx = dpdx(h);
+  let dHdy = dpdy(h);
+  if (fade <= 0.005) { return PhotorealMicroResult(nIn, 1.0, 0.0, 1.0); }
+  let nOut = rtPerturbFromGrad(nIn, dPdx, dPdy, dHdx, dHdy, 0.36 * fade);
+  let cavity = mix(1.0, cavRaw, fade);
+  let tone = toneRaw * fade;
   return PhotorealMicroResult(nOut, cavity, clamp(tone * 0.22 + (1.0 - cavity) * 0.28, -0.20, 0.28), clamp(1.0 + tone * 0.17, 0.82, 1.18));
 }
 
@@ -321,17 +339,30 @@ fn rtRockHeight2(uv: vec2f) -> f32 {
 fn evalRockMicroDetail(objPos: vec3f, worldPos: vec3f, nIn: vec3f, rockScale: f32, strength: f32) -> PhotorealMicroResult {
   let p = objPos * rockScale;
   let fp = fwidth(p);
+  let dPdx = dpdx(worldPos);
+  let dPdy = dpdy(worldPos);
+  let dOdx = dpdx(objPos);
+  let dOdy = dpdy(objPos);
   let maxFp = max(fp.x, max(fp.y, fp.z));
   let fade = (1.0 - smoothstep(0.08, 0.42, maxFp)) * strength;
-  let objN = normalize(cross(dpdx(objPos), dpdy(objPos)) + vec3f(1e-6, 1e-6, 1e-5));
-  let wRaw = pow(max(abs(objN), vec3f(0.001)), vec3f(4.0));
-  let w = wRaw / max(wRaw.x + wRaw.y + wRaw.z, 0.001);
-
-  let hx = rtRockHeight2(p.yz);
-  let hy = rtRockHeight2(p.xz);
-  let hz = rtRockHeight2(p.xy);
-  let hAvg = hx * w.x + hy * w.y + hz * w.z;
-  let nOut = rtPerturbFromHeight(nIn, worldPos, hAvg * fade, 0.72 * fade);
+  var hAvg = 0.5;
+  var hFade = 0.0;
+  if (fade > 0.005) {
+    let objN = normalize(cross(dOdx, dOdy) + vec3f(1e-6, 1e-6, 1e-5));
+    let wRaw = pow(max(abs(objN), vec3f(0.001)), vec3f(4.0));
+    let w = wRaw / max(wRaw.x + wRaw.y + wRaw.z, 0.001);
+    var acc = 0.0;
+    var wSum = 0.0;
+    if (w.x > 0.04) { acc += rtRockHeight2(p.yz) * w.x; wSum += w.x; }
+    if (w.y > 0.04) { acc += rtRockHeight2(p.xz) * w.y; wSum += w.y; }
+    if (w.z > 0.04) { acc += rtRockHeight2(p.xy) * w.z; wSum += w.z; }
+    hAvg = acc / max(wSum, 0.001);
+    hFade = hAvg * fade;
+  }
+  let dHdx = dpdx(hFade);
+  let dHdy = dpdy(hFade);
+  if (fade <= 0.005) { return PhotorealMicroResult(nIn, 1.0, 0.0, 1.0); }
+  let nOut = rtPerturbFromGrad(nIn, dPdx, dPdy, dHdx, dHdy, 0.72 * fade);
   let cavity = mix(1.0, clamp(0.46 + 0.68 * hAvg, 0.42, 1.10), fade);
   // Subtle silicate/ice mineral micro-specks lower roughness slightly on sharp rock crests
   let speck = step(0.84, rtMicroNoise2(p.xy * 7.5 + p.yz * 7.5)) * smoothstep(0.55, 0.85, hAvg);

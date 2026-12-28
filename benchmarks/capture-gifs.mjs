@@ -299,16 +299,16 @@ function startServer() {
   });
 }
 
-function encodeGifFromFrames(framePattern, outGif, fps = 20, scaleW = 720) {
+function encodeGifFromFrames(framePattern, outGif, fps = 16, scaleW = 640, maxColors = 112, bayerScale = 5) {
   const pal = path.join(path.dirname(framePattern), 'palette.png');
   execFileSync('ffmpeg', [
     '-y', '-framerate', String(fps), '-i', framePattern,
-    '-vf', `scale=${scaleW}:-1:flags=lanczos,palettegen=max_colors=192:stats_mode=diff`,
+    '-vf', `scale=${scaleW}:-1:flags=lanczos,palettegen=max_colors=${maxColors}:stats_mode=diff`,
     pal,
   ], { stdio: 'pipe' });
   execFileSync('ffmpeg', [
     '-y', '-framerate', String(fps), '-i', framePattern, '-i', pal,
-    '-lavfi', `scale=${scaleW}:-1:flags=lanczos [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle`,
+    '-lavfi', `scale=${scaleW}:-1:flags=lanczos [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=${bayerScale}:diff_mode=rectangle`,
     outGif,
   ], { stdio: 'pipe' });
 }
@@ -344,33 +344,34 @@ const launchOpts = {
 if (browserExe && fs.existsSync(browserExe)) launchOpts.executablePath = browserExe;
 const browser = await chromium.launch(launchOpts);
 
+const onlyArg = process.argv.find(a => a.startsWith('--only='))?.slice('--only='.length) || null;
+const wantGif = name => !onlyArg || onlyArg.split(',').includes(name);
+
 try {
-  // ---- GIF 1: Relay 07 Standalone WebGPU Showcase (720x405, 64 frames @ 20 fps = 3.2s) ----
-  {
+  // ---- GIF 1: Heliostat 07 Standalone WebGPU Showcase (640x360, 56 frames @ 15 fps = 3.7s seamless loop) ----
+  if (wantGif('relay07') || wantGif('heliostat')) {
     const dir = path.join(tmpRoot, 'relay07');
     fs.mkdirSync(dir, { recursive: true });
-    const ctx = await browser.newContext({ viewport: { width: 840, height: 472 }, deviceScaleFactor: 1 });
+    const ctx = await browser.newContext({ viewport: { width: 800, height: 450 }, deviceScaleFactor: 1 });
     const page = await ctx.newPage();
     await page.goto(`${url}/examples/standalone/standalone_demo.html?backend=webgpu&tonemap=agx&hud=0`, { waitUntil: 'domcontentloaded' });
     await page.evaluate(() => window.__threertDemo.readyPromise);
-    const frames = 64;
+    const frames = 56;
     for (let i = 0; i < frames; i++) {
-      const tSec = (i / frames) * 4.8;
+      const tSec = (i / frames) * 8.0;
       await page.evaluate(async (t) => {
-        const d = window.__threertDemo;
-        // Gentle scenic camera arc via OrbitControls / camera position if accessible, plus live animation
-        await d.renderAt(t);
+        await window.__threertDemo.renderAt(t);
       }, tSec);
       await page.screenshot({ path: path.join(dir, `f${String(i).padStart(3, '0')}.png`) });
     }
     await ctx.close();
     const outGif = path.join(mediaDir, 'relay07-webgpu.gif');
-    encodeGifFromFrames(path.join(dir, 'f%03d.png'), outGif, 20, 720);
+    encodeGifFromFrames(path.join(dir, 'f%03d.png'), outGif, 15, 640, 112, 5);
     console.log('Captured', outGif, (fs.statSync(outGif).size / 1024).toFixed(0), 'KB');
   }
 
   // ---- GIF 2: Side-by-Side WebGPU Head-to-Head (three.rt WebGPU vs Three.js r182 WebGPU, 25k Orbital World) ----
-  {
+  if (wantGif('h2h')) {
     const leftDir = path.join(tmpRoot, 'sbs_left');
     const rightDir = path.join(tmpRoot, 'sbs_right');
     fs.mkdirSync(leftDir, { recursive: true });
@@ -417,7 +418,7 @@ try {
   }
 
   // ---- GIF 3: Live Blood WASM Grid-Nav (EDT + JPS + Lazy Theta*) & Crowd2D (ORCA + Social Force) ----
-  {
+  if (wantGif('nav')) {
     const dir = path.join(tmpRoot, 'navcrowd');
     fs.mkdirSync(dir, { recursive: true });
     const ctx = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
