@@ -1,0 +1,124 @@
+# Canonical proved native x64 Blood compute kernels (verified via `npm run test:prove`)
+# Every entry must report >= 1 proved site, 0 checked sites, and 0 unsafe tokens.
+
+# pkgs/threert_cull/cull.blood
+threert_cull.validate_planes
+threert_cull.cull_one_scalar
+threert_cull.cull_spheres_soa_range
+threert_cull.select_lod_tiers
+threert_cull.radix_sort_u32
+threert_cull.aabb_raycast_batch
+threert_cull.aabb_query_box
+
+# pkgs/threert_math/math.blood
+threert_math.Mat4.mul
+threert_math.Mat4.mul_vec4
+threert_math.Mat4.transform_point
+threert_math.Mat4.invert
+threert_math.Frustum.from_view_proj
+threert_math.Frustum.test_sphere
+threert_math.mat4_mul_slice_simd
+threert_math.mat4_mul_batch_simd
+threert_math.trs_to_mat4_batch
+
+# pkgs/threert_rig/rig.blood
+threert_rig.Skeleton.new
+threert_rig.Pose.from_bind
+threert_rig.Pose.blend_into
+threert_rig.eval_skin_palette_simd
+
+# pkgs/threert_scene/scene.blood
+threert_scene.DynamicDrawSummary.with_mesh_slots
+threert_scene.SoaScene.with_capacity
+threert_scene.SoaScene.add_node
+threert_scene.SoaScene.set_entity_id
+threert_scene.SoaScene.set_transform
+threert_scene.SoaScene.set_color
+threert_scene.SoaScene.set_tex_slot
+threert_scene.SoaScene.set_alpha_cutout
+threert_scene.SoaScene.set_normal_slot
+threert_scene.SoaScene.set_flags
+threert_scene.SoaScene.set_visible
+threert_scene.SoaScene.world_position
+threert_scene.SoaScene.update_world_matrices
+threert_scene.pack_visible_buckets
+threert_scene.scatter_visible
+threert_scene.SoaScene.prepare_frame
+threert_scene.SoaScene.prepare_frame_all
+threert_scene.pack_visible_buckets_dynamic
+threert_scene.SoaScene.prepare_frame_dynamic
+threert_scene.SoaScene.prepare_frame_all_dynamic
+
+# pkgs/threert_nav/crowd_solver.blood
+threert_nav.lc_solve_lp
+threert_nav.lc_add_orca_line
+threert_nav.orca_batch_impl
+threert_nav.land_crowd_step_impl
+
+# pkgs/threert_nav/hrvo_avoidance.blood
+threert_nav.hrvo_compute_velocity
+threert_nav.hrvo_has_head_on_symmetry
+
+# pkgs/threert_nav/jps_theta.blood
+threert_nav.pf_octile
+threert_nav.pf_euclid
+threert_nav.pf_pass
+threert_nav.grid_los_impl
+threert_nav.pf_heap_push
+threert_nav.pf_heap_pop
+threert_nav.jps_jump_cardinal
+threert_nav.jps_jump
+threert_nav.pf_reconstruct
+threert_nav.jps_find_path_impl
+threert_nav.lazy_theta_find_path_impl
+threert_nav.edt_1d
+threert_nav.edt_2d_impl
+threert_nav.pibt_assign
+threert_nav.pibt_step_impl
+
+# pkgs/threert_nav/lacam_solver.blood
+threert_nav.lacam_manhattan
+threert_nav.lacam_cfg_hash
+threert_nav.lacam_cfg_eq
+threert_nav.lacam_is_passable
+threert_nav.lacam_heuristic
+threert_nav.lacam_is_goal
+threert_nav.lacam_make_hl_node
+threert_nav.lacam_pibt
+threert_nav.lacam_generate_constrained_config
+threert_nav.lacam_solve_bottleneck
+
+# pkgs/threert_nav/nav.blood
+threert_nav.NavGrid.new
+threert_nav.NavGrid.from_ted
+threert_nav.NavGrid.set_blocked
+threert_nav.NavGrid.is_passable
+threert_nav.snap_passable
+threert_nav.NavGrid.has_los
+threert_nav.octile_h
+threert_nav.heap_push
+threert_nav.heap_pop
+threert_nav.NavGrid.find_path
+threert_nav.steer_crowd_separation_2d
+
+# pkgs/threert_nav/qtpfs.blood
+threert_nav.qtpfs_cell_passable
+threert_nav.qtpfs_region_uniformity
+threert_nav.qtpfs_paint_leaf
+threert_nav.qtpfs_build_tree
+threert_nav.qtpfs_repair_dirty_rect
+threert_nav.qtpfs_heap_push
+threert_nav.qtpfs_heap_pop
+threert_nav.qtpfs_leaf_center
+threert_nav.qtpfs_search_path
+threert_nav.qtpfs_check_routes_dirty
+
+# pkgs/threert_nav/space_path.blood
+threert_nav.sp_floor_i64
+threert_nav.sp_sweep
+threert_nav.sp_slot
+threert_nav.space_path_search_impl
+
+# pkgs/threert_nav/whca_coop.blood
+threert_nav.whca_heur
+threert_nav.whca_plan_windowed_path

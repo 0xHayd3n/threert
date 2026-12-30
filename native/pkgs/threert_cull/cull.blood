@@ -18,7 +18,8 @@ priv fn validate_planes(planes: [f32]) -> bool {
 }
 
 @inline @budget(max_heap_allocs: 0)
-priv fn cull_one_scalar(planes: [f32], x: f32, y: f32, z: f32, r: f32) -> u8 {
+priv fn cull_one_scalar(planes: [f32], x: f32, y: f32, z: f32, r: f32) -> u8
+requires planes.len() >= 24u64 {
     if r < 0.0f32 { return 1u8 }
     if !(std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z) && std.f32.is_finite(r)) {
         return 0u8
@@ -79,6 +80,15 @@ pub fn cull_spheres_soa_range(
     mut out_mask: [u8],
 ) -> u64 {
     let n = out_mask.len()
+    assert planes.len() >= 24u64
+    if n == 0u64 { return 0u64 }
+    assert start <= xs.len() && n <= xs.len() - start
+    let end = start + n
+    assert end <= ys.len() && end <= zs.len() && end <= rs.len()
+    let x = xs[start..end]
+    let y = ys[start..end]
+    let z = zs[start..end]
+    let r = rs[start..end]
     let vx0 = std.simd.f32x4.splat(planes[0u64]);  let vy0 = std.simd.f32x4.splat(planes[1u64]);  let vz0 = std.simd.f32x4.splat(planes[2u64]);  let vd0 = std.simd.f32x4.splat(planes[3u64])
     let vx1 = std.simd.f32x4.splat(planes[4u64]);  let vy1 = std.simd.f32x4.splat(planes[5u64]);  let vz1 = std.simd.f32x4.splat(planes[6u64]);  let vd1 = std.simd.f32x4.splat(planes[7u64])
     let vx2 = std.simd.f32x4.splat(planes[8u64]);  let vy2 = std.simd.f32x4.splat(planes[9u64]);  let vz2 = std.simd.f32x4.splat(planes[10u64]); let vd2 = std.simd.f32x4.splat(planes[11u64])
@@ -89,17 +99,15 @@ pub fn cull_spheres_soa_range(
 
     let vis: u64 = 0u64
     let i: u64 = 0u64
-    let n4 = n & ~3u64
-    while i < n4 {
-        let s = start + i
+    while i + 4u64 <= n {
         let m = test_4_spheres_simd(
             vx0, vy0, vz0, vd0, vx1, vy1, vz1, vd1, vx2, vy2, vz2, vd2,
             vx3, vy3, vz3, vd3, vx4, vy4, vz4, vd4, vx5, vy5, vz5, vd5,
             vzero,
-            std.simd.f32x4.load_slice(xs, s),
-            std.simd.f32x4.load_slice(ys, s),
-            std.simd.f32x4.load_slice(zs, s),
-            std.simd.f32x4.load_slice(rs, s),
+            std.simd.f32x4.load_slice(x, i),
+            std.simd.f32x4.load_slice(y, i),
+            std.simd.f32x4.load_slice(z, i),
+            std.simd.f32x4.load_slice(r, i),
         )
         let b0 = (m & 1u32).to_u8()
         let b1 = ((m >> 1u32) & 1u32).to_u8()
@@ -113,13 +121,24 @@ pub fn cull_spheres_soa_range(
         i = i + 4u64
     }
     while i < n {
-        let s = start + i
-        let v = cull_one_scalar(planes, xs[s], ys[s], zs[s], rs[s])
+        let v = cull_one_scalar(planes, x[i], y[i], z[i], r[i])
         out_mask[i] = v
         vis = vis + v.to_u64()
         i = i + 1u64
     }
     vis
+}
+
+test "open frustum preserves unbounded sentinels and rejects nonfinite centers across a SIMD tail" {
+    let planes: [f32; 24] = [0.0f32; 24]
+    let xs = [0.0f32, 1.0f32, std.f32.INFINITY, std.f32.NAN, 4.0f32, std.f32.INFINITY, std.f32.NAN, 7.0f32]
+    let zeros: [f32; 8] = [0.0f32; 8]
+    let rs = [0.0f32, 1.0f32, 1.0f32, -1.0f32, std.f32.NAN, -1.0f32, 1.0f32, 0.0f32]
+    let mask: [u8; 7] = [255u8; 7]
+    let count = cull_spheres_soa_range(planes, xs, zeros, zeros, rs, 1u64, mut mask)
+    assert count == 4u64
+    assert mask[0u64] == 1u8 && mask[1u64] == 0u8 && mask[2u64] == 1u8 && mask[3u64] == 0u8
+    assert mask[4u64] == 1u8 && mask[5u64] == 0u8 && mask[6u64] == 1u8
 }
 
 /// Single-threaded SoA SIMD4 frustum culling (zero heap allocations).
@@ -182,6 +201,15 @@ pub fn select_lod_tiers(
     mut out_lod: [u8],
 ) {
     let n = out_lod.len()
+    assert vis_mask.len() >= n
+    // Coordinates need only cover visible entries. Peel an omitted, hidden tail
+    // once so the distance loop can use the same extent for all three columns.
+    while n > 0u64 && (n > xs.len() || n > ys.len() || n > zs.len()) {
+        n = n - 1u64
+        assert vis_mask[n] == 0u8
+        out_lod[n] = 255u8
+    }
+    assert n <= xs.len() && n <= ys.len() && n <= zs.len()
     let d0_sq = d0 * d0
     let d1_sq = d1 * d1
     let d2_sq = d2 * d2
@@ -249,6 +277,7 @@ pub fn radix_sort_u32(
         let bucket = (k & 2047u32).to_u64()
         let dst = hist[bucket].to_u64()
         hist[bucket] = hist[bucket] + 1u32
+        if dst >= n { return false }
         tmp_keys_b[dst] = k
         tmp_order[dst] = out_order[p0]
         p0 = p0 + 1u64
@@ -277,6 +306,7 @@ pub fn radix_sort_u32(
         let bucket = ((k >> 11u32) & 2047u32).to_u64()
         let dst = hist[bucket].to_u64()
         hist[bucket] = hist[bucket] + 1u32
+        if dst >= n { return false }
         tmp_keys_a[dst] = k
         out_order[dst] = tmp_order[p1]
         p1 = p1 + 1u64
@@ -305,6 +335,7 @@ pub fn radix_sort_u32(
         let bucket = ((k >> 22u32) & 1023u32).to_u64()
         let dst = hist[bucket].to_u64()
         hist[bucket] = hist[bucket] + 1u32
+        if dst >= n { return false }
         tmp_order[dst] = out_order[p2]
         p2 = p2 + 1u64
     }

@@ -53,12 +53,13 @@ pub fn NavGrid.from_ted(
             let gz = (hu - hd) / step
             let slope = std.f32.sqrt(gx * gx + gz * gz)
             let idx = cz.to_u64() * g.to_u64() + cx.to_u64()
+            assert idx < nav.costs.len()
             if slope > max_slope {
                 nav.costs[idx] = 0u8
             } else {
                 let pen = (slope / std.f32.max(max_slope, 0.05f32) * 12.0f32).to_u32()
-                let c = 1u32 + pen
-                nav.costs[idx] = if c > 250u32 { 250u8 } else { c.to_u8() }
+                assert pen < 0xFFFF_FFFFu32
+                nav.costs[idx] = if pen >= 249u32 { 250u8 } else { (pen + 1u32).to_u8() }
             }
             cx = cx + 1u32
         }
@@ -69,13 +70,17 @@ pub fn NavGrid.from_ted(
 
 pub fn NavGrid.set_blocked(mut g: NavGrid, cx: u32, cz: u32, blocked: bool) {
     if cx < g.width && cz < g.height {
-        g.costs[cz.to_u64() * g.width.to_u64() + cx.to_u64()] = if blocked { 0u8 } else { 1u8 }
+        let cell = cz.to_u64() * g.width.to_u64() + cx.to_u64()
+        assert cell < g.costs.len()
+        g.costs[cell] = if blocked { 0u8 } else { 1u8 }
     }
 }
 
 pub fn NavGrid.is_passable(g: NavGrid, cx: i32, cz: i32) -> bool {
     if cx < 0i32 || cz < 0i32 || cx >= g.width.to_i32() || cz >= g.height.to_i32() { return false }
-    g.costs[cz.to_u64() * g.width.to_u64() + cx.to_u64()] != 0u8
+    let cell = cz.to_u64() * g.width.to_u64() + cx.to_u64()
+    assert cell < g.costs.len()
+    g.costs[cell] != 0u8
 }
 
 pub fn NavGrid.world_to_cell(g: NavGrid, wx: f32, wz: f32) -> (u32, u32) {
@@ -92,6 +97,12 @@ pub fn NavGrid.cell_to_world(g: NavGrid, cx: u32, cz: u32) -> (f32, f32) {
     (-half + (cx.to_f32() + 0.5f32) * sx, -half + (cz.to_f32() + 0.5f32) * sz)
 }
 
+// Preserve signed grid arithmetic's overflow trap when narrowing a widened calculation.
+@inline(always)
+priv fn nav_i32(v: i64) -> i32 requires v >= -2147483648i64 && v <= 2147483647i64 {
+    v.to_i32()
+}
+
 /// Finds nearest passable cell around `(cx, cz)` within expanding rings up to radius 8.
 priv fn snap_passable(g: NavGrid, cx: i32, cz: i32) -> (i32, i32) {
     if g.is_passable(cx, cz) { return (cx, cz) }
@@ -99,9 +110,11 @@ priv fn snap_passable(g: NavGrid, cx: i32, cz: i32) -> (i32, i32) {
     while r <= 8i32 {
         let dz = -r
         while dz <= r {
+            let nz = nav_i32(cz.to_i64() + dz.to_i64())
             let dx = -r
             while dx <= r {
-                if g.is_passable(cx + dx, cz + dz) { return (cx + dx, cz + dz) }
+                let nx = nav_i32(cx.to_i64() + dx.to_i64())
+                if g.is_passable(nx, nz) { return (nx, nz) }
                 dx = dx + 1i32
             }
             dz = dz + 1i32
@@ -115,23 +128,31 @@ priv fn snap_passable(g: NavGrid, cx: i32, cz: i32) -> (i32, i32) {
 pub fn NavGrid.has_los(g: NavGrid, x0_in: i32, z0_in: i32, x1: i32, z1: i32) -> bool {
     let x0 = x0_in
     let z0 = z0_in
-    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
-    let dz = if z1 > z0 { z1 - z0 } else { z0 - z1 }
-    let sx: i32 = if x0 < x1 { 1i32 } else { -1i32 }
-    let sz: i32 = if z0 < z1 { 1i32 } else { -1i32 }
-    let err = dx - dz
+    let dx = nav_i32(std.i64.abs(x1.to_i64() - x0.to_i64()))
+    let dz = nav_i32(std.i64.abs(z1.to_i64() - z0.to_i64()))
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let sz = if z0 < z1 { 1i64 } else { -1i64 }
+    // Each coordinate steps monotonically between the endpoints. Only the
+    // doubled error and its corrections can exceed the signed grid range.
+    let err = (dx.to_i64() - dz.to_i64()).to_i32()
     loop {
         if !g.is_passable(x0, z0) { return false }
         if x0 == x1 && z0 == z1 { return true }
-        let e2 = err * 2i32
-        if e2 > -dz { err = err - dz; x0 = x0 + sx }
-        if e2 < dx { err = err + dx; z0 = z0 + sz }
+        let e2 = nav_i32(err.to_i64() * 2i64)
+        if e2 > -dz {
+            err = nav_i32(err.to_i64() - dz.to_i64())
+            x0 = (x0.to_i64() + sx).to_i32()
+        }
+        if e2 < dx {
+            err = nav_i32(err.to_i64() + dx.to_i64())
+            z0 = (z0.to_i64() + sz).to_i32()
+        }
     }
 }
 
 priv fn octile_h(ax: i32, az: i32, bx: i32, bz: i32) -> f32 {
-    let dx = (if bx > ax { bx - ax } else { ax - bx }).to_f32()
-    let dz = (if bz > az { bz - az } else { az - bz }).to_f32()
+    let dx = std.i64.abs(bx.to_i64() - ax.to_i64()).to_f32()
+    let dz = std.i64.abs(bz.to_i64() - az.to_i64()).to_f32()
     let mn = std.f32.min(dx, dz)
     let mx = std.f32.max(dx, dz)
     mx + 0.41421356f32 * mn
@@ -141,41 +162,57 @@ priv fn heap_push(mut h_node: Vec<u32>, mut h_f: Vec<f32>, node: u32, f: f32) {
     let i = h_node.len()
     h_node.push(node)
     h_f.push(f)
+    let n = h_node.len()
+    assert n <= h_f.len()
     while i > 0u64 {
-        let p = (i - 1u64) >> 1u64
-        if h_f[i] < h_f[p] {
-            let tn = h_node[i]; h_node[i] = h_node[p]; h_node[p] = tn
-            let tf = h_f[i]; h_f[i] = h_f[p]; h_f[p] = tf
-            i = p
-        } else {
-            break
-        }
+        assert i < n
+        let p = (i - 1u64) / 2u64
+        if !(f < h_f[p]) { break }
+        h_node[i] = h_node[p]
+        h_f[i] = h_f[p]
+        i = p
     }
+    assert i < n
+    h_node[i] = node
+    h_f[i] = f
 }
 
 priv fn heap_pop(mut h_node: Vec<u32>, mut h_f: Vec<f32>) -> u32 {
+    assert h_node.len() > 0u64 && h_f.len() == h_node.len()
     let top = h_node[0u64]
-    let last_i = h_node.len() - 1u64
-    h_node[0u64] = h_node[last_i]
-    h_f[0u64] = h_f[last_i]
-    let _ = try { h_node.pop()? } catch { std.NotFound { .. } => 0u32 }
-    let _ = try { h_f.pop()? } catch { std.NotFound { .. } => 0.0f32 }
+    let tail = h_node.pop() ?? 0u32
+    let score = h_f.pop() ?? 0.0f32
     let n = h_node.len()
+    if n == 0u64 { return top }
+    assert n <= h_f.len()
     let i: u64 = 0u64
-    loop {
-        let l = (i << 1u64) + 1u64
-        if l >= n { break }
+    while i < n / 2u64 {
+        let l = i * 2u64 + 1u64
         let r = l + 1u64
         let sm = if r < n && h_f[r] < h_f[l] { r } else { l }
-        if h_f[sm] < h_f[i] {
-            let tn = h_node[i]; h_node[i] = h_node[sm]; h_node[sm] = tn
-            let tf = h_f[i]; h_f[i] = h_f[sm]; h_f[sm] = tf
-            i = sm
-        } else {
-            break
-        }
+        assert sm < n
+        if !(h_f[sm] < score) { break }
+        h_node[i] = h_node[sm]
+        h_f[i] = h_f[sm]
+        i = sm
     }
+    assert i < n
+    h_node[i] = tail
+    h_f[i] = score
     top
+}
+
+test "A* equal scores keep the replacement node above tied children" {
+    let ids = Vec.new<u32>()
+    let scores = Vec.new<f32>()
+    for id in [4u32, 1u32, 2u32, 3u32] {
+        heap_push(mut ids, mut scores, id, 1.0f32)
+    }
+    for expected in [4u32, 3u32, 2u32, 1u32] {
+        let id = heap_pop(mut ids, mut scores)
+        assert id == expected
+    }
+    assert ids.len() == 0u64 && scores.len() == 0u64
 }
 
 /// Computes a smooth LOS-string-pulled world-space path `(x, 0, z)` from `(start_x, start_z)` to `(goal_x, goal_z)`.
@@ -201,20 +238,21 @@ pub fn NavGrid.find_path(g: NavGrid, start_x: f32, start_z: f32, goal_x: f32, go
 
     let w = g.width.to_u64()
     let total = w * g.height.to_u64()
-    let g_score = Vec.with_capacity<f32>(total)
-    let parent = Vec.with_capacity<i32>(total)
-    let closed = Vec.with_capacity<u8>(total)
-    let z: u64 = 0u64
-    while z < total {
-        g_score.push(1.0e18f32)
-        parent.push(-1i32)
-        closed.push(0u8)
-        z = z + 1u64
-    }
+    let scores = Vec.filled<f32>(total, 1.0e18f32)
+    let parents = Vec.filled<i32>(total, -1i32)
+    let visited = Vec.filled<u8>(total, 0u8)
+    let g_score = scores.view_of_mut()
+    let parent = parents.view_of_mut()
+    let closed = visited.view_of_mut()
+    let costs = g.costs.view_of()
+    assert w > 0u64 && total <= costs.len()
+    assert total <= g_score.len() && total <= parent.len() && total <= closed.len()
 
-    let start_id = (sz.to_u64() * w + sx.to_u64()).to_u32()
-    let goal_id = (gz.to_u64() * w + gx.to_u64()).to_u32()
-    g_score[start_id.to_u64()] = 0.0f32
+    let start_id = (sz.to_u32().to_u64() * w + sx.to_u32().to_u64()).to_u32()
+    let goal_id = (gz.to_u32().to_u64() * w + gx.to_u32().to_u64()).to_u32()
+    let start = start_id.to_u64()
+    assert start < total
+    g_score[start] = 0.0f32
 
     let open_n = Vec.with_capacity<u32>(256u64)
     let open_f = Vec.with_capacity<f32>(256u64)
@@ -229,6 +267,7 @@ pub fn NavGrid.find_path(g: NavGrid, start_x: f32, start_z: f32, goal_x: f32, go
     while open_n.len() > 0u64 && expanded < 16384u32 {
         let cur = heap_pop(mut open_n, mut open_f)
         let cu = cur.to_u64()
+        assert cu < total
         if closed[cu] != 0u8 { continue }
         closed[cu] = 1u8
         if cur == goal_id { found = true; break }
@@ -240,19 +279,21 @@ pub fn NavGrid.find_path(g: NavGrid, start_x: f32, start_z: f32, goal_x: f32, go
 
         let d: u64 = 0u64
         while d < 8u64 {
-            let nx = cx + dirs_x[d]
-            let nz = cz + dirs_z[d]
+            // Passable cells are in [0, signed dimension); one step still fits i32.
+            let nx = (cx.to_i64() + dirs_x[d].to_i64()).to_i32()
+            let nz = (cz.to_i64() + dirs_z[d].to_i64()).to_i32()
             if g.is_passable(nx, nz) {
                 // Prevent cutting corners diagonally around blocked cells
                 let corner_ok = if d >= 4u64 {
-                    g.is_passable(cx + dirs_x[d], cz) && g.is_passable(cx, cz + dirs_z[d])
+                    g.is_passable(nx, cz) && g.is_passable(cx, nz)
                 } else {
                     true
                 }
                 if corner_ok {
-                    let nu = nz.to_u64() * w + nx.to_u64()
+                    let nu = nz.to_u32().to_u64() * w + nx.to_u32().to_u64()
+                    assert nu < total
                     if closed[nu] == 0u8 {
-                        let weight = 1.0f32 + (g.costs[nu].to_f32() - 1.0f32) * 0.15f32
+                        let weight = 1.0f32 + (costs[nu].to_f32() - 1.0f32) * 0.15f32
                         let ng = cg + dirs_c[d] * weight
                         if ng < g_score[nu] {
                             g_score[nu] = ng
@@ -271,41 +312,39 @@ pub fn NavGrid.find_path(g: NavGrid, start_x: f32, start_z: f32, goal_x: f32, go
         return out
     }
 
-    // Reconstruct cell chain from goal -> start, then reverse
-    let rev_x = Vec.new<i32>()
-    let rev_z = Vec.new<i32>()
+    // Reconstruct pairs together, then reverse the chain in place.
+    let chain = Vec.new<(i32, i32)>()
     let walk = goal_id.to_i32()
     while walk >= 0i32 {
         let wu = walk.to_u64()
-        rev_x.push((wu % w).to_i32())
-        rev_z.push((wu / w).to_i32())
-        if wu == start_id.to_u64() { break }
+        assert wu < total
+        chain.push(((wu % w).to_i32(), (wu / w).to_i32()))
+        if wu == start { break }
         walk = parent[wu]
     }
-    let cnt = rev_x.len()
-    let chain_x = Vec.with_capacity<i32>(cnt)
-    let chain_z = Vec.with_capacity<i32>(cnt)
-    let k = cnt
-    while k > 0u64 {
-        k = k - 1u64
-        chain_x.push(rev_x[k])
-        chain_z.push(rev_z[k])
-    }
+    chain.reverse()
+    let cells = chain.view_of()
+    let cnt = cells.len()
+    if cnt == 0u64 { return out }
 
     // String-pull via LOS to emit crisp minimal turning waypoints
+    let last = cnt - 1u64
     let anchor: u64 = 0u64
-    while anchor + 1u64 < cnt {
-        let far = cnt - 1u64
+    while anchor < last {
+        let (ax, az) = cells[anchor]
+        let far = last
         while far > anchor + 1u64 {
-            if g.has_los(chain_x[anchor], chain_z[anchor], chain_x[far], chain_z[far]) {
-                break
-            }
+            assert far < cnt
+            let (fx, fz) = cells[far]
+            if g.has_los(ax, az, fx, fz) { break }
             far = far - 1u64
         }
-        if far == cnt - 1u64 {
+        if far == last {
             out.push(threert_math.Vec3.new(goal_x, 0.0f32, goal_z))
         } else {
-            let (wx, wz) = g.cell_to_world(chain_x[far].to_u32(), chain_z[far].to_u32())
+            assert far < cnt
+            let (fx, fz) = cells[far]
+            let (wx, wz) = g.cell_to_world(fx.to_u32(), fz.to_u32())
             out.push(threert_math.Vec3.new(wx, 0.0f32, wz))
         }
         anchor = far
@@ -325,13 +364,19 @@ pub fn steer_crowd_separation_2d(
     mut out_fz: [f32],
 ) {
     let n = px.len()
+    assert n <= out_fx.len() && n <= out_fz.len() && n <= alive.len()
     let i: u64 = 0u64
     while i < n {
         out_fx[i] = 0.0f32
         out_fz[i] = 0.0f32
         i = i + 1u64
     }
+    // The pair loop never consumes coordinates for dead agents or a lone survivor.
+    while n > 0u64 && alive[n - 1u64] == 0u8 { n = n - 1u64 }
     i = 0u64
+    while i < n && alive[i] == 0u8 { i = i + 1u64 }
+    if n == 0u64 || i >= n - 1u64 { return }
+    assert n <= pz.len() && n <= rad.len()
     while i < n {
         if alive[i] != 0u8 {
             let j = i + 1u64

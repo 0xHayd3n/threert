@@ -8,7 +8,9 @@ priv fn cull_one_scalar(
     y: f32,
     z: f32,
     r: f32,
-) -> u8 {
+) -> u8
+    requires planes.len >= 24u64
+{
     if r < 0.0f32 {
         return 1u8
     }
@@ -28,10 +30,9 @@ priv fn cull_one_scalar(
 /// Validates that all 24 frustum plane floats are finite using 6 SIMD128 loads.
 @inline(always)
 @overflow(wrap)
-priv fn validate_planes(planes: [f32]) -> bool {
-    if planes.len() < 24u64 {
-        return false
-    }
+priv fn validate_planes(planes: [f32]) -> bool
+    requires planes.len >= 24u64
+{
     let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
     let p0: simd<f32, 4> = std.simd.f32x4.load_slice(planes, 0u64)
     let p1: simd<f32, 4> = std.simd.f32x4.load_slice(planes, 4u64)
@@ -138,14 +139,14 @@ priv fn test_4_spheres_general(
     std.simd.boolx4.bitmask(unbounded | (finite & inside)) & 15u32
 }
 
-/// Pure Blood AoS SIMD128 frustum sphere culler (zero `unsafe`, zero heap allocations).
+/// Pure Blood AoS SIMD128 frustum sphere culler (zero heap allocations).
 @overflow(wrap)
 pub fn cull_spheres_impl(planes: [f32], spheres: [f32], mut out_mask: [u8]) -> i32 {
     let n: u64 = out_mask.len()
     if n == 0u64 {
         return 0i32
     }
-    if !validate_planes(planes) || spheres.len() < n * 4u64 {
+    if planes.len() < 24u64 || !validate_planes(planes) || spheres.len() < n * 4u64 {
         return -1i32
     }
 
@@ -227,7 +228,8 @@ priv fn cull_spheres_soa_open(
     xs_in: [f32], ys_in: [f32], zs_in: [f32], rs_in: [f32],
     mut out_mask: [u8],
 ) -> i32
-    requires pl.len == 24u64
+    requires pl.len == 24u64 && xs_in.len >= out_mask.len && ys_in.len >= out_mask.len
+        && zs_in.len >= out_mask.len && rs_in.len >= out_mask.len
 {
     let n: u64 = out_mask.len()
     let vx0: simd<f32, 4> = std.simd.f32x4.splat(pl[0u64])
@@ -285,7 +287,7 @@ priv fn cull_spheres_soa_open(
 }
 
 /// Pure Blood SoA SIMD128 frustum sphere culler (compact 4-wide zero-bounds-check loop,
-/// 1-op `rs < +Inf` finiteness for closed 3D frustums, `i32.popcnt`, zero `unsafe`, zero heap allocs).
+/// 1-op `rs < +Inf` finiteness for closed 3D frustums, `i32.popcnt`, zero heap allocs).
 @inline(always)
 @overflow(wrap)
 pub fn cull_spheres_soa_impl(
@@ -300,7 +302,7 @@ pub fn cull_spheres_soa_impl(
     if n == 0u64 {
         return 0i32
     }
-    if !validate_planes(planes)
+    if planes.len() < 24u64 || !validate_planes(planes)
         || xs_in.len() < n
         || ys_in.len() < n
         || zs_in.len() < n
@@ -313,6 +315,20 @@ pub fn cull_spheres_soa_impl(
     if !planes_enclose_xyz(pl) {
         return cull_spheres_soa_open(pl, xs_in, ys_in, zs_in, rs_in, mut out_mask)
     }
+    cull_spheres_soa_closed(pl, xs_in, ys_in, zs_in, rs_in, mut out_mask)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cull_spheres_soa_closed(
+    pl: [f32],
+    xs_in: [f32], ys_in: [f32], zs_in: [f32], rs_in: [f32],
+    mut out_mask: [u8],
+) -> i32
+    requires pl.len == 24u64 && xs_in.len >= out_mask.len && ys_in.len >= out_mask.len
+        && zs_in.len >= out_mask.len && rs_in.len >= out_mask.len
+{
+    let n: u64 = out_mask.len()
 
     let vx0: simd<f32, 4> = std.simd.f32x4.splat(pl[0u64])
     let vy0: simd<f32, 4> = std.simd.f32x4.splat(pl[1u64])
@@ -388,14 +404,15 @@ pub fn blood_cull_spheres_soa(
     cull_spheres_soa_impl(planes, xs_in, ys_in, zs_in, rs_in, mut out_mask)
 }
 
-/// Pure Blood f64x2 SIMD128 frustum culler (zero `unsafe`, zero heap allocations).
+/// Pure Blood f64x2 SIMD128 frustum culler (zero heap allocations).
 @overflow(wrap)
 pub fn cull_spheres_f64_impl(planes: [f64], spheres_soa: [f64], count: u32, mut out_bits: [u8]) -> i32 {
     let n: u64 = count.to_u64()
     if n == 0u64 {
         return 0i32
     }
-    if (n & 1u64) != 0u64 || planes.len() < 24u64 || spheres_soa.len() < 4u64 * n || out_bits.len() < (n >> 1u64) {
+    let pairs: u64 = n >> 1u64
+    if (n & 1u64) != 0u64 || planes.len() < 24u64 || spheres_soa.len() < n * 4u64 || out_bits.len() < pairs {
         return -1i32
     }
 
@@ -424,13 +441,17 @@ pub fn cull_spheres_f64_impl(planes: [f64], spheres_soa: [f64], count: u32, mut 
     let vz5: simd<f64, 2> = std.simd.f64x2.splat(planes[22u64])
     let vd5: simd<f64, 2> = std.simd.f64x2.splat(planes[23u64])
 
+    // Every column spans two doubles per output byte.
     let off_y: u64 = n
     let off_z: u64 = n * 2u64
     let off_r: u64 = n * 3u64
-
-    let end2: u64 = n - 2u64
-    let i: u64 = 0u64
-    while i <= end2 {
+    let span: u64 = pairs * 2u64
+    assert spheres_soa.len() >= span
+    let last: u64 = spheres_soa.len() - span
+    assert off_y <= last && off_z <= last && off_r <= last
+    let pair: u64 = 0u64
+    while pair < pairs {
+        let i: u64 = pair * 2u64
         let x: simd<f64, 2> = std.simd.f64x2.load_slice(spheres_soa, i)
         let y: simd<f64, 2> = std.simd.f64x2.load_slice(spheres_soa, off_y + i)
         let z: simd<f64, 2> = std.simd.f64x2.load_slice(spheres_soa, off_z + i)
@@ -444,10 +465,10 @@ pub fn cull_spheres_f64_impl(planes: [f64], spheres_soa: [f64], count: u32, mut 
         let d5: simd<f64, 2> = (((x * vx5) + (y * vy5)) + (z * vz5)) + vd5
 
         let outside: simd<bool, 2> = (((d0 < limit) | (d1 < limit)) | ((d2 < limit) | (d3 < limit))) | ((d4 < limit) | (d5 < limit))
-        out_bits[i >> 1u64] = (std.simd.boolx2.bitmask(outside) & 3u32).to_u8()
-        i = i + 2u64
+        out_bits[pair] = (std.simd.boolx2.bitmask(outside) & 3u32).to_u8()
+        pair = pair + 1u64
     }
-    (n >> 1u64).to_i32()
+    pairs.to_i32()
 }
 
 @export("blood_cull_spheres_f64")

@@ -2,13 +2,17 @@ namespace threert_blood_poc;
 
 @inline(always)
 @overflow(wrap)
-priv fn le16_at(bytes: [u8], at: u64) -> u32 {
+priv fn le16_at(bytes: [u8], at: u64) -> u32
+    requires bytes.len >= 2u64 && at <= bytes.len - 2u64
+{
     bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn le32_at(bytes: [u8], at: u64) -> u32 {
+priv fn le32_at(bytes: [u8], at: u64) -> u32
+    requires bytes.len >= 4u64 && at <= bytes.len - 4u64
+{
     bytes[at].to_u32()
         | (bytes[at + 1u64].to_u32() << 8u32)
         | (bytes[at + 2u64].to_u32() << 16u32)
@@ -33,18 +37,18 @@ priv fn pack_rgba_u32(r: u32, g: u32, b: u32, a: u32) -> u32 {
 }
 
 @inline(always)
-priv fn write_pixel_rgba(mut out: [u8], at: u64, rgba: u32) {
-    if at + 3u64 < out.len() {
-        out[at] = (rgba & 255u32).to_u8()
-        out[at + 1u64] = ((rgba >> 8u32) & 255u32).to_u8()
-        out[at + 2u64] = ((rgba >> 16u32) & 255u32).to_u8()
-        out[at + 3u64] = (rgba >> 24u32).to_u8()
-    }
+priv fn write_pixel_rgba(mut out: [u8], at: u64, rgba: u32)
+    requires out.len >= 4u64 && at <= out.len - 4u64
+{
+    out[at] = (rgba & 255u32).to_u8()
+    out[at + 1u64] = ((rgba >> 8u32) & 255u32).to_u8()
+    out[at + 2u64] = ((rgba >> 16u32) & 255u32).to_u8()
+    out[at + 3u64] = (rgba >> 24u32).to_u8()
 }
 
 /// Fast specialized BC3 / DXT5 decoder using 1 v128.load per 16-byte block, pure 32-bit
 /// alpha-selector unpacking, pre-packed u32 palettes, and 4 v128.stores per interior 4x4 block.
-/// Zero `unsafe`, zero heap allocations, bit-exact RGBA8 parity.
+/// Zero heap allocations, bit-exact RGBA8 parity.
 @overflow(wrap)
 priv fn decode_bc3_into(
     blocks: [u8],
@@ -299,6 +303,7 @@ priv fn decode_bc1_into(
 
 /// Decodes unsigned BC4 (`channels == 1`, R8) or BC5 (`channels == 2`, RG8) directly into
 /// caller-owned `out` buffer with ZERO heap allocations. Exact parity with `alo_rig.rs`.
+@inline(always)
 @overflow(wrap)
 priv fn decode_rgtc_into(
     blocks: [u8],
@@ -331,8 +336,9 @@ priv fn decode_rgtc_into(
             let interior: bool = x + 4u64 <= w && y + 4u64 <= h
             loop (c: u64 = 0u64) {
                 if c >= channels { break }
-                let a: u32 = blocks[p].to_u32()
-                let b: u32 = blocks[p + 1u64].to_u32()
+                let endpoints: u32 = le16_at(blocks, p)
+                let a: u32 = endpoints & 255u32
+                let b: u32 = endpoints >> 8u32
                 let tbl: [u8; 8] = [a.to_u8(), b.to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8, 255u8]
                 if a > b {
                     tbl[2u64] = ((6u32 * a + b) / 7u32).to_u8()
@@ -350,18 +356,19 @@ priv fn decode_rgtc_into(
                 let sel: u64 = le32_at(blocks, p + 2u64).to_u64() | (le16_at(blocks, p + 6u64).to_u64() << 32u64)
                 if interior {
                     let row_at: u64 = y * row_stride + x * channels + c
-                    loop (ry: u64 = 0u64) {
-                        if ry >= 4u64 { break }
-                        let at: u64 = row_at + ry * row_stride
+                    // Last row of the 4x4 block, accounting for interleaved RG channels.
+                    let last: u64 = row_at + 3u64 * row_stride
+                    assert last < out.len()
+                    let remaining: u64 = out.len() - last
+                    assert channels < remaining && channels * 2u64 < remaining && channels * 3u64 < remaining
+                    let at: u64 = row_at
+                    while at <= last {
                         out[at] = tbl[sel & 7u64]
-                        sel = sel >> 3u64
-                        out[at + channels] = tbl[sel & 7u64]
-                        sel = sel >> 3u64
-                        out[at + channels * 2u64] = tbl[sel & 7u64]
-                        sel = sel >> 3u64
-                        out[at + channels * 3u64] = tbl[sel & 7u64]
-                        sel = sel >> 3u64
-                        continue(ry + 1u64)
+                        out[at + channels] = tbl[(sel >> 3u64) & 7u64]
+                        out[at + channels * 2u64] = tbl[(sel >> 6u64) & 7u64]
+                        out[at + channels * 3u64] = tbl[(sel >> 9u64) & 7u64]
+                        sel = sel >> 12u64
+                        at = at + row_stride
                     }
                 } else {
                     loop (k: u64 = 0u64) {
@@ -369,7 +376,9 @@ priv fn decode_rgtc_into(
                         let px: u64 = x + (k & 3u64)
                         let py: u64 = y + (k >> 2u64)
                         if px < w && py < h {
-                            out[py * row_stride + px * channels + c] = tbl[sel & 7u64]
+                            let at: u64 = py * row_stride + px * channels + c
+                            assert at < out.len()
+                            out[at] = tbl[sel & 7u64]
                         }
                         sel = sel >> 3u64
                         continue(k + 1u64)

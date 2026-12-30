@@ -193,6 +193,7 @@ pub struct SoaScene {
 }
 
 pub fn SoaScene.with_capacity(cap: u64) -> SoaScene {
+    assert cap <= 0x0FFF_FFFF_FFFF_FFFFu64
     SoaScene {
         count: 0u64
         parent: Vec.with_capacity<i32>(cap)
@@ -269,8 +270,10 @@ pub fn SoaScene.add_node(
     metallic: f32,
     roughness: f32,
 ) -> u32 {
-    let id = s.count.to_u32()
-    s.count = s.count + 1u64
+    let count = s.count
+    assert count < 0xFFFF_FFFF_FFFF_FFFFu64
+    let id = count.to_u32()
+    s.count = count + 1u64
     s.parent.push(parent_id)
     s.dirty.push(1u8)
     s.visible.push(1u8)
@@ -310,6 +313,7 @@ pub fn SoaScene.add_node(
 pub fn SoaScene.set_entity_id(mut s: SoaScene, id: u32, uid: u64) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.entity_id.len()
     s.entity_id[i] = uid
 }
 
@@ -317,6 +321,9 @@ pub fn SoaScene.set_entity_id(mut s: SoaScene, id: u32, uid: u64) {
 pub fn SoaScene.set_transform(mut s: SoaScene, id: u32, pos: threert_math.Vec3, rot: threert_math.Quat, scale: threert_math.Vec3) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.px.len() && i < s.py.len() && i < s.pz.len()
+    assert i < s.qx.len() && i < s.qy.len() && i < s.qz.len() && i < s.qw.len()
+    assert i < s.sx.len() && i < s.sy.len() && i < s.sz.len() && i < s.dirty.len()
     s.px[i] = pos.x; s.py[i] = pos.y; s.pz[i] = pos.z
     s.qx[i] = rot.x; s.qy[i] = rot.y; s.qz[i] = rot.z; s.qw[i] = rot.w
     s.sx[i] = scale.x; s.sy[i] = scale.y; s.sz[i] = scale.z
@@ -327,6 +334,7 @@ pub fn SoaScene.set_transform(mut s: SoaScene, id: u32, pos: threert_math.Vec3, 
 pub fn SoaScene.set_color(mut s: SoaScene, id: u32, color: threert_math.Vec3, emissive: f32) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.color_r.len() && i < s.color_g.len() && i < s.color_b.len() && i < s.emissive.len()
     s.color_r[i] = color.x; s.color_g[i] = color.y; s.color_b[i] = color.z
     s.emissive[i] = emissive
 }
@@ -336,6 +344,7 @@ pub fn SoaScene.set_color(mut s: SoaScene, id: u32, color: threert_math.Vec3, em
 pub fn SoaScene.set_tex_slot(mut s: SoaScene, id: u32, slot: u32) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.flags.len()
     s.flags[i] = (s.flags[i] & 0xFFFF_FF00u32) | (slot & 255u32)
 }
 
@@ -344,6 +353,7 @@ pub fn SoaScene.set_tex_slot(mut s: SoaScene, id: u32, slot: u32) {
 pub fn SoaScene.set_alpha_cutout(mut s: SoaScene, id: u32, enabled: bool) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.flags.len()
     if enabled {
         s.flags[i] = s.flags[i] | 256u32
     } else {
@@ -357,6 +367,7 @@ pub fn SoaScene.set_alpha_cutout(mut s: SoaScene, id: u32, enabled: bool) {
 pub fn SoaScene.set_normal_slot(mut s: SoaScene, id: u32, slot: u32, gloss_alpha: bool) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.flags.len()
     let cleared = s.flags[i] & 0xFFFC_01FFu32
     let bits = ((slot & 255u32) << 9u32) | (if gloss_alpha && slot > 0u32 { 131072u32 } else { 0u32 })
     s.flags[i] = cleared | bits
@@ -367,6 +378,7 @@ pub fn SoaScene.set_normal_slot(mut s: SoaScene, id: u32, slot: u32, gloss_alpha
 pub fn SoaScene.set_flags(mut s: SoaScene, id: u32, flags: u32) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.flags.len()
     s.flags[i] = flags
 }
 
@@ -374,6 +386,7 @@ pub fn SoaScene.set_flags(mut s: SoaScene, id: u32, flags: u32) {
 pub fn SoaScene.set_visible(mut s: SoaScene, id: u32, visible: bool) {
     let i = id.to_u64()
     if i >= s.count { return }
+    assert i < s.visible.len()
     s.visible[i] = if visible { 1u8 } else { 0u8 }
 }
 
@@ -381,6 +394,7 @@ pub fn SoaScene.set_visible(mut s: SoaScene, id: u32, visible: bool) {
 pub fn SoaScene.world_position(s: SoaScene, id: u32) -> threert_math.Vec3 {
     let i = id.to_u64()
     if i >= s.count { return threert_math.Vec3.zero() }
+    assert i < s.wx.len() && i < s.wy.len() && i < s.wz.len()
     threert_math.Vec3 { x: s.wx[i], y: s.wy[i], z: s.wz[i] }
 }
 
@@ -389,54 +403,73 @@ pub fn SoaScene.world_position(s: SoaScene, id: u32) -> threert_math.Vec3 {
 @overflow(wrap) @budget(max_heap_allocs: 0)
 pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
     let n = s.count
+    // Freeze column extents across the matrix calls; add_node extends these together.
+    let parent = s.parent.view_of()
+    let dirty = s.dirty.view_of_mut()
+    let px = s.px.view_of(); let py = s.py.view_of(); let pz = s.pz.view_of()
+    let qx = s.qx.view_of(); let qy = s.qy.view_of(); let qz = s.qz.view_of(); let qw = s.qw.view_of()
+    let sx = s.sx.view_of(); let sy = s.sy.view_of(); let sz = s.sz.view_of()
+    let local_r = s.local_r.view_of()
+    let local = s.local_mats.view_of_mut()
+    let world = s.world_mats.view_of_mut()
+    let xs = s.wx.view_of_mut(); let ys = s.wy.view_of_mut(); let zs = s.wz.view_of_mut(); let rs = s.wr.view_of_mut()
+    assert n <= parent.len() && n <= dirty.len()
+    assert n <= px.len() && n <= py.len() && n <= pz.len()
+    assert n <= qx.len() && n <= qy.len() && n <= qz.len() && n <= qw.len()
+    assert n <= sx.len() && n <= sy.len() && n <= sz.len() && n <= local_r.len()
+    assert n <= xs.len() && n <= ys.len() && n <= zs.len() && n <= rs.len()
+    assert n <= 0x0FFF_FFFF_FFFF_FFFFu64
+    assert n * 16u64 <= local.len()
     let updated: u32 = 0u32
     let i: u64 = 0u64
     while i < n {
-        let p = s.parent[i]
-        let parent_dirty = if p >= 0i32 && p.to_u64() < i { s.dirty[p.to_u64()] != 0u8 } else { false }
-        if s.dirty[i] != 0u8 || parent_dirty {
-            s.dirty[i] = 2u8 // mark updated this pass so children know parent changed
+        let p = parent[i]
+        let pi = p.to_u64()
+        let parent_dirty = if p >= 0i32 && pi < i { dirty[pi] != 0u8 } else { false }
+        if dirty[i] != 0u8 || parent_dirty {
+            dirty[i] = 2u8 // mark updated this pass so children know parent changed
             let mb = i * 16u64
             let m = threert_math.Mat4.compose_trs(
-                threert_math.Vec3 { x: s.px[i], y: s.py[i], z: s.pz[i] },
-                threert_math.Quat { x: s.qx[i], y: s.qy[i], z: s.qz[i], w: s.qw[i] },
-                threert_math.Vec3 { x: s.sx[i], y: s.sy[i], z: s.sz[i] },
+                threert_math.Vec3 { x: px[i], y: py[i], z: pz[i] },
+                threert_math.Quat { x: qx[i], y: qy[i], z: qz[i], w: qw[i] },
+                threert_math.Vec3 { x: sx[i], y: sy[i], z: sz[i] },
             )
-            let lm_slice = s.local_mats.items.slice_mut(mb, mb + 16u64)
             let j: u64 = 0u64
             while j < 16u64 {
-                lm_slice[j] = m.m[j]
+                local[mb + j] = m.m[j]
                 j = j + 1u64
             }
-            if p >= 0i32 && p.to_u64() < i {
-                let pb = p.to_u64() * 16u64
+            if p >= 0i32 && pi < i {
+                let pb = pi * 16u64
+                assert pb + 16u64 <= world.len()
                 // Copy parent matrix into stack array to avoid aliasing mutable world_mats slice
                 let pm: [f32; 16] = [
-                    s.world_mats[pb],       s.world_mats[pb + 1u64],  s.world_mats[pb + 2u64],  s.world_mats[pb + 3u64],
-                    s.world_mats[pb + 4u64], s.world_mats[pb + 5u64],  s.world_mats[pb + 6u64],  s.world_mats[pb + 7u64],
-                    s.world_mats[pb + 8u64], s.world_mats[pb + 9u64],  s.world_mats[pb + 10u64], s.world_mats[pb + 11u64],
-                    s.world_mats[pb + 12u64], s.world_mats[pb + 13u64], s.world_mats[pb + 14u64], s.world_mats[pb + 15u64],
+                    world[pb],         world[pb + 1u64],  world[pb + 2u64],  world[pb + 3u64],
+                    world[pb + 4u64],  world[pb + 5u64],  world[pb + 6u64],  world[pb + 7u64],
+                    world[pb + 8u64],  world[pb + 9u64],  world[pb + 10u64], world[pb + 11u64],
+                    world[pb + 12u64], world[pb + 13u64], world[pb + 14u64], world[pb + 15u64],
                 ]
-                threert_math.mat4_mul_slice_simd(pm, 0u64, m.m, 0u64, mut s.world_mats.items.slice_mut(mb, mb + 16u64), 0u64)
+                threert_math.mat4_mul_slice_simd(pm, 0u64, m.m, 0u64, mut world, mb)
             } else {
-                let wm = s.world_mats.items.slice_mut(mb, mb + 16u64)
+                assert mb <= world.len() && world.len() - mb >= 16u64
                 let k: u64 = 0u64
-                while k < 16u64 { wm[k] = m.m[k]; k = k + 1u64 }
+                while k < 16u64 { world[mb + k] = m.m[k]; k = k + 1u64 }
             }
 
             // World bounding sphere center & conservative scale radius
-            let wx = s.world_mats[mb + 12u64]
-            let wy = s.world_mats[mb + 13u64]
-            let wz = s.world_mats[mb + 14u64]
-            let c0 = s.world_mats[mb]*s.world_mats[mb] + s.world_mats[mb+1u64]*s.world_mats[mb+1u64] + s.world_mats[mb+2u64]*s.world_mats[mb+2u64]
-            let c1 = s.world_mats[mb+4u64]*s.world_mats[mb+4u64] + s.world_mats[mb+5u64]*s.world_mats[mb+5u64] + s.world_mats[mb+6u64]*s.world_mats[mb+6u64]
-            let c2 = s.world_mats[mb+8u64]*s.world_mats[mb+8u64] + s.world_mats[mb+9u64]*s.world_mats[mb+9u64] + s.world_mats[mb+10u64]*s.world_mats[mb+10u64]
+            assert mb <= world.len() && world.len() - mb >= 16u64
+            let wx = world[mb + 12u64]
+            let wy = world[mb + 13u64]
+            let wz = world[mb + 14u64]
+            let c0 = world[mb]*world[mb] + world[mb+1u64]*world[mb+1u64] + world[mb+2u64]*world[mb+2u64]
+            let c1 = world[mb+4u64]*world[mb+4u64] + world[mb+5u64]*world[mb+5u64] + world[mb+6u64]*world[mb+6u64]
+            let c2 = world[mb+8u64]*world[mb+8u64] + world[mb+9u64]*world[mb+9u64] + world[mb+10u64]*world[mb+10u64]
             let max_s = std.f32.sqrt(std.f32.max(c0, std.f32.max(c1, c2)))
-            s.wx[i] = wx
-            s.wy[i] = wy
-            s.wz[i] = wz
-            let lr = s.local_r[i]
-            s.wr[i] = if lr < 0.0f32 { lr } else { lr * max_s }
+            xs[i] = wx
+            ys[i] = wy
+            zs[i] = wz
+            let lr = local_r[i]
+            rs[i] = if lr < 0.0f32 { lr } else { lr * max_s }
             updated = updated + 1u32
         }
         i = i + 1u64
@@ -444,7 +477,7 @@ pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
     // Clear dirty flags after full topological sweep
     let c: u64 = 0u64
     while c < n {
-        s.dirty[c] = 0u8
+        dirty[c] = 0u8
         c = c + 1u64
     }
     updated
@@ -454,6 +487,7 @@ pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
 @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn pack_visible_buckets(mut s: SoaScene, updated: u32) -> DrawSummary {
     let n = s.count
+    assert n <= s.visible.len() && n <= s.vis_mask.len() && n <= s.mesh_id.len()
     let summary = DrawSummary { total_entities: n.to_u32(), updated_nodes: updated }
     let i: u64 = 0u64
     while i < n {
@@ -475,15 +509,30 @@ priv fn pack_visible_buckets(mut s: SoaScene, updated: u32) -> DrawSummary {
         m = m + 1u64
     }
     summary.visible_count = run
+    scatter_visible(mut s, MAX_MESH_SLOTS, mut summary.mesh_offsets)
+    summary
+}
 
+/// Both summaries use exclusive ends. Reverse scatter makes each offset the first
+/// instance in its bucket and preserves entity order without a second cursor pass.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn scatter_visible(mut s: SoaScene, slots: u64, mut offsets: [u32]) {
+    let n = s.count
+    assert slots <= offsets.len()
+    assert n <= s.visible.len() && n <= s.vis_mask.len() && n <= s.mesh_id.len()
+    assert n <= s.color_r.len() && n <= s.color_g.len() && n <= s.color_b.len() && n <= s.emissive.len()
+    assert n <= s.metallic.len() && n <= s.roughness.len() && n <= s.flags.len() && n <= s.entity_id.len()
+    assert n <= 0x0FFF_FFFF_FFFF_FFFFu64 && n * 16u64 <= s.world_mats.len()
+    assert n <= s.packed.len() && n <= s.packed_entity_ids.len()
     let k = n
     while k > 0u64 {
         k = k - 1u64
         if s.visible[k] != 0u8 && s.vis_mask[k] != 0u8 {
             let mid = s.mesh_id[k].to_u64()
-            if mid < MAX_MESH_SLOTS {
-                summary.mesh_offsets[mid] = summary.mesh_offsets[mid] - 1u32
-                let dst = summary.mesh_offsets[mid].to_u64()
+            if mid < slots {
+                offsets[mid] = offsets[mid] - 1u32
+                let dst = offsets[mid].to_u64()
+                assert dst < n
                 let mb = k * 16u64
                 s.packed[dst] = InstanceGpu {
                     model: [
@@ -499,8 +548,6 @@ priv fn pack_visible_buckets(mut s: SoaScene, updated: u32) -> DrawSummary {
             }
         }
     }
-
-    summary
 }
 
 /// Single-threaded zero-allocation frame preparation: updates world hierarchy, frustum culls via SIMD4,
@@ -510,6 +557,8 @@ pub fn SoaScene.prepare_frame(mut s: SoaScene, cam: Camera) -> DrawSummary {
     let updated = s.update_world_matrices()
     let n = s.count
     if n == 0u64 { return DrawSummary {} }
+    let mask = s.vis_mask.view_of_mut()
+    assert n <= mask.len()
     let fr = cam.frustum()
     let _ = threert_cull.cull_spheres_soa_simd(
         fr.planes,
@@ -517,7 +566,7 @@ pub fn SoaScene.prepare_frame(mut s: SoaScene, cam: Camera) -> DrawSummary {
         s.wy.view_of(),
         s.wz.view_of(),
         s.wr.view_of(),
-        mut s.vis_mask.items.slice_mut(0u64, n),
+        mut mask[0u64..n],
     )
     pack_visible_buckets(mut s, updated)
 }
@@ -544,6 +593,7 @@ pub fn SoaScene.prepare_frame_parallel(mut s: SoaScene, cam: Camera) -> DrawSumm
 pub fn SoaScene.prepare_frame_all(mut s: SoaScene) -> DrawSummary {
     let updated = s.update_world_matrices()
     let n = s.count
+    assert n <= s.vis_mask.len()
     let i: u64 = 0u64
     while i < n { s.vis_mask[i] = 1u8; i = i + 1u64 }
     pack_visible_buckets(mut s, updated)
@@ -552,11 +602,15 @@ pub fn SoaScene.prepare_frame_all(mut s: SoaScene) -> DrawSummary {
 @overflow(wrap)
 priv fn pack_visible_buckets_dynamic(mut s: SoaScene, updated: u32, mut out: DynamicDrawSummary) {
     let n = s.count
+    let visible = s.visible.view_of()
+    let mask = s.vis_mask.view_of()
+    let mesh = s.mesh_id.view_of()
+    assert n <= visible.len() && n <= mask.len() && n <= mesh.len()
     let max_mid: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        if s.visible[i] != 0u8 && s.vis_mask[i] != 0u8 {
-            let mid = s.mesh_id[i].to_u64()
+        if visible[i] != 0u8 && mask[i] != 0u8 {
+            let mid = mesh[i].to_u64()
             if mid < MAX_MESH_SLOTS_DYNAMIC && mid + 1u64 > max_mid {
                 max_mid = mid + 1u64
             }
@@ -566,6 +620,7 @@ priv fn pack_visible_buckets_dynamic(mut s: SoaScene, updated: u32, mut out: Dyn
     let slots = if max_mid == 0u64 { 1u64 } else { max_mid }
     out.ensure_slots(slots)
     let clear_n = out.mesh_counts.len()
+    assert slots <= clear_n && clear_n <= out.mesh_offsets.len() && clear_n <= out.cursors.len()
     let z: u64 = 0u64
     while z < clear_n {
         out.mesh_counts[z] = 0u32
@@ -574,14 +629,12 @@ priv fn pack_visible_buckets_dynamic(mut s: SoaScene, updated: u32, mut out: Dyn
         z = z + 1u64
     }
 
-    let vis_total: u32 = 0u32
     let j: u64 = 0u64
     while j < n {
-        if s.visible[j] != 0u8 && s.vis_mask[j] != 0u8 {
-            let mid = s.mesh_id[j].to_u64()
+        if visible[j] != 0u8 && mask[j] != 0u8 {
+            let mid = mesh[j].to_u64()
             if mid < slots {
                 out.mesh_counts[mid] = out.mesh_counts[mid] + 1u32
-                vis_total = vis_total + 1u32
             }
         }
         j = j + 1u64
@@ -590,38 +643,16 @@ priv fn pack_visible_buckets_dynamic(mut s: SoaScene, updated: u32, mut out: Dyn
     let run: u32 = 0u32
     let m: u64 = 0u64
     while m < slots {
+        run = run + out.mesh_counts[m]
         out.mesh_offsets[m] = run
         out.cursors[m] = run
-        run = run + out.mesh_counts[m]
         m = m + 1u64
     }
 
-    let k: u64 = 0u64
-    while k < n {
-        if s.visible[k] != 0u8 && s.vis_mask[k] != 0u8 {
-            let mid = s.mesh_id[k].to_u64()
-            if mid < slots {
-                let dst = out.cursors[mid].to_u64()
-                out.cursors[mid] = out.cursors[mid] + 1u32
-                let mb = k * 16u64
-                s.packed[dst] = InstanceGpu {
-                    model: [
-                        s.world_mats[mb],        s.world_mats[mb + 1u64],  s.world_mats[mb + 2u64],  s.world_mats[mb + 3u64],
-                        s.world_mats[mb + 4u64], s.world_mats[mb + 5u64],  s.world_mats[mb + 6u64],  s.world_mats[mb + 7u64],
-                        s.world_mats[mb + 8u64], s.world_mats[mb + 9u64],  s.world_mats[mb + 10u64], s.world_mats[mb + 11u64],
-                        s.world_mats[mb + 12u64], s.world_mats[mb + 13u64], s.world_mats[mb + 14u64], s.world_mats[mb + 15u64],
-                    ]
-                    color_emissive: [s.color_r[k], s.color_g[k], s.color_b[k], s.emissive[k]]
-                    mat_meta: [s.metallic[k], s.roughness[k], mid.to_f32(), s.flags[k].to_f32()]
-                }
-                s.packed_entity_ids[dst] = s.entity_id[k]
-            }
-        }
-        k = k + 1u64
-    }
+    scatter_visible(mut s, slots, mut out.mesh_offsets.view_of_mut())
 
     out.total_entities = n.to_u32()
-    out.visible_count = vis_total
+    out.visible_count = run
     out.updated_nodes = updated
     out.mesh_slot_count = slots.to_u32()
 }
@@ -637,6 +668,8 @@ pub fn SoaScene.prepare_frame_dynamic(mut s: SoaScene, cam: Camera, mut out: Dyn
         out.mesh_slot_count = 0u32
         return
     }
+    let mask = s.vis_mask.view_of_mut()
+    assert n <= mask.len()
     let fr = cam.frustum()
     let _ = threert_cull.cull_spheres_soa_simd(
         fr.planes,
@@ -644,7 +677,7 @@ pub fn SoaScene.prepare_frame_dynamic(mut s: SoaScene, cam: Camera, mut out: Dyn
         s.wy.view_of(),
         s.wz.view_of(),
         s.wr.view_of(),
-        mut s.vis_mask.items.slice_mut(0u64, n),
+        mut mask[0u64..n],
     )
     pack_visible_buckets_dynamic(mut s, updated, mut out)
 }
@@ -653,6 +686,7 @@ pub fn SoaScene.prepare_frame_dynamic(mut s: SoaScene, cam: Camera, mut out: Dyn
 pub fn SoaScene.prepare_frame_all_dynamic(mut s: SoaScene, mut out: DynamicDrawSummary) {
     let updated = s.update_world_matrices()
     let n = s.count
+    assert n <= s.vis_mask.len()
     let i: u64 = 0u64
     while i < n { s.vis_mask[i] = 1u8; i = i + 1u64 }
     pack_visible_buckets_dynamic(mut s, updated, mut out)
@@ -668,8 +702,13 @@ test "fixed and dynamic buckets preserve high mesh slots and stable entity order
     assert fixed.visible_count == 4u32
     assert scene.packed_entity_ids[2u64] == 1u64
     assert scene.packed_entity_ids[3u64] == 3u64
+    // Avoid passing on stale packed IDs left by the fixed summary.
+    scene.packed_entity_ids[2u64] = 0u64
+    scene.packed_entity_ids[3u64] = 0u64
     let dynamic = DynamicDrawSummary.with_mesh_slots(1u64)
     scene.prepare_frame_all_dynamic(mut dynamic)
+    assert scene.packed_entity_ids[2u64] == 1u64
+    assert scene.packed_entity_ids[3u64] == 3u64
     assert fixed.visible_count == dynamic.visible_count
     for slot in [0u64, 2048u64, 16383u64] {
         assert fixed.mesh_counts[slot] == dynamic.mesh_counts[slot]

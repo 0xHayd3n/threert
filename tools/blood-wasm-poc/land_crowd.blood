@@ -5,7 +5,7 @@ namespace threert_blood_poc;
 //   1. `blood_orca_batch`      — Exact RVO2 2D ORCA velocity-obstacle LP solver
 //   2. `blood_land_crowd_step` — Fused neighbor filter + ORCA + Helbing Social
 //                                Force + giant walker parting + blast scatter
-// Zero `unsafe`, zero host imports.
+// Zero host imports.
 // ============================================================================
 
 const LC_EPS: f64 = 1e-6f64;
@@ -55,7 +55,8 @@ priv fn lc_solve_lp(
     max_speed: f64,
     pref_vx: f64,
     pref_vy: f64,
-) -> (f64, f64) {
+) -> (f64, f64)
+requires line_count <= 16u64 {
     let vx: f64 = pref_vx
     let vy: f64 = pref_vy
     let pref_mag: f64 = std.f64.sqrt(vx * vx + vy * vy)
@@ -387,6 +388,7 @@ pub fn land_crowd_step_impl(
     let scale_x: f64 = 1.0f64 / lc_max(reach, (right - left) / 32.0f64)
     let scale_y: f64 = 1.0f64 / lc_max(reach, (top - bottom) / 32.0f64)
     let words: u64 = (cached + 31u64) / 32u64
+    assert words <= 128u64
     let cols: [u32; 4352] = [0u32; 4352]
     let rows: [u32; 4352] = [0u32; 4352]
     if grid {
@@ -396,6 +398,8 @@ pub fn land_crowd_step_impl(
             let bit: u32 = 1u32 << (k % 32u64).to_u32()
             let col: u64 = lc_bin(agents[k * 13u64], left, scale_x) * words + word
             let row: u64 = lc_bin(agents[k * 13u64 + 1u64], bottom, scale_y) * words + word
+            // Bins 1..32 leave one word stripe on either side for dilation.
+            assert words <= col && col < 4224u64 && words <= row && row < 4224u64
             cols[col - words] = cols[col - words] | bit
             cols[col] = cols[col] | bit
             cols[col + words] = cols[col + words] | bit
@@ -471,6 +475,7 @@ pub fn land_crowd_step_impl(
         // cap and f32 force sums therefore see the original scan order.
         let col: u64 = lc_bin(ax, left, scale_x) * words
         let row: u64 = lc_bin(ay, bottom, scale_y) * words
+        assert col <= 4096u64 && row <= 4096u64
         let word: u64 = 0u64
         let bits: u32 = 0u32
         let j: u64 = 0u64
@@ -483,6 +488,8 @@ pub fn land_crowd_step_impl(
                 if bits == 0u32 { j = cached; continue }
                 j = (word - 1u64) * 32u64 + std.u32.trailing_zeros(bits).to_u64()
                 bits = bits & (bits - 1u32)
+                // Padding bits in the last word are never set.
+                assert j < cached
             }
             if j != i {
                 let bb: u64 = j * 13u64

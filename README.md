@@ -42,7 +42,7 @@
 flowchart LR
   App["App / Game / Simulation"] --> Web["three-rattle (40 JS Subpaths · Core 99.1 KB gz)\nUnified HDR/MSAA WebGPU + CSM/OIT/TAAU/GPU-Driven + WebGL2"]
   App --> Native["3RT Native Workspace (14 Blood Pkgs)\nC-ABI + Pure-Blood ECS, Nav, Assets"]
-  Web --> Wasm["Blood WASM SIMD128 (312.5 KB · 0 unsafe · 0 imports)\n+ Rattle Core WASM + Pure JS Fallbacks"]
+  Web --> Wasm["Blood WASM SIMD128 (295.6 KB · 0 checked · 0 unsafe · 0 imports)\n+ Rattle Core WASM + Pure JS Fallbacks"]
   Native --> RHI["3RT Native RHI (threert_rhi)\nDX12 Agility SDK + DXR 1.1 + Vulkan 1.3 SPIR-V\n123 Dual-Compiled HLSL SM 6.6 Entry Points"]
   Native --> PhysAud["Jolt Physics v5.3.0\nSteam Audio v4.8.1 + miniaudio"]
 ```
@@ -51,8 +51,8 @@ flowchart LR
    A desktop GPU graphics API built on NVIDIA NVRHI with **18 C++20 modules, 6 core headers, and 123 HLSL SM 6.6 entry points** dual-compiled to DXIL (DirectX 12 Agility SDK + DXR 1.1) and Vulkan 1.3 SPIR-V. Ships **SM 6.6 Mesh Shaders + 2-Pass Hi-Z**, **65,536-instance GPU-driven MDI**, **zero-hitch 64 MiB placed texture heaps & `<= 1 ms` deferred graveyard**, **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, Reflex, HUD-less UI split), **GPU Compute BC7 Mode 5/6 auto-transcoding**, **GPU SDF + Surface Nets mesh generation & 2-bone skeletal IK**, **2-level Virtual Terrain Clipmaps + 32K GPU Compute Flora**, **4 × 4K virtual shadow clipmaps, Brixel GI, ReSTIR DI/GI, DirectStorage 1.4.0 GDeflate**, **Jolt Physics v5.3.0**, **Valve Steam Audio v4.8.1**, and a **pure-Blood multi-agent tactical navigation suite** (A\*, JPS, Lazy Theta\*, QTPFS, 2D EDT, ORCA, HRVO, PIBT, WHCA\*, LaCAM & 3D Space A\*).
 2. **WebGPU-First Browser Runtime (`three-rattle`) — familiar ergonomics, zero Three.js dependency.**
    Exposes **626 strictly typed exports** across root, `webgpu`, `webgl2`, and `scene` entries (covering **419/419 Three.js r169 core names**), a decoupled slim **`three-rattle/core`** entry (**`99.1 KB` gzip** decimal / `96.8 KiB` for a full minified WebGPU PBR app), unified HDR+MSAA rendering across PBR + TSL `NodeMaterial` + `ShaderMaterial` + lines/sprites, opt-in **Reverse-Z**, direct built-in `WebGPURenderer` pipelines for **4-cascade stabilized CSM + IGN-jittered PCSS** (`three-rattle/csm`), **Weighted Blended OIT** (`three-rattle/oit`), **Motion Vectors (`rg16float` MRT) + Halton TAA / TAAU temporal upscaling** (`three-rattle/taa`), **512-light Clustered Forward+ & 128 projected 3D OBB decals** + indirect GI/SSR directly inside the built-in PBR shader, and a **100% GPU-resident 2-pass Hi-Z `GpuDrivenScene`** (`three-rattle/gpu-driven`) with WebGPU **`subgroups`** compaction (`0 B/frame` steady-state CPU instance upload). Also ships full **Khronos glTF 2.0 PBR extensions** (`KHR_materials_*`, `KHR_texture_transform`, `KHR_lights_punctual`, `KHR_mesh_quantization`, `EXT_meshopt_compression`), transient **`FrameGraph`** target pooling, a drop-in **`three-rattle/inspector`** live profiler HUD, and **40 modular JS subpath packages** spanning Hi-Z occlusion culling, 3D World SDF GI, Navier-Stokes smoke, GPU meshlets, Karis-Kawase compute bloom, FSR1/Lanczos upscaling, physical water/ice/molten/SPOM optics, weather FX, 2D grid navigation, and cooperative crowd steering.
-3. **Import-Free Blood & Rattle WASM SIMD128 Compute Layer.**
-   Hot CPU loops — frustum culling, SoA scene-graph traversal, QBVH raycasting, skeletal skinning, BC1–BC5 texture decoding, FP16 packing, radix sorting, particle kinematics, PMREM/BRDF LUT generation, 2D pathfinding, and crowd steering — run inside **`wasm/threert_blood.wasm`** (**312.5 KB raw / 111.1 KB gzip · 88 exports · 0 host imports · zero `unsafe`**). In [this run](benchmarks/compute-results.json), Blood was faster than both Rust WASM and AssemblyScript on **7/7** shared workloads and Pure JS on **10/10** (`2.09×–9.31×`). The compatibility backend **`wasm/threert_engine.wasm`** has 208 exports and 0 host imports; some APIs also have JS fallbacks.
+3. **Import-Free, Statically Proved Blood & Rattle WASM SIMD128 Compute Layer.**
+   Hot CPU loops — frustum culling, SoA scene-graph traversal, QBVH raycasting, skeletal skinning, BC1–BC5 texture decoding, FP16 packing, radix sorting, particle kinematics, PMREM/BRDF LUT generation, 2D/3D pathfinding, and crowd steering — run inside **`wasm/threert_blood.wasm`** (**295.6 KB raw / 105.6 KB gzip · 88 exports · 0 host imports · zero `unsafe`**), backed by a repeatable `blood profile --prove` gate (`npm run test:prove`) enforcing **183 proved kernels (`85` WASM32 + `98` native x64 · `6,308` proved / `0` checked · `4,520` loop-proved)**. In [this run](benchmarks/compute-results.json), Blood was faster than both Rust WASM and AssemblyScript on **7/7** shared workloads and Pure JS on **10/10** (`2.13×–9.82×`). The compatibility backend **`wasm/threert_engine.wasm`** has 208 exports and 0 host imports; some APIs also have JS fallbacks.
 
 > **Compatibility note:** Name coverage does not imply drop-in behavioral or pixel parity with Three.js. `three.rt` (`3RT` / `three-rattle`) is an independent engine with its own native DX12/Vulkan 1.3 RHI, WebGPU/WebGL2 backends, WASM SoA runtime, and compute subsystems.
 
@@ -167,22 +167,22 @@ The harness compares every culling mask byte, all 131,072 matrix floats and all 
 
 | Workload (median ms · lower is faster) | Blood WASM | Rust WASM | AssemblyScript | Rattle WASM | Pure JS | Three.js r182 | Native Rust x64 | Blood vs JS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Frustum sphere cull (`10k × 400`) | 5.033 | 5.382 | 8.211 | 9.107 | 35.620 | 63.273 | 17.835 | **7.08×** |
-| Batched 4×4 multiply (`8,192 × 100`) | 3.266 | 3.477 | 4.158 | 11.531 | 22.541 | 17.065 | 2.426 | **6.90×** |
-| 64-bone contiguous skin palette (`×4,000`) | 0.775 | 0.849 | 1.130 | 37.986 | 5.318 | 7.340 | 0.627 | **6.86×** |
-| BC3/DXT5 decode (`256² × 80`) | 6.443 | 14.014 | 13.056 | 19.792 | 27.452 | — | 12.363 | **4.26×** |
-| Float32 → FP16 (`262,144 × 80`) | 8.945 | 33.229 | 25.288 | — | 83.250 | 101.058 | 8.825 | **9.31×** |
-| Radix sort (`100k u32 × 20`) | 11.531 | 16.049 | 17.410 | — | 31.397 | — | 18.049 | **2.72×** |
-| SoA particles (`50k × 200`, all alive) | 8.761 | 11.831 | 10.031 | — | 46.827 | — | 35.154 | **5.34×** |
-| Lazy Theta\* (`128² maze × 80`) | 25.903 | — | — | — | 54.008 | — | — | **2.09×** |
-| Exact 2D EDT (`256² × 20`) | 22.790 | — | — | — | 54.923 | — | — | **2.41×** |
-| 64-agent ORCA + social force (`×100`) | 4.655 | — | — | — | 18.658 | — | — | **4.01×** |
+| Frustum sphere cull (`10k × 400`) | 4.644 | 5.110 | 8.030 | 8.463 | 26.976 | 54.233 | 16.849 | **5.81×** |
+| Batched 4×4 multiply (`8,192 × 100`) | 2.791 | 2.848 | 3.851 | 11.054 | 21.940 | 15.230 | 2.492 | **7.86×** |
+| 64-bone contiguous skin palette (`×4,000`) | 0.736 | 0.793 | 1.040 | 31.984 | 5.044 | 6.382 | 0.639 | **6.85×** |
+| BC3/DXT5 decode (`256² × 80`) | 6.530 | 13.651 | 12.745 | 18.810 | 26.461 | — | 12.413 | **4.05×** |
+| Float32 → FP16 (`262,144 × 80`) | 8.021 | 32.002 | 24.530 | — | 78.754 | 58.298 | 7.996 | **9.82×** |
+| Radix sort (`100k u32 × 20`) | 10.443 | 13.601 | 15.674 | — | 30.106 | — | 14.327 | **2.88×** |
+| SoA particles (`50k × 200`, all alive) | 9.061 | 11.603 | 9.533 | — | 45.289 | — | 33.032 | **5.00×** |
+| Lazy Theta\* (`128² maze × 80`) | 23.529 | — | — | — | 50.193 | — | — | **2.13×** |
+| Exact 2D EDT (`256² × 20`) | 18.872 | — | — | — | 51.418 | — | — | **2.72×** |
+| 64-agent ORCA + social force (`×100`) | 4.553 | — | — | — | 13.521 | — | — | **2.97×** |
 
-**Skinning.** The table times consecutive bones with identity bind transforms: `out[i] = world[i] × inv_bind[i]`. Blood uses `blood_skin_eval_contig`; Rust WASM and AssemblyScript use their contiguous SIMD matrix kernels. The original shuffled map is still timed separately (`diagnostics.skinMapped`): **0.821 ms** in Blood, **0.881** in Rust WASM and **1.212** in AssemblyScript. All 1,024 output floats matched bit for bit across these three backends in both cases.
+**Skinning.** The table times consecutive bones with identity bind transforms: `out[i] = world[i] × inv_bind[i]`. Blood uses `blood_skin_eval_contig`; Rust WASM and AssemblyScript use their contiguous SIMD matrix kernels. The original shuffled map is still timed separately (`diagnostics.skinMapped`): **0.780 ms** in Blood, **0.851** in Rust WASM and **1.180** in AssemblyScript. All 1,024 output floats matched bit for bit across these three backends in both cases.
 
-**Particle compaction diagnostic (50% survival).** The regular test resets ages every step, so every particle survives. With 25,000 of 50,000 lifetimes expired in a seeded shuffle, the same 200 steps took **9.431 ms** in Blood, **31.296** in Rust WASM, **31.237** in AssemblyScript, **88.643** in JS and **65.870** in native Rust. Neither diagnostic counts toward the workload totals.
+**Particle compaction diagnostic (50% survival).** The regular test resets ages every step, so every particle survives. With 25,000 of 50,000 lifetimes expired in a seeded shuffle, the same 200 steps took **9.258 ms** in Blood, **30.457** in Rust WASM, **30.159** in AssemblyScript, **87.021** in JS and **64.710** in native Rust. Neither diagnostic counts toward the workload totals.
 
-**Results:** Blood had lower medians on 7/7 shared workloads against Rust WASM, 7/7 against AssemblyScript, 10/10 against JS, 4/4 against Three.js and 4/7 against native Rust. Native Rust led on matrix multiplication, skinning and FP16. These are measurements of these kernels on this machine, not language rankings. Blood culling uses SoA (AoS: 6.856 ms). The JS radix baseline is hand-written; `Uint32Array.sort` with a key comparator took 346.791 ms.
+**Results:** Blood had lower medians on 7/7 shared workloads against Rust WASM, 7/7 against AssemblyScript, 10/10 against JS, 4/4 against Three.js and 4/7 against native Rust. Native Rust led on matrix multiplication, skinning and FP16 (by `0.025 ms`). These are measurements of these kernels on this machine, not language rankings. Blood culling uses SoA (AoS: 6.517 ms). The JS radix baseline is hand-written; `Uint32Array.sort` with a key comparator took 334.529 ms.
 
 To reproduce all columns with Rust's `wasm32-unknown-unknown` target installed (POSIX shell, Node 22; GIF generation additionally needs Pillow and FFmpeg):
 
@@ -204,14 +204,14 @@ python benchmarks/render-compute-gif.py
 
 | Artifact / Runtime | Raw Size | Gzip Size | Host Imports | Exports | Compile + Init |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`three.rt` Blood WASM (`threert_blood.wasm`)** | **312.5 KB** | **111.1 KB** | **0** | 88 | **0.23 ms** |
-| **`three.rt` Rattle WASM (`threert_engine.wasm`)** | 561.2 KB | 189.8 KB | **0** | 208 | 1.11 ms |
+| **`three.rt` Blood WASM (`threert_blood.wasm`)** | **295.6 KB** | **105.6 KB** | **0** | 88 | **0.24 ms** |
+| **`three.rt` Rattle WASM (`threert_engine.wasm`)** | 561.2 KB | 189.8 KB | **0** | 208 | 0.55 ms |
 | **`three.rt` core PBR bundle (`three-rattle/core`, esbuild min)** | **275.6 KB** | **96.8 KB** (`99.1 KB` dec) | — | 60 | — |
 | **`three.rt` root JS** (51 static ES modules, unminified) | 1,257.3 KB | 371.5 KB | — | 626 | — |
 | **Three.js r182 WebGL** (`core.min` + `module.min`) | 718.8 KB | 181.3 KB | — | 419+ | — |
 | **Three.js r182 WebGPU** (`core.min` + `webgpu.min`) | 973.9 KB | 265.9 KB | — | 419+ | — |
 
-For three.rt, KB = 1,024 bytes. The JS total counts each static import or re-export reachable from `src/threejs_shim.mjs` once, excluding dynamic imports. Gzip sizes use Node `gzipSync` at level 9 per file. Blood WASM is 319,979 bytes raw and 113,793 bytes compressed (87 functions + memory). Initialization is the median of five compile-and-instantiate calls in one Node process, excluding I/O; V8 may cache compiled code. This is not a fresh-process cold start.
+For three.rt, KB = 1,024 bytes. The JS total counts each static import or re-export reachable from `src/threejs_shim.mjs` once, excluding dynamic imports. Gzip sizes use Node `gzipSync` at level 9 per file. Blood WASM is 302,646 bytes raw and 108,163 bytes compressed (87 functions + memory). Initialization is the median of five compile-and-instantiate calls in one Node process, excluding I/O; V8 may cache compiled code. This is not a fresh-process cold start.
 
 ---
 
@@ -312,7 +312,7 @@ Open <http://127.0.0.1:8080/> (use `localhost` or HTTPS for WebGPU).
 
 ### Blood-Native Single-WASM Boot (Recommended)
 
-Pass `{ required: true, bloodOnly: true }` to `initRattleEngine()` to boot exclusively on `threert_blood.wasm` (**312.5 KB**, zero `threert_engine.wasm` fetch):
+Pass `{ required: true, bloodOnly: true }` to `initRattleEngine()` to boot exclusively on `threert_blood.wasm` (**295.6 KB**, zero `threert_engine.wasm` fetch):
 
 ```ts
 import {
@@ -491,7 +491,7 @@ Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript dec
 ## Verification, Trust Boundaries & Reproducibility
 
 - **Automated Node & TypeScript Suite:** **414/414 tests** passing across all core, Blood-native, WebGPU unified HDR/MSAA & Reverse-Z, Moonshot A (CSM+PCSS, WBOIT, TAA/TAAU, 512-light Clustered Forward+ & decals, 2-pass Hi-Z `GpuDrivenScene` & `subgroups`), glTF 2.0 extension, inspector, slim core, render-bundle, bloom compute, performance, photoreal, optics, and WebGPU compute subsystem suites, exact JS↔TS value-export parity and strict consumer compilation across **44 JS entries** (four main entries with 626 values each, plus 40 modular subpaths). The ABI tests compare all 87 Blood and 207 Rattle function arities with the bundled WASM.
-- **Blood WASM Guarantees:** `31/31` Blood unit, randomized property, and `@budget(max_heap_allocs: 0)` verification checks — **zero `unsafe`**, **zero host imports**.
+- **Blood WASM & Native Proof Guarantees (`npm run test:prove`):** `31/31` Blood WASM unit/property/`@budget(max_heap_allocs: 0)` checks + `20/20` native core Blood tests, plus static BIR bounds/overflow elimination verified via `blood profile --prove` across **183 canonical kernels** ([tools/blood-wasm-poc/prove_kernels.txt](tools/blood-wasm-poc/prove_kernels.txt): `85` WASM32 kernels, `3,389` proved / `0` checked; [native/prove_kernels.txt](native/prove_kernels.txt): `98` native x64 kernels, `2,919` proved / `0` checked; **`6,308` proved / `0` checked total**, `4,520` loop-proved, **zero `unsafe`**, **zero host imports**).
 - **Native RHI & Blood Workspace:** All **123 HLSL SM 6.6 entry points** dual-compile cleanly via DXC (`-WX -O3`) to DXIL and Vulkan 1.3 SPIR-V alongside MSVC C++20 (`threert_rhi.lib` + `threert_jolt.lib`, `0` NVRHI validation warnings), all **14 native Blood packages** pass `blood check`, and automated release hygiene tests verify zero local machine path leaks.
 - **Renderer Hardening:** WebGPU `<= 16 MiB` chunked `writeTexture` slicing for large texture arrays, ref-counted WebGL2 GLSL program deduplication with automatic depth-comparison shadow sampler sync, and zero-leak GPU resource disposal verified across all subsystems.
 - **Live GPU Coverage & Limits:** Verified on Windows 11 · NVIDIA GeForce RTX 3070 (Chrome 159, Brave 159, Edge 159, Firefox 162 on WebGPU & WebGL2, plus native DX12 & Vulkan 1.3 via `threert_rhi`, `0` console/GPU errors, `0` leaked resources). Safari, macOS/Metal, Linux browsers, mobile GPUs, and AMD/Intel GPUs remain untested.
@@ -506,6 +506,7 @@ npm run bench         # Reproduce CPU & WASM head-to-head benchmarks
 npm run demo          # Launch Heliostat 07 live WebGPU/WebGL2 showcase at http://127.0.0.1:8080/
 npm run build:blood   # Rebuild wasm/threert_blood.wasm via native Blood or Windows/WSL
 npm run test:blood    # Run Blood unit, property & zero-alloc budget checks
+npm run test:prove    # Verify 0 checked bounds/overflow sites across 183 Blood kernels
 npm run build:wasm    # Rebuild wasm/threert_engine.wasm via Rust/rt2rs
 npm pack --dry-run    # Verify lean npm package contents
 ```

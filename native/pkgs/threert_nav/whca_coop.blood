@@ -1,5 +1,5 @@
 /// Windowed Hierarchical Cooperative A* (WHCA*) Space-Time Path Solver (David Silver, AIIDE 2005).
-/// Pure deterministic Blood: zero host imports, zero unsafe, binary min-heap over 3D (x, y, dt).
+/// Pure deterministic Blood: zero host imports, binary min-heap over 3D (x, y, dt).
 namespace threert_nav
 
 const WHCA_SQRT2: f64 = 1.4142135623730951f64
@@ -36,8 +36,11 @@ priv fn whca_edge_bit(dx: i32, dy: i32) -> u8 {
 }
 
 priv fn whca_heur(cx: i32, cy: i32, gx: i32, gy: i32) -> f64 {
-    let ax = std.f64.abs((gx - cx).to_f64())
-    let ay = std.f64.abs((gy - cy).to_f64())
+    let dx = gx.to_i64() - cx.to_i64()
+    let dy = gy.to_i64() - cy.to_i64()
+    assert dx >= -2147483648i64 && dx <= 2147483647i64 && dy >= -2147483648i64 && dy <= 2147483647i64
+    let ax = std.f64.abs(dx.to_f64())
+    let ay = std.f64.abs(dy.to_f64())
     let hi = if ax > ay { ax } else { ay }
     let lo = if ax > ay { ay } else { ax }
     if hi == 0.0f64 { 0.0f64 } else { let r = lo / hi; hi * std.f64.sqrt(1.0f64 + r * r) }
@@ -74,26 +77,24 @@ pub fn whca_plan_windowed_path(
     let rad = wsteps.to_i32()
     let side = rad * 2i32 + 1i32
     let plane = (side * side).to_u64()
-    if pass_grid.len() < plane { return 0u32 }
+    if side <= 0i32 || plane == 0u64 || pass_grid.len() < plane { return 0u32 }
 
     let total_states = (wsteps.to_u64() + 1u64) * plane
-    let v_blocked = Vec.with_capacity<u8>(total_states)
-    let e_blocked = Vec.with_capacity<u8>(total_states)
-    let closed = Vec.with_capacity<u8>(total_states)
-    let waited_flag = Vec.with_capacity<u8>(total_states)
-    let parent_st = Vec.with_capacity<i32>(total_states)
-    let g_score = Vec.with_capacity<f64>(total_states)
-
-    let init_i: u64 = 0u64
-    while init_i < total_states {
-        v_blocked.push(0u8)
-        e_blocked.push(0u8)
-        closed.push(0u8)
-        waited_flag.push(0u8)
-        parent_st.push(-1i32)
-        g_score.push(1.0e30f64)
-        init_i = init_i + 1u64
-    }
+    let vertices = Vec.filled<u8>(total_states, 0u8)
+    let edges = Vec.filled<u8>(total_states, 0u8)
+    let visited = Vec.filled<u8>(total_states, 0u8)
+    let waits = Vec.filled<u8>(total_states, 0u8)
+    let parents = Vec.filled<i32>(total_states, -1i32)
+    let scores = Vec.filled<f64>(total_states, 1.0e30f64)
+    let v_blocked = vertices.view_of_mut()
+    let e_blocked = edges.view_of_mut()
+    let closed = visited.view_of_mut()
+    let waited_flag = waits.view_of_mut()
+    let parent_st = parents.view_of_mut()
+    let g_score = scores.view_of_mut()
+    assert total_states <= v_blocked.len() && total_states <= e_blocked.len()
+    assert total_states <= closed.len() && total_states <= waited_flag.len()
+    assert total_states <= parent_st.len() && total_states <= g_score.len()
 
     // Mark vertex reservations
     let vi: u64 = 0u64
@@ -104,6 +105,7 @@ pub fn whca_plan_windowed_path(
         let dt = res_verts[vi * 3u64 + 2u64]
         if lx >= 0i32 && lx < side && ly >= 0i32 && ly < side && dt >= 0i32 && dt <= wsteps.to_i32() {
             let sid = dt.to_u64() * plane + (ly * side + lx).to_u64()
+            assert sid < total_states
             v_blocked[sid] = 1u8
         }
         vi = vi + 1u64
@@ -124,6 +126,7 @@ pub fn whca_plan_windowed_path(
             let bit = whca_edge_bit(ax - bx, ay - by)
             if bit != 0u8 {
                 let sid = dt.to_u64() * plane + (by * side + bx).to_u64()
+                assert sid < total_states
                 e_blocked[sid] = e_blocked[sid] | bit
             }
         }
@@ -136,6 +139,7 @@ pub fn whca_plan_windowed_path(
     let goal_ly = rad + gy_rel
     let start_sid = (start_ly * side + start_lx).to_u64()
 
+    assert start_sid < total_states
     g_score[start_sid] = 0.0f64
 
     // Binary min-heap storing (state_id, f_score)
@@ -156,22 +160,26 @@ pub fn whca_plan_windowed_path(
         let cur_sid = heap_sid[0u64]
         let last_sid = heap_sid.pop() ?? 0u64
         let last_f = heap_f.pop() ?? 0.0f64
-        if heap_sid.len() > 0u64 {
+        let size = heap_sid.len()
+        if size > 0u64 {
+            assert size <= heap_f.len()
             let i: u64 = 0u64
-            let half = heap_sid.len() / 2u64
-            while i < half {
-                let c = i * 2u64 + 1u64
-                let r = c + 1u64
-                if r < heap_sid.len() && heap_f[r] < heap_f[c] { c = r }
+            while i < size / 2u64 {
+                let l = i * 2u64 + 1u64
+                let r = l + 1u64
+                let c = if r < size && heap_f[r] < heap_f[l] { r } else { l }
+                assert c < size
                 if last_f <= heap_f[c] { break }
                 heap_sid[i] = heap_sid[c]
                 heap_f[i] = heap_f[c]
                 i = c
             }
+            assert i < size
             heap_sid[i] = last_sid
             heap_f[i] = last_f
         }
 
+        assert cur_sid < total_states
         if closed[cur_sid] != 0u8 { continue }
         closed[cur_sid] = 1u8
         expanded = expanded + 1u32
@@ -209,22 +217,26 @@ pub fn whca_plan_windowed_path(
                 continue
             }
 
+            let cell = (ny * side + nx).to_u64()
+            assert cell < plane
             if dx != 0i32 || dy != 0i32 {
-                if pass_grid[(ny * side + nx).to_u64()] == 0u8 {
+                if pass_grid[cell] == 0u8 {
                     mi = mi + 1u32
                     continue
                 }
                 if dx != 0i32 && dy != 0i32 {
-                    if pass_grid[(ly * side + (lx + dx)).to_u64()] == 0u8
-                        || pass_grid[((ly + dy) * side + lx).to_u64()] == 0u8
-                    {
+                    let x_step = (ly * side + nx).to_u64()
+                    let y_step = (ny * side + lx).to_u64()
+                    assert x_step < plane && y_step < plane
+                    if pass_grid[x_step] == 0u8 || pass_grid[y_step] == 0u8 {
                         mi = mi + 1u32
                         continue
                     }
                 }
             }
 
-            let nsid = next_dt.to_u64() * plane + (ny * side + nx).to_u64()
+            let nsid = next_dt.to_u64() * plane + cell
+            assert nsid < total_states
             let edge_swap = if dx != 0i32 || dy != 0i32 {
                 (eb_here & whca_edge_bit(dx, dy)) != 0u8
             } else {
@@ -257,13 +269,17 @@ pub fn whca_plan_windowed_path(
                 let hi = heap_sid.len()
                 heap_sid.push(nsid)
                 heap_f.push(nf)
+                let heap_len = heap_sid.len()
+                assert heap_len <= heap_f.len()
                 while hi > 0u64 {
+                    assert hi < heap_len
                     let p = (hi - 1u64) / 2u64
                     if heap_f[p] <= nf { break }
                     heap_sid[hi] = heap_sid[p]
                     heap_f[hi] = heap_f[p]
                     hi = p
                 }
+                assert hi < heap_len
                 heap_sid[hi] = nsid
                 heap_f[hi] = nf
             }
@@ -275,8 +291,10 @@ pub fn whca_plan_windowed_path(
     let chain = Vec.with_capacity<u64>((wsteps + 2u32).to_u64())
     let k = end_sid.to_i32()
     while k >= 0i32 {
-        chain.push(k.to_u64())
-        k = parent_st[k.to_u64()]
+        let sid = k.to_u64()
+        assert sid < total_states
+        chain.push(sid)
+        k = parent_st[sid]
     }
 
     let tlen = chain.len()
@@ -285,6 +303,7 @@ pub fn whca_plan_windowed_path(
     let ti: u64 = 0u64
     while ti < tlen {
         let sid = chain[tlen - 1u64 - ti]
+        assert sid < total_states
         let dt = (sid / plane).to_i32()
         let rem = (sid % plane).to_i32()
         let ly = rem / side

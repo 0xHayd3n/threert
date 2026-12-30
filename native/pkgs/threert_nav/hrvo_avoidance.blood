@@ -1,5 +1,5 @@
 /// HRVO (Hybrid Reciprocal Velocity Obstacles) Asymmetric Passing Solver (Jamie Snape et al., IEEE TRO 2011).
-/// Pure deterministic Blood: zero host imports, zero unsafe, bit-exact cross-target execution.
+/// Pure deterministic Blood: zero host imports, bit-exact cross-target execution.
 namespace threert_nav
 
 const HRVO_EPS: f64 = 1.0e-6f64
@@ -217,10 +217,11 @@ pub fn hrvo_compute_velocity(
 
     let cand_vx: [f64; 160] = [0.0f64; 160]
     let cand_vy: [f64; 160] = [0.0f64; 160]
-    let cand_n: u64 = 1u64 // cand[0] = (0, 0)
-
+    // Reserve candidate zero for (0,0), then two legs per cone and 32 ring samples.
+    let cone_limit = (HRVO_MAX_CANDS - 33u64) / 2u64
     let k: u64 = 0u64
-    while k < cone_cnt && cand_n + 2u64 <= HRVO_MAX_CANDS - 32u64 {
+    while k < cone_cnt && k < cone_limit {
+        let leg = 1u64 + k * 2u64
         let c = cones[k]
         // Right leg projection
         {
@@ -235,9 +236,8 @@ pub fn hrvo_compute_velocity(
                 vx = (vx / mag) * max_speed
                 vy = (vy / mag) * max_speed
             }
-            cand_vx[cand_n] = vx
-            cand_vy[cand_n] = vy
-            cand_n = cand_n + 1u64
+            cand_vx[leg] = vx
+            cand_vy[leg] = vy
         }
         // Left leg projection
         {
@@ -252,9 +252,8 @@ pub fn hrvo_compute_velocity(
                 vx = (vx / mag) * max_speed
                 vy = (vy / mag) * max_speed
             }
-            cand_vx[cand_n] = vx
-            cand_vy[cand_n] = vy
-            cand_n = cand_n + 1u64
+            cand_vx[leg + 1u64] = vx
+            cand_vy[leg + 1u64] = vy
         }
         k = k + 1u64
     }
@@ -263,6 +262,9 @@ pub fn hrvo_compute_velocity(
     let p_cos = if pref_mag_init > HRVO_EPS { pref_vx / pref_mag_init } else { 1.0f64 }
     let p_sin = if pref_mag_init > HRVO_EPS { pref_vy / pref_mag_init } else { 0.0f64 }
     let half_speed = max_speed * 0.55f64
+    assert k <= cone_limit
+    let ring = 1u64 + k * 2u64
+    let cand_n = ring + 32u64
     let r: u64 = 0u64
     while r < 16u64 {
         let ang = (r.to_f64() / 16.0f64) * HRVO_TAU
@@ -270,12 +272,11 @@ pub fn hrvo_compute_velocity(
         let s16 = std.f64.sin(ang)
         let ca = p_cos * c16 - p_sin * s16
         let sa = p_sin * c16 + p_cos * s16
-        cand_vx[cand_n] = ca * max_speed
-        cand_vy[cand_n] = sa * max_speed
-        cand_n = cand_n + 1u64
-        cand_vx[cand_n] = ca * half_speed
-        cand_vy[cand_n] = sa * half_speed
-        cand_n = cand_n + 1u64
+        let sample = ring + 2u64 * r
+        cand_vx[sample] = ca * max_speed
+        cand_vy[sample] = sa * max_speed
+        cand_vx[sample + 1u64] = ca * half_speed
+        cand_vy[sample + 1u64] = sa * half_speed
         r = r + 1u64
     }
 

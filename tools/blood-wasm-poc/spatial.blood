@@ -2,7 +2,7 @@ namespace threert_blood_poc;
 
 // ============================================================================
 // Phase D: Blood Zero-Alloc Splat Depth Sorter + SIMD128 4-Wide AABB Spatial Queries
-// Zero `unsafe`, `@budget(max_heap_allocs: 0)`.
+// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
 // ============================================================================
 
 @inline(always)
@@ -79,9 +79,12 @@ pub fn sort_splats_impl(
             loop {
                 if k >= vis { break }
                 let id: u32 = out_order[k]
-                let bkt: u64 = off + ((keys[id.to_u64()] >> shift) & 255u32).to_u64()
+                let idx: u64 = id.to_u64()
+                assert idx < n
+                let bkt: u64 = off + ((keys[idx] >> shift) & 255u32).to_u64()
                 let dst: u64 = hist[bkt].to_u64()
                 hist[bkt] = (dst + 1u64).to_u32()
+                assert dst < n
                 temp[dst] = id
                 k = k + 1u64
             }
@@ -89,9 +92,12 @@ pub fn sort_splats_impl(
             loop {
                 if k >= vis { break }
                 let id: u32 = temp[k]
-                let bkt: u64 = off + ((keys[id.to_u64()] >> shift) & 255u32).to_u64()
+                let idx: u64 = id.to_u64()
+                assert idx < n
+                let bkt: u64 = off + ((keys[idx] >> shift) & 255u32).to_u64()
                 let dst: u64 = hist[bkt].to_u64()
                 hist[bkt] = (dst + 1u64).to_u32()
+                assert dst < n
                 out_order[dst] = id
                 k = k + 1u64
             }
@@ -101,21 +107,46 @@ pub fn sort_splats_impl(
     vis.to_i32()
 }
 
-// An inverted axis marks an empty (e.g. despawned) box. Check the original
-// bounds, not the ray parameters, whose ordering depends on ray direction.
+// A flat batch has stride n; a QBVH node has stride four and starts at i.
+// Load the six bounds once, sharing them between the slab and validity tests.
 @inline(always)
 @overflow(wrap)
-priv fn sp_valid_boxes4(boxes: [f32], n: u64, i: u64) -> simd<bool, 4> {
-    let x: simd<bool, 4> = std.simd.f32x4.load_slice(boxes, i) <= std.simd.f32x4.load_slice(boxes, 3u64 * n + i)
-    let y: simd<bool, 4> = std.simd.f32x4.load_slice(boxes, n + i) <= std.simd.f32x4.load_slice(boxes, 4u64 * n + i)
-    let z: simd<bool, 4> = std.simd.f32x4.load_slice(boxes, 2u64 * n + i) <= std.simd.f32x4.load_slice(boxes, 5u64 * n + i)
-    (x & y) & z
+priv fn sp_load_boxes4(boxes: [f32], n: u64, i: u64) -> (
+    simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>,
+)
+    requires n <= 0xFFFF_FFFFu64 && boxes.len >= 4u64 && i <= boxes.len - 4u64
+        && n * 5u64 <= boxes.len - 4u64 - i
+{
+    let last: u64 = boxes.len() - 4u64 - i
+    assert n <= last && n * 2u64 <= last && n * 3u64 <= last && n * 4u64 <= last
+    (std.simd.f32x4.load_slice(boxes, i), std.simd.f32x4.load_slice(boxes, n + i),
+     std.simd.f32x4.load_slice(boxes, n * 2u64 + i), std.simd.f32x4.load_slice(boxes, n * 3u64 + i),
+     std.simd.f32x4.load_slice(boxes, n * 4u64 + i), std.simd.f32x4.load_slice(boxes, n * 5u64 + i))
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn sp_valid_box(boxes: [f32], n: u64, i: u64) -> bool {
-    boxes[i] <= boxes[3u64 * n + i] && boxes[n + i] <= boxes[4u64 * n + i] && boxes[2u64 * n + i] <= boxes[5u64 * n + i]
+priv fn sp_load_box(boxes: [f32], n: u64, i: u64) -> (f32, f32, f32, f32, f32, f32)
+    requires n <= 0xFFFF_FFFFu64 && boxes.len >= n * 6u64 && i < n
+{
+    let last: u64 = boxes.len() - n
+    assert n <= last && n * 2u64 <= last && n * 3u64 <= last && n * 4u64 <= last && n * 5u64 <= last
+    (boxes[i], boxes[n + i], boxes[n * 2u64 + i], boxes[n * 3u64 + i], boxes[n * 4u64 + i], boxes[n * 5u64 + i])
+}
+
+// An inverted axis marks an empty (e.g. despawned) box. Check the original
+// bounds, not the ray parameters, whose ordering depends on ray direction.
+@inline(always)
+priv fn sp_valid_boxes4(
+    lx: simd<f32, 4>, ly: simd<f32, 4>, lz: simd<f32, 4>,
+    hx: simd<f32, 4>, hy: simd<f32, 4>, hz: simd<f32, 4>,
+) -> simd<bool, 4> {
+    ((lx <= hx) & (ly <= hy)) & (lz <= hz)
+}
+
+@inline(always)
+priv fn sp_valid_box(lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32) -> bool {
+    lx <= hx && ly <= hy && lz <= hz
 }
 
 // Interleave the low ten bits of each quantized centroid. Sorting Morton codes
@@ -152,10 +183,11 @@ pub fn blood_qbvh_build(
     let i: u64 = 0u64
     let live: u64 = 0u64
     while i < n {
-        if sp_valid_box(boxes, n, i) {
-            lx = std.f32.min(lx, boxes[i]); hx = std.f32.max(hx, boxes[i + n * 3u64])
-            ly = std.f32.min(ly, boxes[i + n]); hy = std.f32.max(hy, boxes[i + n * 4u64])
-            lz = std.f32.min(lz, boxes[i + n * 2u64]); hz = std.f32.max(hz, boxes[i + n * 5u64])
+        let (x0, y0, z0, x1, y1, z1) = sp_load_box(boxes, n, i)
+        if sp_valid_box(x0, y0, z0, x1, y1, z1) {
+            lx = std.f32.min(lx, x0); hx = std.f32.max(hx, x1)
+            ly = std.f32.min(ly, y0); hy = std.f32.max(hy, y1)
+            lz = std.f32.min(lz, z0); hz = std.f32.max(hz, z1)
             live = live + 1u64
         }
         i = i + 1u64
@@ -163,10 +195,11 @@ pub fn blood_qbvh_build(
     if live == 0u64 { return 0i32 }
     i = 0u64
     while i < n {
-        if sp_valid_box(boxes, n, i) {
-            let x: u32 = sp_morton_axis(boxes[i], boxes[i + n * 3u64], lx, hx - lx)
-            let y: u32 = sp_morton_axis(boxes[i + n], boxes[i + n * 4u64], ly, hy - ly)
-            let z: u32 = sp_morton_axis(boxes[i + n * 2u64], boxes[i + n * 5u64], lz, hz - lz)
+        let (x0, y0, z0, x1, y1, z1) = sp_load_box(boxes, n, i)
+        if sp_valid_box(x0, y0, z0, x1, y1, z1) {
+            let x: u32 = sp_morton_axis(x0, x1, lx, hx - lx)
+            let y: u32 = sp_morton_axis(y0, y1, ly, hy - ly)
+            let z: u32 = sp_morton_axis(z0, z1, lz, hz - lz)
             keys[i] = x | (y << 1u32) | (z << 2u32)
         } else { keys[i] = 0xffffffffu32 }
         i = i + 1u64
@@ -179,10 +212,12 @@ pub fn blood_qbvh_build(
     loop {
         let start: u64 = used
         let groups: u64 = (width + 3u64) / 4u64
-        if (used + groups) * 28u64 > nodes.len() { return -1i32 }
+        if nodes.len() < 28u64 || (used + groups) * 28u64 > nodes.len() { return -1i32 }
+        let last_lane: u64 = nodes.len() - 25u64
         i = 0u64
         while i < groups * 4u64 {
             let out: u64 = (start + i / 4u64) * 28u64 + i % 4u64
+            assert out <= last_lane
             let child: u32 = 0u32
             if i >= width {
                 let axis: u64 = 0u64
@@ -192,18 +227,19 @@ pub fn blood_qbvh_build(
                     axis = axis + 4u64
                 }
             } else if start == 0u64 {
+                assert i < order.len()
                 let id: u64 = order[i].to_u64()
-                child = SP_LEAF | order[i]
-                let axis: u64 = 0u64
-                while axis < 6u64 {
-                    nodes[out + axis * 4u64] = boxes[id + n * axis]
-                    axis = axis + 1u64
-                }
+                child = SP_LEAF | id.to_u32()
+                let (x0, y0, z0, x1, y1, z1) = sp_load_box(boxes, n, id)
+                nodes[out] = x0; nodes[out + 4u64] = y0; nodes[out + 8u64] = z0
+                nodes[out + 12u64] = x1; nodes[out + 16u64] = y1; nodes[out + 20u64] = z1
             } else {
                 child = (level + i + 1u64).to_u32()
+                let src: u64 = (level + i) * 28u64
+                assert src <= nodes.len() - 28u64
                 let axis: u64 = 0u64
                 while axis < 12u64 {
-                    let a: u64 = (level + i) * 28u64 + axis
+                    let a: u64 = src + axis
                     let b: u64 = a + 12u64
                     nodes[out + axis] = std.f32.min(std.f32.min(nodes[a], nodes[a + 1u64]), std.f32.min(nodes[a + 2u64], nodes[a + 3u64]))
                     nodes[out + axis + 12u64] = std.f32.max(std.f32.max(nodes[b], nodes[b + 1u64]), std.f32.max(nodes[b + 2u64], nodes[b + 3u64]))
@@ -286,11 +322,6 @@ priv fn sp_raycast(
     if boxes_soa.len() < needed || rays.len() < nr * 7u64 || out_ids.len() < nr || out_ts.len() < nr {
         return -1i32
     }
-    let off_miny: u64 = nb
-    let off_minz: u64 = nb * 2u64
-    let off_maxx: u64 = nb * 3u64
-    let off_maxy: u64 = nb * 4u64
-    let off_maxz: u64 = nb * 5u64
     let nb4: u64 = nb & ~3u64
     let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
 
@@ -323,27 +354,33 @@ priv fn sp_raycast(
             if tree {
                 if sp == 0u64 { break }
                 sp = sp - 1u64
+                assert sp < 64u64
                 if entry[sp] > best_t { continue }
                 i = (stack[sp].to_u64() - 1u64) * 28u64
             } else if i >= nb4 { break }
-            let (nx, fx) = sp_slab4(std.simd.f32x4.load_slice(boxes_soa, i), std.simd.f32x4.load_slice(boxes_soa, off_maxx + i), vox, inv_x)
-            let (ny, fy) = sp_slab4(std.simd.f32x4.load_slice(boxes_soa, off_miny + i), std.simd.f32x4.load_slice(boxes_soa, off_maxy + i), voy, inv_y)
-            let (nz, fz) = sp_slab4(std.simd.f32x4.load_slice(boxes_soa, off_minz + i), std.simd.f32x4.load_slice(boxes_soa, off_maxz + i), voz, inv_z)
+            let (lx, ly, lz, hx, hy, hz) = sp_load_boxes4(boxes_soa, nb, i)
+            let (nx, fx) = sp_slab4(lx, hx, vox, inv_x)
+            let (ny, fy) = sp_slab4(ly, hy, voy, inv_y)
+            let (nz, fz) = sp_slab4(lz, hz, voz, inv_z)
             let tmin: simd<f32, 4> = std.simd.f32x4.max(nx, std.simd.f32x4.max(ny, nz))
             let tmax: simd<f32, 4> = std.simd.f32x4.min(fx, std.simd.f32x4.min(fy, fz))
 
             let t_hit: simd<f32, 4> = std.simd.f32x4.max(tmin, vzero)
             let vbest: simd<f32, 4> = std.simd.f32x4.splat(best_t)
             let mask: u32 = std.simd.boolx4.bitmask((tmax >= t_hit) & (t_hit <= vbest)) & 15u32
-            if !tree { mask = mask & std.simd.boolx4.bitmask(sp_valid_boxes4(boxes_soa, nb, i)) }
+            if !tree { mask = mask & std.simd.boolx4.bitmask(sp_valid_boxes4(lx, ly, lz, hx, hy, hz)) }
             if mask != 0u32 {
                 let lanes: [f32; 4] = std.simd.f32x4.to_array(t_hit)
                 let base: u64 = sp
                 while mask != 0u32 {
-                    let k: u64 = std.u32.trailing_zeros(mask).to_u64()
+                    let k: u64 = (std.u32.trailing_zeros(mask) & 3u32).to_u64()
                     mask = mask & (mask - 1u32)
                     let t: f32 = lanes[k]
-                    let child: u32 = if tree { std.f32.to_bits(boxes_soa[i + 24u64 + k]) } else { SP_LEAF | (i + k).to_u32() }
+                    let child: u32 = if tree {
+                        let at: u64 = i + 24u64 + k
+                        assert at < boxes_soa.len()
+                        std.f32.to_bits(boxes_soa[at])
+                    } else { SP_LEAF | (i + k).to_u32() }
                     if child >= SP_LEAF {
                         let id: i32 = (child ^ SP_LEAF).to_i32()
                         if t < best_t || (t == best_t && id < best_id) { best_t = t; best_id = id }
@@ -363,10 +400,11 @@ priv fn sp_raycast(
         }
         loop {
             if tree || i >= nb { break }
-            if !sp_valid_box(boxes_soa, nb, i) { i = i + 1u64; continue }
-            let (nx, fx) = sp_slab(boxes_soa[i], boxes_soa[off_maxx + i], ox, inv_x)
-            let (ny, fy) = sp_slab(boxes_soa[off_miny + i], boxes_soa[off_maxy + i], oy, inv_y)
-            let (nz, fz) = sp_slab(boxes_soa[off_minz + i], boxes_soa[off_maxz + i], oz, inv_z)
+            let (lx, ly, lz, hx, hy, hz) = sp_load_box(boxes_soa, nb, i)
+            if !sp_valid_box(lx, ly, lz, hx, hy, hz) { i = i + 1u64; continue }
+            let (nx, fx) = sp_slab(lx, hx, ox, inv_x)
+            let (ny, fy) = sp_slab(ly, hy, oy, inv_y)
+            let (nz, fz) = sp_slab(lz, hz, oz, inv_z)
             let tmin: f32 = std.f32.max(nx, std.f32.max(ny, nz))
             let tmax: f32 = std.f32.min(fx, std.f32.min(fy, fz))
             let th: f32 = std.f32.max(tmin, 0.0f32)
@@ -420,11 +458,6 @@ priv fn sp_query_box(
     let needed: u64 = if tree { count.to_u64() * 28u64 } else { nb * 6u64 }
     if boxes_soa.len() < needed || out_hits.len() == 0u64 { return -1i32 }
     if min_x > max_x || min_y > max_y || min_z > max_z { return 0i32 }
-    let off_miny: u64 = nb
-    let off_minz: u64 = nb * 2u64
-    let off_maxx: u64 = nb * 3u64
-    let off_maxy: u64 = nb * 4u64
-    let off_maxz: u64 = nb * 5u64
     let nb4: u64 = nb & ~3u64
     let cap: u64 = out_hits.len()
 
@@ -444,18 +477,25 @@ priv fn sp_query_box(
         if tree {
             if sp == 0u64 { break }
             sp = sp - 1u64
+            assert sp < 64u64
             i = (stack[sp].to_u64() - 1u64) * 28u64
         } else if i >= nb4 { break }
-        let ox: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, i) <= vmaxx) & (std.simd.f32x4.load_slice(boxes_soa, off_maxx + i) >= vminx)
-        let oy: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, off_miny + i) <= vmaxy) & (std.simd.f32x4.load_slice(boxes_soa, off_maxy + i) >= vminy)
-        let oz: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, off_minz + i) <= vmaxz) & (std.simd.f32x4.load_slice(boxes_soa, off_maxz + i) >= vminz)
+        let (lx, ly, lz, hx, hy, hz) = sp_load_boxes4(boxes_soa, nb, i)
+        let ox: simd<bool, 4> = (lx <= vmaxx) & (hx >= vminx)
+        let oy: simd<bool, 4> = (ly <= vmaxy) & (hy >= vminy)
+        let oz: simd<bool, 4> = (lz <= vmaxz) & (hz >= vminz)
         let mask: u32 = std.simd.boolx4.bitmask(ox & oy & oz) & 15u32
-        if !tree { mask = mask & std.simd.boolx4.bitmask(sp_valid_boxes4(boxes_soa, nb, i)) }
+        if !tree { mask = mask & std.simd.boolx4.bitmask(sp_valid_boxes4(lx, ly, lz, hx, hy, hz)) }
         while mask != 0u32 {
             let k: u64 = std.u32.trailing_zeros(mask).to_u64()
             mask = mask & (mask - 1u32)
-            let child: u32 = if tree { std.f32.to_bits(boxes_soa[i + 24u64 + k]) } else { SP_LEAF | (i + k).to_u32() }
+            let child: u32 = if tree {
+                let at: u64 = i + 24u64 + k
+                assert at < boxes_soa.len()
+                std.f32.to_bits(boxes_soa[at])
+            } else { SP_LEAF | (i + k).to_u32() }
             if child >= SP_LEAF {
+                assert hits < cap
                 out_hits[hits] = child ^ SP_LEAF
                 hits = hits + 1u64
                 if hits == cap { return hits.to_i32() }
@@ -469,9 +509,9 @@ priv fn sp_query_box(
     }
     loop {
         if tree || i >= nb { break }
-        if sp_valid_box(boxes_soa, nb, i) && boxes_soa[i] <= max_x && boxes_soa[off_maxx + i] >= min_x &&
-           boxes_soa[off_miny + i] <= max_y && boxes_soa[off_maxy + i] >= min_y &&
-           boxes_soa[off_minz + i] <= max_z && boxes_soa[off_maxz + i] >= min_z {
+        let (lx, ly, lz, hx, hy, hz) = sp_load_box(boxes_soa, nb, i)
+        if sp_valid_box(lx, ly, lz, hx, hy, hz) && lx <= max_x && hx >= min_x &&
+           ly <= max_y && hy >= min_y && lz <= max_z && hz >= min_z {
             if hits < cap { out_hits[hits] = i.to_u32(); hits = hits + 1u64 }
         }
         i = i + 1u64

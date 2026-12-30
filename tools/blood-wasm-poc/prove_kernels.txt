@@ -1,0 +1,109 @@
+# Canonical proved Blood WASM32 compute kernels (verified via `npm run test:prove`)
+# Every entry must report >= 1 proved site, 0 checked sites, and 0 unsafe tokens.
+
+# cull.blood
+threert_blood_poc.cull_one_scalar
+threert_blood_poc.validate_planes
+threert_blood_poc.planes_enclose_xyz
+threert_blood_poc.cull_spheres_impl
+threert_blood_poc.cull_spheres_soa_open
+threert_blood_poc.cull_spheres_soa_impl
+threert_blood_poc.cull_spheres_soa_closed
+threert_blood_poc.cull_spheres_f64_impl
+
+# mat4_batch.blood
+threert_blood_poc.mul_mat4_splat_16
+threert_blood_poc.mat4_mul_contig_impl
+threert_blood_poc.mat4_mul_batch_impl
+
+# skin.blood
+threert_blood_poc.mat4_is_finite_simd
+threert_blood_poc.skin_mul_column
+threert_blood_poc.skin_mul_16
+threert_blood_poc.skin_mul_reg_16
+threert_blood_poc.skin_eval_contig_impl
+threert_blood_poc.skin_eval_mapped
+threert_blood_poc.skin_eval_batch_impl
+threert_blood_poc.skin_eval_bound
+
+# bc_decode.blood
+threert_blood_poc.le16_at
+threert_blood_poc.le32_at
+threert_blood_poc.decode_rgb565_u32
+threert_blood_poc.pack_rgba_u32
+threert_blood_poc.write_pixel_rgba
+threert_blood_poc.decode_bc3_into
+threert_blood_poc.decode_bc1_into
+threert_blood_poc.decode_rgtc_into
+
+# particles.blood
+threert_blood_poc.f32_bits_to_f16_clamped
+threert_blood_poc.f32_to_f16_u32_impl
+threert_blood_poc.f32_to_f16_impl
+threert_blood_poc.f32_to_f16_cell_impl
+threert_blood_poc.particle_step_soa_impl
+
+# frame_prep.blood
+threert_blood_poc.pack_instances_trs_impl
+threert_blood_poc.radix_prefix_sum_256
+threert_blood_poc.radix_zero_256
+threert_blood_poc.radix_sort_bucket_u64_l1
+threert_blood_poc.radix_sort_large_sub
+threert_blood_poc.radix_sort_u32_impl
+threert_blood_poc.pack_mat4_masked_impl
+threert_blood_poc.batch_modelview_and_motion_impl
+
+# pathfind.blood
+threert_blood_poc.pf_octile
+threert_blood_poc.pf_euclid
+threert_blood_poc.pf_pass
+threert_blood_poc.grid_los_impl
+threert_blood_poc.pf_heap_push
+threert_blood_poc.pf_heap_pop
+threert_blood_poc.jps_jump_cardinal
+threert_blood_poc.jps_jump
+threert_blood_poc.pf_reconstruct
+threert_blood_poc.jps_find_path_impl
+threert_blood_poc.lazy_theta_find_path_impl
+threert_blood_poc.edt_1d
+threert_blood_poc.edt_2d_impl
+threert_blood_poc.pibt_assign
+threert_blood_poc.pibt_step_impl
+
+# space_path.blood
+threert_blood_poc.sp_floor_i64
+threert_blood_poc.sp_sweep
+threert_blood_poc.sp_slot
+threert_blood_poc.space_path_search_impl
+
+# land_crowd.blood
+threert_blood_poc.lc_solve_lp
+threert_blood_poc.lc_add_orca_line
+threert_blood_poc.orca_batch_impl
+threert_blood_poc.land_crowd_step_impl
+
+# spatial.blood
+threert_blood_poc.sort_splats_impl
+threert_blood_poc.sp_load_boxes4
+threert_blood_poc.sp_load_box
+threert_blood_poc.blood_qbvh_build
+threert_blood_poc.sp_raycast
+threert_blood_poc.sp_query_box
+
+# rattle_upstream.blood
+threert_blood_poc.oklab_lerp_rgb_impl
+threert_blood_poc.gen_brdf_lut_impl
+threert_blood_poc.gen_pmrem_face_impl
+threert_blood_poc.parse_rgbe_hdr_impl
+threert_blood_poc.trs_to_mat4_batch_impl
+threert_blood_poc.rig_update_impl
+threert_blood_poc.rig_pack_palette_impl
+threert_blood_poc.ru_mul_mat4
+threert_blood_poc.ru_parent_order
+threert_blood_poc.soa_update_and_cull_impl
+threert_blood_poc.ru_cull_pack
+threert_blood_poc.softbody_step_xpbd_impl
+threert_blood_poc.nav_project_poly
+threert_blood_poc.nav_find_nearest_impl
+threert_blood_poc.nav_step_crowd_impl
+threert_blood_poc.blood_soa_cull_cached

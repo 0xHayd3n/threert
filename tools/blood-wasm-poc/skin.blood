@@ -2,7 +2,9 @@ namespace threert_blood_poc;
 
 @inline(always)
 @overflow(wrap)
-priv fn mat4_is_finite_simd(xs: [f32], base: u64) -> bool {
+priv fn mat4_is_finite_simd(xs: [f32], base: u64) -> bool
+    requires xs.len >= 16u64 && base <= xs.len - 16u64
+{
     let vzero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
     let c0: simd<f32, 4> = std.simd.f32x4.load_slice(xs, base)
     let c1: simd<f32, 4> = std.simd.f32x4.load_slice(xs, base + 4u64)
@@ -88,18 +90,19 @@ pub fn blood_skin_eval_contig(world: [f32], inv_bind: [f32], count: u32, mut out
 
 @inline(always)
 @overflow(wrap)
-priv fn skin_eval_mapped(world: [f32], inv_bind: [f32], map: [u32], mut out: [f32]) -> u32 {
+priv fn skin_eval_mapped(world: [f32], inv_bind: [f32], map: [u32], mut out: [f32]) -> u32
+    requires inv_bind.len == world.len && map.len <= 0xFFFF_FFFFu64 && out.len == map.len * 16u64
+{
     let bones: u64 = world.len() >> 4u64
     // Fetch and validate both indices before starting their independent matrix products.
     let s: u64 = 0u64
-    let pairs: u64 = map.len() & ~1u64
-    while s < pairs {
+    while s + 1u64 < map.len() {
         let idx0: u64 = map[s].to_u64()
         let idx1: u64 = map[s + 1u64].to_u64()
         if idx0 >= bones || idx1 >= bones { return 0u32 }
         let base0: u64 = idx0 << 4u64
         let base1: u64 = idx1 << 4u64
-        let off: u64 = s << 4u64
+        let off: u64 = s * 16u64
         skin_mul_16(world[base0..base0 + 16u64], inv_bind[base0..base0 + 16u64], mut out[off..off + 16u64])
         skin_mul_16(world[base1..base1 + 16u64], inv_bind[base1..base1 + 16u64], mut out[off + 16u64..off + 32u64])
         s = s + 2u64
@@ -109,7 +112,7 @@ priv fn skin_eval_mapped(world: [f32], inv_bind: [f32], map: [u32], mut out: [f3
         if idx >= bones { return 0u32 }
         let base: u64 = idx << 4u64
         let next: u64 = base + 16u64
-        let off: u64 = s << 4u64
+        let off: u64 = s * 16u64
         skin_mul_16(world[base..next], inv_bind[base..next], mut out[off..off + 16u64])
     }
     map.len().to_u32()
@@ -131,69 +134,75 @@ pub fn skin_eval_batch_impl(
     if bones == 0u64 || pal == 0u64 { return 0u32 }
     let has_map: bool = bone_map.len() > 0u64
     if !has_map && pal > bones { return 0u32 }
-    if has_map && bone_map.len() < pal { return 0u32 }
     let bone_floats: u64 = bones << 4u64
     let out_floats: u64 = pal << 4u64
     if world.len() < bone_floats || inv_bind.len() < bone_floats || out.len() < out_floats {
         return 0u32
     }
-    let has_bind: bool = bind_pair.len() > 0u64
-    if has_bind {
-        if bind_pair.len() < 32u64
-            || !mat4_is_finite_simd(bind_pair, 0u64)
-            || !mat4_is_finite_simd(bind_pair, 16u64)
-        {
-            return 0u32
-        }
-    }
-
-    let b_end16: u64 = bone_floats - 16u64
-    let o_end16: u64 = out_floats - 16u64
-
-    if !has_bind {
-        // A short palette can still reorder or repeat bones. Stop checking at the first mismatch.
-        let contiguous: bool = !has_map
-        if has_map && pal <= bones {
-            let i: u64 = 0u64
-            while i < pal && bone_map[i].to_u64() == i { i = i + 1u64 }
-            contiguous = i == pal
-        }
-        if contiguous { return skin_eval_contig_impl(world, inv_bind, palette_count, mut out) }
-        return skin_eval_mapped(world[0u64..bone_floats], inv_bind[0u64..bone_floats],
-            bone_map[0u64..pal], mut out[0u64..out_floats])
-    } else {
+    if bind_pair.len() == 0u64 {
         if has_map {
-            let vs: u64 = 0u64
-            while vs < pal {
-                if bone_map[vs].to_u64() >= bones { return 0u32 }
-                vs = vs + 1u64
+            if bone_map.len() < pal { return 0u32 }
+            // A short palette can still reorder or repeat bones. Stop at the first mismatch.
+            let i: u64 = 0u64
+            if pal <= bones {
+                while i < pal && bone_map[i].to_u64() == i { i = i + 1u64 }
+            }
+            if i != pal {
+                return skin_eval_mapped(world[0u64..bone_floats], inv_bind[0u64..bone_floats],
+                    bone_map[0u64..pal], mut out[0u64..out_floats])
             }
         }
-        let bi0: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 0u64)
-        let bi1: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 4u64)
-        let bi2: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 8u64)
-        let bi3: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 12u64)
-        let bind_m: [f32] = bind_pair[16u64..32u64]
-        let s: u64 = 0u64
-        let out_off: u64 = 0u64
-        while s < pal {
-            let idx: u64 = if has_map { bone_map[s].to_u64() } else { s }
-            let base: u64 = idx << 4u64
-            if base <= b_end16 && out_off <= o_end16 {
-                let b_next: u64 = base + 16u64
-                let (t0_0, t0_1, t0_2, t0_3) = skin_mul_reg_16(bi0, bi1, bi2, bi3, world[base..b_next])
-                let (t1_0, t1_1, t1_2, t1_3) = skin_mul_reg_16(t0_0, t0_1, t0_2, t0_3, inv_bind[base..b_next])
-                let (r0, r1, r2, r3) = skin_mul_reg_16(t1_0, t1_1, t1_2, t1_3, bind_m)
-                std.simd.f32x4.store_slice(r0, mut out, out_off)
-                std.simd.f32x4.store_slice(r1, mut out, out_off + 4u64)
-                std.simd.f32x4.store_slice(r2, mut out, out_off + 8u64)
-                std.simd.f32x4.store_slice(r3, mut out, out_off + 12u64)
-            }
-            s = s + 1u64
-            out_off = out_off + 16u64
+        return skin_eval_contig_impl(world, inv_bind, palette_count, mut out)
+    }
+    if bind_pair.len() < 32u64
+        || !mat4_is_finite_simd(bind_pair, 0u64)
+        || !mat4_is_finite_simd(bind_pair, 16u64)
+    {
+        return 0u32
+    }
+    if has_map {
+        if bone_map.len() < pal { return 0u32 }
+        let vs: u64 = 0u64
+        while vs < pal {
+            if bone_map[vs].to_u64() >= bones { return 0u32 }
+            vs = vs + 1u64
         }
     }
+    skin_eval_bound(world, inv_bind, bones, bone_map, pal, bind_pair, mut out)
     palette_count
+}
+
+// The bound path validates the entire map before writing any palette entry.
+@inline(always)
+@overflow(wrap)
+priv fn skin_eval_bound(
+    world: [f32], inv_bind: [f32], bones: u64, bone_map: [u32], pal: u64, bind_pair: [f32], mut out: [f32],
+)
+    requires bones <= 0xFFFF_FFFFu64 && pal <= 0xFFFF_FFFFu64 && bind_pair.len >= 32u64
+        && world.len >= bones * 16u64 && inv_bind.len >= bones * 16u64 && out.len >= pal * 16u64
+{
+    let bi0: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 0u64)
+    let bi1: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 4u64)
+    let bi2: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 8u64)
+    let bi3: simd<f32, 4> = std.simd.f32x4.load_slice(bind_pair, 12u64)
+    let bind_m: [f32] = bind_pair[16u64..32u64]
+    let s: u64 = 0u64
+    while s < pal {
+        let idx: u64 = if s < bone_map.len() { bone_map[s].to_u64() } else { s }
+        if idx < bones {
+            let base: u64 = idx * 16u64
+            let b_next: u64 = base + 16u64
+            let out_off: u64 = s * 16u64
+            let (t0_0, t0_1, t0_2, t0_3) = skin_mul_reg_16(bi0, bi1, bi2, bi3, world[base..b_next])
+            let (t1_0, t1_1, t1_2, t1_3) = skin_mul_reg_16(t0_0, t0_1, t0_2, t0_3, inv_bind[base..b_next])
+            let (r0, r1, r2, r3) = skin_mul_reg_16(t1_0, t1_1, t1_2, t1_3, bind_m)
+            std.simd.f32x4.store_slice(r0, mut out, out_off)
+            std.simd.f32x4.store_slice(r1, mut out, out_off + 4u64)
+            std.simd.f32x4.store_slice(r2, mut out, out_off + 8u64)
+            std.simd.f32x4.store_slice(r3, mut out, out_off + 12u64)
+        }
+        s = s + 1u64
+    }
 }
 
 @export("blood_skin_eval_batch")

@@ -494,6 +494,9 @@ pub fn Frustum.test_sphere(f: Frustum, s: Sphere) -> bool {
 /// Multiplies `out[o_base..o_base+16] = a[a_base..a_base+16] * b[b_base..b_base+16]` in SIMD4 registers.
 @inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
 pub fn mat4_mul_slice_simd(a: [f32], a_base: u64, b: [f32], b_base: u64, mut out: [f32], o_base: u64) {
+    assert a_base <= a.len() && a.len() - a_base >= 16u64
+    assert b_base <= b.len() && b.len() - b_base >= 16u64
+    assert o_base <= out.len() && out.len() - o_base >= 16u64
     let a0 = std.simd.f32x4.load_slice(a, a_base)
     let a1 = std.simd.f32x4.load_slice(a, a_base + 4u64)
     let a2 = std.simd.f32x4.load_slice(a, a_base + 8u64)
@@ -573,6 +576,7 @@ pub fn mat4_mul_batch_simd(units: [f32], locals: [f32], jobs: [u32], mut out: [f
         let li = jobs[j + 1u64]
         let o_base = jobs[j + 2u64].to_u64() << 4u64
         if li == 0xFFFF_FFFFu32 {
+            if u_base + 16u64 > units.len() || o_base + 16u64 > out.len() { return -1i32 }
             std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base), mut out, o_base)
             std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base + 4u64), mut out, o_base + 4u64)
             std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(units, u_base + 8u64), mut out, o_base + 8u64)

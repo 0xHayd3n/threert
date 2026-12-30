@@ -1,6 +1,6 @@
 /// QTPFS Adaptive Quad-Tree Land Pathfinding with O(dirty_rect) Localized Obstacle/Crater Repair
 /// and Selective Route Invalidation.
-/// Pure deterministic Blood: zero host imports, zero unsafe, zero per-call heap allocations.
+/// Pure deterministic Blood: zero host imports, zero per-call heap allocations.
 namespace threert_nav
 
 priv const QTPFS_STATE_INTERNAL: i32 = 0i32
@@ -13,7 +13,9 @@ priv fn qtpfs_cell_passable(cx: i32, cy: i32, grid_n: i32, bits: [i32], mask: i3
     if cx < 0i32 || cy < 0i32 || cx >= grid_n || cy >= grid_n {
         return false
     }
-    let b = bits[(cy * grid_n + cx).to_u64()]
+    let cell = cy.to_u64() * grid_n.to_u64() + cx.to_u64()
+    assert cell <= 2147483647u64 && cell < bits.len()
+    let b = bits[cell]
     (b & mask) == b
 }
 
@@ -43,9 +45,12 @@ priv fn qtpfs_region_uniformity(
     let y = y0
     while y < cy1 {
         let row = y * grid_n
-        let x = x0
-        while x < cx1 {
-            let b = bits[(row + x).to_u64()]
+        let x = (row + x0).to_u64()
+        // Widen the exclusive end: the last valid signed cell can be INT_MAX.
+        let end = x + (cx1 - x0).to_u64()
+        assert x <= end && end <= bits.len()
+        while x < end {
+            let b = bits[x]
             if (b & mask) == b {
                 has_pass = true
             } else {
@@ -54,7 +59,7 @@ priv fn qtpfs_region_uniformity(
             if has_pass && has_block {
                 return QTPFS_STATE_INTERNAL
             }
-            x = x + 1i32
+            x = x + 1u64
         }
         y = y + 1i32
     }
@@ -82,10 +87,12 @@ priv fn qtpfs_paint_leaf(
     let y = y0
     while y < y1 {
         let row = y * grid_n
-        let x = x0
-        while x < x1 {
-            cell_to_leaf[(row + x).to_u64()] = leaf_id
-            x = x + 1i32
+        let x = (row + x0).to_u64()
+        let end = x + (x1 - x0).to_u64()
+        assert x <= end && end <= cell_to_leaf.len()
+        while x < end {
+            cell_to_leaf[x] = leaf_id
+            x = x + 1u64
         }
         y = y + 1i32
     }
@@ -118,7 +125,7 @@ pub fn qtpfs_build_tree(
     let max_nodes = (node_xywh.len() / 4u64).to_i32()
     let max_ch = (node_children.len() / 4u64).to_i32()
     let cap = if max_nodes < max_ch { max_nodes } else { max_ch }
-    if cap < 1i32 {
+    if cap < 1i32 || node_xywh.len() < 4u64 || node_children.len() < 4u64 {
         return 0u32
     }
 
@@ -146,7 +153,8 @@ pub fn qtpfs_build_tree(
     // Iterative BFS expansion over node array (zero recursion stack, cache-linear)
     let cursor: i32 = 0i32
     while cursor < node_count {
-        let bo = cursor.to_u64() * 4u64
+        let bo = cursor.to_u32().to_u64() * 4u64
+        assert bo + 4u64 <= node_xywh.len() && bo + 4u64 <= node_children.len()
         let nx = node_xywh[bo + 0u64]
         let ny = node_xywh[bo + 1u64]
         let nsz = node_xywh[bo + 2u64]
@@ -182,7 +190,8 @@ pub fn qtpfs_build_tree(
             let k: i32 = 0i32
             while k < 4i32 {
                 let cid = c0 + k
-                let cbo = cid.to_u64() * 4u64
+                let cbo = cid.to_u32().to_u64() * 4u64
+                assert cbo + 4u64 <= node_xywh.len() && cbo + 4u64 <= node_children.len()
                 let ox = if (k & 1i32) != 0i32 { half } else { 0i32 }
                 let oy = if (k & 2i32) != 0i32 { half } else { 0i32 }
                 node_xywh[cbo + 0u64] = nx + ox
@@ -258,11 +267,13 @@ pub fn qtpfs_repair_dirty_rect(
     let touched: u32 = 0u32
     while sp > 0u64 {
         sp = sp - 1u64
+        assert sp < stack_cap
         let nid = work_stack[sp]
         if nid < 0i32 || nid >= node_count {
             continue
         }
         let bo = nid.to_u64() * 4u64
+        assert bo + 4u64 <= node_xywh.len() && bo + 4u64 <= node_children.len()
         let nx = node_xywh[bo + 0u64]
         let ny = node_xywh[bo + 1u64]
         let nsz = node_xywh[bo + 2u64]
@@ -305,7 +316,8 @@ pub fn qtpfs_repair_dirty_rect(
                 let k: i32 = 0i32
                 while k < 4i32 {
                     let cid = c0 + k
-                    let cbo = cid.to_u64() * 4u64
+                    let cbo = cid.to_u32().to_u64() * 4u64
+                    assert cbo + 4u64 <= node_xywh.len() && cbo + 4u64 <= node_children.len()
                     let ox = if (k & 1i32) != 0i32 { half } else { 0i32 }
                     let oy = if (k & 2i32) != 0i32 { half } else { 0i32 }
                     node_xywh[cbo + 0u64] = nx + ox
@@ -323,11 +335,12 @@ pub fn qtpfs_repair_dirty_rect(
                 node_xywh[bo + 3u64] = QTPFS_STATE_INTERNAL
             }
             // Push all 4 children (even those partially outside dirty rect if newly created)
-            let k: i32 = 0i32
-            while k < 4i32 {
-                let cid = node_children[bo + k.to_u64()]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let cid = node_children[bo + k]
                 if cid >= 0i32 && sp < stack_cap {
                     let cbo = cid.to_u64() * 4u64
+                    assert cbo + 4u64 <= node_xywh.len() && cbo < node_children.len()
                     let cx = node_xywh[cbo + 0u64]
                     let cy = node_xywh[cbo + 1u64]
                     let csz = node_xywh[cbo + 2u64]
@@ -343,7 +356,7 @@ pub fn qtpfs_repair_dirty_rect(
                         sp = sp + 1u64
                     }
                 }
-                k = k + 1i32
+                k = k + 1u64
             }
         }
     }
@@ -359,25 +372,24 @@ priv fn qtpfs_heap_push(
     nid: i32,
     f_arr: [f64],
 ) -> i32 {
-    let heap_sz = heap_sz_in
-    let idx = heap_sz
-    heap[idx.to_u64()] = nid
-    heap_sz = heap_sz + 1i32
-    while idx > 0i32 {
-        let par = (idx - 1i32) / 2i32
-        let p_id = heap[par.to_u64()]
-        let c_id = heap[idx.to_u64()]
+    assert heap_sz_in >= 0i32 && heap_sz_in < 2147483647i32
+    let idx = heap_sz_in.to_u64()
+    let id = nid.to_u64()
+    assert idx < heap.len() && id < f_arr.len()
+    let fc = f_arr[id]
+    while idx > 0u64 {
+        let par = (idx - 1u64) / 2u64
+        assert idx < heap.len() && par < heap.len()
+        let p_id = heap[par]
+        assert p_id.to_u64() < f_arr.len()
         let fp = f_arr[p_id.to_u64()]
-        let fc = f_arr[c_id.to_u64()]
-        if fc < fp || (fc == fp && c_id < p_id) {
-            heap[par.to_u64()] = c_id
-            heap[idx.to_u64()] = p_id
-            idx = par
-        } else {
-            break
-        }
+        if !(fc < fp || (fc == fp && nid < p_id)) { break }
+        heap[idx] = p_id
+        idx = par
     }
-    heap_sz
+    assert idx < heap.len()
+    heap[idx] = nid
+    heap_sz_in + 1i32
 }
 
 @inline(always)
@@ -386,56 +398,75 @@ priv fn qtpfs_heap_pop(
     heap_sz_in: i32,
     f_arr: [f64],
 ) -> (i32, i32) {
-    let heap_sz = heap_sz_in
+    assert heap_sz_in > 0i32 && heap.len() > 0u64
     let top = heap[0u64]
-    heap_sz = heap_sz - 1i32
-    if heap_sz <= 0i32 {
-        return (top, 0i32)
-    }
-    heap[0u64] = heap[heap_sz.to_u64()]
-    let idx: i32 = 0i32
-    while true {
-        let l = idx * 2i32 + 1i32
-        let r = l + 1i32
+    let n = (heap_sz_in - 1i32).to_u64()
+    if n == 0u64 { return (top, 0i32) }
+    assert n < heap.len()
+    let tail = heap[n]
+    assert tail.to_u64() < f_arr.len()
+    let ft = f_arr[tail.to_u64()]
+    let idx = 0u64
+    while idx < n / 2u64 {
+        let l = idx * 2u64 + 1u64
+        let r = l + 1u64
         let best = idx
-        if l < heap_sz {
-            let bl = heap[l.to_u64()]
-            let bb = heap[best.to_u64()]
-            let fl = f_arr[bl.to_u64()]
-            let fb = f_arr[bb.to_u64()]
-            if fl < fb || (fl == fb && bl < bb) {
-                best = l
-            }
+        let bb = tail
+        let fb = ft
+        let bl = heap[l]
+        assert bl.to_u64() < f_arr.len()
+        let fl = f_arr[bl.to_u64()]
+        if fl < fb || (fl == fb && bl < bb) {
+            best = l
+            bb = bl
+            fb = fl
         }
-        if r < heap_sz {
-            let br = heap[r.to_u64()]
-            let bb = heap[best.to_u64()]
+        if r < n {
+            let br = heap[r]
+            assert br.to_u64() < f_arr.len()
             let fr = f_arr[br.to_u64()]
-            let fb = f_arr[bb.to_u64()]
             if fr < fb || (fr == fb && br < bb) {
                 best = r
+                bb = br
             }
         }
-        if best == idx {
-            break
-        }
-        let tmp = heap[idx.to_u64()]
-        heap[idx.to_u64()] = heap[best.to_u64()]
-        heap[best.to_u64()] = tmp
+        if best == idx { break }
+        heap[idx] = bb
         idx = best
     }
-    (top, heap_sz)
+    assert idx < heap.len()
+    heap[idx] = tail
+    (top, n.to_i32())
+}
+
+test "QTPFS heap orders equal costs by leaf id across push and pop" {
+    let heap = [-1i32; 6]
+    let costs = [4.0f64, 2.0f64, 4.0f64, 1.0f64, 2.0f64, 2.0f64]
+    let n = 0i32
+    for id in [5i32, 2i32, 4i32, 0i32, 1i32, 3i32] {
+        n = qtpfs_heap_push(mut heap, n, id, costs)
+    }
+    for id in [3i32, 1i32, 4i32, 5i32, 0i32, 2i32] {
+        let (top, size) = qtpfs_heap_pop(mut heap, n, costs)
+        assert top == id
+        n = size
+    }
+    assert n == 0i32
 }
 
 @inline(always)
 priv fn qtpfs_leaf_center(nid: i32, node_xywh: [i32], grid_n: i32) -> (f64, f64) {
-    let bo = nid.to_u64() * 4u64
-    let x0 = node_xywh[bo + 0u64]
-    let y0 = node_xywh[bo + 1u64]
-    let sz = node_xywh[bo + 2u64]
-    let x1 = if x0 + sz < grid_n { x0 + sz } else { grid_n }
-    let y1 = if y0 + sz < grid_n { y0 + sz } else { grid_n }
-    ((x0 + x1).to_f64() * 0.5f64, (y0 + y1).to_f64() * 0.5f64)
+    assert nid >= 0i32
+    let bo = nid.to_u32().to_u64() * 4u64
+    assert bo + 3u64 <= node_xywh.len()
+    let x0 = node_xywh[bo].to_i64()
+    let y0 = node_xywh[bo + 1u64].to_i64()
+    let sz = node_xywh[bo + 2u64].to_i64()
+    let right = nav_i32(x0 + sz)
+    let bottom = nav_i32(y0 + sz)
+    let x1 = if right < grid_n { right } else { grid_n }
+    let y1 = if bottom < grid_n { bottom } else { grid_n }
+    (nav_i32(x0 + x1.to_i64()).to_f64() * 0.5f64, nav_i32(y0 + y1.to_i64()).to_f64() * 0.5f64)
 }
 
 /// Adaptive Quad-Tree A* path search over `cell_to_leaf` without requiring a neighbor CSR!
@@ -485,13 +516,18 @@ pub fn qtpfs_search_path(
         return 0u32
     }
 
-    let start_leaf = cell_to_leaf[(start_y * gn + start_x).to_u64()]
-    let goal_leaf = cell_to_leaf[(goal_y * gn + goal_x).to_u64()]
-    if start_leaf < 0i32 || goal_leaf < 0i32 || start_leaf.to_u64() >= nc || goal_leaf.to_u64() >= nc {
+    let start_cell = (start_y * gn + start_x).to_u64()
+    let goal_cell = (goal_y * gn + goal_x).to_u64()
+    assert start_cell < cells && goal_cell < cells
+    let start_leaf = cell_to_leaf[start_cell]
+    let goal_leaf = cell_to_leaf[goal_cell]
+    let su = start_leaf.to_u64()
+    let gu = goal_leaf.to_u64()
+    if start_leaf < 0i32 || goal_leaf < 0i32 || su >= nc || gu >= nc {
         return 0u32
     }
-    if node_xywh[start_leaf.to_u64() * 4u64 + 3u64] != QTPFS_STATE_PASSABLE ||
-       node_xywh[goal_leaf.to_u64() * 4u64 + 3u64] != QTPFS_STATE_PASSABLE {
+    if node_xywh[su * 4u64 + 3u64] != QTPFS_STATE_PASSABLE ||
+       node_xywh[gu * 4u64 + 3u64] != QTPFS_STATE_PASSABLE {
         return 0u32
     }
 
@@ -523,7 +559,6 @@ pub fn qtpfs_search_path(
     let (sx_c, sy_c) = qtpfs_leaf_center(start_leaf, node_xywh, gn)
     let h0 = std.f64.hypot(gx_c - sx_c, gy_c - sy_c)
 
-    let su = start_leaf.to_u64()
     scratch_g[su] = 0.0f64
     scratch_f[su] = h0
     scratch_parent[su] = -1i32
@@ -539,6 +574,7 @@ pub fn qtpfs_search_path(
         let (cur, next_hsz) = qtpfs_heap_pop(mut scratch_heap, heap_sz, scratch_f)
         heap_sz = next_hsz
         let cu = cur.to_u64()
+        assert cu < nc
         if scratch_stamp[cu] == closed_stamp {
             continue
         }
@@ -572,7 +608,9 @@ pub fn qtpfs_search_path(
                 while p < p_end {
                     let qx = if side == 0i32 { nx - 1i32 } else if side == 1i32 { nx1 } else { p }
                     let qy = if side == 2i32 { ny - 1i32 } else if side == 3i32 { ny1 } else { p }
-                    let nb = cell_to_leaf[(qy * gn + qx).to_u64()]
+                    let cell = (qy * gn + qx).to_u64()
+                    assert cell < cells
+                    let nb = cell_to_leaf[cell]
                     let step_p: i32 = 1i32
                     if nb >= 0i32 && nb.to_u64() < nc {
                         let nbo = nb.to_u64() * 4u64
@@ -615,9 +653,11 @@ pub fn qtpfs_search_path(
     let walk = goal_leaf
     let max_chain = max_pts_u.to_i32() - 1i32
     while walk >= 0i32 && rev_len < max_chain && rev_len < heap_cap {
+        let wi = walk.to_u64()
+        assert rev_len.to_u64() < scratch_heap.len() && wi < nc
         scratch_heap[rev_len.to_u64()] = walk
         rev_len = rev_len + 1i32
-        walk = scratch_parent[walk.to_u64()]
+        walk = scratch_parent[wi]
     }
 
     // Emit start -> intermediate leaf centers -> exact goal
@@ -629,6 +669,7 @@ pub fn qtpfs_search_path(
 
     let k = rev_len - 2i32
     while k >= 1i32 && out_cnt + 1u64 < max_p {
+        assert k.to_u64() < scratch_heap.len()
         let nid = scratch_heap[k.to_u64()]
         let (px, py) = qtpfs_leaf_center(nid, node_xywh, gn)
         out_pts_xy[out_cnt * 2u64 + 0u64] = px
@@ -636,6 +677,7 @@ pub fn qtpfs_search_path(
         out_cnt = out_cnt + 1u64
         k = k - 1i32
     }
+    assert out_cnt < max_p
     out_pts_xy[out_cnt * 2u64 + 0u64] = goal_x.to_f64() + 0.5f64
     out_pts_xy[out_cnt * 2u64 + 1u64] = goal_y.to_f64() + 0.5f64
     out_cnt = out_cnt + 1u64

@@ -229,6 +229,7 @@ pub fn particle_step_soa_impl(
         let na: f32 = age[i] + dt
         age[i] = na
         if na < life[i] {
+            assert alive <= i
             out_alive[alive] = i.to_u32()
             alive = alive + 1u64
         }

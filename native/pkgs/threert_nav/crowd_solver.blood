@@ -5,7 +5,7 @@ namespace threert_nav
 //   1. `blood_orca_batch`      â€” Exact RVO2 2D ORCA velocity-obstacle LP solver
 //   2. `blood_land_crowd_step` â€” Fused neighbor filter + ORCA + Helbing Social
 //                                Force + giant walker parting + blast scatter
-// Zero `unsafe`, zero host imports.
+// Zero host imports.
 // ============================================================================
 
 const LC_EPS: f64 = 1e-6f64;
@@ -83,7 +83,8 @@ priv fn lc_solve_lp(
     max_speed: f64,
     pref_vx: f64,
     pref_vy: f64,
-) -> (f64, f64) {
+) -> (f64, f64)
+requires line_count <= 16u64 {
     let vx: f64 = pref_vx
     let vy: f64 = pref_vy
     let pref_mag: f64 = std.f64.sqrt(vx * vx + vy * vy)

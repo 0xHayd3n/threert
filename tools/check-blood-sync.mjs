@@ -11,7 +11,7 @@ const pairs = [
   ['atmosphere/orbital', 'orbital'],
   ['nav/space_path', 'space_path'],
   ['nav/jps_theta', 'pathfind', {
-    edt_2d_impl: ['b3420a022fa0df71', 'WASM uses vertical distance sweeps and a zero-copy row EDT'],
+    edt_2d_impl: ['6a596f8bd375ad2a', 'WASM uses vertical distance sweeps and a zero-copy row EDT'],
   }],
   ['nav/crowd_solver', 'land_crowd', {
     sim_cos_f32: ['b01ce5c1fa6947ec', 'native math helper'],
@@ -20,7 +20,7 @@ const pairs = [
     lc_add_orca_line: ['805838e654879562', 'WASM passes precomputed neighbor speed'],
     orca_batch_impl: ['3adc449e1f2c07c2', 'WASM computes speed at the call site'],
     lc_bin: ['66b6e770f0c2c850', 'WASM spatial bin helper'],
-    land_crowd_step_impl: ['c219e6f3b104a2af', 'WASM caches speeds and filters neighbors with grid bitsets'],
+    land_crowd_step_impl: ['8d5047fc91f82f5c', 'WASM caches speeds and filters neighbors with grid bitsets'],
   }],
 ];
 

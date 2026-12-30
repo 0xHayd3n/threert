@@ -27,15 +27,13 @@ pub fn Skeleton.new(
     move bind_scale: Vec<threert_math.Vec3>,
 ) -> Skeleton {
     let n = parents.len()
-    let world = Vec.with_capacity<f32>(n * 16u64)
-    let inv_bind = Vec.with_capacity<f32>(n * 16u64)
-    let z: u64 = 0u64
-    while z < n * 16u64 {
-        world.push(0.0f32)
-        inv_bind.push(0.0f32)
-        z = z + 1u64
-    }
+    assert bind_pos.len() >= n && bind_rot.len() >= n && bind_scale.len() >= n
+    assert n <= 0x0FFF_FFFF_FFFF_FFFFu64
+    let floats = n * 16u64
+    let world = Vec.filled<f32>(floats, 0.0f32)
+    let inv_bind = Vec.filled<f32>(floats, 0.0f32)
 
+    assert world.len() >= floats && inv_bind.len() >= floats
     let i: u64 = 0u64
     while i < n {
         let local = threert_math.Mat4.compose_trs(bind_pos[i], bind_rot[i], bind_scale[i])
@@ -43,6 +41,7 @@ pub fn Skeleton.new(
         let p = parents[i]
         let wm = if p >= 0i32 && p.to_u64() < i {
             let pb = p.to_u64() * 16u64
+            assert pb + 16u64 <= world.len()
             let pm = threert_math.Mat4 {
                 m: [
                     world[pb], world[pb+1u64], world[pb+2u64], world[pb+3u64],
@@ -80,6 +79,7 @@ pub fn Skeleton.new(
 
 pub fn Pose.from_bind(skel: Skeleton) -> Pose {
     let n = skel.bone_count.to_u64()
+    assert skel.bind_pos.len() >= n && skel.bind_rot.len() >= n && skel.bind_scale.len() >= n
     let pos = Vec.with_capacity<threert_math.Vec3>(n)
     let rot = Vec.with_capacity<threert_math.Quat>(n)
     let scale = Vec.with_capacity<threert_math.Vec3>(n)
@@ -98,6 +98,9 @@ pub fn Pose.from_bind(skel: Skeleton) -> Pose {
 pub fn Pose.blend_into(a: Pose, b: Pose, t_in: f32, mut out: Pose) {
     let t = std.f32.clamp(t_in, 0.0f32, 1.0f32)
     let n = out.pos.len()
+    assert a.pos.len() >= n && a.rot.len() >= n && a.scale.len() >= n
+    assert b.pos.len() >= n && b.rot.len() >= n && b.scale.len() >= n
+    assert out.rot.len() >= n && out.scale.len() >= n
     let i: u64 = 0u64
     while i < n {
         out.pos[i] = a.pos[i].lerp(b.pos[i], t)
@@ -166,13 +169,20 @@ pub fn eval_skin_palette_simd(
     if n == 0u64 || world_scratch.len() < n * 16u64 || out_skin.len() < n * 16u64 {
         return 0u32
     }
+    let pos = pose.pos.view_of()
+    let rot = pose.rot.view_of()
+    let scale = pose.scale.view_of()
+    let parents = skel.parents.view_of()
+    let inv_bind = skel.inv_bind.view_of()
+    assert pos.len() >= n && rot.len() >= n && scale.len() >= n && parents.len() >= n
     let i: u64 = 0u64
     while i < n {
-        let local = threert_math.Mat4.compose_trs(pose.pos[i], pose.rot[i], pose.scale[i])
+        let local = threert_math.Mat4.compose_trs(pos[i], rot[i], scale[i])
         let mb = i * 16u64
-        let p = skel.parents[i]
+        let p = parents[i]
         if p >= 0i32 && p.to_u64() < i {
             let pb = p.to_u64() * 16u64
+            assert pb + 16u64 <= world_scratch.len()
             let pm: [f32; 16] = [
                 world_scratch[pb],        world_scratch[pb + 1u64],  world_scratch[pb + 2u64],  world_scratch[pb + 3u64],
                 world_scratch[pb + 4u64], world_scratch[pb + 5u64],  world_scratch[pb + 6u64],  world_scratch[pb + 7u64],
@@ -182,9 +192,10 @@ pub fn eval_skin_palette_simd(
             threert_math.mat4_mul_slice_simd(pm, 0u64, local.m, 0u64, mut world_scratch, mb)
         } else {
             let k: u64 = 0u64
+            assert mb + 16u64 <= world_scratch.len()
             while k < 16u64 { world_scratch[mb + k] = local.m[k]; k = k + 1u64 }
         }
-        threert_math.mat4_mul_slice_simd(world_scratch, mb, skel.inv_bind.view_of(), mb, mut out_skin, mb)
+        threert_math.mat4_mul_slice_simd(world_scratch, mb, inv_bind, mb, mut out_skin, mb)
         i = i + 1u64
     }
     skel.bone_count

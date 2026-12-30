@@ -3,7 +3,7 @@ namespace threert_nav
 // ============================================================================
 // Pure Blood Space Kinematic Turn-Radius A* Pathfinder (`blood_space_path_search`)
 // Replaces the legacy `public/js/game/pathsearch.wasm` (8.7 KB WAT with 5 JS
-// host imports) with a 0-import, 0-`unsafe`, `@budget(max_heap_allocs: 0)` Blood
+// host imports) with a 0-import, `@budget(max_heap_allocs: 0)` Blood
 // WASM solver matching `public/js/game/pathcore.js`!
 // ============================================================================
 
@@ -30,7 +30,11 @@ priv fn sp_len(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
 @inline(always)
 priv fn sp_floor_i64(x: f64) -> i64 {
     let i: i64 = x.to_i64()
-    if x < i.to_f64() { i - 1i64 } else { i }
+    if x < i.to_f64() {
+        assert i > std.i64.MIN
+        return i - 1i64
+    }
+    i
 }
 
 @inline(always)
@@ -102,23 +106,27 @@ priv fn sp_reach(ax: f64, sd: f64, dx: f64, dy: f64, ux: f64, uy: f64) -> f64 {
 
 @inline
 priv fn sp_touch(
-    q_ax: f64, q_sd: f64, qdx: f64, qdy: f64,
+    q_ax: f64, q_sd: f64,
     ax: f64, ay: f64, bx: f64, by: f64,
     e_ax: f64, e_sd: f64, edx: f64, edy: f64,
     ex0: f64, ey0: f64, ex1: f64, ey1: f64,
 ) -> bool {
     let px: f64 = ax - ex0
     let py: f64 = ay - ey0
-    let qx: f64 = bx - ex1
-    let qy: f64 = by - ey1
+    // Normalize only on a narrow-phase hit, not on every sweep.
+    let vl: f64 = sp_len(bx - ax, by - ay)
+    let qdx: f64 = if vl > 1e-6f64 { (bx - ax) / vl } else { 1.0f64 }
+    let qdy: f64 = if vl > 1e-6f64 { (by - ay) / vl } else { 0.0f64 }
     let d0_raw: f64 = sp_len(px, py)
     let d0: f64 = if d0_raw > 0.0f64 { d0_raw } else { 1.0f64 }
-    let d1_raw: f64 = sp_len(qx, qy)
-    let d1: f64 = if d1_raw > 0.0f64 { d1_raw } else { 1.0f64 }
     let r0: f64 = sp_reach(e_ax, e_sd, edx, edy, px / d0, py / d0) + sp_reach(q_ax, q_sd, qdx, qdy, px / d0, py / d0)
-    let r1: f64 = sp_reach(e_ax, e_sd, edx, edy, qx / d1, qy / d1) + sp_reach(q_ax, q_sd, qdx, qdy, qx / d1, qy / d1)
     let c: f64 = px * px + py * py - r0 * r0
     if c <= 0.0f64 { return true }
+    let qx: f64 = bx - ex1
+    let qy: f64 = by - ey1
+    let d1_raw: f64 = sp_len(qx, qy)
+    let d1: f64 = if d1_raw > 0.0f64 { d1_raw } else { 1.0f64 }
+    let r1: f64 = sp_reach(e_ax, e_sd, edx, edy, qx / d1, qy / d1) + sp_reach(q_ax, q_sd, qdx, qdy, qx / d1, qy / d1)
     let vx: f64 = qx - px
     let vy: f64 = qy - py
     let dr: f64 = r1 - r0
@@ -206,6 +214,14 @@ priv fn sp_est(
     align_k * sp_len(gx - x, gy - y)
 }
 
+// Confirm a separated AABB axis in the narrow phase's rounded coordinates.
+// p + v*t is monotone for t in [0,1]; even a one-ulp tangent must fall through.
+@inline(always)
+priv fn sp_axis_clear(p: f64, v: f64, rr: f64) -> bool {
+    let gap: f64 = if p < 0.0f64 { -(p + sp_max(0.0f64, v)) } else { p + sp_min(0.0f64, v) }
+    gap > 0.0f64 && gap * gap > rr * rr
+}
+
 /// Sweeps segment `(ax, ay) -> (bx, by)` over `[t0, t1]` against still obstacles, fields, and moving tracks.
 /// Returns bitmask: `1 = MOVING`, `2 = STILL`, `4 = FIELD`.
 @overflow(wrap)
@@ -225,7 +241,8 @@ priv fn sp_sweep(
     t_list_len: u64,
     ax: f64, ay: f64, bx: f64, by: f64, t0: f64, t1: f64,
     mut run_stamp: i32,
-) -> i32 {
+) -> i32
+requires p.len() >= 80u64 {
     let q_ax: f64 = p[5u64]
     let q_sd: f64 = p[6u64]
     let q_r: f64 = p[7u64]
@@ -234,14 +251,14 @@ priv fn sp_sweep(
 
     let vx: f64 = bx - ax
     let vy: f64 = by - ay
-    let vl: f64 = sp_len(vx, vy)
-    let qdx: f64 = if vl > 1e-6f64 { vx / vl } else { 1.0f64 }
-    let qdy: f64 = if vl > 1e-6f64 { vy / vl } else { 0.0f64 }
-
-    let minx: f64 = sp_min(ax, bx) - q_r
-    let maxx: f64 = sp_max(ax, bx) + q_r
-    let miny: f64 = sp_min(ay, by) - q_r
-    let maxy: f64 = sp_max(ay, by) + q_r
+    let s_minx: f64 = sp_min(ax, bx)
+    let s_maxx: f64 = sp_max(ax, bx)
+    let s_miny: f64 = sp_min(ay, by)
+    let s_maxy: f64 = sp_max(ay, by)
+    let minx: f64 = s_minx - q_r
+    let maxx: f64 = s_maxx + q_r
+    let miny: f64 = s_miny - q_r
+    let maxy: f64 = s_maxy + q_r
 
     let bits: i32 = 0i32
     let sgw: i64 = p[70u64].to_i64()
@@ -262,6 +279,13 @@ priv fn sp_sweep(
         run_stamp = run_stamp + 1i32
         let s_list_off: u64 = s_cells + 1u64
         let s_stamp_off: u64 = s_list_off + s_list_len
+        // CSR offsets, packed IDs, then one stamp per obstacle. Each SoA
+        // plane has the same width; validate that layout outside the scan.
+        assert s_cells < still_i32.len() && ns <= still_i32.len() && s_stamp_off <= still_i32.len() - ns
+        assert ns <= still_f64.len()
+        let last = still_f64.len() - ns
+        assert ns <= last && 2u64 * ns <= last && 3u64 * ns <= last && 4u64 * ns <= last
+        assert 5u64 * ns <= last && 6u64 * ns <= last && 7u64 * ns <= last
         let vv: f64 = vx * vx + vy * vy
 
         let ry: i64 = r0
@@ -271,12 +295,15 @@ priv fn sp_sweep(
             loop {
                 if cx > c1 || (bits & 2i32) != 0i32 { break }
                 let cell_idx: u64 = (ry * sgw + cx).to_u64()
-                let si: i32 = still_i32[cell_idx]
-                let se: i32 = still_i32[cell_idx + 1u64]
-                let cur: i32 = si
+                assert cell_idx < s_cells
+                let cur = s_list_off + still_i32[cell_idx].to_u64()
+                let se = s_list_off + still_i32[cell_idx + 1u64].to_u64()
+                assert se <= still_i32.len()
                 loop {
                     if cur >= se { break }
-                    let idx: u64 = still_i32[s_list_off + cur.to_u64()].to_u64()
+                    let idx = still_i32[cur].to_u64()
+                    cur = cur + 1u64
+                    assert idx < ns
                     if still_i32[s_stamp_off + idx] != run_stamp {
                         still_i32[s_stamp_off + idx] = run_stamp
                         let ex: f64 = still_f64[idx]
@@ -284,6 +311,8 @@ priv fn sp_sweep(
                         let er: f64 = still_f64[6u64 * ns + idx]
                         let is_field: bool = still_f64[7u64 * ns + idx] != 0.0f64
                         let rr: f64 = (if is_field { q_r } else { qs_r }) + er
+                        if (ex < s_minx - rr || ex > s_maxx + rr) && sp_axis_clear(ax - ex, vx, rr) { continue }
+                        if (ey < s_miny - rr || ey > s_maxy + rr) && sp_axis_clear(ay - ey, vy, rr) { continue }
                         let px: f64 = ax - ex
                         let py: f64 = ay - ey
                         let f: f64 = if vv > 1e-9f64 { -(px * vx + py * vy) / vv } else { 0.0f64 }
@@ -296,9 +325,9 @@ priv fn sp_sweep(
                             let eax: f64 = still_f64[4u64 * ns + idx]
                             let esd: f64 = still_f64[5u64 * ns + idx]
                             let hit: bool = if is_field {
-                                sp_touch(q_ax, q_sd, qdx, qdy, ax, ay, bx, by, eax, esd, 1.0f64, 0.0f64, ex, ey, ex, ey)
+                                sp_touch(q_ax, q_sd, ax, ay, bx, by, eax, esd, 1.0f64, 0.0f64, ex, ey, ex, ey)
                             } else {
-                                sp_touch(q_ax, qs_sd, qdx, qdy, ax, ay, bx, by, eax, esd, edx, edy, ex, ey, ex, ey)
+                                sp_touch(q_ax, qs_sd, ax, ay, bx, by, eax, esd, edx, edy, ex, ey, ex, ey)
                             }
                             if hit {
                                 bits = bits | (if is_field { 4i32 } else { 2i32 })
@@ -306,7 +335,6 @@ priv fn sp_sweep(
                             }
                         }
                     }
-                    cur = cur + 1i32
                 }
                 cx = cx + 1i64
             }
@@ -349,9 +377,16 @@ priv fn sp_sweep(
         let jb: u64 = sp_floor_i64(j1f).to_u64()
         let fb: f64 = j1f - jb.to_f64()
 
+        let next_a: u64 = if ja + 1u64 < s_steps { ja + 1u64 } else { ja }
+        let next_b: u64 = if jb + 1u64 < s_steps { jb + 1u64 } else { jb }
         let stride: u64 = nt * s_steps
         let t_list_off: u64 = t_cells + 1u64
         let t_stamp_off: u64 = t_list_off + t_list_len
+        assert t_cells < track_i32.len() && nt <= track_i32.len() && t_stamp_off <= track_i32.len() - nt
+        assert nt <= track_f64.len() && nt <= track_f64.len() - nt && 2u64 * nt <= track_f64.len() - nt
+        assert stride <= track_f32.len()
+        let last = track_f32.len() - stride
+        assert stride <= last && 2u64 * stride <= last && 3u64 * stride <= last
         run_stamp = run_stamp + 1i32
 
         let b: i64 = b0
@@ -364,26 +399,38 @@ priv fn sp_sweep(
                 loop {
                     if cx > c1 { break }
                     let cell: u64 = ((b * igh + cy) * igw + cx).to_u64()
-                    let ti: i32 = track_i32[cell]
-                    let te: i32 = track_i32[cell + 1u64]
-                    let cur: i32 = ti
+                    assert cell < t_cells
+                    let cur = t_list_off + track_i32[cell].to_u64()
+                    let te = t_list_off + track_i32[cell + 1u64].to_u64()
+                    assert te <= track_i32.len()
                     loop {
                         if cur >= te { break }
-                        let k: u64 = track_i32[t_list_off + cur.to_u64()].to_u64()
+                        let k = track_i32[cur].to_u64()
+                        cur = cur + 1u64
+                        assert k < nt
                         if track_i32[t_stamp_off + k] != run_stamp {
                             track_i32[t_stamp_off + k] = run_stamp
                             let oa: u64 = k * s_steps + ja
                             let ob: u64 = k * s_steps + jb
-                            let na: u64 = if ja + 1u64 < s_steps { oa + 1u64 } else { oa }
-                            let nb: u64 = if jb + 1u64 < s_steps { ob + 1u64 } else { ob }
+                            let na: u64 = k * s_steps + next_a
+                            let nb: u64 = k * s_steps + next_b
+                            assert oa < stride && ob < stride && na < stride && nb < stride
+                            let tr_r: f64 = track_f64[2u64 * nt + k]
+                            let rr: f64 = q_r + tr_r
                             let tx0a: f64 = track_f32[oa].to_f64()
-                            let ty0a: f64 = track_f32[stride + oa].to_f64()
-                            let ex0: f64 = tx0a + (track_f32[na].to_f64() - tx0a) * fa
-                            let ey0: f64 = ty0a + (track_f32[stride + na].to_f64() - ty0a) * fa
                             let tx1a: f64 = track_f32[ob].to_f64()
-                            let ty1a: f64 = track_f32[stride + ob].to_f64()
+                            let ex0: f64 = tx0a + (track_f32[na].to_f64() - tx0a) * fa
                             let ex1: f64 = tx1a + (track_f32[nb].to_f64() - tx1a) * fb
+                            if (ex0 > maxx + tr_r && ex1 > maxx + tr_r) || (ex0 < minx - tr_r && ex1 < minx - tr_r) {
+                                if sp_axis_clear(ax - ex0, bx - ex1 - (ax - ex0), rr) { continue }
+                            }
+                            let ty0a: f64 = track_f32[stride + oa].to_f64()
+                            let ty1a: f64 = track_f32[stride + ob].to_f64()
+                            let ey0: f64 = ty0a + (track_f32[stride + na].to_f64() - ty0a) * fa
                             let ey1: f64 = ty1a + (track_f32[stride + nb].to_f64() - ty1a) * fb
+                            if (ey0 > maxy + tr_r && ey1 > maxy + tr_r) || (ey0 < miny - tr_r && ey1 < miny - tr_r) {
+                                if sp_axis_clear(ay - ey0, by - ey1 - (ay - ey0), rr) { continue }
+                            }
 
                             let px: f64 = ax - ex0
                             let py: f64 = ay - ey0
@@ -394,19 +441,16 @@ priv fn sp_sweep(
                             let ffc: f64 = sp_max(0.0f64, sp_min(1.0f64, ff))
                             let dcx: f64 = px + rvx * ffc
                             let dcy: f64 = py + rvy * ffc
-                            let tr_r: f64 = track_f64[2u64 * nt + k]
-                            let rr: f64 = q_r + tr_r
                             if dcx * dcx + dcy * dcy <= rr * rr {
                                 let t_ax: f64 = track_f64[k]
                                 let t_sd: f64 = track_f64[nt + k]
                                 let t_dx: f64 = track_f32[2u64 * stride + ob].to_f64()
                                 let t_dy: f64 = track_f32[3u64 * stride + ob].to_f64()
-                                if sp_touch(q_ax, q_sd, qdx, qdy, ax, ay, bx, by, t_ax, t_sd, t_dx, t_dy, ex0, ey0, ex1, ey1) {
+                                if sp_touch(q_ax, q_sd, ax, ay, bx, by, t_ax, t_sd, t_dx, t_dy, ex0, ey0, ex1, ey1) {
                                     return bits | 1i32
                                 }
                             }
                         }
-                        cur = cur + 1i32
                     }
                     cx = cx + 1i64
                 }
@@ -416,6 +460,29 @@ priv fn sp_sweep(
         }
     }
     bits
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sp_slot(hash_i32: [i32], hs: u64, hmask: u32, gen: i32, key: i32) -> u64
+requires hs <= hash_i32.len() && hs <= hash_i32.len() - hs {
+    let sl: u64 = ((key.to_u32() * 0x9e37_79b1u32) & hmask).to_u64()
+    loop {
+        assert sl < hs
+        if hash_i32[hs + sl] != gen || hash_i32[sl] == key { break }
+        sl = ((sl.to_u32() + 1u32) & hmask).to_u64()
+    }
+    sl
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sp_key(x: f64, y: f64, h: f64, ux: f64, uy: f64, cell: f64, rot_n: f64) -> i32 {
+    let h_mod: f64 = h - sp_floor_i64(h * SP_INV_TAU).to_f64() * SP_TAU
+    let hb: i64 = sp_floor_i64((h_mod * SP_INV_TAU) * rot_n)
+    let kx: i64 = sp_floor_i64((x - ux) / cell) + 2048i64
+    let ky: i64 = sp_floor_i64((y - uy) / cell) + 2048i64
+    ((kx * 4096i64 + ky) * 64i64 + hb).to_i32()
 }
 
 /// Complete kinematic turn-radius A* space ship pathfinder (`@budget(max_heap_allocs: 0)`).
@@ -517,8 +584,8 @@ pub fn space_path_search_impl(
 
     let o_nop: u64 = 0u64
     let o_np: u64 = cap
-    let o_nk: u64 = 2u64 * cap
-    let o_heap: u64 = 3u64 * cap
+    let o_nk: u64 = o_np + cap
+    let o_heap: u64 = o_nk + cap
 
     let o_hkey: u64 = 0u64
     let o_hgen: u64 = hs
@@ -526,6 +593,15 @@ pub fn space_path_search_impl(
 
     let gcx: i64 = sp_floor_i64((gx - ux) / cell)
     let gcy: i64 = sp_floor_i64((gy - uy) / cell)
+
+    // One validated stride per SoA plane. Heap entries are node IDs,
+    // not offsets; check each ID once before reading across planes.
+    assert cap > 0u64 && cap <= nodes_f64.len() && cap <= nodes_i32.len() && hs <= hash_i32.len()
+    let last_f = nodes_f64.len() - cap
+    let last_i = nodes_i32.len() - cap
+    assert o_ny <= last_f && o_nh <= last_f && o_nt <= last_f && o_ns <= last_f && o_ng <= last_f && o_nf <= last_f
+    assert o_np <= last_i && o_nk <= last_i && o_heap <= last_i
+    assert o_hgen <= hash_i32.len() - hs && o_hshut <= hash_i32.len() - hs
 
     // Root node 0
     nodes_f64[o_nx] = ux
@@ -565,23 +641,35 @@ pub fn space_path_search_impl(
         let n_id: u64 = nodes_i32[o_heap].to_u64()
         hn = hn - 1u64
         if hn > 0u64 {
-            let last_id: i32 = nodes_i32[o_heap + hn]
-            let lf: f64 = nodes_f64[o_nf + last_id.to_u64()]
+            assert hn < cap
+            let last_id = nodes_i32[o_heap + hn].to_u64()
+            assert last_id < cap
+            let lf: f64 = nodes_f64[o_nf + last_id]
             let hi: u64 = 0u64
             loop {
                 let ch: u64 = hi * 2u64 + 1u64
                 if ch >= hn { break }
-                if ch + 1u64 < hn && nodes_f64[o_nf + nodes_i32[o_heap + ch + 1u64].to_u64()] < nodes_f64[o_nf + nodes_i32[o_heap + ch].to_u64()] {
-                    ch = ch + 1u64
+                let child = nodes_i32[o_heap + ch].to_u64()
+                assert child < cap
+                let cf = nodes_f64[o_nf + child]
+                let right = ch + 1u64
+                if right < hn {
+                    let sibling = nodes_i32[o_heap + right].to_u64()
+                    assert sibling < cap
+                    let rf = nodes_f64[o_nf + sibling]
+                    if rf < cf { ch = right; child = sibling; cf = rf }
                 }
-                if nodes_f64[o_nf + nodes_i32[o_heap + ch].to_u64()] >= lf { break }
-                nodes_i32[o_heap + hi] = nodes_i32[o_heap + ch]
+                if cf >= lf { break }
+                assert hi < hn
+                nodes_i32[o_heap + hi] = child.to_i32()
                 hi = ch
             }
-            nodes_i32[o_heap + hi] = last_id
+            assert hi < hn
+            nodes_i32[o_heap + hi] = last_id.to_i32()
         }
 
         pops = pops + 1i32
+        assert n_id < cap
         let nx: f64 = nodes_f64[o_nx + n_id]
         let ny: f64 = nodes_f64[o_ny + n_id]
         let nh: f64 = nodes_f64[o_nh + n_id]
@@ -601,11 +689,8 @@ pub fn space_path_search_impl(
 
         // Closed-set check
         if nk_n >= 0i32 {
-            let sl: u64 = ((nk_n.to_u32() * 0x9e37_79b1u32) & hmask).to_u64()
-            loop {
-                if hash_i32[o_hgen + sl] != gen || hash_i32[o_hkey + sl] == nk_n { break }
-                sl = ((sl.to_u32() + 1u32) & hmask).to_u64()
-            }
+            let sl: u64 = sp_slot(hash_i32, hs, hmask, gen, nk_n)
+            assert sl < hs
             if hash_i32[o_hgen + sl] == gen {
                 if hash_i32[o_hshut + sl] != 0i32 { continue }
                 hash_i32[o_hshut + sl] = 1i32
@@ -664,6 +749,8 @@ pub fn space_path_search_impl(
                     let side: i32 = 0i32
                     loop {
                         if side >= 2i32 { break }
+                        // At most two candidates per side, after at most two initial ops.
+                        assert nc <= 4u64
                         let (tx, ty, _ta) = sp_arrival_tangent(nx, ny, nh, gx, gy, face, rs, side == 0i32)
                         let yy: f64 = sp_atan2(ty - ny, tx - nx)
                         let dif: f64 = sp_abs(sp_wrap(yy - nh))
@@ -689,6 +776,8 @@ pub fn space_path_search_impl(
                     c_h[nc] = nh + phi; c_dt[nc] = aa / om; c_s[nc] = v; c_m[nc] = 0.99f64
                     nc = nc + 1u64
                 }
+                // Reserve three slots for both arcs and the slow-down op.
+                assert nc <= 6u64
                 let tm: f64 = 1.0f64 + 0.5f64 / sp_max(1.0f64, d_goal / 400.0f64)
                 c_op[nc] = 2i32; c_x[nc] = nx + ch * arc_f - sh * arc_s; c_y[nc] = ny + sh * arc_f + ch * arc_s
                 c_h[nc] = nh + th; c_dt[nc] = arc_t; c_s[nc] = v; c_m[nc] = tm
@@ -721,6 +810,7 @@ pub fn space_path_search_impl(
         }
 
         // Evaluate & push each candidate child
+        let from: f64 = sp_len(nx - ux, ny - uy)
         let ci: u64 = 0u64
         loop {
             if ci >= nc { break }
@@ -735,11 +825,22 @@ pub fn space_path_search_impl(
 
             if pushed > max_exp || dt_c < 0.0f64 { continue }
             let cost: f64 = dt_c * m_c
-            let from: f64 = sp_len(nx - ux, ny - uy)
             let is_jump: bool = op == 4i32 || op == 15i32 || op == 16i32
             if cx < min_x || cx > max_x || cy < min_y || cy > max_y {
                 if mapped && (is_jump || from > near_off) { continue }
                 cost = cost * off_map
+            }
+            // A sweep can only block or increase this nonnegative cost. Never
+            // prune op 4 here: its diagnostic counters depend on the sweep.
+            let regular: bool = op == 0i32 || op == 2i32 || op == 3i32
+            let early: bool = regular && ship_cost >= 1.0f64 && cost >= 0.0f64
+            let key: i32 = -1i32
+            let sl: u64 = 0u64
+            if early {
+                key = sp_key(cx, cy, ch_c, ux, uy, cell, rot_n)
+                sl = sp_slot(hash_i32, hs, hmask, gen, key)
+                assert sl < hs
+                if hash_i32[o_hgen + sl] == gen && (hash_i32[o_hshut + sl] != 0i32 || hash_f64[sl] <= ng_n + cost) { continue }
             }
             let bits: i32 = sp_sweep(
                 p, still_f64, mut still_i32, track_f32, track_f64, mut track_i32,
@@ -753,18 +854,13 @@ pub fn space_path_search_impl(
             if op == 4i32 { op4 = op4 + 1i32 }
             if bits != 0i32 { cost = cost * ship_cost }
             let g: f64 = ng_n + cost
-            let key: i32 = -1i32
-            if op == 0i32 || op == 2i32 || op == 3i32 || op == 4i32 {
-                let h_mod: f64 = ch_c - sp_floor_i64(ch_c * SP_INV_TAU).to_f64() * SP_TAU
-                let hb: i64 = sp_floor_i64((h_mod * SP_INV_TAU) * rot_n)
-                let kx: i64 = sp_floor_i64((cx - ux) / cell) + 2048i64
-                let ky: i64 = sp_floor_i64((cy - uy) / cell) + 2048i64
-                key = ((kx * 4096i64 + ky) * 64i64 + hb).to_i32()
-                let sl: u64 = ((key.to_u32() * 0x9e37_79b1u32) & hmask).to_u64()
-                loop {
-                    if hash_i32[o_hgen + sl] != gen || hash_i32[o_hkey + sl] == key { break }
-                    sl = ((sl.to_u32() + 1u32) & hmask).to_u64()
+            if regular || op == 4i32 {
+                // sp_sweep only stamps its own grids, so the probed slot is stable.
+                if !early {
+                    key = sp_key(cx, cy, ch_c, ux, uy, cell, rot_n)
+                    sl = sp_slot(hash_i32, hs, hmask, gen, key)
                 }
+                assert sl < hs
                 if hash_i32[o_hgen + sl] == gen {
                     if hash_i32[o_hshut + sl] != 0i32 || hash_f64[sl] <= g { continue }
                     hash_f64[sl] = g
@@ -802,10 +898,14 @@ pub fn space_path_search_impl(
             loop {
                 if hi == 0u64 { break }
                 let par: u64 = (hi - 1u64) >> 1u64
-                if nodes_f64[o_nf + nodes_i32[o_heap + par].to_u64()] <= f_val { break }
-                nodes_i32[o_heap + hi] = nodes_i32[o_heap + par]
+                assert par < hi && hi < cap
+                let parent = nodes_i32[o_heap + par].to_u64()
+                assert parent < cap
+                if nodes_f64[o_nf + parent] <= f_val { break }
+                nodes_i32[o_heap + hi] = parent.to_i32()
                 hi = par
             }
+            assert hi < cap
             nodes_i32[o_heap + hi] = id.to_i32()
         }
     }

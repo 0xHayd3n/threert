@@ -71,6 +71,7 @@
     "build:wasm": "python tools/rt2rs/rt2rs.py --engine",
     "build:blood": "node tools/blood-wasm-poc/run-blood.mjs build",
     "test:blood": "node tools/blood-wasm-poc/run-blood.mjs test",
+    "test:prove": "node tools/verify-prove-kernels.mjs",
     "test": "node --test tests/*.mjs",
     "test:abi": "node --test tests/test_engine_abi.mjs tests/test_wasm_engine.mjs",
     "bench": "node benchmarks/run-compute-bench.mjs",
