@@ -1,8 +1,37 @@
 // Blood WASM primary runtime helpers, compile-once WebAssembly.Module worker sharing,
 // and high-throughput SIMD128 data packers (`three-rattle/blood`).
 import { bloodEngine, initBloodEngine, getCompiledBloodModule, bloodScratch } from './engine_abi.mjs';
+import { requestAtmosphereLuts } from './orbital_wasm.mjs';
 
 export { bloodEngine, initBloodEngine, getCompiledBloodModule, bloodScratch };
+
+/** Generate owned textures, sharing the compiled Blood module with a short-lived worker. */
+export async function generateAtmosphereLutsAsync(options) {
+  const module = getCompiledBloodModule();
+  if (!module || typeof Worker !== 'function') return requestAtmosphereLuts(options);
+  const owner = bloodEngine;
+  return requestAtmosphereLuts(options, async inputs => {
+    let worker, result;
+    try {
+      worker = new Worker(new URL('./atmosphere_worker.mjs', import.meta.url), { type: 'module' });
+      result = await new Promise((resolve, reject) => {
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = event => { event.preventDefault?.(); reject(new Error(event.message)); };
+        worker.onmessageerror = () => reject(new Error('Cannot deserialize atmosphere tables'));
+        worker.postMessage({ module, inputs });
+      });
+    } catch (error) {
+      // A browser may expose Worker but block module scripts or module cloning.
+      if (bloodEngine !== owner) throw error;
+      return requestAtmosphereLuts(inputs).raw;
+    } finally {
+      worker?.terminate();
+    }
+    // A kernel failure is not a worker transport problem. Don't run it twice.
+    if (result.error) throw result.error;
+    return result.raw;
+  });
+}
 
 /** Returns `true` when the zero-import Blood WASM engine is attached and ready. */
 export function isBloodReady() {

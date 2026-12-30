@@ -1,6 +1,6 @@
 # three.rt (`3RT`) — Native Blood & DX12 / Vulkan 1.3 RHI Workspace
 
-Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` and Linux Vulkan 1.3) forming the desktop runtime of **`three.rt` (`3RT`)** (paired with the `three-rattle` web/WASM package). Workspace packages use the `threert_*` prefix for clean Blood module and C-ABI linkage.
+Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc`; Linux is experimental and incomplete) forming the desktop runtime of **`three.rt` (`3RT`)** (paired with the `three-rattle` web/WASM package). Workspace packages use the `threert_*` prefix for clean Blood module and C-ABI linkage.
 
 > **100% Game-Agnostic:** Every package under `native/pkgs/` is strictly reusable engine infrastructure with zero game-specific logic, assets, or hardcoded local paths.
 
@@ -10,7 +10,7 @@ Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` and
 
 | Package | Responsibility |
 | --- | --- |
-| `threert_rhi` | Primary native **3RT RHI** over NVIDIA NVRHI (**18 C++20 modules, 6 core headers, 49 dual-compiled HLSL SM 6.6 DXIL + Vulkan 1.3 SPIR-V shaders**): DirectX 12 Agility SDK + DXR 1.1 & Vulkan 1.3; bindless descriptor heaps (16,384 meshes/textures); **65,536-instance** GPU-driven MDI pipeline with GPU TRS pose interpolation (`interp_instances.hlsl`), GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX & 512 GPU-emitted bolt point lights; **zero-hitch DX12 core** (64 MiB `ID3D12Heap` Placed Texture Heap Pool, `<= 1.0 ms/frame` Deferred Release Graveyard, `~7 ns` `rdtsc` hitch-bucket profiler, dirty-span ring SSBO updater, parallel PSO compilation); Visibility Buffer (V-Buffer), 16K Virtual Shadow Maps (VSM), Clustered Forward+ (4,096 lights + projected decals), 2-cascade Brixel GI, ReSTIR DI/GI, GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, VRS; **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, NVIDIA Reflex, OptiScaler/MFG-Unlocker interop, HUD-less color + isolated UI overlay split via `ui_composite.hlsl`); **GPU Compute BC7 Mode 5/6 auto-transcoder** (`bc7_encode.hlsl`, `960 MPix/s`, 4× VRAM reduction + async DirectStorage GDeflate cache readback); **GPU Compute 2-bone skeletal IK** (2,048 chains with crater-map lookup) & **sub-millisecond GPU SDF + Surface Nets** organic mesh generator with 4-bone capsule skin baking (`sdf_surfacenets.hlsl`); **2-level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`) + **32,768-instance GPU Compute Flora** (`flora_scatter.hlsl`); GPU-projected entity HUD SSBO & soft ground AO plates (`entity_overlay.hlsl`); DirectStorage 1.4.0 GPU GDeflate streaming; volumetric clouds & 3D galaxy raymarching |
+| `threert_rhi` | Primary native **3RT RHI** over NVIDIA NVRHI (**18 C++20 modules, 6 core headers, 123 HLSL SM 6.6 entry points dual-compiled to DXIL + Vulkan 1.3 SPIR-V**): DirectX 12 Agility SDK + DXR 1.1 & Vulkan 1.3; bindless descriptor heaps (16,384 meshes/textures); **65,536-instance** GPU-driven MDI pipeline with GPU TRS pose interpolation (`interp_instances.hlsl`), GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX & 512 GPU-emitted bolt point lights; **zero-hitch DX12 core** (64 MiB `ID3D12Heap` Placed Texture Heap Pool, `<= 1.0 ms/frame` Deferred Release Graveyard, `~7 ns` `rdtsc` hitch-bucket profiler, dirty-span ring SSBO updater, parallel PSO compilation); Visibility Buffer (V-Buffer), Virtual Shadow Maps (4 × 4K virtual clipmaps), Clustered Forward+ (4,096 lights + projected decals), 2-cascade Brixel GI, ReSTIR DI/GI, GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, VRS; **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, NVIDIA Reflex, OptiScaler/MFG-Unlocker interop, HUD-less color + isolated UI overlay split via `ui_composite.hlsl`); **GPU Compute BC7 Mode 5/6 auto-transcoder** (`bc7_encode.hlsl`, 4× VRAM reduction + async DirectStorage GDeflate cache readback); **GPU Compute 2-bone skeletal IK** (2,048 chains with crater-map lookup) & **GPU SDF + Surface Nets** organic mesh generator with 4-bone capsule skin baking (`sdf_surfacenets.hlsl`); **2-level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`) + **32,768-instance GPU Compute Flora** (`flora_scatter.hlsl`); GPU-projected entity HUD SSBO & soft ground AO plates (`entity_overlay.hlsl`); DirectStorage 1.4.0 GPU GDeflate streaming; volumetric clouds & 3D galaxy raymarching |
 | `threert_wgpu` | Typed Blood bindings over `wgpu-native` (fallback DX12/Vulkan renderer with PBR texture arrays, procedural skyboxes, volumetric VFX, compute bloom, and AgX/ACES tonemapping) |
 | `threert_gpu` | High-level `RhiEngineRenderer` / `EngineRenderer`, procedural geometry generators (`mesh_uv_sphere`, `mesh_wedge_hull`, `mesh_torus_ring`, `mesh_terrain_pad`), and frame benchmarking |
 | `threert_math` | SIMD-friendly `Vec3`, `Quat`, `Mat4`, `Aabb`, `Frustum`, deterministic RNG & transforms |
@@ -31,11 +31,15 @@ Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` and
 
 ### Windows (`x86_64-pc-windows-msvc`)
 
-Requires Visual Studio 2022 MSVC + CMake + Ninja + Windows 10/11 SDK, Windows LLVM (`clang.exe` + `lld-link.exe`), Blood (`blood.exe`), and third-party SDK headers/binaries staged in `native/third_party/` (untracked).
+Run these commands from `native/`. The RHI and C++ benchmark require Git, Visual Studio 2022 MSVC with CMake + Ninja, a Windows 10/11 SDK and SPIR-V-capable DXC. The full Blood workspace also needs Windows LLVM (`clang.exe` + `lld-link.exe`) and Blood (`blood.exe`).
+
+1. Run `.\bootstrap-deps.ps1`. It reads [deps.json](deps.json), fetches exact Git commits for DirectX-Headers, Vulkan-Headers, NVRHI, meshoptimizer and JoltPhysics into ignored `third_party/`, then applies [patches/nvrhi-648f745.patch](patches/nvrhi-648f745.patch) for the custom D3D12 indirect-draw and pipeline-library interfaces. Rerunning verifies the patched tree without applying it twice. Move conflicting checkouts aside rather than resetting local edits.
+2. Stage the manual SDKs listed in `deps.json` (`manualSdks` contains versions, links and paths relative to `native/`). Put DXC and its DLLs in `third_party/dxc/bin/x64/`. The Windows RHI **requires** the Streamline, FidelityFX, XeSS and DirectStorage include trees even if their runtime DLLs are absent. Their binaries are optional for the core build. For the recorded Agility SDK 621 configuration, put the x64 `D3D12Core.dll` in `out/D3D12/` beside the benchmark executable's directory. Audio needs the miniaudio and Steam Audio headers under `pkgs/threert_audio/vendor/`; `phonon.dll` enables the optional Steam Audio runtime. The bootstrap does not download these SDKs.
+3. Build below. The RHI contains 47 `.hlsl` sources and two shared `.hlsli` includes. DXC compiles 123 entry points twice: 123 DXIL headers and 123 Vulkan 1.3 SPIR-V modules. `build-bench.ps1` always runs the incremental RHI build; CMake refreshes configuration and DXC inputs before Ninja checks outputs.
 
 ```powershell
 # Build native static libraries individually
-.\build-rhi.ps1                  # Build threert_rhi.lib (NVRHI DX12 + Vulkan 1.3 + 49 DXC SM 6.6 shaders)
+.\build-rhi.ps1                  # Build threert_rhi.lib (NVRHI DX12 + Vulkan 1.3 + 123 DXC SM 6.6 entries)
 .\build-jolt.ps1                 # Build threert_jolt.lib (Jolt Physics v5.3.0)
 .\build-assets.ps1               # Build threert_assets_native.dll/.lib
 
@@ -54,14 +58,19 @@ Requires Visual Studio 2022 MSVC + CMake + Ninja + Windows 10/11 SDK, Windows LL
 # Build & run the standalone C++20 DX12/Vulkan RHI benchmark & showcase runner
 ..\benchmarks\native\build-bench.ps1
 Push-Location .\out
+# Optional separate NVRHI validation run; keep validation overhead out of published timings.
+.\threert_rhi_bench.exe --validation --bench-json validation.json
+if ($LASTEXITCODE) { throw 'Native validation run failed' }
 .\threert_rhi_bench.exe --bench-json ..\..\benchmarks\native-rhi-results.json
+if ($LASTEXITCODE) { throw 'Native benchmark failed' }
 Pop-Location
+python ..\benchmarks\render-native-gif.py  # Pillow + FFmpeg on PATH
 ```
 
-### Linux (`Vulkan 1.3`)
+The benchmark requires a Windows desktop session and hardware supporting both DX12 and Vulkan 1.3 ray queries. The 25k/65k tests render to a hidden HWND swapchain and verify 60 free frames, active GPU interpolation and four distinct hardware timer samples per workload. The RT and terrain tests render offscreen. `gpu_ms` is hardware timestamp time, `cpu_submit_ms` is host recording/submission and `wall_ms` includes GPU completion (plus readback, validation and the upload call for SDF). CPU-only timings are not GPU kernel latencies.
 
-```sh
-./build-linux.sh
-```
+### Linux (`Vulkan 1.3`) — experimental / incomplete
 
-From the repository root, `npm test` runs all **286** JavaScript/WebGPU/release hygiene tests, including automated checks ensuring both the `three-rattle` web package and the `native/` workspace stay free of local machine paths.
+[build-linux.sh](build-linux.sh) describes the intended Linux/SteamOS targets, not a working end-to-end build. Win32 and D3D12 includes and types still need to be isolated from the shared RHI. The Vulkan benchmark above runs on Windows, not Linux.
+
+From the repository root, `npm test` checks the JavaScript/WebGPU suite, native benchmark telemetry and local path hygiene for the npm release and native bootstrap files, including `patches/`.

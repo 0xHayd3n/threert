@@ -1,0 +1,520 @@
+diff --git a/include/nvrhi/d3d12.h b/include/nvrhi/d3d12.h
+index 3f876fb..5b2a1c6 100644
+--- a/include/nvrhi/d3d12.h
++++ b/include/nvrhi/d3d12.h
+@@ -67,6 +67,10 @@ namespace nvrhi::d3d12
+ 
+         virtual void updateGraphicsVolatileBuffers() = 0;
+         virtual void updateComputeVolatileBuffers() = 0;
++
++        // Multi-Draw-Indirect with 1x32-bit root constant + DispatchMesh (16B stride) or DrawIndexed (24B stride).
++        virtual void dispatchMeshMultiIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount) = 0;
++        virtual void drawIndexedMultiIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount) = 0;
+     };
+ 
+     typedef RefCountPtr<ICommandList> CommandListHandle;
+@@ -115,6 +119,15 @@ namespace nvrhi::d3d12
+ 
+     typedef RefCountPtr<IDevice> DeviceHandle;
+ 
++    struct PipelineLibraryCallbacks
++    {
++        void* userData = nullptr;
++        bool (*tryLoadGraphics)(void* userData, uint64_t key, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** outPso) = nullptr;
++        bool (*tryLoadCompute)(void* userData, uint64_t key, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** outPso) = nullptr;
++        bool (*tryLoadStream)(void* userData, uint64_t key, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, ID3D12PipelineState** outPso) = nullptr;
++        void (*storePipeline)(void* userData, uint64_t key, ID3D12PipelineState* pso) = nullptr;
++    };
++
+     struct DeviceDesc
+     {
+         IMessageCallback* errorCB = nullptr;
+@@ -156,6 +169,9 @@ namespace nvrhi::d3d12
+         // for the API in use.
+         bool enableDxrClusters = true;
+         bool enableNvapiClusters = true;
++
++        // Optional external persistent ID3D12PipelineLibrary1 hook for PSO caching across launches.
++        PipelineLibraryCallbacks pipelineLibrary = {};
+     };
+ 
+     NVRHI_API DeviceHandle createDevice(const DeviceDesc& desc);
+diff --git a/src/d3d12/d3d12-backend.h b/src/d3d12/d3d12-backend.h
+index d0041dd..6413f16 100644
+--- a/src/d3d12/d3d12-backend.h
++++ b/src/d3d12/d3d12-backend.h
+@@ -38,6 +38,7 @@
+ #endif
+ 
+ #include <nvrhi/common/aftermath.h>
++#include <mutex>
+ #if NVRHI_WITH_AFTERMATH
+ #include <GFSDK_Aftermath.h>
+ #endif
+@@ -180,10 +181,28 @@ namespace nvrhi::d3d12
+ 
+         bool logBufferLifetime = false;
+         IMessageCallback* messageCallback = nullptr;
++        PipelineLibraryCallbacks pipelineLibrary = {};
+         void error(const std::string& message) const;
+         void info(const std::string& message) const;
+     };
+ 
++    inline uint64_t psoFnv1a64(uint64_t h, const void* data, size_t len)
++    {
++        const uint8_t* p = static_cast<const uint8_t*>(data);
++        for (size_t i = 0; i < len; ++i)
++        {
++            h ^= static_cast<uint64_t>(p[i]);
++            h *= 1099511628211ull;
++        }
++        return h;
++    }
++
++    template <typename T>
++    inline uint64_t psoFnv1aPod(uint64_t h, const T& val)
++    {
++        return psoFnv1a64(h, &val, sizeof(T));
++    }
++
+     class StaticDescriptorHeap : public IDescriptorHeap
+     {
+     private:
+@@ -234,6 +253,7 @@ namespace nvrhi::d3d12
+ #endif
+ 
+         // The cache does not own the RS objects, so store weak references
++        std::mutex rootsigCacheMutex;
+         std::unordered_map<size_t, RootSignature*> rootsigCache;
+ 
+         explicit DeviceResources(const Context& context, const DeviceDesc& desc);
+@@ -562,8 +582,51 @@ namespace nvrhi::d3d12
+         size_t hash = 0;
+         static_vector<std::pair<BindingLayoutHandle, RootParameterIndex>, c_MaxBindingLayouts> pipelineLayouts;
+         RefCountPtr<ID3D12RootSignature> handle;
++        uint64_t deterministicHash = 0;
+         uint32_t pushConstantByteSize = 0;
+         RootParameterIndex rootParameterPushConstants = ~0u;
++        RefCountPtr<ID3D12CommandSignature> mdiMeshletSignature;
++        RefCountPtr<ID3D12CommandSignature> mdiDrawIndexedSignature;
++
++        ID3D12CommandSignature* getMdiMeshletSignature(ID3D12Device* dev)
++        {
++            if (mdiMeshletSignature) return mdiMeshletSignature.Get();
++            if (!dev || !handle || rootParameterPushConstants == c_InvalidRootParameterIndex || pushConstantByteSize < 4u)
++                return nullptr;
++            D3D12_INDIRECT_ARGUMENT_DESC args[2] = {};
++            args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
++            args[0].Constant.RootParameterIndex = rootParameterPushConstants;
++            args[0].Constant.DestOffsetIn32BitValues = 0u;
++            args[0].Constant.Num32BitValuesToSet = 1u;
++            args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
++            D3D12_COMMAND_SIGNATURE_DESC csd = {};
++            csd.ByteStride = 16u;
++            csd.NumArgumentDescs = 2u;
++            csd.pArgumentDescs = args;
++            if (FAILED(dev->CreateCommandSignature(&csd, handle.Get(), IID_PPV_ARGS(&mdiMeshletSignature))))
++                return nullptr;
++            return mdiMeshletSignature.Get();
++        }
++
++        ID3D12CommandSignature* getMdiDrawIndexedSignature(ID3D12Device* dev)
++        {
++            if (mdiDrawIndexedSignature) return mdiDrawIndexedSignature.Get();
++            if (!dev || !handle || rootParameterPushConstants == c_InvalidRootParameterIndex || pushConstantByteSize < 4u)
++                return nullptr;
++            D3D12_INDIRECT_ARGUMENT_DESC args[2] = {};
++            args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
++            args[0].Constant.RootParameterIndex = rootParameterPushConstants;
++            args[0].Constant.DestOffsetIn32BitValues = 0u;
++            args[0].Constant.Num32BitValuesToSet = 1u;
++            args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
++            D3D12_COMMAND_SIGNATURE_DESC csd = {};
++            csd.ByteStride = 24u;
++            csd.NumArgumentDescs = 2u;
++            csd.pArgumentDescs = args;
++            if (FAILED(dev->CreateCommandSignature(&csd, handle.Get(), IID_PPV_ARGS(&mdiDrawIndexedSignature))))
++                return nullptr;
++            return mdiDrawIndexedSignature.Get();
++        }
+         
+         RootSignature(DeviceResources& resources)
+             : m_Resources(resources)
+@@ -827,6 +890,10 @@ namespace nvrhi::d3d12
+         rt::AccelStructDesc desc;
+         bool allowUpdate = false;
+         bool compacted = false;
++        // Phase 14.2: Cache GetRaytracingAccelerationStructurePrebuildInfo for repeated TLAS refit/rebuilds
++        size_t cachedPrebuildNumDescs = ~0ull;
++        uint32_t cachedPrebuildFlags = 0u;
++        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO cachedPrebuildInfo = {};
+         size_t rtxmuId = ~0ull;
+ #ifdef NVRHI_WITH_RTXMU
+         D3D12_GPU_VIRTUAL_ADDRESS rtxmuGpuVA = 0;
+@@ -1074,6 +1141,7 @@ namespace nvrhi::d3d12
+         void drawIndirect(uint32_t offsetBytes, uint32_t drawCount) override;
+         void drawIndexedIndirect(uint32_t offsetBytes, uint32_t drawCount) override;
+         void drawIndexedIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount) override;
++        void drawIndexedMultiIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount) override;
+ 
+         void setComputeState(const ComputeState& state) override;
+         void dispatch(uint32_t groupsX, uint32_t groupsY = 1, uint32_t groupsZ = 1) override;
+@@ -1083,6 +1151,7 @@ namespace nvrhi::d3d12
+         void dispatchMesh(uint32_t groupsX, uint32_t groupsY = 1, uint32_t groupsZ = 1) override;
+         void dispatchMeshIndirect(uint32_t offsetBytes, uint32_t maxDrawCount) override;
+         void dispatchMeshIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount) override;
++        void dispatchMeshMultiIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount) override;
+ 
+         void setRayTracingState(const rt::State& state) override;
+         void dispatchRays(const rt::DispatchRaysArguments& args) override;
+diff --git a/src/d3d12/d3d12-compute.cpp b/src/d3d12/d3d12-compute.cpp
+index 5c731f0..ceb9827 100644
+--- a/src/d3d12/d3d12-compute.cpp
++++ b/src/d3d12/d3d12-compute.cpp
+@@ -67,6 +67,25 @@ namespace nvrhi::d3d12
+         }
+ #endif
+ 
++        uint64_t psoKey = 0;
++        if (m_Context.pipelineLibrary.tryLoadCompute || m_Context.pipelineLibrary.storePipeline)
++        {
++            uint64_t h = 14695981039346656037ull;
++            const uint32_t kindTag = 0x4350534Fu; // 'CPSO'
++            h = psoFnv1aPod(h, kindTag);
++            h = psoFnv1aPod(h, pRS->deterministicHash);
++            h = psoFnv1aPod(h, desc.CS.BytecodeLength);
++            if (desc.CS.pShaderBytecode && desc.CS.BytecodeLength > 0)
++                h = psoFnv1a64(h, desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
++            psoKey = h;
++            if (m_Context.pipelineLibrary.tryLoadCompute &&
++                m_Context.pipelineLibrary.tryLoadCompute(m_Context.pipelineLibrary.userData, psoKey, &desc, &pipelineState) &&
++                pipelineState != nullptr)
++            {
++                return pipelineState;
++            }
++        }
++
+         const HRESULT hr = m_Context.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelineState));
+ 
+         if (FAILED(hr))
+@@ -75,6 +94,11 @@ namespace nvrhi::d3d12
+             return nullptr;
+         }
+ 
++        if (m_Context.pipelineLibrary.storePipeline && psoKey != 0)
++        {
++            m_Context.pipelineLibrary.storePipeline(m_Context.pipelineLibrary.userData, psoKey, pipelineState.Get());
++        }
++
+         return pipelineState;
+     }
+ 
+diff --git a/src/d3d12/d3d12-device.cpp b/src/d3d12/d3d12-device.cpp
+index 3c85cb0..c6cf1fb 100644
+--- a/src/d3d12/d3d12-device.cpp
++++ b/src/d3d12/d3d12-device.cpp
+@@ -231,6 +231,7 @@ namespace nvrhi::d3d12
+         m_Context.device = desc.pDevice;
+         m_Context.logBufferLifetime = desc.logBufferLifetime;
+         m_Context.messageCallback = desc.errorCB;
++        m_Context.pipelineLibrary = desc.pipelineLibrary;
+ 
+         if (desc.pGraphicsCommandQueue)
+             m_Queues[int(CommandQueue::Graphics)] = std::make_unique<Queue>(m_Context, desc.pGraphicsCommandQueue, createCommandListLifetimeTracker(CommandQueue::Graphics));
+diff --git a/src/d3d12/d3d12-graphics.cpp b/src/d3d12/d3d12-graphics.cpp
+index e40c392..537f689 100644
+--- a/src/d3d12/d3d12-graphics.cpp
++++ b/src/d3d12/d3d12-graphics.cpp
+@@ -23,6 +23,7 @@
+ #include "d3d12-backend.h"
+ 
+ #include <nvrhi/common/misc.h>
++#include <cstring>
+ #include <sstream>
+ 
+ namespace nvrhi::d3d12
+@@ -169,6 +170,55 @@ namespace nvrhi::d3d12
+         }
+ #endif
+ 
++        uint64_t psoKey = 0;
++        if (m_Context.pipelineLibrary.tryLoadGraphics || m_Context.pipelineLibrary.storePipeline)
++        {
++            uint64_t h = 14695981039346656037ull;
++            const uint32_t kindTag = 0x4750534Fu; // 'GPSO'
++            h = psoFnv1aPod(h, kindTag);
++            h = psoFnv1aPod(h, pRS->deterministicHash);
++            auto hashShader = [&](const D3D12_SHADER_BYTECODE& bc, uint32_t stage) {
++                h = psoFnv1aPod(h, stage);
++                h = psoFnv1aPod(h, bc.BytecodeLength);
++                if (bc.pShaderBytecode && bc.BytecodeLength > 0)
++                    h = psoFnv1a64(h, bc.pShaderBytecode, bc.BytecodeLength);
++            };
++            hashShader(desc.VS, 1u);
++            hashShader(desc.HS, 2u);
++            hashShader(desc.DS, 3u);
++            hashShader(desc.GS, 4u);
++            hashShader(desc.PS, 5u);
++            h = psoFnv1aPod(h, desc.BlendState);
++            h = psoFnv1aPod(h, desc.SampleMask);
++            h = psoFnv1aPod(h, desc.RasterizerState);
++            h = psoFnv1aPod(h, desc.DepthStencilState);
++            h = psoFnv1aPod(h, desc.PrimitiveTopologyType);
++            h = psoFnv1aPod(h, desc.NumRenderTargets);
++            h = psoFnv1a64(h, desc.RTVFormats, sizeof(desc.RTVFormats));
++            h = psoFnv1aPod(h, desc.DSVFormat);
++            h = psoFnv1aPod(h, desc.SampleDesc);
++            h = psoFnv1aPod(h, desc.InputLayout.NumElements);
++            for (UINT ei = 0; ei < desc.InputLayout.NumElements; ++ei)
++            {
++                const D3D12_INPUT_ELEMENT_DESC& ie = desc.InputLayout.pInputElementDescs[ei];
++                if (ie.SemanticName)
++                    h = psoFnv1a64(h, ie.SemanticName, std::strlen(ie.SemanticName) + 1);
++                h = psoFnv1aPod(h, ie.SemanticIndex);
++                h = psoFnv1aPod(h, ie.Format);
++                h = psoFnv1aPod(h, ie.InputSlot);
++                h = psoFnv1aPod(h, ie.AlignedByteOffset);
++                h = psoFnv1aPod(h, ie.InputSlotClass);
++                h = psoFnv1aPod(h, ie.InstanceDataStepRate);
++            }
++            psoKey = h;
++            if (m_Context.pipelineLibrary.tryLoadGraphics &&
++                m_Context.pipelineLibrary.tryLoadGraphics(m_Context.pipelineLibrary.userData, psoKey, &desc, &pipelineState) &&
++                pipelineState != nullptr)
++            {
++                return pipelineState;
++            }
++        }
++
+         const HRESULT hr = m_Context.device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipelineState));
+ 
+         if (FAILED(hr))
+@@ -177,6 +227,11 @@ namespace nvrhi::d3d12
+             return nullptr;
+         }
+ 
++        if (m_Context.pipelineLibrary.storePipeline && psoKey != 0)
++        {
++            m_Context.pipelineLibrary.storePipeline(m_Context.pipelineLibrary.userData, psoKey, pipelineState.Get());
++        }
++
+         return pipelineState;
+     }
+ 
+@@ -612,6 +667,31 @@ namespace nvrhi::d3d12
+         );
+     }
+ 
++    void CommandList::drawIndexedMultiIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount)
++    {
++        Buffer* paramBuffer = checked_cast<Buffer*>(m_CurrentGraphicsState.indirectParams);
++        Buffer* countBuffer = checked_cast<Buffer*>(m_CurrentGraphicsState.indirectCountBuffer);
++        GraphicsPipeline* pso = checked_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
++        assert(paramBuffer);
++        assert(countBuffer);
++        assert(pso && pso->rootSignature);
++
++        ID3D12CommandSignature* sig = pso->rootSignature->getMdiDrawIndexedSignature(m_Context.device);
++        if (!sig)
++            return;
++
++        updateGraphicsVolatileBuffers();
++
++        m_ActiveCommandList->commandList->ExecuteIndirect(
++            sig,
++            maxDrawCount,
++            paramBuffer->resource,
++            paramOffsetBytes,
++            countBuffer->resource,
++            countOffsetBytes
++        );
++    }
++
+     DX12_ViewportState convertViewportState(const RasterState& rasterState, const FramebufferInfoEx& framebufferInfo, const ViewportState& vpState)
+     {
+         DX12_ViewportState ret;
+diff --git a/src/d3d12/d3d12-meshlets.cpp b/src/d3d12/d3d12-meshlets.cpp
+index 00ce975..a45c9c8 100644
+--- a/src/d3d12/d3d12-meshlets.cpp
++++ b/src/d3d12/d3d12-meshlets.cpp
+@@ -145,6 +145,39 @@ namespace nvrhi::d3d12
+         streamDesc.pPipelineStateSubobjectStream = &psoDesc;
+         streamDesc.SizeInBytes = sizeof(psoDesc);
+ 
++        uint64_t psoKey = 0;
++        if (m_Context.pipelineLibrary.tryLoadStream || m_Context.pipelineLibrary.storePipeline)
++        {
++            uint64_t h = 14695981039346656037ull;
++            const uint32_t kindTag = 0x4D50534Fu; // 'MPSO'
++            h = psoFnv1aPod(h, kindTag);
++            h = psoFnv1aPod(h, pRS->deterministicHash);
++            auto hashShader = [&](const D3D12_SHADER_BYTECODE& bc, uint32_t stage) {
++                h = psoFnv1aPod(h, stage);
++                h = psoFnv1aPod(h, bc.BytecodeLength);
++                if (bc.pShaderBytecode && bc.BytecodeLength > 0)
++                    h = psoFnv1a64(h, bc.pShaderBytecode, bc.BytecodeLength);
++            };
++            hashShader(psoDesc.AmplificationShader, 6u);
++            hashShader(psoDesc.MeshShader, 7u);
++            hashShader(psoDesc.PixelShader, 8u);
++            h = psoFnv1aPod(h, psoDesc.PrimitiveTopologyType);
++            h = psoFnv1aPod(h, psoDesc.RasterizerState);
++            h = psoFnv1aPod(h, psoDesc.DepthStencilState);
++            h = psoFnv1aPod(h, psoDesc.BlendState);
++            h = psoFnv1aPod(h, psoDesc.SampleDesc);
++            h = psoFnv1aPod(h, psoDesc.SampleMask);
++            h = psoFnv1aPod(h, psoDesc.RenderTargets);
++            h = psoFnv1aPod(h, psoDesc.DSVFormat);
++            psoKey = h;
++            if (m_Context.pipelineLibrary.tryLoadStream &&
++                m_Context.pipelineLibrary.tryLoadStream(m_Context.pipelineLibrary.userData, psoKey, &streamDesc, &pipelineState) &&
++                pipelineState != nullptr)
++            {
++                return pipelineState;
++            }
++        }
++
+         HRESULT hr = m_Context.device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&pipelineState));
+         if (FAILED(hr))
+         {
+@@ -152,6 +185,11 @@ namespace nvrhi::d3d12
+             return nullptr;
+         }
+ 
++        if (m_Context.pipelineLibrary.storePipeline && psoKey != 0)
++        {
++            m_Context.pipelineLibrary.storePipeline(m_Context.pipelineLibrary.userData, psoKey, pipelineState.Get());
++        }
++
+         return pipelineState;
+     }
+ 
+@@ -346,4 +384,28 @@ namespace nvrhi::d3d12
+             countBuffer->resource,
+             countOffsetBytes);
+     }
++
++    void CommandList::dispatchMeshMultiIndirectCount(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount)
++    {
++        Buffer* paramBuffer = checked_cast<Buffer*>(m_CurrentMeshletState.indirectParams);
++        Buffer* countBuffer = checked_cast<Buffer*>(m_CurrentMeshletState.indirectCountBuffer);
++        MeshletPipeline* pso = checked_cast<MeshletPipeline*>(m_CurrentMeshletState.pipeline);
++        assert(paramBuffer);
++        assert(countBuffer);
++        assert(pso && pso->rootSignature);
++
++        ID3D12CommandSignature* sig = pso->rootSignature->getMdiMeshletSignature(m_Context.device);
++        if (!sig)
++            return;
++
++        updateGraphicsVolatileBuffers();
++
++        m_ActiveCommandList->commandList->ExecuteIndirect(
++            sig,
++            maxDrawCount,
++            paramBuffer->resource,
++            paramOffsetBytes,
++            countBuffer->resource,
++            countOffsetBytes);
++    }
+ } // namespace nvrhi::d3d12
+diff --git a/src/d3d12/d3d12-raytracing.cpp b/src/d3d12/d3d12-raytracing.cpp
+index c8d2e78..b008ffd 100644
+--- a/src/d3d12/d3d12-raytracing.cpp
++++ b/src/d3d12/d3d12-raytracing.cpp
+@@ -2594,7 +2594,17 @@ namespace dxr_clusters
+             ASInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+ 
+         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO ASPreBuildInfo = {};
+-        m_Context.device5->GetRaytracingAccelerationStructurePrebuildInfo(&ASInputs, &ASPreBuildInfo);
++        if (as->cachedPrebuildNumDescs == numInstances && as->cachedPrebuildFlags == static_cast<uint32_t>(ASInputs.Flags))
++        {
++            ASPreBuildInfo = as->cachedPrebuildInfo;
++        }
++        else
++        {
++            m_Context.device5->GetRaytracingAccelerationStructurePrebuildInfo(&ASInputs, &ASPreBuildInfo);
++            as->cachedPrebuildNumDescs = numInstances;
++            as->cachedPrebuildFlags = static_cast<uint32_t>(ASInputs.Flags);
++            as->cachedPrebuildInfo = ASPreBuildInfo;
++        }
+ 
+         if (ASPreBuildInfo.ResultDataMaxSizeInBytes > as->dataBuffer->desc.byteSize)
+         {
+@@ -2643,6 +2653,7 @@ namespace dxr_clusters
+ 
+         // Construct the instance array in a local vector first and then copy it over
+         // because doing it in GPU memory over PCIe is much slower.
++        AccelStruct* lastReferencedBlas = nullptr;
+         for (uint32_t i = 0; i < numInstances; i++)
+         {
+             const rt::InstanceDesc& instance = pInstances[i];
+@@ -2653,7 +2664,16 @@ namespace dxr_clusters
+                 AccelStruct* blas = checked_cast<AccelStruct*>(instance.bottomLevelAS);
+ 
+                 if (blas->desc.trackLiveness)
++                {
+                     as->bottomLevelASes.push_back(blas);
++                    // Also pin each referenced BLAS to this command list instance so a later frame
++                    // clearing as->bottomLevelASes cannot free an in-flight BLAS GPUVA!
++                    if (blas != lastReferencedBlas)
++                    {
++                        m_Instance->referencedResources.push_back(blas);
++                        lastReferencedBlas = blas;
++                    }
++                }
+ 
+                 static_assert(sizeof(dxrInstance) == sizeof(instance));
+                 memcpy(&dxrInstance, &instance, sizeof(instance));
+diff --git a/src/d3d12/d3d12-resource-bindings.cpp b/src/d3d12/d3d12-resource-bindings.cpp
+index be458e2..05793c0 100644
+--- a/src/d3d12/d3d12-resource-bindings.cpp
++++ b/src/d3d12/d3d12-resource-bindings.cpp
+@@ -778,6 +778,8 @@ namespace nvrhi::d3d12
+ 
+         // Create the RS object
+ 
++        rootsig->deterministicHash = psoFnv1a64(14695981039346656037ull, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize());
++
+         res = m_Context.device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&rootsig->handle));
+ 
+         if (FAILED(res))
+@@ -800,7 +802,8 @@ namespace nvrhi::d3d12
+             hash_combine(hash, pipelineLayout.Get());
+         
+         hash_combine(hash, allowInputLayout ? 1u : 0u);
+-        
++
++        std::lock_guard<std::mutex> lockGuard(m_Resources.rootsigCacheMutex);
+         // Get a cached RS and AddRef it (if it exists)
+         RefCountPtr<RootSignature> rootsig = m_Resources.rootsigCache[hash];
+ 
+@@ -819,9 +822,10 @@ namespace nvrhi::d3d12
+ 
+     RootSignature::~RootSignature()
+     {
++        std::lock_guard<std::mutex> lockGuard(m_Resources.rootsigCacheMutex);
+         // Remove the root signature from the cache
+         const auto it = m_Resources.rootsigCache.find(hash);
+-        if (it != m_Resources.rootsigCache.end())
++        if (it != m_Resources.rootsigCache.end() && it->second == this)
+             m_Resources.rootsigCache.erase(it);
+     }
+ 
+diff --git a/src/validation/validation-commandlist.cpp b/src/validation/validation-commandlist.cpp
+index 2b009b9..40eda68 100644
+--- a/src/validation/validation-commandlist.cpp
++++ b/src/validation/validation-commandlist.cpp
+@@ -1839,6 +1839,12 @@ namespace nvrhi::validation
+             return;
+         }
+ 
++        if (wrapper)
++        {
++            wrapper->wasBuilt = true;
++            wrapper->buildInstances = numInstances;
++        }
++
+         m_CommandList->buildTopLevelAccelStructFromBuffer(underlyingAS, instanceBuffer, instanceBufferOffset, numInstances, buildFlags);
+     }
+ 

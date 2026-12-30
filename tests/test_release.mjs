@@ -249,9 +249,10 @@ test('public loaders, mixer, reflector, Web Audio and XR objects use shared scen
 });
 
 test('release files including binary contain no local path markers', async () => {
-  // Follow the package's directory/file allowlist, including explicit exclusions.
-  const files = ['package.json'];
-  for (const entry of manifest.files) {
+  // Include the native bootstrap inputs even though npm doesn't ship the workspace.
+  const files = ['package.json', 'native/deps.json', 'native/bootstrap-deps.ps1', 'native/build-rhi.ps1',
+    'native/README.md', 'benchmarks/native-rhi-results.json'];
+  for (const entry of [...manifest.files, 'native/patches/', 'benchmarks/native/']) {
     if (entry.startsWith('!')) continue;
     if (!entry.endsWith('/')) { files.push(entry); continue; }
     const contents = await readdir(new URL(entry, root), { recursive: true, withFileTypes: true });
@@ -264,6 +265,33 @@ test('release files including binary contain no local path markers', async () =>
     if (manifest.files.includes('!' + file)) continue;
     const bytes = await readFile(new URL(file, root));
     assert.equal(paths.test(bytes.toString('latin1')), false, file);
+  }
+});
+
+test('native telemetry records verified frames and distinguishes GPU, submit and wall time', async () => {
+  const { benchmarks: b } = JSON.parse(await readFile(new URL('benchmarks/native-rhi-results.json', root), 'utf8'));
+  for (const name of ['instanced_25k_720p', 'megascale_65k_1080p', 'megascale_65k_1440p']) {
+    const r = b[name];
+    assert.equal(r.path, 'hidden_hwnd_free_frame');
+    assert.equal(r.verifiedFrames, 60);
+    assert.equal(r.gpuSamples, 4);
+    assert.equal(r.lastGpuFrame, 75);
+    assert.equal(r.poseInterpActive, 1);
+    assert.ok(r.draws > 0 && r.gpu_ms > 0 && r.cpu_submit_ms > 0 && r.wall_ms > 0);
+    assert.ok(Math.abs(1000 / r.fps - r.wall_ms) < 0.001);
+  }
+  for (const name of ['dx12_1440p_ultra_rt', 'vulkan_1440p_ultra_rt']) {
+    assert.equal(b[name].rtActive, 1);
+    assert.equal(b[name].verifiedFrames, 40);
+    assert.ok(b[name].gpu_ms > 0 && b[name].wall_ms > 0);
+  }
+  for (const r of [b.gpu_sdf_64, b.gpu_sdf_128]) {
+    assert.equal(r.watertight, 1);
+    assert.equal(r.skinned, 1);
+    assert.ok(r.vertices > 0 && r.triangles > 0 && r.wall_ms >= r.gpu_ms && r.gpu_ms > 0);
+  }
+  for (const r of [b.gpu_bc7_1k, b.gpu_skin_ik_1024, b.gpu_vt_flora_1440p.vtBake]) {
+    assert.ok(r.cpu_submit_ms > 0 && !('gpu_ms' in r));
   }
 });
 

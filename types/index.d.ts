@@ -1964,6 +1964,8 @@ export interface AtmosphereDimensions {
   rSlices: number; muH: number; muSW: number; nuSlices: number;
 }
 export interface AtmosphereOptions extends Partial<AtmosphereDimensions> {
+  /** Set false to bypass both reads and writes to the four-entry LUT cache. */
+  cache?: boolean;
   /** 0 Earth-like, 1 Urban Haze, 2 Temperate Forest, 3 Volcanic Ash, 4 Arid Desert, 5 Glacial Ice. */
   planetId?: number;
   /** Overrides planetId. Exactly 25 floats in Section 11 ABI order. */
@@ -2637,6 +2639,8 @@ type SplatEngine = EngineMemory & Pick<EngineExports, 'rattle_sort_splats'>;
 export class SplatSorter {
   constructor(wasm?: SplatEngine | null); wasm?: SplatEngine | null; attachWasm(wasm?: SplatEngine | null): this;
   visibleCount: number; sortedIndices?: Uint32Array; order: Uint32Array; histogram: Uint32Array;
+  /** Release reusable WASM scratch. The next sort can allocate again. */
+  dispose(): void;
   /** The returned scratch view is valid until the next sort. Pass null to the constructor to force JS. */
   sort(centers: ArrayLike<number>, viewCol2: ArrayLike<number>, nearClip?: number, farClip?: number): Uint32Array;
 }
@@ -2827,6 +2831,8 @@ export interface LatticeOptions extends XpbdOptions {
 export class SoftBodyLattice extends XpbdSolver {
   constructor(options?: LatticeOptions); geometry: BufferGeometry; nx: number; ny: number; nz: number; spacing: number;
   static buildTetBox(nx: number, ny: number, nz: number, spacing?: number, options?: LatticeOptions): SoftBodyLattice;
+  /** Invalidate the cached topology after editing edge/tet indices or rest values in place. */
+  markTopologyDirty(): this;
   index(x: number, y: number, z: number): number; syncGeometry(): this; dispose(): void;
 }
 

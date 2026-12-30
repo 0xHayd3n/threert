@@ -8,19 +8,26 @@
     "raytracingTier": 12,
     "enhancedBarriers": 1,
     "bindlessTier": 3,
+    "validation": false,
     "vulkan13Available": true
   },
+  "timing": {
+    "gpu_ms": "Hardware timestamps; mean of gpuSamples distinct measured frames or SDF dispatch groups",
+    "cpu_submit_ms": "Host recording/submission, not GPU execution. Free-frame mean, offscreen timestamp-frame sample, BC7 mean per texture, or last combined skin/IK dispatch",
+    "wall_ms": "Frame batch elapsed time per frame including GPU drain; no image readback. SDF includes mesh readback, validation and upload call",
+    "fps": "1000 / wall_ms, not displayed refresh rate"
+  },
   "benchmarks": {
-    "dx12_1440p_ultra_rt": { "resolution": "2560x1440", "instances": 1024, "lights": 64, "avgMs": 5.454, "fps": 183.352, "draws": 9, "rtActive": 1, "gpuUs": 5817, "cpuEncodeUs": 4427 },
-    "vulkan_1440p_ultra_rt": { "resolution": "2560x1440", "instances": 1024, "lights": 64, "avgMs": 6.221, "fps": 160.746, "draws": 11, "rtActive": 1, "gpuUs": 6247, "cpuEncodeUs": 853 },
-    "megascale_65k_1440p": { "resolution": "2560x1440", "instances": 65536, "boltLights": 256, "avgMs": 6.648, "hwGpuMs": 6.403, "fps": 150.421, "cpuEncodeUs": 922, "draws": 6 },
-    "megascale_65k_1080p": { "resolution": "1920x1080", "instances": 65536, "boltLights": 256, "avgMs": 5.002, "hwGpuMs": 4.454, "fps": 199.920, "cpuEncodeUs": 1689, "draws": 6 },
-    "instanced_25k_720p": { "resolution": "1280x720", "instances": 25000, "boltLights": 256, "avgMs": 1.186, "hwGpuMs": 0.912, "fps": 843.170, "cpuEncodeUs": 377, "draws": 4 },
-    "gpu_bc7_1k": { "textures": 8, "dim": 1024, "avgMsPerTex": 1.093, "mpixPerSec": 959.575, "vramSavedBytes": 37748484, "vramRatio": 4.0 },
-    "gpu_sdf_64": { "gridDim": 64, "gpuUs": 292, "totalUs": 30506, "vertices": 10575, "triangles": 21066, "watertight": 1 },
-    "gpu_sdf_128": { "gridDim": 128, "gpuUs": 4133, "totalUs": 137197, "vertices": 43214, "triangles": 86204, "watertight": 1 },
-    "gpu_skin_ik_1024": { "chains": 1024, "skinPassUs": 194, "ikPassUs": 194, "slotsSolved": 1024 },
-    "gpu_vt_flora_1440p": { "resolution": "2560x1440", "avgMs": 4.726, "fps": 211.595, "vtActive": 1, "vtBakeUs": 504, "floraPassUs": 0, "floraInstances": 16384 },
+    "dx12_1440p_ultra_rt": { "resolution": "2560x1440", "verifiedFrames": 40, "wall_ms": 5.084, "fps": 196.696, "draws": 9, "gpu_ms": 4.898, "gpuSamples": 1, "lastGpuFrame": 49, "cpu_submit_ms": 4.180, "instances": 1024, "lights": 64, "rtActive": 1, "path": "offscreen" },
+    "vulkan_1440p_ultra_rt": { "resolution": "2560x1440", "verifiedFrames": 40, "wall_ms": 6.490, "fps": 154.083, "draws": 11, "gpu_ms": 6.491, "gpuSamples": 1, "lastGpuFrame": 51, "cpu_submit_ms": 0.828, "instances": 1024, "lights": 64, "rtActive": 1, "path": "offscreen" },
+    "megascale_65k_1440p": { "resolution": "2560x1440", "verifiedFrames": 60, "wall_ms": 6.168, "fps": 162.137, "draws": 6, "gpu_ms": 6.464, "gpuSamples": 4, "lastGpuFrame": 75, "cpu_submit_ms": 0.643, "instances": 65536, "boltLights": 256, "poseInterpActive": 1, "path": "hidden_hwnd_free_frame" },
+    "megascale_65k_1080p": { "resolution": "1920x1080", "verifiedFrames": 60, "wall_ms": 4.486, "fps": 222.930, "draws": 6, "gpu_ms": 4.621, "gpuSamples": 4, "lastGpuFrame": 75, "cpu_submit_ms": 0.613, "instances": 65536, "boltLights": 256, "poseInterpActive": 1, "path": "hidden_hwnd_free_frame" },
+    "instanced_25k_720p": { "resolution": "1280x720", "verifiedFrames": 60, "wall_ms": 1.027, "fps": 973.904, "draws": 4, "gpu_ms": 0.558, "gpuSamples": 4, "lastGpuFrame": 75, "cpu_submit_ms": 0.250, "instances": 25000, "boltLights": 256, "poseInterpActive": 1, "path": "hidden_hwnd_free_frame" },
+    "gpu_bc7_1k": { "textures": 8, "dim": 1024, "cpu_submit_ms": 1.917, "submitMpixPerSec": 547.059, "vramSavedBytes": 33554208 },
+    "gpu_sdf_64": { "gridDim": 64, "gpuSamples": 5, "gpu_ms": 0.076, "wall_ms": 6.051, "vertices": 7584, "triangles": 15164, "skinned": 1, "watertight": 1 },
+    "gpu_sdf_128": { "gridDim": 128, "gpuSamples": 5, "gpu_ms": 0.396, "wall_ms": 23.848, "vertices": 31066, "triangles": 62128, "skinned": 1, "watertight": 1 },
+    "gpu_skin_ik_1024": { "chains": 1024, "cpu_submit_ms": 0.136, "slotsSolved": 1024 },
+    "gpu_vt_flora_1440p": { "resolution": "2560x1440", "verifiedFrames": 40, "wall_ms": 5.190, "fps": 192.678, "draws": 7, "gpu_ms": 5.167, "gpuSamples": 1, "lastGpuFrame": 45, "cpu_submit_ms": 1.010, "path": "offscreen", "vtActive": 1, "vtBake": { "cpu_submit_ms": 0.617 }, "floraInstances": 16384 },
     "placed_tex_pool": { "active": 1, "heaps": 1, "totalAllocs": 9, "fallbacks": 0, "capMb": 64 }
   }
 }

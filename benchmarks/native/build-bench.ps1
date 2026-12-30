@@ -12,10 +12,9 @@ $RhiLib     = Join-Path $NativeRoot "pkgs\threert_rhi\lib\threert_rhi.lib"
 $OutDir     = Join-Path $NativeRoot "out"
 $OutExe     = Join-Path $OutDir "threert_rhi_bench.exe"
 
-if (-not (Test-Path $RhiLib)) {
-    & (Join-Path $NativeRoot "build-rhi.ps1") -Config $Config
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+# An archive may predate a shader, source or configuration change.
+& (Join-Path $NativeRoot "build-rhi.ps1") -Config $Config
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $ProgFiles    = $env:ProgramFiles
 $ProgFilesX86 = ${env:ProgramFiles(x86)}

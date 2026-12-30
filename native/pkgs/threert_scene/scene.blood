@@ -5,8 +5,9 @@
 ///   and zero-allocation steady-state GPU instance bucketing grouped by `mesh_id`
 namespace threert_scene
 
-pub const MAX_MESH_SLOTS: u64 = 2048u64
-pub const MAX_MESH_SLOTS_DYNAMIC: u64 = 16384u64
+/// Both packers accept exactly the same mesh IDs (0..16383). Keep the legacy alias public.
+pub const MAX_MESH_SLOTS: u64 = 16384u64
+pub const MAX_MESH_SLOTS_DYNAMIC: u64 = MAX_MESH_SLOTS
 pub const MAX_TEXTURE_SLOTS: u32 = 256u32
 pub const MAX_LIGHT_SLOTS: u32 = 128u32
 
@@ -97,14 +98,15 @@ pub fn Camera.screen_ray(c: Camera, ndc_x: f32, ndc_y: f32) -> threert_math.Ray 
     threert_math.Ray { ox: p0.x, oy: p0.y, oz: p0.z, dx: dir.x, dy: dir.y, dz: dir.z }
 }
 
-/// Packed visible draw batch summary emitted each frame (zero heap allocations, legacy 2048 cap).
+/// Fixed, allocation-free buckets for every legal mesh ID. Use DynamicDrawSummary for smaller storage.
 @derive(Copy)
 pub struct DrawSummary {
     pub total_entities: u32 = 0u32
     pub visible_count: u32 = 0u32
     pub updated_nodes: u32 = 0u32
-    pub mesh_counts: [u32; 2048] = [0u32; 2048]
-    pub mesh_offsets: [u32; 2048] = [0u32; 2048]
+    // Blood requires literal array lengths; keep these equal to MAX_MESH_SLOTS.
+    pub mesh_counts: [u32; 16384] = [0u32; 16384]
+    pub mesh_offsets: [u32; 16384] = [0u32; 16384]
 }
 
 /// Phase 2 growable draw batch summary supporting up to `16,384` unique mesh slots with zero steady-state allocations.
@@ -253,6 +255,7 @@ pub fn SoaScene.clear(mut s: SoaScene) {
 }
 
 /// Appends an entity node in topological parent order (`parent_id == -1` for root) and returns its node ID.
+/// Mesh IDs outside `0..MAX_MESH_SLOTS` use slot zero for both fixed and dynamic summaries.
 pub fn SoaScene.add_node(
     mut s: SoaScene,
     parent_id: i32,
@@ -283,7 +286,7 @@ pub fn SoaScene.add_node(
     }
     s.local_r.push(local_radius)
     s.wx.push(pos.x); s.wy.push(pos.y); s.wz.push(pos.z); s.wr.push(local_radius)
-    let clamped_mesh = if mesh.to_u64() < MAX_MESH_SLOTS_DYNAMIC { mesh } else { 0u32 }
+    let clamped_mesh = if mesh.to_u64() < MAX_MESH_SLOTS { mesh } else { 0u32 }
     s.mesh_id.push(clamped_mesh)
     s.color_r.push(color.x); s.color_g.push(color.y); s.color_b.push(color.z)
     s.emissive.push(emissive)
@@ -451,38 +454,36 @@ pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
 @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn pack_visible_buckets(mut s: SoaScene, updated: u32) -> DrawSummary {
     let n = s.count
-    let counts: [u32; 2048] = [0u32; 2048]
-    let vis_total: u32 = 0u32
+    let summary = DrawSummary { total_entities: n.to_u32(), updated_nodes: updated }
     let i: u64 = 0u64
     while i < n {
         if s.visible[i] != 0u8 && s.vis_mask[i] != 0u8 {
             let mid = s.mesh_id[i].to_u64()
             if mid < MAX_MESH_SLOTS {
-                counts[mid] = counts[mid] + 1u32
-                vis_total = vis_total + 1u32
+                summary.mesh_counts[mid] = summary.mesh_counts[mid] + 1u32
             }
         }
         i = i + 1u64
     }
 
-    let offsets: [u32; 2048] = [0u32; 2048]
-    let cursors: [u32; 2048] = [0u32; 2048]
+    // Start at exclusive ends and scatter in reverse: stable order, no third 64 KiB cursor array.
     let run: u32 = 0u32
     let m: u64 = 0u64
     while m < MAX_MESH_SLOTS {
-        offsets[m] = run
-        cursors[m] = run
-        run = run + counts[m]
+        run = run + summary.mesh_counts[m]
+        summary.mesh_offsets[m] = run
         m = m + 1u64
     }
+    summary.visible_count = run
 
-    let k: u64 = 0u64
-    while k < n {
+    let k = n
+    while k > 0u64 {
+        k = k - 1u64
         if s.visible[k] != 0u8 && s.vis_mask[k] != 0u8 {
             let mid = s.mesh_id[k].to_u64()
             if mid < MAX_MESH_SLOTS {
-                let dst = cursors[mid].to_u64()
-                cursors[mid] = cursors[mid] + 1u32
+                summary.mesh_offsets[mid] = summary.mesh_offsets[mid] - 1u32
+                let dst = summary.mesh_offsets[mid].to_u64()
                 let mb = k * 16u64
                 s.packed[dst] = InstanceGpu {
                     model: [
@@ -497,16 +498,9 @@ priv fn pack_visible_buckets(mut s: SoaScene, updated: u32) -> DrawSummary {
                 s.packed_entity_ids[dst] = s.entity_id[k]
             }
         }
-        k = k + 1u64
     }
 
-    DrawSummary {
-        total_entities: n.to_u32()
-        visible_count: vis_total
-        updated_nodes: updated
-        mesh_counts: counts
-        mesh_offsets: offsets
-    }
+    summary
 }
 
 /// Single-threaded zero-allocation frame preparation: updates world hierarchy, frustum culls via SIMD4,
@@ -662,4 +656,23 @@ pub fn SoaScene.prepare_frame_all_dynamic(mut s: SoaScene, mut out: DynamicDrawS
     let i: u64 = 0u64
     while i < n { s.vis_mask[i] = 1u8; i = i + 1u64 }
     pack_visible_buckets_dynamic(mut s, updated, mut out)
+}
+
+test "fixed and dynamic buckets preserve high mesh slots and stable entity order" {
+    let scene = SoaScene.with_capacity(4u64)
+    for mesh in [16383u32, 2048u32, 16383u32, 0u32] {
+        let _ = scene.add_node(-1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(),
+            threert_math.Vec3.one(), mesh, 1.0f32, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.5f32)
+    }
+    let fixed = scene.prepare_frame_all()
+    assert fixed.visible_count == 4u32
+    assert scene.packed_entity_ids[2u64] == 1u64
+    assert scene.packed_entity_ids[3u64] == 3u64
+    let dynamic = DynamicDrawSummary.with_mesh_slots(1u64)
+    scene.prepare_frame_all_dynamic(mut dynamic)
+    assert fixed.visible_count == dynamic.visible_count
+    for slot in [0u64, 2048u64, 16383u64] {
+        assert fixed.mesh_counts[slot] == dynamic.mesh_counts[slot]
+        assert fixed.mesh_offsets[slot] == dynamic.mesh_offsets[slot]
+    }
 }

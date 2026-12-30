@@ -1,6 +1,6 @@
 {
   "name": "three-rattle",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "three.rt (3RT / three-rattle) — Multi-backend 3D engine: Three.js-style WebGPU/WebGL2 web runtime, Blood & Rattle WASM SIMD128 compute, and native DX12/Vulkan 1.3 RHI",
   "engines": { "node": ">=22" },
   "license": "MIT",
@@ -57,7 +57,7 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "src/", "wasm/", "types/", "!types/tsconfig.json", "!types/typecheck_consumer.ts", "examples/",
+    "src/", "wasm/", "types/", "!types/tsconfig.json", "!types/typecheck_consumer.ts", "examples/standalone/",
     "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"
   ],
   "scripts": {

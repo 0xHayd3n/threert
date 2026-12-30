@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Three-Rattle Native Engine — Phase 6D Cross-Platform Linux / SteamOS (Vulkan 1.3 + Jolt + Steam Audio) Build Script
-# Builds:
-#   1. pkgs/threert_rhi/lib/libthreert_rhi.a    (NVRHI Vulkan 1.3 + meshoptimizer + 53 SM 6.6 SPIR-V shaders, dynamic libvulkan.so.1)
+# Experimental/incomplete: the shared RHI still includes Win32/D3D12 code. Intended targets:
+#   1. pkgs/threert_rhi/lib/libthreert_rhi.a    (NVRHI Vulkan 1.3 + meshoptimizer + SM 6.6 SPIR-V shaders, dynamic libvulkan.so.1)
 #   2. pkgs/threert_physics/lib/libthreert_jolt.a (Jolt Physics v5.3.0 deterministic multithreaded static archive)
 #   3. Stages Steam Audio libphonon.so -> out/audio/libphonon.so (when present)
 #   4. Runs `blood check` / `blood test` / `blood build threert_app.main --release`

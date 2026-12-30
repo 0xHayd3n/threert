@@ -7,6 +7,8 @@ native/pkgs/*/vendor/
 native/out/
 native/.blood/
 native/pkgs/*/lib/*.lib
+native/pkgs/*/lib/libthreert_rhi.a
+native/pkgs/*/lib/libthreert_jolt.a
 native/pkgs/*/lib/*.dll
 native/pkgs/*/lib/*.pdb
 native/pkgs/*/lib/*.exp

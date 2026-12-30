@@ -10,28 +10,28 @@
   },
   "binaries": {
     "bloodWasm": {
-      "kb": 289.7,
+      "kb": 309.9,
       "imports": 0,
-      "exports": 83,
-      "coldInitMs": 0.39
+      "exports": 87,
+      "coldInitMs": 0.22
     },
     "rattleWasm": {
       "kb": 561.2,
       "imports": 0,
       "exports": 208,
-      "coldInitMs": 0.95
+      "coldInitMs": 1.02
     },
     "rustWasm": {
       "kb": 8,
       "imports": 0,
       "exports": 10,
-      "coldInitMs": 0.38
+      "coldInitMs": 0.4
     },
     "asWasm": {
       "kb": 3.8,
       "imports": 0,
       "exports": 10,
-      "coldInitMs": 0.41
+      "coldInitMs": 0.4
     }
   },
   "workloads": [
@@ -40,16 +40,16 @@
       "name": "Frustum Sphere Culling (10k × 400)",
       "unit": "ms",
       "ops": 4000000,
-      "parity": "EXACT (3445/10000 visible)",
+      "parity": "EXACT masks (3445/10000 visible)",
       "timings": {
-        "bloodWasm": 4.816,
-        "bloodAosWasm": 7.017,
-        "rustWasm": 6.017,
-        "rattleWasm": 9.933,
-        "assemblyScript": 10.095,
-        "pureJs": 31.775,
-        "threeJs": 64.812,
-        "rustNative": 18.102
+        "bloodWasm": 4.995,
+        "bloodAosWasm": 6.685,
+        "rustWasm": 5.27,
+        "rattleWasm": 8.664,
+        "assemblyScript": 8.516,
+        "pureJs": 30.703,
+        "threeJs": 58.563,
+        "rustNative": 19.716
       }
     },
     {
@@ -59,13 +59,13 @@
       "ops": 819200,
       "parity": "< 1e-4 float parity",
       "timings": {
-        "bloodWasm": 3.274,
-        "rustWasm": 3.751,
-        "rattleWasm": 11.979,
-        "assemblyScript": 4.132,
-        "pureJs": 25.734,
-        "threeJs": 19.184,
-        "rustNative": 2.527
+        "bloodWasm": 2.895,
+        "rustWasm": 3.172,
+        "rattleWasm": 11.429,
+        "assemblyScript": 3.978,
+        "pureJs": 23.239,
+        "threeJs": 15.485,
+        "rustNative": 2.739
       }
     },
     {
@@ -75,13 +75,13 @@
       "ops": 256000,
       "parity": "< 1e-4 float parity",
       "timings": {
-        "bloodWasm": 0.911,
-        "rustWasm": 0.996,
-        "rattleWasm": 34.121,
-        "assemblyScript": 1.28,
-        "pureJs": 5.758,
-        "threeJs": 6.896,
-        "rustNative": 0.653
+        "bloodWasm": 0.984,
+        "rustWasm": 0.938,
+        "rattleWasm": 36.766,
+        "assemblyScript": 1.491,
+        "pureJs": 6.605,
+        "threeJs": 6.638,
+        "rustNative": 0.666
       }
     },
     {
@@ -91,13 +91,13 @@
       "ops": 5242880,
       "parity": "100% bit-exact RGBA8",
       "timings": {
-        "bloodWasm": 7.331,
-        "rustWasm": 17.157,
-        "rattleWasm": 21.271,
-        "assemblyScript": 13.895,
-        "pureJs": 28.496,
+        "bloodWasm": 6.896,
+        "rustWasm": 17.025,
+        "rattleWasm": 24.586,
+        "assemblyScript": 15.098,
+        "pureJs": 31.949,
         "threeJs": null,
-        "rustNative": 13.28
+        "rustNative": 15.75
       }
     },
     {
@@ -107,13 +107,13 @@
       "ops": 20971520,
       "parity": "100% bit-exact uint16",
       "timings": {
-        "bloodWasm": 8.925,
-        "rustWasm": 34.257,
+        "bloodWasm": 10.694,
+        "rustWasm": 43.273,
         "rattleWasm": null,
-        "assemblyScript": 28.686,
-        "pureJs": 90.607,
-        "threeJs": 80.563,
-        "rustNative": 8.097
+        "assemblyScript": 35.915,
+        "pureJs": 107.15,
+        "threeJs": 139.109,
+        "rustNative": 10.383
       }
     },
     {
@@ -123,14 +123,14 @@
       "ops": 2000000,
       "parity": "100% exact stable permutation",
       "timings": {
-        "bloodWasm": 12.706,
-        "rustWasm": 15.66,
+        "bloodWasm": 12.926,
+        "rustWasm": 16.855,
         "rattleWasm": null,
-        "assemblyScript": 20.148,
-        "pureJs": 36.203,
-        "jsBuiltinSort": 379.347,
+        "assemblyScript": 21.43,
+        "pureJs": 37.996,
+        "jsBuiltinSort": 364.479,
         "threeJs": null,
-        "rustNative": 16.354
+        "rustNative": 16.709
       }
     },
     {
@@ -138,15 +138,15 @@
       "name": "SoA Particle Physics Step (50k × 200)",
       "unit": "ms",
       "ops": 10000000,
-      "parity": "EXACT alive compaction + float32 parity",
+      "parity": "100% survival; exact alive order, WASM state < 1e-4 after one step",
       "timings": {
-        "bloodWasm": 9.865,
-        "rustWasm": 13.375,
+        "bloodWasm": 10.155,
+        "rustWasm": 13.629,
         "rattleWasm": null,
-        "assemblyScript": 10.986,
-        "pureJs": 65.833,
+        "assemblyScript": 10.851,
+        "pureJs": 70.476,
         "threeJs": null,
-        "rustNative": 63.091
+        "rustNative": 57.856
       }
     },
     {
@@ -154,10 +154,10 @@
       "name": "2D Any-Angle Lazy Theta* (128² maze × 80)",
       "unit": "ms",
       "ops": 80,
-      "parity": "EXACT endpoints (4 waypoints)",
+      "parity": "EXACT endpoints + all segments LOS-valid (4 Blood / 4 JS waypoints)",
       "timings": {
-        "bloodWasm": 28.549,
-        "pureJs": 287.84
+        "bloodWasm": 29.915,
+        "pureJs": 55.462
       }
     },
     {
@@ -167,8 +167,8 @@
       "ops": 1310720,
       "parity": "max diff 0.0e+0",
       "timings": {
-        "bloodWasm": 33.188,
-        "pureJs": 54.306
+        "bloodWasm": 26.814,
+        "pureJs": 63.468
       }
     },
     {
@@ -176,11 +176,25 @@
       "name": "64-Agent Fused ORCA + Social Force (×100)",
       "unit": "ms",
       "ops": 6400,
-      "parity": "Deterministic Blood ↔ JS parity",
+      "parity": "EXACT flags and line counts, < 1e-4 velocities and forces (64 agents)",
       "timings": {
-        "bloodWasm": 7.1,
-        "pureJs": 11.024
+        "bloodWasm": 6.272,
+        "pureJs": 20.787
       }
     }
-  ]
+  ],
+  "diagnostics": {
+    "particles50": {
+      "count": 50000,
+      "alive": 25000,
+      "iters": 200,
+      "timings": {
+        "bloodWasm": 10.592,
+        "rustWasm": 37.067,
+        "assemblyScript": 33.837,
+        "pureJs": 96.049,
+        "rustNative": 87.406
+      }
+    }
+  }
 }

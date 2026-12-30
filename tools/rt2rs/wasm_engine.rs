@@ -938,6 +938,7 @@ pub extern "C" fn sky_terrain_clear() -> u32 {
     1
 }
 
+#[cfg(not(threert_no_tests))]
 #[no_mangle]
 pub extern "C" fn test_atmosphere_clouds_sky() -> u32 {
     threers_core::run_atmosphere_clouds_sky_tests() as u32
@@ -971,6 +972,7 @@ pub extern "C" fn rattle_rgbe_clear() -> u32 {
     1
 }
 
+#[cfg(not(threert_no_tests))]
 #[no_mangle]
 pub extern "C" fn test_v04_parity() -> u32 {
     threers_core::run_v04_parity_tests() as u32
@@ -1005,11 +1007,13 @@ pub extern "C" fn rattle_sort_splats(
     vis as u32
 }
 
+#[cfg(not(threert_no_tests))]
 #[no_mangle]
 pub extern "C" fn test_crates_a() -> u32 {
     threers_core::run_crates_a_tests() as u32
 }
 
+#[cfg(not(threert_no_tests))]
 #[no_mangle]
 pub extern "C" fn test_crates_b() -> u32 {
     threers_core::run_crates_b_tests() as u32

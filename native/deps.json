@@ -1,0 +1,40 @@
+{
+  "sources": [
+    {
+      "name": "DirectX-Headers", "directory": "DirectX-Headers",
+      "url": "https://github.com/microsoft/DirectX-Headers.git",
+      "commit": "d873b344dc540898868697245f100c2a67fe68d9"
+    },
+    {
+      "name": "Vulkan-Headers", "directory": "vulkan-headers",
+      "url": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+      "commit": "b32b336a4e540ca06c830c48deee337b6f5bca20"
+    },
+    {
+      "name": "NVRHI", "directory": "nvrhi",
+      "url": "https://github.com/NVIDIAGameWorks/nvrhi.git",
+      "commit": "648f745142a929a1a61c91799a3be1f6969bbcf8",
+      "patch": "patches/nvrhi-648f745.patch"
+    },
+    {
+      "name": "meshoptimizer", "directory": "meshoptimizer",
+      "url": "https://github.com/zeux/meshoptimizer.git",
+      "commit": "9e1f07b159d3cb777f1c67ed31fc11fd117986f4"
+    },
+    {
+      "name": "JoltPhysics", "directory": "jolt",
+      "url": "https://github.com/jrouwe/JoltPhysics.git",
+      "commit": "0373ec0dd762e4bc2f6acdb08371ee84fa23c6db"
+    }
+  ],
+  "manualSdks": [
+    { "name": "DirectXShaderCompiler", "version": "v1.10.2611", "url": "https://github.com/microsoft/DirectXShaderCompiler/releases", "compiler": "third_party/dxc/bin/x64/dxc.exe", "notes": "Use the SPIR-V enabled release with adjacent dxcompiler.dll and dxil.dll." },
+    { "name": "Agility SDK", "version": "1.621.0", "url": "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0", "runtime": "out/D3D12/D3D12Core.dll" },
+    { "name": "Streamline / DLSS", "version": "v2.14.16", "url": "https://github.com/NVIDIA-RTX/Streamline/releases", "rhiHeaders": ["third_party/streamline/include"], "runtime": "third_party/streamline/bin" },
+    { "name": "FidelityFX SDK", "version": "v2.4.0", "url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases", "rhiHeaders": ["third_party/fidelityfx/api/include", "third_party/fidelityfx/upscalers/include", "third_party/fidelityfx/framegeneration/include"], "runtime": "third_party/fidelityfx/bin" },
+    { "name": "XeSS", "version": "v3.0.2", "url": "https://github.com/intel/xess/releases", "rhiHeaders": ["third_party/xess/inc"], "runtime": "third_party/xess/bin" },
+    { "name": "DirectStorage", "version": "1.4.0", "url": "https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0", "rhiHeaders": ["third_party/dstorage/include"], "runtime": "third_party/dstorage/bin" },
+    { "name": "Steam Audio", "version": "v4.8.1", "url": "https://github.com/ValveSoftware/steam-audio/releases", "audioHeaders": ["pkgs/threert_audio/vendor/steamaudio"], "runtime": "third_party/steamaudio/bin/x64/phonon.dll" },
+    { "name": "miniaudio", "version": "0.11.21", "url": "https://github.com/mackron/miniaudio/releases", "audioHeaders": ["pkgs/threert_audio/vendor/miniaudio/miniaudio.h"] }
+  ]
+}

@@ -4,6 +4,12 @@ import {asBytes, bloodEngine, engine} from './engine_abi.mjs';
 
 const f = Math.fround;
 
+function freeWorkspace({ owner, ptr, bytes, blood }) {
+  if (blood) owner.blood_free(ptr, bytes);
+  else owner.rattle_free(ptr, bytes);
+}
+const cleanup = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(freeWorkspace) : null;
+
 // Same view-Z row and f32 evaluation order as splat_sort.rt. The returned
 // Uint32Array is a view into reusable scratch, valid until the next sort.
 export class SplatSorter {
@@ -13,42 +19,72 @@ export class SplatSorter {
     this.order = new Uint32Array(0);
     this.visibleCount = 0;
   }
-  attachWasm(wasm) { this.wasm = wasm; return this; }
+  attachWasm(wasm) {
+    if (this.wasm !== wasm) this.dispose();
+    this.wasm = wasm;
+    return this;
+  }
+  dispose() {
+    if (!this._workspace) return;
+    cleanup?.unregister(this._workspace);
+    freeWorkspace(this._workspace);
+    this._workspace = null;
+  }
+  _reserve(owner, blood, n) {
+    let ws = this._workspace;
+    if (ws && (ws.owner !== owner || ws.blood !== blood || ws.capacity < n)) {
+      this.dispose();
+      ws = null;
+    }
+    if (!ws) {
+      // Blood: xyz, radix keys, temp, order. Rattle manages its own keys/temp.
+      const bytes = n * (blood ? 24 : 16);
+      const ptr = (blood ? owner.blood_alloc(bytes, 16) : owner.rattle_alloc(bytes)) >>> 0;
+      if (!ptr) throw new Error('Cannot allocate splat sort scratch');
+      ws = this._workspace = { owner, blood, capacity: n, ptr, bytes, out: ptr + bytes - n * 4 };
+      cleanup?.register(this, ws, ws);
+    }
+    const buffer = owner.memory.buffer;
+    if (ws.xyz?.buffer !== buffer) {
+      ws.xyz = new Float32Array(buffer, ws.ptr, ws.capacity * 3);
+      ws.indices = new Uint32Array(buffer, ws.out, ws.capacity);
+    }
+    return ws;
+  }
   sort(centers, viewCol2, nearClip = 0, farClip = Infinity) {
     const n = centers.length/3;
     if (!Number.isInteger(n) || viewCol2.length !== 4) throw new RangeError('Expected xyz centres and a view-Z row');
-    if (n > this.order.length) {
-      this.order = new Uint32Array(n); this.temp = new Uint32Array(n);
-      this.depth = new Float32Array(n); this.keys = new Uint32Array(this.depth.buffer);
-    }
+    if (n > Math.floor(0x7fffffff / 24)) throw new RangeError('Invalid splat workspace capacity');
+    if (n > this.order.length) this.order = new Uint32Array(n);
     const bw = this.wasm === undefined ? bloodEngine : null;
     const w = this.wasm === undefined ? engine : this.wasm;
     const x = f(viewCol2[0]), y = f(viewCol2[1]), z = f(viewCol2[2]), bias = f(viewCol2[3]);
     const near = f(nearClip), far = f(farClip);
     let count = 0;
-    if (n && bw?.blood_sort_splats) {
-      const total = n * 24;
-      const ptr = bw.blood_alloc(total, 16) >>> 0;
-      if (!ptr) throw new Error('Cannot allocate Blood splat sort scratch');
-      try {
-        const keysPtr = ptr + n * 12, tempPtr = keysPtr + n * 4, outPtr = tempPtr + n * 4;
-        new Float32Array(bw.memory.buffer, ptr, 3 * n).set(centers);
-        count = bw.blood_sort_splats(ptr, 3 * n, n >>> 0, x, y, z, bias, near, far, keysPtr, n, tempPtr, n, outPtr, n);
-        if (!Number.isInteger(count) || count < 0 || count > n) throw new RangeError('Invalid Blood splat count');
-        this.order.set(new Uint32Array(bw.memory.buffer, outPtr, count));
-      } finally { bw.blood_free(ptr, total); }
-    } else if (n && w?.rattle_sort_splats) {
-      // Optional ABI: (xyzPtr, count, vx, vy, vz, vw, near, far, outPtr) -> visible.
-      // Copy out before freeing the scratch block; WASM can grow during sort.
-      const ptr = w.rattle_alloc(n*16), out = ptr+n*12;
-      if (!ptr) throw new Error('Cannot allocate splat sort scratch');
-      try {
-        new Float32Array(w.memory.buffer,ptr,3*n).set(centers);
-        count = w.rattle_sort_splats(ptr,n,x,y,z,bias,near,far,out);
-        if (!Number.isInteger(count) || count < 0 || count > n) throw new RangeError('Invalid WASM splat count');
-        this.order.set(new Uint32Array(w.memory.buffer,out,count));
-      } finally { w.rattle_free(ptr,n*16); }
+    const blood = !!bw?.blood_sort_splats;
+    const owner = blood ? bw : w?.rattle_sort_splats ? w : null;
+    if (this._workspace && this._workspace.owner !== owner) this.dispose();
+    if (n && owner) {
+      // An input borrowed from this heap may detach during the initial allocation.
+      if (centers.buffer === owner.memory.buffer && (!this._workspace || this._workspace.capacity < n)) {
+        centers = centers.slice();
+      }
+      const ws = this._reserve(owner, blood, n);
+      ws.xyz.set(centers);
+      const { ptr, capacity, out } = ws;
+      count = blood
+        ? bw.blood_sort_splats(ptr, 3*n, n, x, y, z, bias, near, far, ptr + 12*capacity, n, ptr + 16*capacity, n, out, n)
+        : w.rattle_sort_splats(ptr, n, x, y, z, bias, near, far, out);
+      if (!Number.isInteger(count) || count < 0 || count > n) throw new RangeError('Invalid WASM splat count');
+      // Keep returned indices valid even if another kernel grows memory later.
+      if (ws.indices.buffer !== owner.memory.buffer) this._reserve(owner, blood, n);
+      if (ws.visible?.buffer !== ws.indices.buffer || ws.visible.length !== count) ws.visible = ws.indices.subarray(0, count);
+      this.order.set(ws.visible);
     } else if (n) {
+      if (!this.temp || this.temp.length < n) {
+        this.temp = new Uint32Array(n);
+        this.depth = new Float32Array(n); this.keys = new Uint32Array(this.depth.buffer);
+      }
       const {depth,keys,histogram:h} = this;
       let src = this.order, dst = this.temp;
       h.fill(0);
@@ -71,7 +107,9 @@ export class SplatSorter {
       }
     }
     this.visibleCount = count;
-    this.sortedIndices = this.order.subarray(0,count);
+    if (this.sortedIndices?.buffer !== this.order.buffer || this.sortedIndices.length !== count) {
+      this.sortedIndices = this.order.subarray(0,count);
+    }
     return this.sortedIndices;
   }
 }
@@ -207,7 +245,7 @@ void main() {
 }`;
 
 export class GaussianSplatCloud extends Mesh {
-  constructor(data, {sorter=new SplatSorter()} = {}) {
+  constructor(data, {sorter} = {}) {
     const {centers,colors,scales,rotations} = data;
     const count = centers.length/3;
     if (!Number.isInteger(count) || colors.length!==count*4 || scales.length!==count*3 || rotations.length!==count*4) {
@@ -222,7 +260,8 @@ export class GaussianSplatCloud extends Mesh {
     const material = new ShaderMaterial({wgsl,vertexShader,fragmentShader,uniforms:{pixelSize:{value:pixelSize}},
       transparent:true,depthWrite:false,premultipliedAlpha:true,blending:CustomBlending,blendSrc:OneFactor,blendDst:OneMinusSrcAlphaFactor});
     super(geometry,material);
-    this.sorter = sorter; this.data = data; this._streams = streams;
+    this._ownedSorter = sorter ? null : new SplatSorter();
+    this.sorter = sorter ?? this._ownedSorter; this.data = data; this._streams = streams;
     this.visibleCount = count; this.frustumCulled = false;
     this._matrix = new Matrix4(); this._row = new Float32Array(4);
     this.onBeforeRender = renderer => {
@@ -249,6 +288,7 @@ export class GaussianSplatCloud extends Mesh {
   }
   dispose() {
     this.parent?.remove(this);
+    this._ownedSorter?.dispose();
     this.geometry.dispose(); this.material.dispose();
   }
 }

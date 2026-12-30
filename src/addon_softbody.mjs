@@ -172,6 +172,12 @@ export class SoftBodyLattice extends XpbdSolver {
     }
     this.geometry.setIndex([...surface.values()].flat()); this.topologyDirty = false;
   }
+  // Call after editing rest lengths, volumes or connectivity in place.
+  markTopologyDirty() {
+    this._packedTopology = null;
+    this.topologyDirty = true;
+    return this;
+  }
   syncGeometry() {
     if (this.topologyDirty) this._surface();
     const {position,normal} = this.geometry.attributes, indices = this.geometry.index.array;
@@ -197,6 +203,7 @@ export class SoftBodyLattice extends XpbdSolver {
     const ref = this._wasmRef;
     if (!ref) return;
     sbCleanup?.unregister(ref);
+    this._packedTopology = null;
     releaseSoftBody(ref);
   }
   _stepBlood(bw, dt) {
@@ -204,7 +211,6 @@ export class SoftBodyLattice extends XpbdSolver {
     if (!nv || this.substeps > 256 || this.iterations > 256) return false;
     const ref = this._wasmRef;
     if (ref.w && (!ref.isBlood || ref.w !== bw)) this._releaseWasm();
-    const edgeIdxMap = this._edgeIdxMap || (this._edgeIdxMap = new Map(this.edges.map((e, idx) => [e, idx])));
     let off = 0;
     const take = (n, sz) => { off = (off + 15) & ~15; const a = off; off += Math.max(1, n) * sz; return a; };
     const posO = take(nv * 3, 4), prevO = take(nv * 3, 4), velO = take(nv * 3, 4), invO = take(nv, 4);
@@ -223,31 +229,44 @@ export class SoftBodyLattice extends XpbdSolver {
     const base = ref.ptr, buf = bw.memory.buffer;
     const pV = new Float32Array(buf, base + posO, nv * 3);
     const vV = new Float32Array(buf, base + velO, nv * 3);
+    // Offsets remain valid through memory.grow. New slabs, changed counts and
+    // explicit edits invalidate the packed indices and rest data, not a tear.
+    const topology = this._packedTopology;
+    if (!topology || this.topologyDirty || topology.nv !== nv || topology.ne !== ne || topology.nt !== nt ||
+        topology.edges !== this.edges || topology.tets !== this.tets) {
+      const eIds = new Uint32Array(buf, base + eIdsO, ne * 2);
+      const eRest = new Float32Array(buf, base + eRestO, ne);
+      const edgeIdxMap = new Map();
+      for (let i = 0; i < ne; i++) {
+        const edge = this.edges[i];
+        edgeIdxMap.set(edge, i);
+        eIds[i * 2] = edge.a; eIds[i * 2 + 1] = edge.b;
+        eRest[i] = edge.restLen;
+      }
+      const tIds = new Uint32Array(buf, base + tIdsO, nt * 4);
+      const tEdges = new Uint32Array(buf, base + tEdgesO, nt * 6);
+      const tRest = new Float32Array(buf, base + tRestO, nt);
+      for (let i = 0; i < nt; i++) {
+        const tet = this.tets[i];
+        tIds.set(tet.ids, i * 4);
+        for (let k = 0; k < 6; k++) tEdges[i * 6 + k] = edgeIdxMap.get(tet.edges[k]) ?? 0;
+        tRest[i] = tet.restVolume;
+      }
+      this._packedTopology = { nv, ne, nt, edges: this.edges, tets: this.tets };
+    }
     const mV = new Float32Array(buf, base + invO, nv);
     for (let i = 0; i < nv; i++) {
       const p = this.positions[i], v = this.velocities[i], o = i * 3;
       pV[o] = p.x; pV[o + 1] = p.y; pV[o + 2] = p.z;
       vV[o] = v.x; vV[o + 1] = v.y; vV[o + 2] = v.z;
-      mV[i] = this.invMass[i];
+      // invMass is public: pin/unpin and direct edits update just the changed slots.
+      const mass = Math.fround(this.invMass[i]);
+      if (mV[i] !== mass) mV[i] = mass;
     }
-    const eIds = new Uint32Array(buf, base + eIdsO, Math.max(1, ne * 2));
-    const eRest = new Float32Array(buf, base + eRestO, Math.max(1, ne));
-    const eTorn = new Uint8Array(buf, base + eTornO, Math.max(1, ne));
-    for (let i = 0; i < ne; i++) {
-      const e = this.edges[i];
-      eIds[i * 2] = e.a; eIds[i * 2 + 1] = e.b;
-      eRest[i] = e.restLen; eTorn[i] = e.torn ? 1 : 0;
-    }
-    const tIds = new Uint32Array(buf, base + tIdsO, Math.max(1, nt * 4));
-    const tEdges = new Uint32Array(buf, base + tEdgesO, Math.max(1, nt * 6));
-    const tRest = new Float32Array(buf, base + tRestO, Math.max(1, nt));
-    const tTorn = new Uint8Array(buf, base + tTornO, Math.max(1, nt));
-    for (let i = 0; i < nt; i++) {
-      const t = this.tets[i];
-      tIds[i * 4] = t.ids[0]; tIds[i * 4 + 1] = t.ids[1]; tIds[i * 4 + 2] = t.ids[2]; tIds[i * 4 + 3] = t.ids[3];
-      for (let k = 0; k < 6; k++) tEdges[i * 6 + k] = edgeIdxMap.get(t.edges[k]) ?? 0;
-      tRest[i] = t.restVolume; tTorn[i] = t.torn ? 1 : 0;
-    }
+    const eTorn = new Uint8Array(buf, base + eTornO, ne);
+    const tTorn = new Uint8Array(buf, base + tTornO, nt);
+    for (let i = 0; i < ne; i++) eTorn[i] = this.edges[i].torn;
+    for (let i = 0; i < nt; i++) tTorn[i] = this.tets[i].torn;
     const sV = new Float32Array(buf, base + sphO, Math.max(1, ns * 4));
     for (let i = 0; i < ns; i++) {
       const { center, radius } = this.spheres[i], o = i * 4;

@@ -1378,9 +1378,12 @@ uint32_t tr_audio_upload_acoustic_mesh(
     SteamAudioState *sa = &e->sa;
     if (!sa->active || sa->mesh_count >= TR_SA_MAX_MESHES) return 0u;
 
+    if (vert_floats % 3u || index_count % 3u || vert_floats / 3u > INT32_MAX || index_count / 3u > INT32_MAX) return 0u;
     const IPLint32 num_verts = (IPLint32)(vert_floats / 3u);
     const IPLint32 num_tris  = (IPLint32)(index_count / 3u);
-    if (num_verts < 3 || num_tris < 1) return 0u;
+    for (size_t i = 0; i < index_count; ++i) {
+        if (indices[i] >= (uint32_t)num_verts) return 0u;
+    }
 
     IPLVector3  *sa_verts = (IPLVector3 *)malloc((size_t)num_verts * sizeof(IPLVector3));
     IPLTriangle *sa_tris  = (IPLTriangle *)malloc((size_t)num_tris * sizeof(IPLTriangle));

@@ -50,16 +50,15 @@ if ($Clean -and (Test-Path $BuildDir)) {
 }
 
 $t0 = Get-Date
-if (-not (Test-Path (Join-Path $BuildDir "build.ninja"))) {
-    Write-Host "==> Configuring threert_rhi ($Config, Ninja + MSVC + DXC SM 6.6)..."
-    & $cmakeExe -S $RhiCppDir -B $BuildDir -G Ninja `
-        "-DCMAKE_BUILD_TYPE=$Config" `
-        "-DCMAKE_CXX_COMPILER=$($clExe -replace '\\','/')" `
-        "-DCMAKE_C_COMPILER=$($clExe -replace '\\','/')" `
-        "-DDXC_EXECUTABLE=$($dxcExe -replace '\\','/')" `
-        "-DLIB_TOOL=$($libExe -replace '\\','/')"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+# Refresh cached paths and configuration; Ninja still builds only changed commands/inputs.
+Write-Host "==> Configuring threert_rhi ($Config, Ninja + MSVC + DXC SM 6.6)..."
+& $cmakeExe -S $RhiCppDir -B $BuildDir -G Ninja `
+    "-DCMAKE_BUILD_TYPE=$Config" `
+    "-DCMAKE_CXX_COMPILER=$($clExe -replace '\\','/')" `
+    "-DCMAKE_C_COMPILER=$($clExe -replace '\\','/')" `
+    "-DDXC_EXECUTABLE=$($dxcExe -replace '\\','/')" `
+    "-DLIB_TOOL=$($libExe -replace '\\','/')"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> Building threert_rhi (NVRHI DX12 + meshoptimizer + DXC dual DXIL/SPIR-V)..."
 & $cmakeExe --build $BuildDir --target threert_rhi_bundle

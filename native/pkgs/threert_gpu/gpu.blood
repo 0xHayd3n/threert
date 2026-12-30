@@ -14,6 +14,7 @@ pub const MESH_TERRAIN_PAD: u32 = 4u32
 pub const BACKEND_WGPU: u32 = 0u32
 pub const BACKEND_NVRHI: u32 = 1u32
 pub const BACKEND_NVRHI_VULKAN: u32 = 2u32
+pub const BACKEND_NONE: u32 = 0xFFFF_FFFFu32
 
 @derive(Copy, Eq, Show)
 pub enum ToneMap {
@@ -63,6 +64,7 @@ pub struct RenderSettings {
 }
 
 pub struct EngineRenderer {
+    // Dispatch family (both DX12 and Vulkan use BACKEND_NVRHI); query actual_backend() for the API.
     pub backend: u32
     pub wgpu: threert_wgpu.Renderer
     pub rhi: threert_rhi.Renderer
@@ -136,7 +138,44 @@ pub fn EngineRenderer.open_wgpu(width: u32, height: u32, instance_cap: u32) -> E
     }
 }
 
-/// Opens the requested backend (`BACKEND_NVRHI`, `BACKEND_NVRHI_VULKAN`, or `BACKEND_WGPU`).
+/// Returns a BACKEND_* selection ID, not the lower-level RHI device ID.
+/// Closed renderers and unrecognized native devices report BACKEND_NONE.
+pub fn EngineRenderer.actual_backend(e: EngineRenderer) -> u32 needs { threert_rhi.RhiHost } {
+    if !e.is_open() { return BACKEND_NONE }
+    if e.backend == BACKEND_WGPU { return BACKEND_WGPU }
+    let id = e.rhi.backend_id()
+    if id == threert_rhi.BACKEND_VULKAN { return BACKEND_NVRHI_VULKAN }
+    if id == threert_rhi.BACKEND_D3D12 { return BACKEND_NVRHI }
+    BACKEND_NONE
+}
+
+/// Attempts only the named backend. Failure or an invalid ID returns a closed renderer.
+pub fn EngineRenderer.open_with_backend_strict(
+    width: u32,
+    height: u32,
+    instance_cap: u32,
+    backend: u32,
+) -> EngineRenderer needs { threert_wgpu.WgpuHost, threert_rhi.RhiHost } {
+    if backend == BACKEND_WGPU { return EngineRenderer.open_wgpu(width, height, instance_cap) }
+    let engine = if backend == BACKEND_NVRHI_VULKAN {
+        EngineRenderer.open_vulkan(width, height, instance_cap)
+    } else if backend == BACKEND_NVRHI {
+        EngineRenderer.open_rhi(width, height, instance_cap)
+    } else {
+        return EngineRenderer {
+            backend: BACKEND_NONE
+            wgpu: threert_wgpu.Renderer.closed()
+            rhi: threert_rhi.Renderer.closed()
+            width
+            height
+        }
+    }
+    if engine.actual_backend() != backend { engine.close() }
+    engine
+}
+
+/// Compatibility path: Vulkan may fall back to DX12, then WGPU. Query actual_backend()
+/// to see what opened, or use open_with_backend_strict() to forbid substitution.
 pub fn EngineRenderer.open_with_backend(
     width: u32,
     height: u32,
@@ -157,6 +196,20 @@ pub fn EngineRenderer.open_with_backend(
         return rhi_eng
     }
     EngineRenderer.open_wgpu(width, height, instance_cap)
+}
+
+test "strict backend selection rejects unknown IDs and never substitutes for Vulkan" {
+    provide { threert_wgpu.WgpuHost } {
+        provide { threert_rhi.RhiHost } {
+            let invalid = EngineRenderer.open_with_backend_strict(64u32, 64u32, 8u32, 99u32)
+            assert !invalid.is_open()
+            assert invalid.actual_backend() == BACKEND_NONE
+            let vk = EngineRenderer.open_with_backend_strict(64u32, 64u32, 8u32, BACKEND_NVRHI_VULKAN)
+            if vk.is_open() { assert vk.actual_backend() == BACKEND_NVRHI_VULKAN }
+            vk.close()
+            assert vk.actual_backend() == BACKEND_NONE
+        }
+    }
 }
 
 /// Opens the default native DX12 GPU renderer (NVRHI DX12 with automatic `wgpu-native` fallback)

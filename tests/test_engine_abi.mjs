@@ -1,6 +1,8 @@
 // Use fixtures for legacy builds and the compiled engine for Section 11.
 import { readFile } from 'node:fs/promises';
 import { test, afterEach } from 'node:test';
+import { Worker as NodeWorker } from 'node:worker_threads';
+import { generateAtmosphereLutsAsync, initBloodEngine } from 'three-rattle/blood';
 import assert from 'node:assert/strict';
 import * as T from '../src/threejs_shim.mjs';
 
@@ -166,6 +168,125 @@ test('Section 11: preset and custom LUTs are owned binary16 textures, not WASM v
   assert.throws(() => T.generateAtmosphereLuts({...dims,planetId:6}),RangeError);
   assert.throws(() => T.generateAtmosphereLuts({...dims,transW:2**32+32}),RangeError);
   assert.equal(w.atmo_transmittance_len(),0);
+});
+
+async function compiledBlood() {
+  return WebAssembly.compile(await readFile(new URL(import.meta.resolve('three-rattle/blood-wasm'))));
+}
+
+test('LUT limits precede allocation; LRU is keyed by f32 inputs, backend and dimensions', async () => {
+  const w = await initBloodEngine(await compiledBlood(), {required:true});
+  let allocations = 0;
+  await initBloodEngine({...w, blood_alloc(...args) { allocations++; return w.blood_alloc(...args); }});
+  assert.throws(() => T.generateAtmosphereLuts({...dims,muSW:1025,nuSlices:2}), /packed scattering width/);
+  await assert.rejects(generateAtmosphereLutsAsync({...dims,muH:2048,rSlices:2048}), /texel count/);
+  assert.equal(allocations, 0);
+  const first = T.generateAtmosphereLuts(dims);
+  const expected = first.raw.scattering.slice();
+  first.scattering.dispose(); first.raw.scattering.fill(0); first.dims.muH = 1;
+  const next = await generateAtmosphereLutsAsync({...dims,planetId:0});
+  assert.notEqual(next.scattering, first.scattering);
+  assert.deepEqual(next.raw.scattering, expected);
+  assert.equal(next.scattering.image.data, next.raw.scattering);
+  assert.deepEqual(next.dims, dims);
+  assert.equal(allocations, 1);
+  T.generateAtmosphereLuts({...dims, cache:false});
+  for (const planetId of [1,2,3,0,4,0,1]) T.generateAtmosphereLuts({...dims, planetId});
+  assert.equal(allocations, 7); // 0 was promoted; 1 was evicted.
+  const params = [6360,6420,.005802,.013558,.0331,8,.003996,.003996,.003996,.00444,.00444,.00444,
+    1.2,.8,.00065,.001881,.000085,25,15,.12,.14,.18,1.474,1.8504,1.91198];
+  T.generateAtmosphereLuts({...dims,params});
+  T.generateAtmosphereLuts({...dims,params:Float32Array.from(params)});
+  params[22] = 0;
+  T.generateAtmosphereLuts({...dims,params});
+  T.generateAtmosphereLuts({...dims,params,transH:9});
+  assert.equal(allocations, 10);
+  await initBloodEngine({...w, blood_alloc() { throw new Error('different backend'); }});
+  assert.throws(() => T.generateAtmosphereLuts(dims), /different backend/);
+});
+
+test('async LUTs share a compiled module, transfer owned data, terminate and populate the sync cache', async t => {
+  const module = await compiledBlood();
+  await initBloodEngine(module, {required:true});
+  const expected = T.generateAtmosphereLuts({...dims,cache:false});
+  const previous = globalThis.Worker;
+  t.after(() => { if (previous) globalThis.Worker = previous; else delete globalThis.Worker; });
+  let workers = 0, terminated = 0, transferred = false;
+  // Bridge browser-style callbacks to a real isolated Node worker, not a mocked kernel.
+  globalThis.Worker = class {
+    constructor(url) {
+      workers++;
+      const source = `import { parentPort } from 'node:worker_threads';
+        globalThis.self = { postMessage: (data, transfer) => parentPort.postMessage(data, transfer) };
+        await import(${JSON.stringify(url.href)});
+        parentPort.on('message', data => self.onmessage({data}));`;
+      this.worker = new NodeWorker(new URL('data:text/javascript,' + encodeURIComponent(source)));
+      this.worker.on('message', data => { transferred = !!data.raw; this.onmessage({data}); });
+      this.worker.on('error', error => this.onmessage({data:{error}}));
+    }
+    postMessage(data) { assert.equal(data.module, module); this.worker.postMessage(data); }
+    terminate() { terminated++; this.worker.terminate(); }
+  };
+  const [actual, simultaneous] = await Promise.all([generateAtmosphereLutsAsync(dims), generateAtmosphereLutsAsync(dims)]);
+  assert.ok(transferred);
+  assert.notEqual(actual.raw.scattering.buffer, simultaneous.raw.scattering.buffer);
+  assert.deepEqual(simultaneous.raw, expected.raw);
+  assert.ok(actual.scattering instanceof T.Data3DTexture);
+  assert.deepEqual(actual.raw, expected.raw);
+  actual.raw.irradiance.fill(0);
+  assert.deepEqual(T.generateAtmosphereLuts(dims).raw, expected.raw);
+  await generateAtmosphereLutsAsync(dims);
+  assert.deepEqual([workers,terminated], [1,1]);
+  await assert.rejects(generateAtmosphereLutsAsync({...dims,params:new Float32Array(25)}), RangeError);
+  assert.deepEqual([workers,terminated], [2,2]);
+  globalThis.Worker = class { constructor() { throw new Error('Worker blocked'); } };
+  assert.deepEqual((await generateAtmosphereLutsAsync({...dims,cache:false})).raw, expected.raw);
+});
+
+test('Blood splat scratch grows on demand, refreshes views and frees through its owner', async () => {
+  const w = await initBloodEngine(await compiledBlood(), {required:true});
+  const allocated = [], freed = [];
+  await initBloodEngine({...w,
+    blood_alloc(bytes, align) { allocated.push(bytes); return w.blood_alloc(bytes, align); },
+    blood_free(ptr, bytes) { freed.push(bytes); w.blood_free(ptr, bytes); },
+    blood_sort_splats(...args) { const n = w.blood_sort_splats(...args); w.memory.grow(1); return n; },
+  });
+  const sorter = new T.SplatSorter(), row = [0,0,1,0];
+  const xyz = Float32Array.of(0,0,-1, 0,0,-4, 0,0,-6);
+  assert.deepEqual([...sorter.sort(xyz,row)], [2,1,0]);
+  w.memory.grow(1);
+  assert.deepEqual([...sorter.sort(xyz.subarray(0,6),row)], [1,0]);
+  assert.deepEqual([...sorter.sort(xyz,row,2)], [2,1]);
+  assert.deepEqual(allocated, [72]); assert.deepEqual(freed, []);
+  sorter.sort([...xyz,0,0,-9],row);
+  await initBloodEngine(null);
+  sorter.dispose(); sorter.dispose();
+  assert.deepEqual(allocated, [72,96]); assert.deepEqual(freed, allocated);
+  assert.deepEqual([...sorter.sort(xyz,row)], [2,1,0]);
+});
+
+test('Blood soft bodies pack static rest data once per topology and keep mutable masses live', async () => {
+  const w = await initBloodEngine(await compiledBlood(), {required:true});
+  const body = new T.SoftBodyLattice({ origin:new T.Vector3(0,2,0) });
+  const edge = body.edges[0], rest = edge.restLen;
+  let reads = 0;
+  Object.defineProperty(edge, 'restLen', { get() { reads++; return rest; } });
+  try {
+    body.step(.01);
+    const y = body.positions[0].y;
+    w.memory.grow(1);
+    body.pin(0).step(.01);
+    assert.equal(body.positions[0].y, y);
+    body.invMass[0] = 1;
+    body.step(.01);
+    assert.ok(body.positions[0].y < y);
+    assert.equal(reads, 1);
+    body.markTopologyDirty().syncGeometry().step(.01);
+    assert.equal(reads, 2);
+    for (let i = 0; i < 300; i++) body.addSphere(new T.Vector3(100,0,0),1);
+    body.step(.01);
+    assert.equal(reads, 3);
+  } finally { body.dispose(); }
 });
 
 test('Section 11: tileable RGBA8 volumes and weather survive regeneration and growth',async () => {

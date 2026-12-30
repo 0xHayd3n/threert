@@ -4,7 +4,15 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
 ### Changed
+
+- Validate packed atmosphere dimensions before allocation and cache the four most recently used parameter sets per engine. Returned texture data stays caller-owned; `cache: false` bypasses the cache. The new `three-rattle/blood` helper `generateAtmosphereLutsAsync` shares a compiled module with a browser worker when available.
+- Reuse packed Blood soft-body topology and splat sort scratch across frames and WASM memory growth. Call `SplatSorter.dispose()` to release its workspace and `SoftBodyLattice.markTopologyDirty()` after in-place rest or connectivity edits.
+- Corrected native Rust input ordering and removed unchecked compaction writes. The compute benchmark compares full culling masks, matrices, palettes and alive indices and reports 50% survival separately from its ten workloads. See [results](benchmarks/compute-results.json) for this build.
+- Added a source-only [Vite + TypeScript starter](examples/vite-ts/), [getting started](docs/GETTING_STARTED.md), [Three.js migration](docs/THREEJS_MIGRATION.md) and [AnTT verification](docs/VERIFY_ANTT.md) guides. Only the standalone demo ships in the npm package.
+- Added `rt2rs.py --engine --no-tests` for production builds without four self-test exports. Default builds retain the full ABI.
 
 - **WebGL2, WebGPU, TSL & Blood WASM Performance Overhaul (Sprint 3):**
   - **WebGL2 state-storm elimination (`src/three_rattle_webgl2.impl.mjs`, `src/renderer_common.mjs`):** Cached bound GL texture units, VAOs, and cullFace state (cutting **37,536 → 0** redundant `activeTexture`/`bindTexture` calls and **2,502 → 0** redundant `cullFace` calls per steady-state 2,500-mesh frame), batched dynamic-offset UBO slab uploads (**2,503 → 2** `bufferSubData` calls/frame), skipped unused CPU `modelViewMatrix`/`normalMatrix` calculations for fixed GL draws, and gated GLSL map fetches before sampling.
@@ -13,6 +21,10 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 
 ### Fixed
 
+- **Native Reproducibility, Verified RTX 3070 Benchmarks & Workspace Sync (Sprints 2 & 4B):**
+  - Published the exact NVRHI patch series (`native/patches/nvrhi-648f745.patch`), pinned source/SDK manifest (`native/deps.json`), and clean-checkout dependency bootstrapper (`native/bootstrap-deps.ps1`); fixed `native/build-rhi.ps1` and `benchmarks/native/build-bench.ps1` stale-binary skipping; updated `.gitignore` for Linux static libraries and `native/README.md` with honest experimental Linux status.
+  - Fixed `benchmarks/native/rhi_bench.cpp` so the 25k/65k instancing workloads run 60 verified advancing hidden-HWND swapchain frames with active pose interpolation, 256 bolt lights, and 4 fresh hardware timestamps (re-verified RTX 3070: **973.9 FPS** 25k 720p / `0.558 ms` GPU, **222.9 FPS** 65k 1080p, **162.1 FPS** 65k 1440p, **196.7 FPS** DX12 Ultra RT, **154.1 FPS** Vulkan 1.3 Ultra RT, **0.076 ms / 0.396 ms** hardware GPU SDF `64³`/`128³` with closed-edge + 4-bone skin validation) and refreshed `docs/media/native-rhi-benchmark.gif` + `README.md`.
+  - Fixed Jolt `PhysicsSystem::Update()` error propagation (`jolt_shim.cpp`), Steam Audio acoustic mesh index bounds validation (`audio_shim.c`), `threert_scene` 16,384-bucket consistency (`scene.blood`), and `threert_gpu` explicit `open_with_backend_strict()` / `actual_backend()` reporting (`gpu.blood`); added automated `rhi_api.h` → `rhi.blood` binding checker (`native/tools/gen-rhi-bindings.mjs`) and native↔WASM shared-Blood drift verifier (`tools/check-blood-sync.mjs`).
 - **Runtime, Parity, TypeScript, Bundler & CI Hardening (Sprint 1):**
   - Fixed `GpuHdrProbeSystem` (`filterHdrAtlas` / `measureHdrFaces` renderer hookup), `webgpu_programmable.mjs` compute error cleanup (`uDirty` `ReferenceError` & `inSubmission` reset), WebGPU optional `indirect-first-instance` feature gating, `WebGPURenderer.compileAsync` forwarding, `Float16Array` readback fallback, `LOD` 1-frame-late update, grouped transparent sorting, active `viewport`/`scissor` application, and `GPUCuller` `camera.depthClip` frustum extraction.
   - Eliminated `"sideEffects": false` bundler regressions (`AnimationClip.parse`, `Texture.Source`, `MaterialLoader.MaterialRegistry`, `CubeCamera`) with zero static import cycles (`src/render_resources.mjs`), verified with isolated single-symbol `esbuild` bundles.
@@ -22,13 +34,13 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 
 ### Added
 
-- **Blood WASM SIMD128 Overhaul — 7/7 Clean Sweep Over `unsafe` Rust WASM & AssemblyScript (`wasm/threert_blood.wasm`, `tools/blood-wasm-poc/`):**
-  - Rebuilt `wasm/threert_blood.wasm` (**289.7 KB raw / 103.0 KB gzip**, **82 function exports + `memory`**, **0 `unsafe`**, **0 host imports**, `@budget(max_heap_allocs: 0)` verified) on Blood `0.0.22` + LLVM `23.1.7`, beating hand-tuned `unsafe` Rust WASM SIMD128 on **7/7** shared compute kernels (`1.09×–3.84×`), AssemblyScript SIMD128 on **7/7** (`1.11×–3.21×`), Pure JS on **10/10** (`1.55×–10.15×`), Three.js r182 CPU on **4/4** (`5.86×–13.46×`), and safe Native Rust x64 on **4/7** (`1.29×–6.40×`).
+- **Blood WASM SIMD128 overhaul (`wasm/threert_blood.wasm`, `tools/blood-wasm-poc/`):**
+  - The release binary is **309.9 KB raw / 110.7 KB gzip**, with **86 function exports + `memory`** and **0 host imports**. The refreshed benchmark recorded lower Blood medians on 6/7 shared kernels vs Rust WASM, 7/7 vs AssemblyScript, 10/10 vs Pure JS, 4/4 vs Three.js r182 and 4/7 vs safe native Rust x64.
   - Added contiguous `blood_mat4_mul_contig` export (wired into `mulMat4Batch` in `src/blood_runtime.mjs` and typed in `types/index.d.ts`) and immediate-per-column-store SIMD128 `mat4_batch.blood` & `skin.blood` kernels (4 live `v128` locals, zero XMM register spills, single-pass bounds validation).
-  - Upgraded `particles.blood` with 16-wide branchless SIMD128 `blood_f32_to_f16` (**3.84×** vs Rust WASM, **10.15×** vs JS) and 8-wide branchless LUT-swizzle `blood_particle_step_soa` (**1.36×** vs Rust WASM).
-  - Upgraded `bc_decode.blood` with specialized `decode_bc3_into` / `decode_bc1_into` using `1× v128.load`, 32-bit alpha selector unpacking, pre-packed `u32` RGBA palettes, and `4× v128.store` per 4×4 block (**2.34×** vs Rust WASM, **1.81×** vs Native Rust).
-  - Upgraded `frame_prep.blood` with a hybrid MSD-8 + L1D-local packed-`u64` 3-byte LSD radix sort with 4× MLP-unrolled gather and SIMD already-sorted fast path (**1.23×** vs Rust WASM, **1.29×** vs Native Rust, **29.9×** vs `TypedArray.sort()`).
-  - Upgraded `cull.blood` with compact 4-wide zero-bounds-check frustum culling, closed-frustum detection lowering finiteness to a single `f32x4.le` instruction (`1.25×` vs Rust WASM, `13.46×` vs Three.js), and exact fallback for degenerate open frusta.
+  - Upgraded `particles.blood` with 16-wide branchless SIMD128 `blood_f32_to_f16` and 8-wide branchless LUT-swizzle `blood_particle_step_soa`.
+  - Upgraded `bc_decode.blood` with specialized `decode_bc3_into` / `decode_bc1_into` using `1× v128.load`, 32-bit alpha selector unpacking, pre-packed `u32` RGBA palettes, and `4× v128.store` per 4×4 block.
+  - Upgraded `frame_prep.blood` with a hybrid MSD-8 + L1D-local packed-`u64` 3-byte LSD radix sort with 4× MLP-unrolled gather and SIMD already-sorted fast path.
+  - Upgraded `cull.blood` with compact 4-wide zero-bounds-check frustum culling, closed-frustum detection lowering finiteness to a single `f32x4.le` instruction, and exact fallback for degenerate open frusta.
   - Updated `tools/blood-wasm-poc/build-wsl.ps1` to prefer native Windows `blood.exe` + LLVM `wasm-ld` with automatic WSL fallback, and regenerated `benchmarks/compute-results.json` & `docs/media/compute-benchmark-race.gif`.
 - **Unified `three.rt` (`3RT`) Brand & Reproducible Native DX12 / Vulkan 1.3 Benchmark + Showcase Suite (`benchmarks/native/`, `benchmarks/render-native-gif.py`):**
   - Unified the web (`three-rattle`) and native DX12 / Vulkan 1.3 desktop runtime under the single **`three.rt` (`3RT`)** identity (retaining `three-rattle` on npm and `threert_*` native packages/ABI).
@@ -55,7 +67,7 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 - **Weather-Aware Sky PMREM & Enhanced Froxel Volumetrics:** Added overcast cloud-deck modulation, sun-disk attenuation, volcanic horizon glow, and directional lightning flash to `WebGpuIblSystem` (`src/webgpu_ibl.mjs`); added dynamic wake carving (`wakes`), cloud-break god rays (`cloudCover`), thermal horizon glow (`volcanicGlow`), and localized strike columns (`boltColumn`) to `WebGpuVolumetricFog` (`src/webgpu_volumetrics.mjs`).
 - **Space Sky Shader Portability Fix (`src/webgpu_space_sky.mjs`):** Replaced reversed `smoothstep(hi, lo, dist)` calls in GLSL and WGSL `rtDeepStarLayer` with spec-defined `1.0 - smoothstep(lo, hi, dist)`.
 
-- **Blood-Native WASM SIMD128 Primary Backend (`wasm/threert_blood.wasm`):** 82 zero-`unsafe`, zero-import exports (282 KB, `-50.9%` vs `threert_engine.wasm`) with `bloodOnly: true` single-WASM boot covering `RattleSoaScene` + QBVH raycast/box query, `RattleRig`, `RattleSphereCuller`, `RattleMatrixBatch`, `RattleFramePrep`, `RattleSpatialQuery`, `PMREMGenerator` + BRDF LUT, `RGBELoader`, `Easing` + Oklab `ColorRamp`, Bruneton atmosphere LUTs, 3D cloud volumes, stars, curved terrain, `SplatSorter`, `SoftBodyLattice` XPBD, `NavMesh`/`NavCrowd`, and BC1–BC5 decompression.
+- **Blood-Native WASM SIMD128 Primary Backend (`wasm/threert_blood.wasm`):** 86 zero-`unsafe`, zero-import functions (309.9 KB including exported memory metadata) with `bloodOnly: true` single-WASM boot covering `RattleSoaScene` + QBVH raycast/box query, `RattleRig`, `RattleSphereCuller`, `RattleMatrixBatch`, `RattleFramePrep`, `RattleSpatialQuery`, `PMREMGenerator` + BRDF LUT, `RGBELoader`, `Easing` + Oklab `ColorRamp`, Bruneton atmosphere LUTs, 3D cloud volumes, stars, curved terrain, `SplatSorter`, `SoftBodyLattice` XPBD, `NavMesh`/`NavCrowd`, and BC1–BC5 decompression.
 - **Compile-Once `WebAssembly.Module` Worker Sharing:** `initBloodEngine()` caches the compiled `WebAssembly.Module` (`getCompiledBloodModule()` / `ensureCompiledBloodModule()`) and coalesces concurrent startup calls so Web Workers instantiate with zero redundant HTTP fetches.
 - **New Modular Blood-Accelerated Addon Subpaths:**
   - `three-rattle/blood` (`src/blood_runtime.mjs`, `types/blood.d.ts`) — Blood runtime helpers, worker module sharing, SIMD128 `float32ToFloat16Fast`, and `packTrsMatrices`.
@@ -71,7 +83,7 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 - **Blood Runtime Expansion & Head-to-Head Benchmark Suite:**
   - Added `radixSortU32`, `mulMat4Batch`, and `stepParticlesSoA` to `three-rattle/blood` (with automatic JS fallbacks).
   - Added reproducible, application-agnostic head-to-head CPU/WASM and live WebGPU/WebGL2 benchmarks (`benchmarks/`) comparing `three.rt` against Rust WASM SIMD128, Native Rust x86-64, AssemblyScript SIMD128, Pure JS (V8), and Three.js r182, plus animated showcase and comparison GIFs in `docs/media/`.
-- **Runtime & ABI Expansion:** 626/626 JS↔TS value exports across all four main entries; ABI Section 14–18 (`threert_engine.wasm` 207 exports) and Section 19 (`threert_blood.wasm` 82 exports).
+- **Runtime & ABI Expansion:** 626/626 JS↔TS value exports across all four main entries; ABI Section 14–18 (`threert_engine.wasm` 207 functions + memory) and Section 19 (`threert_blood.wasm` 86 functions + memory).
 
 ## [1.0.0] - 2026-12-21
 

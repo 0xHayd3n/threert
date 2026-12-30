@@ -4,7 +4,7 @@
 // 65,536-instance GPU pose interpolation + MDI, GPU Compute BC7 Mode 5/6 auto-transcoding,
 // GPU Compute SDF + Surface Nets mesh extraction, GPU 2-bone skeletal IK,
 // 2-level Virtual Terrain Clipmap, GPU Compute Flora scatter (32K), DXR 1.1 RT reflections/shadows,
-// 16K VSM, Brixel GI, Volumetric 3D Clouds, Multi-Vendor Upscalers, and AgX HDR.
+// Four 4K virtual shadow clipmaps, Brixel GI, Volumetric 3D Clouds, Multi-Vendor Upscalers, and AgX HDR.
 
 #include "rhi_api.h"
 
@@ -20,6 +20,8 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -500,23 +502,71 @@ std::string json_escape(const std::string &s) {
 }
 
 // ---- Benchmark Suite (--bench-json) ----
-int run_benchmarks(const std::string &jsonOutPath) {
+void require(bool ok, const char *what) {
+    if (!ok) throw std::runtime_error(what);
+}
+#define RHI_OK(call) require((call) == 1u, #call)
+
+struct SceneGuard {
+    uint64_t handle;
+    explicit SceneGuard(uint64_t h) : handle(h) { require(h != 0, "scene creation failed"); }
+    SceneGuard(const SceneGuard &) = delete;
+    ~SceneGuard() { tr_rhi_destroy(handle); }
+};
+
+struct FrameResult {
+    double wallMs = 0, gpuMs = 0, cpuMs = 0;
+    uint32_t frames = 0, draws = 0, gpuSamples = 0, lastGpuFrame = 0, boltLights = 0;
+    double fps() const { return 1000.0 / wallMs; }
+};
+
+uint64_t frame_index(uint64_t h) {
+    TrRhiTemporalStats t{};
+    RHI_OK(tr_rhi_temporal_stats(h, &t));
+    return t.frame_index;
+}
+
+void check_frame(const TrRhiFrameStats &s, uint32_t count, uint32_t backend) {
+    require(!s.status && s.backend_id == backend && s.instance_count == count && s.draw_calls > 0 &&
+            s.compute_render_us > 0 && s.total_us >= s.compute_render_us, "invalid frame statistics");
+}
+
+// The offscreen API submits one extra untimed priming frame, then drains the GPU
+// after the measured batch. Its pass query is a sample, not a batch average.
+FrameResult checked_batch(uint64_t h, uint32_t frames, const TrRhiSceneParams &params, const float *planes,
+                          const TrRhiInstance *instances, uint32_t count, const uint32_t *offsets,
+                          const uint32_t *counts, uint32_t meshes, const TrRhiPointLight *lights = nullptr,
+                          uint32_t lightCount = 0, uint32_t backend = TR_RHI_BACKEND_D3D12) {
+    const auto first = frame_index(h) + 1;
+    TrRhiFrameStats s{};
+    RHI_OK(tr_rhi_bench_scene_gpu(h, frames, &params, planes, 24u, instances, count, offsets, meshes,
+                                  counts, meshes, lights, lightCount, &s));
+    check_frame(s, count, backend);
+    require(frame_index(h) == first + frames, "offscreen frame count mismatch");
+    TrRhiPassTimings t{};
+    RHI_OK(tr_rhi_query_pass_timings(h, &t));
+    require(t.valid && t.total_gpu_us && t.cpu_encode_us && t.frame_index >= first && t.frame_index < first + frames,
+            "missing or stale offscreen hardware timestamp");
+    return {s.total_us / 1000.0, t.total_gpu_us / 1000.0, t.cpu_encode_us / 1000.0, frames, s.draw_calls, 1u, t.frame_index};
+}
+
+int run_benchmarks(const std::string &jsonOutPath, uint32_t validation) {
     std::ostringstream js;
     js << std::fixed << std::setprecision(3);
 
     // 0. Device probe (1440p DX12)
     const uint32_t W = 2560u, H = 1440u;
-    uint64_t hProbe = tr_rhi_create_scene(W, H, 65536u, 0u);
-    if (!hProbe) {
-        std::cerr << "ERROR: tr_rhi_create_scene failed\n";
-        return 1;
-    }
+    SceneGuard probe(tr_rhi_create_scene(W, H, 65536u, validation));
+    const auto hProbe = probe.handle;
     TrRhiCaps caps{};
-    tr_rhi_query_caps(hProbe, &caps);
+    RHI_OK(tr_rhi_query_caps(hProbe, &caps));
+    RHI_OK(tr_rhi_has_bc_compression(hProbe));
     uint8_t nameBuf[256] = {};
     uint64_t nLen = tr_rhi_adapter_info(hProbe, nameBuf, sizeof(nameBuf) - 1);
+    require(nLen > 0 && nLen < sizeof(nameBuf), "invalid adapter name");
     std::string adapterName(reinterpret_cast<char *>(nameBuf), (size_t)nLen);
     uint32_t vkAvail = tr_rhi_vulkan_available();
+    require(vkAvail == 1u, "Vulkan 1.3 unavailable");
     std::cout << "[probe] adapter=" << adapterName
               << " vram=" << caps.dedicated_vram_mb << "MB"
               << " agility=" << caps.agility_sdk_ver
@@ -533,21 +583,13 @@ int run_benchmarks(const std::string &jsonOutPath) {
     auto mLowHull = make_sphere(6, 4, 0.72f);     // 36 tris (realistic instanced craft LOD)
     auto mLowRing = make_torus(8, 5, 0.92f, 0.24f); // 80 tris
 
-    auto upload_std_meshes = [&](uint64_t h) {
-        tr_rhi_begin_upload_batch(h);
-        tr_rhi_upload_mesh(h, 0u, mSphere.verts.data(), mSphere.verts.size(), mSphere.indices.data(), mSphere.indices.size());
-        tr_rhi_upload_mesh(h, 1u, mTorus.verts.data(), mTorus.verts.size(), mTorus.indices.data(), mTorus.indices.size());
-        tr_rhi_upload_mesh(h, 2u, mShard.verts.data(), mShard.verts.size(), mShard.indices.data(), mShard.indices.size());
-        tr_rhi_upload_mesh(h, 3u, mTuft.verts.data(), mTuft.verts.size(), mTuft.indices.data(), mTuft.indices.size());
-        tr_rhi_end_upload_batch(h);
+    auto upload = [](uint64_t h, uint32_t slot, const auto &mesh) {
+        RHI_OK(tr_rhi_upload_mesh(h, slot, mesh.verts.data(), mesh.verts.size(), mesh.indices.data(), mesh.indices.size()));
     };
-
-    auto upload_megascale_meshes = [&](uint64_t h) {
-        tr_rhi_begin_upload_batch(h);
-        tr_rhi_upload_mesh(h, 0u, mShard.verts.data(), mShard.verts.size(), mShard.indices.data(), mShard.indices.size());
-        tr_rhi_upload_mesh(h, 1u, mLowHull.verts.data(), mLowHull.verts.size(), mLowHull.indices.data(), mLowHull.indices.size());
-        tr_rhi_upload_mesh(h, 2u, mLowRing.verts.data(), mLowRing.verts.size(), mLowRing.indices.data(), mLowRing.indices.size());
-        tr_rhi_end_upload_batch(h);
+    auto upload_std_meshes = [&](uint64_t h) {
+        RHI_OK(tr_rhi_begin_upload_batch(h));
+        upload(h, 0, mSphere); upload(h, 1, mTorus); upload(h, 2, mShard); upload(h, 3, mTuft);
+        RHI_OK(tr_rhi_end_upload_batch(h));
     };
 
     // ---- Bench 1: GPU Compute BC7 Mode 5/6 Auto-Transcoder (8 x 1024x1024 RGBA8 -> BC7) ----
@@ -556,28 +598,28 @@ int run_benchmarks(const std::string &jsonOutPath) {
     p20cfg.auto_bc7_min_dim = 128u;
     p20cfg.bc7_try_mode5 = 1u;
     p20cfg.bc7_gdeflate_readback = 0u;
-    tr_rhi_configure_phase20(hProbe, &p20cfg);
+    RHI_OK(tr_rhi_configure_phase20(hProbe, &p20cfg));
 
     std::vector<uint8_t> tex1k;
     make_proc_surface_rgba(1024u, 7u, 0.22f, 0.26f, 0.32f, 0.78f, 0.64f, 0.48f, tex1k);
     // Warmup 1 encode
-    tr_rhi_upload_rgba_as_bc7_bindless(hProbe, 1024u, 1024u, 1u, 1u, 0x1001ull, tex1k.data(), tex1k.size());
-    TrRhiPhase20Stats p20Before{};
-    tr_rhi_phase20_stats(hProbe, &p20Before);
-    auto bc7T0 = std::chrono::steady_clock::now();
+    auto submit_bc7 = [&](uint64_t key) {
+        require(tr_rhi_upload_rgba_as_bc7_bindless(hProbe, 1024u, 1024u, 1u, 1u, key, tex1k.data(), tex1k.size()) >= 3u,
+                "BC7 texture upload failed");
+    };
+    submit_bc7(0x1001ull);
+    TrRhiPhase20Stats p20Before{}, p20After{};
+    RHI_OK(tr_rhi_phase20_stats(hProbe, &p20Before));
     constexpr uint32_t kBc7Count = 8u;
-    for (uint32_t i = 0; i < kBc7Count; ++i) {
-        tr_rhi_upload_rgba_as_bc7_bindless(hProbe, 1024u, 1024u, 1u, 1u, 0x2000ull + i, tex1k.data(), tex1k.size());
-    }
-    double bc7WallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bc7T0).count();
-    TrRhiPhase20Stats p20After{};
-    tr_rhi_phase20_stats(hProbe, &p20After);
-    uint64_t bc7GpuUsDelta = (p20After.bc7_gpu_encode_us_total > p20Before.bc7_gpu_encode_us_total)
-        ? (p20After.bc7_gpu_encode_us_total - p20Before.bc7_gpu_encode_us_total) : 0ull;
-    double bc7PerTexMs = (bc7GpuUsDelta > 0) ? ((double)bc7GpuUsDelta / 1000.0 / kBc7Count) : (bc7WallMs / kBc7Count);
-    double bc7MpixPerSec = (1.048576 * kBc7Count) / ((bc7PerTexMs * kBc7Count) / 1000.0);
-    std::cout << "[bc7] 8x 1024x1024+mips: avg=" << bc7PerTexMs << " ms/tex (" << bc7MpixPerSec
-              << " MPix/s) vramSavedMB=" << (p20After.bc7_vram_saved_bytes / (1024.0 * 1024.0)) << "\n";
+    const auto bc7T0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < kBc7Count; ++i) submit_bc7(0x2000ull + i);
+    const double bc7PerTexMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bc7T0).count() / kBc7Count;
+    RHI_OK(tr_rhi_phase20_stats(hProbe, &p20After));
+    require(p20After.bc7_gpu_encoded_count == p20Before.bc7_gpu_encoded_count + kBc7Count && bc7PerTexMs > 0,
+            "BC7 fallback or invalid submission time");
+    const auto savedBytes = p20After.bc7_vram_saved_bytes - p20Before.bc7_vram_saved_bytes;
+    const double bc7MpixPerSec = 1048.576 / bc7PerTexMs;
+    std::cout << "[bc7] CPU submit " << bc7PerTexMs << " ms/tex (" << bc7MpixPerSec << " MPix/s)\n";
 
     // ---- Bench 2: GPU Compute SDF + Surface Nets (64^3 and 128^3 with 4-bone capsule skin baking) ----
     TrRhiPhase21Config p21cfg{};
@@ -585,7 +627,7 @@ int run_benchmarks(const std::string &jsonOutPath) {
     p21cfg.gpu_ik_crater_sample = 1u;
     p21cfg.sdf_enabled = 1u;
     p21cfg.triplanar_organic_enabled = 1u;
-    tr_rhi_configure_phase21(hProbe, &p21cfg);
+    RHI_OK(tr_rhi_configure_phase21(hProbe, &p21cfg));
 
     std::vector<TrRhiSdfPrim> sdfPrims;
     auto add_prim = [&](uint32_t kind, uint32_t op, float k, float x0, float y0, float z0, float w0,
@@ -598,9 +640,9 @@ int run_benchmarks(const std::string &jsonOutPath) {
         sdfPrims.push_back(p);
     };
     add_prim(TR_RHI_SDF_PRIM_SPHERE,    TR_RHI_SDF_OP_UNION,        0.0f, 0.0f, 0.0f, 0.0f, 2.2f, 0,0,0,0, 0.35f,0.38f,0.44f, 0.38f);
-    add_prim(TR_RHI_SDF_PRIM_TORUS,     TR_RHI_SDF_OP_SMOOTH_UNION, 0.65f, 0.0f, 0.0f, 0.0f, 3.0f, 0,0,0,0.62f, 0.78f,0.62f,0.32f, 0.28f);
+    add_prim(TR_RHI_SDF_PRIM_TORUS,     TR_RHI_SDF_OP_SMOOTH_UNION, 0.65f, 0.0f, 0.0f, 0.0f, 2.65f, 0,0,0,0.62f, 0.78f,0.62f,0.32f, 0.28f);
     add_prim(TR_RHI_SDF_PRIM_CAPSULE,   TR_RHI_SDF_OP_SMOOTH_UNION, 0.55f, 0.0f,-3.6f, 0.0f, 0.9f, 0.0f, 3.8f, 0.0f, 0.0f, 0.26f,0.30f,0.36f, 0.44f);
-    add_prim(TR_RHI_SDF_PRIM_ELLIPSOID, TR_RHI_SDF_OP_SMOOTH_SUBTRACT, 0.35f, 0.0f, 0.4f, 1.8f, 0.0f, 1.1f,1.4f,1.1f,0.0f, 0.15f,0.18f,0.22f, 0.5f);
+    add_prim(TR_RHI_SDF_PRIM_ELLIPSOID, TR_RHI_SDF_OP_SMOOTH_SUBTRACT, 0.35f, 0.0f, 0.4f, 2.8f, 0.0f, 1.1f,1.4f,1.1f,0.0f, 0.15f,0.18f,0.22f, 0.5f);
 
     std::vector<TrRhiSdfBoneCapsule> sdfBones(4);
     for (uint32_t bi = 0; bi < 4u; ++bi) {
@@ -618,19 +660,27 @@ int run_benchmarks(const std::string &jsonOutPath) {
         req.grid_dim = dim;
         req.prim_count = (uint32_t)sdfPrims.size();
         req.bone_count = (uint32_t)sdfBones.size();
-        req.flags = TR_RHI_SDF_FLAG_TRIPLANAR | TR_RHI_SDF_FLAG_UPLOAD_MESH;
-        req.bounds_min[0] = -4.5f; req.bounds_min[1] = -4.5f; req.bounds_min[2] = -4.5f;
-        req.bounds_max[0] =  4.5f; req.bounds_max[1] =  4.5f; req.bounds_max[2] =  4.5f;
-        req.noise_amp = 0.14f;
+        req.flags = TR_RHI_SDF_FLAG_SKINNED | TR_RHI_SDF_FLAG_TRIPLANAR | TR_RHI_SDF_FLAG_UPLOAD_MESH;
+        // The capsule reaches y=4.7 before displacement; keep an exterior layer on both ends.
+        req.bounds_min[0] = -4.5f; req.bounds_min[1] = -5.2f; req.bounds_min[2] = -4.5f;
+        req.bounds_max[0] =  4.5f; req.bounds_max[1] =  5.2f; req.bounds_max[2] =  4.5f;
+        // Keep the displaced CSG surface resolvable by the coarser 64³ dual grid.
+        req.noise_amp = 0.04f;
         req.noise_freq = 1.4f;
         req.seed = 42u;
         req.metallic = 0.25f;
-        TrRhiSdfGenResult warm{}, res{};
-        tr_rhi_generate_sdf_mesh(hProbe, &req, sdfPrims.data(), sdfBones.data(), &warm);
+        TrRhiSdfGenResult res{};
         uint64_t gpuSum = 0, totSum = 0;
         constexpr int N = 5;
-        for (int k = 0; k < N; ++k) {
-            tr_rhi_generate_sdf_mesh(hProbe, &req, sdfPrims.data(), sdfBones.data(), &res);
+        for (int k = -1; k < N; ++k) {
+            res = {};
+            RHI_OK(tr_rhi_generate_sdf_mesh(hProbe, &req, sdfPrims.data(), sdfBones.data(), &res));
+            if (k < 0) std::cout << "[sdf warmup] dim=" << dim << " vertices=" << res.vertex_count << " triangles=" << res.triangle_count
+                                 << " closed=" << res.watertight_ok << " skinned=" << res.skinned << " GPU us=" << res.gpu_us << '\n';
+            require(res.status == 1 && res.skinned && res.grid_dim == dim && res.triangle_count && res.vertex_count, "invalid SDF mesh");
+            require(res.gpu_us && res.total_us, "missing SDF timing");
+            require(res.watertight_ok == 1, "SDF mesh has unpaired or non-manifold edges");
+            if (k < 0) continue;
             gpuSum += res.gpu_us;
             totSum += res.total_us;
         }
@@ -646,7 +696,7 @@ int run_benchmarks(const std::string &jsonOutPath) {
     // ---- Bench 3: GPU Compute Skinning + 1,024 Analytic 2-Bone IK Chains ----
     TrRhiPhase12Config p12cfg{};
     p12cfg.gpu_skin_enabled = 1u;
-    tr_rhi_configure_phase12(hProbe, &p12cfg);
+    RHI_OK(tr_rhi_configure_phase12(hProbe, &p12cfg));
     TrRhiSkinRigBone rigBones[4] = {};
     for (int b = 0; b < 4; ++b) {
         rigBones[b].parent_index = b - 1;
@@ -655,10 +705,10 @@ int run_benchmarks(const std::string &jsonOutPath) {
         rigBones[b].rest_scale[0] = rigBones[b].rest_scale[1] = rigBones[b].rest_scale[2] = 1.0f;
         mat4_identity(rigBones[b].inv_bind_mat);
     }
-    tr_rhi_register_skin_rig(hProbe, 0u, rigBones, 4u, nullptr, 0u);
+    RHI_OK(tr_rhi_register_skin_rig(hProbe, 0u, rigBones, 4u, nullptr, 0u));
     TrRhiSkinKeyframe kfs[8] = {};
     for (int i = 0; i < 8; ++i) { kfs[i].vis = 1.0f; kfs[i].quat[3] = 1.0f; kfs[i].pos[1] = (i % 4 == 0) ? 1.8f : -0.6f; }
-    tr_rhi_register_skin_clip(hProbe, 0u, 4u, 2u, 30.0f, kfs, 8u);
+    RHI_OK(tr_rhi_register_skin_clip(hProbe, 0u, 4u, 2u, 30.0f, kfs, 8u));
     constexpr uint32_t kIkCount = 1024u;
     std::vector<TrRhiGpuSkinEvalReq> skinReqs(kIkCount);
     std::vector<TrRhiSkinIkChain> ikChains(kIkCount);
@@ -683,9 +733,9 @@ int run_benchmarks(const std::string &jsonOutPath) {
         ikChains[i].pole_model[2] = 1.0f;
     }
     upload_std_meshes(hProbe);
-    tr_rhi_set_gpu_skin_evals(hProbe, skinReqs.data(), kIkCount);
-    tr_rhi_set_gpu_skin_ik_chains(hProbe, ikChains.data(), kIkCount);
-    // Run 10 frames to capture live cs_skin_pose + IK pass timing
+    RHI_OK(tr_rhi_set_gpu_skin_evals(hProbe, skinReqs.data(), kIkCount));
+    RHI_OK(tr_rhi_set_gpu_skin_ik_chains(hProbe, ikChains.data(), kIkCount));
+    // Skin and IK share one dispatch and one CPU recording interval.
     std::vector<TrRhiInstance> oneInst(1);
     mat4_identity(oneInst[0].model);
     oneInst[0].color_emissive[0] = oneInst[0].color_emissive[1] = oneInst[0].color_emissive[2] = 0.8f;
@@ -694,34 +744,43 @@ int run_benchmarks(const std::string &jsonOutPath) {
     TrRhiSceneParams sp{};
     float fr[24];
     setup_scene_params(sp, fr, {0,10,20}, {0,0,0}, (float)W/(float)H, {0.5f,0.7f,0.4f}, 3.0f, TR_RHI_FEAT_GPU_CULL | TR_RHI_FEAT_BLOOM, 0, 1, 1.0f);
-    TrRhiFrameStats fsTmp{};
-    tr_rhi_bench_scene_gpu(hProbe, 12u, &sp, fr, 24u, oneInst.data(), 1u, off1, 1u, cnt1, 1u, nullptr, 0u, &fsTmp);
+    checked_batch(hProbe, 12u, sp, fr, oneInst.data(), 1u, off1, cnt1, 1u);
     TrRhiPhase12Stats p12st{};
     TrRhiPhase21Stats p21st{};
-    tr_rhi_phase12_stats(hProbe, &p12st);
-    tr_rhi_phase21_stats(hProbe, &p21st);
-    std::cout << "[skin+ik] 1024 slots + 1024 2-bone IK chains: skin_us=" << p12st.gpu_skin_pass_us
-              << " ik_us=" << p21st.gpu_ik_pass_us << " solved=" << p21st.gpu_ik_slots_solved << "\n";
-    tr_rhi_set_gpu_skin_evals(hProbe, nullptr, 0u);
-    tr_rhi_set_gpu_skin_ik_chains(hProbe, nullptr, 0u);
+    RHI_OK(tr_rhi_phase12_stats(hProbe, &p12st));
+    RHI_OK(tr_rhi_phase21_stats(hProbe, &p21st));
+    require(p12st.gpu_skin_active && p12st.gpu_skin_slots_evaluated == kIkCount && p21st.gpu_ik_active &&
+            p21st.gpu_ik_slots_solved == kIkCount && p12st.gpu_skin_pass_us, "skin/IK workload incomplete");
+    std::cout << "[skin+ik] CPU record us=" << p12st.gpu_skin_pass_us << " slots=" << p21st.gpu_ik_slots_solved << "\n";
+    RHI_OK(tr_rhi_set_gpu_skin_evals(hProbe, nullptr, 0u));
+    RHI_OK(tr_rhi_set_gpu_skin_ik_chains(hProbe, nullptr, 0u));
 
-    // ---- Bench 4: GPU-Driven Mega-Scale Pipeline (65,536 @ 1440p/1080p + 25,000 @ 720p WebGPU-parity) ----
-    auto run_megascale = [&](uint32_t rw, uint32_t rh, uint32_t N, bool singleOctaMesh, double &outFps, double &outTotalMs, double &outGpuMs, uint32_t &outCpuUs, uint32_t &outDraws) {
-        uint64_t h = tr_rhi_create_scene(rw, rh, std::max(N, 4096u), 0u);
-        upload_megascale_meshes(h);
+    // ---- Bench 4: hidden HWND swapchain, GPU-resident pose snapshots ----
+    auto run_megascale = [&](uint32_t rw, uint32_t rh, uint32_t N, bool singleOctaMesh) {
+        struct Window {
+            uint64_t hwnd;
+            ~Window() { tr_rhi_destroy_test_hwnd(hwnd); }
+        } window{tr_rhi_create_test_hwnd(rw, rh, 0u)};
+        require(window.hwnd != 0, "hidden benchmark HWND creation failed");
+        SceneGuard scene(tr_rhi_create_scene(rw, rh, N, validation));
+        const auto h = scene.handle;
+        RHI_OK(tr_rhi_attach_hwnd(h, window.hwnd, rw, rh, TR_RHI_HDR_OFF, 0u));
+        RHI_OK(tr_rhi_begin_upload_batch(h));
+        upload(h, 0, mShard);
+        if (!singleOctaMesh) { upload(h, 1, mLowHull); upload(h, 2, mLowRing); }
+        RHI_OK(tr_rhi_end_upload_batch(h));
         TrRhiPhase11Config p11{};
         p11.mdi_enabled = 1u; p11.vsm_static_split = 0u; p11.rt_checkerboard = 0u; p11.async_gtao_enabled = 0u;
-        tr_rhi_configure_phase11(h, &p11);
+        RHI_OK(tr_rhi_configure_phase11(h, &p11));
         TrRhiPhase14Config p14{};
         p14.free_run_enabled = 1u; p14.gpu_interp_enabled = 1u; p14.gpu_tlas_enabled = 0u;
         p14.gpu_bolt_lights_enabled = 1u; p14.direct_bridge_enabled = 1u; p14.max_bolt_lights = 256u; p14.tlas_refit_interval = 0u;
-        tr_rhi_configure_phase14(h, &p14);
+        RHI_OK(tr_rhi_configure_phase14(h, &p14));
         TrRhiLightingConfig lc{};
         lc.enable_vsm = 0u; lc.enable_clustered = 1u; lc.enable_gi = 0u; lc.enable_volumetrics = 0u;
-        tr_rhi_configure_lighting(h, &lc);
+        RHI_OK(tr_rhi_configure_lighting(h, &lc));
 
         std::vector<TrRhiPoseSample> prevP(N), currP(N);
-        std::vector<TrRhiInstance> initInst(N);
         uint32_t meshSlots = singleOctaMesh ? 1u : 3u;
         uint32_t perMesh = singleOctaMesh ? N : (N / 3u);
         uint32_t mOff[3] = { 0u, perMesh, perMesh * 2u };
@@ -744,9 +803,6 @@ int run_benchmarks(const std::string &jsonOutPath) {
             prevP[i] = a;
             a.pos[0]=x1; a.pos[2]=z1;
             currP[i] = a;
-            mat4_trs(x0, y, z0, 0, ang, 0, sc, sc, sc, initInst[i].model);
-            initInst[i].color_emissive[0]=0.65f; initInst[i].color_emissive[1]=0.80f; initInst[i].color_emissive[2]=0.95f;
-            initInst[i].mat_meta[0]=0.72f; initInst[i].mat_meta[1]=0.32f; initInst[i].mat_meta[2]=(float)slot;
         }
         // Add 256 bolt VFX emitting GPU clustered point lights
         std::vector<TrRhiVfxInstance> bolts(256);
@@ -757,64 +813,93 @@ int run_benchmarks(const std::string &jsonOutPath) {
             bolts[i].p1_kind[0]=std::cos(a+0.08f)*r; bolts[i].p1_kind[1]=4.5f; bolts[i].p1_kind[2]=std::sin(a+0.08f)*r; bolts[i].p1_kind[3]=(float)TR_RHI_VFX_BEAM;
             bolts[i].color_intensity[0]=0.25f; bolts[i].color_intensity[1]=0.88f; bolts[i].color_intensity[2]=1.0f; bolts[i].color_intensity[3]=3.5f;
         }
-        tr_rhi_set_vfx(h, bolts.data(), bolts.size());
+        RHI_OK(tr_rhi_set_vfx(h, bolts.data(), bolts.size()));
 
         uint32_t feats = TR_RHI_FEAT_GPU_CULL | TR_RHI_FEAT_BLOOM | TR_RHI_FEAT_CLUSTERED_LIGHTS | TR_RHI_FEAT_GPU_BOLT_LIGHTS | TR_RHI_FEAT_SPACE_SKY;
         TrRhiSceneParams p{};
         float fpl[24];
         setup_scene_params(p, fpl, {0.0f, 52.0f, 138.0f}, {0.0f, 0.0f, 0.0f}, (float)rw/(float)rh, {0.5f,0.65f,0.45f}, 3.2f, feats, 0u, N, 1.0f);
-        TrRhiFrameStats fst{};
-        tr_rhi_bench_scene_gpu(h, 4u, &p, fpl, 24u, initInst.data(), N, mOff, meshSlots, mCnt, meshSlots, nullptr, 0u, &fst);
-        tr_rhi_set_sim_pose_snapshots(h, prevP.data(), currP.data(), N, mOff, mCnt, meshSlots, 0.033f);
-        for (int f = 0; f < 16; ++f) {
-            tr_rhi_render_free_frame(h, (float)(f % 5) * 0.2f, 1.0f + f * 0.008f, nullptr, &fst);
-        }
-        constexpr int kFrames = 60;
-        uint64_t totUs = 0;
-        uint64_t gpuSum = 0;
-        uint32_t gpuValid = 0;
-        uint32_t cpuSum = 0;
-        for (int f = 0; f < kFrames; ++f) {
-            tr_rhi_render_free_frame(h, (float)(f % 10) * 0.1f, 2.0f + f * 0.008f, nullptr, &fst);
-            totUs += fst.compute_render_us;
-            TrRhiPassTimings pt{};
-            if (tr_rhi_query_pass_timings(h, &pt) && pt.valid && pt.total_gpu_us > 0) {
-                gpuSum += pt.total_gpu_us;
-                cpuSum += pt.cpu_encode_us;
-                gpuValid++;
+        // Poses append after CPU instances. Passing N CPU instances here would leave zero pose capacity.
+        RHI_OK(tr_rhi_set_sim_pose_snapshots(h, prevP.data(), currP.data(), N, mOff, mCnt, meshSlots, 0.033f));
+        TrRhiFrameStats prime{};
+        RHI_OK(tr_rhi_render_scene_present(h, &p, fpl, 24u, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &prime));
+        check_frame(prime, N, TR_RHI_BACKEND_D3D12);
+        require(frame_index(h) == 1, "present did not prime the scene");
+
+        // Free frames sample hardware timers every 15th scene frame. End warmup and
+        // measurement on a sampled frame, draining that timestamp at each boundary.
+        constexpr uint32_t cadence = 15, warmup = cadence, measured = 60;
+        FrameResult result;
+        uint64_t cpuUs = 0, gpuUs = 0;
+        auto collect = [&](uint32_t submitted, bool drain) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (;;) {
+                TrRhiPassTimings t{};
+                RHI_OK(tr_rhi_query_pass_timings(h, &t));
+                if (t.valid && t.frame_index > result.lastGpuFrame) {
+                    require(t.frame_index <= submitted && t.total_gpu_us > 0, "invalid GPU timestamp");
+                    if (t.frame_index > warmup) {
+                        require(t.frame_index == warmup + (result.gpuSamples + 1) * cadence, "missed GPU timer sample");
+                        gpuUs += t.total_gpu_us;
+                        ++result.gpuSamples;
+                    }
+                    result.lastGpuFrame = t.frame_index;
+                }
+                if (!drain || result.lastGpuFrame == submitted) break;
+                require(std::chrono::steady_clock::now() < deadline, "timed out waiting for final GPU timestamp");
+                std::this_thread::yield();
             }
-        }
-        outTotalMs = ((double)totUs / kFrames) / 1000.0;
-        outGpuMs = gpuValid ? (((double)gpuSum / gpuValid) / 1000.0) : outTotalMs;
-        outCpuUs = gpuValid ? (cpuSum / gpuValid) : 0u;
-        outDraws = fst.draw_calls;
-        outFps = (outTotalMs > 1e-4) ? (1000.0 / outTotalMs) : 0.0;
-        std::cout << "[megascale " << N << " " << rw << "x" << rh << "] avg=" << outTotalMs << "ms (" << outFps
-                  << " FPS) hwGpu=" << outGpuMs << "ms cpuEncode=" << outCpuUs << "us draws=" << outDraws << "\n";
-        tr_rhi_destroy(h);
+        };
+        auto render = [&](uint32_t f) {
+            const float alpha = (f % 10) * 0.1f;
+            TrRhiFrameStats s{};
+            RHI_OK(tr_rhi_render_free_frame(h, alpha, 1.0f + f * 0.008f, nullptr, &s));
+            check_frame(s, N, TR_RHI_BACKEND_D3D12);
+            TrRhiPhase14Stats interp{};
+            RHI_OK(tr_rhi_phase14_stats(h, &interp));
+            require(frame_index(h) == f + 1 && interp.free_run_active && interp.free_run_frames == f &&
+                    interp.gpu_interp_active && interp.gpu_interp_instances == N && interp.gpu_interp_alpha == alpha &&
+                    interp.cpu_encode_us > 0, "free frame did not advance or interpolate all poses");
+            if (f > warmup) {
+                require(interp.gpu_bolt_lights_active && interp.gpu_bolt_lights_emitted == bolts.size(), "bolt light count mismatch");
+                result.boltLights = interp.gpu_bolt_lights_emitted;
+                result.draws = s.draw_calls;
+                ++result.frames;
+                cpuUs += interp.cpu_encode_us;
+            }
+            collect(f, f == warmup || f == warmup + measured);
+        };
+        for (uint32_t f = 1; f <= warmup; ++f) render(f);
+        const auto start = std::chrono::steady_clock::now();
+        for (uint32_t f = warmup + 1; f <= warmup + measured; ++f) render(f);
+        result.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / measured;
+        require(result.frames == measured && result.gpuSamples == measured / cadence, "incomplete free-frame sample");
+        result.gpuMs = gpuUs / (1000.0 * result.gpuSamples);
+        result.cpuMs = cpuUs / (1000.0 * result.frames);
+        std::cout << "[megascale " << N << " " << rw << "x" << rh << "] verified=" << result.frames << " samples=" << result.gpuSamples
+                  << " wall=" << result.wallMs << "ms GPU=" << result.gpuMs << "ms FPS=" << result.fps() << " draws=" << result.draws << "\n";
+        return result;
     };
-    double ms1440Fps=0, ms1440Tot=0, ms1440Gpu=0, ms1080Fps=0, ms1080Tot=0, ms1080Gpu=0, ms25kFps=0, ms25kTot=0, ms25kGpu=0;
-    uint32_t ms1440Cpu=0, ms1440Draws=0, ms1080Cpu=0, ms1080Draws=0, ms25kCpu=0, ms25kDraws=0;
-    run_megascale(2560u, 1440u, 65536u, false, ms1440Fps, ms1440Tot, ms1440Gpu, ms1440Cpu, ms1440Draws);
-    run_megascale(1920u, 1080u, 65536u, false, ms1080Fps, ms1080Tot, ms1080Gpu, ms1080Cpu, ms1080Draws);
-    run_megascale(1280u, 720u,  25000u, true,  ms25kFps,  ms25kTot,  ms25kGpu,  ms25kCpu,  ms25kDraws);
+    const auto ms1440 = run_megascale(2560u, 1440u, 65536u, false);
+    const auto ms1080 = run_megascale(1920u, 1080u, 65536u, false);
+    const auto ms25k = run_megascale(1280u, 720u, 25000u, true);
 
     // ---- Bench 5: DX12 (DXIL) vs Vulkan 1.3 (SPIR-V) 1440p Full-Scene Ultra RT ----
-    auto run_ultra_rt = [&](bool useVulkan, double &outFps, double &outMs, uint32_t &outDraws, TrRhiPassTimings &outPt, uint32_t &outRtActive) {
-        uint64_t h = useVulkan ? tr_rhi_create_scene_vulkan(W, H, 4096u, 0u) : tr_rhi_create_scene(W, H, 4096u, 0u);
-        if (!h) { outFps = 0; outMs = 0; return; }
+    auto run_ultra_rt = [&](bool useVulkan) {
+        SceneGuard scene(useVulkan ? tr_rhi_create_scene_vulkan(W, H, 4096u, validation) : tr_rhi_create_scene(W, H, 4096u, validation));
+        const auto h = scene.handle;
         upload_std_meshes(h);
         TrRhiLightingConfig lc{};
         lc.enable_vsm = 1u; lc.enable_clustered = 1u; lc.enable_gi = 1u; lc.enable_volumetrics = 1u;
         lc.vsm_bias = 1.0f; lc.vsm_softness = 1.0f; lc.gi_intensity = 1.0f; lc.gi_ao_strength = 0.65f;
         lc.vol_density = 1.0f; lc.vol_height_falloff = 0.045f; lc.vol_scattering_g = 0.65f;
-        tr_rhi_configure_lighting(h, &lc);
+        RHI_OK(tr_rhi_configure_lighting(h, &lc));
         TrRhiRayTracingConfig rtc{};
         rtc.enable_rt_reflections = 1u; rtc.enable_rt_shadows = 1u; rtc.enable_rt_gi = 0u;
         rtc.half_res = 1u; rtc.denoise_passes = 2u; rtc.reflection_intensity = 1.0f;
         rtc.roughness_cutoff = 0.72f; rtc.max_ray_distance = 180.0f; rtc.shadow_sun_radius = 0.018f;
         rtc.shadow_blend = 0.85f; rtc.temporal_alpha = 0.14f; rtc.normal_bias = 0.06f;
-        tr_rhi_configure_raytracing(h, &rtc);
+        RHI_OK(tr_rhi_configure_raytracing(h, &rtc));
 
         constexpr uint32_t N = 1024u;
         std::vector<TrRhiInstance> inst(N);
@@ -845,32 +930,25 @@ int run_benchmarks(const std::string &jsonOutPath) {
         TrRhiSceneParams p{};
         float fpl[24];
         setup_scene_params(p, fpl, {0.0f, 18.0f, 44.0f}, {0.0f, 2.0f, 0.0f}, (float)W/(float)H, {0.55f,0.42f,0.65f}, 3.6f, feats, 64u, N, 1.4f);
-        TrRhiFrameStats warm{}, b{};
-        tr_rhi_bench_scene_gpu(h, 10u, &p, fpl, 24u, inst.data(), N, mOff, 3u, mCnt, 3u, lights.data(), 64u, &warm);
-        tr_rhi_bench_scene_gpu(h, 40u, &p, fpl, 24u, inst.data(), N, mOff, 3u, mCnt, 3u, lights.data(), 64u, &b);
-        outMs = (double)b.compute_render_us / 1000.0;
-        outFps = (outMs > 1e-4) ? (1000.0 / outMs) : 0.0;
-        outDraws = b.draw_calls;
-        tr_rhi_query_pass_timings(h, &outPt);
+        const auto backend = useVulkan ? TR_RHI_BACKEND_VULKAN : TR_RHI_BACKEND_D3D12;
+        checked_batch(h, 10, p, fpl, inst.data(), N, mOff, mCnt, 3, lights.data(), 64, backend);
+        auto result = checked_batch(h, 40, p, fpl, inst.data(), N, mOff, mCnt, 3, lights.data(), 64, backend);
         TrRhiRayTracingStats rts{};
-        tr_rhi_raytracing_stats(h, &rts);
-        outRtActive = rts.rt_reflections_active;
-        std::cout << "[" << (useVulkan ? "vulkan13" : "dx12") << " 1440p ultra RT] avg=" << outMs << "ms ("
-                  << outFps << " FPS) draws=" << outDraws << " rtActive=" << outRtActive
-                  << " passGpuUs=" << outPt.total_gpu_us << "\n";
-        tr_rhi_destroy(h);
+        RHI_OK(tr_rhi_raytracing_stats(h, &rts));
+        require(rts.rt_reflections_active && rts.rt_shadows_active, "RT not active");
+        std::cout << "[" << (useVulkan ? "vulkan13" : "dx12") << " 1440p ultra RT] verified=" << result.frames
+                  << " wall=" << result.wallMs << "ms FPS=" << result.fps() << " draws=" << result.draws << "\n";
+        return result;
     };
-    double dxRtFps=0, dxRtMs=0, vkRtFps=0, vkRtMs=0;
-    uint32_t dxRtDraws=0, vkRtDraws=0, dxRtOn=0, vkRtOn=0;
-    TrRhiPassTimings dxPt{}, vkPt{};
-    run_ultra_rt(false, dxRtFps, dxRtMs, dxRtDraws, dxPt, dxRtOn);
-    if (vkAvail) run_ultra_rt(true, vkRtFps, vkRtMs, vkRtDraws, vkPt, vkRtOn);
+    const auto dx = run_ultra_rt(false);
+    const auto vk = run_ultra_rt(true);
 
     // ---- Bench 6: 2-Level GPU Virtual Terrain Clipmap + 32,768-cap GPU Compute Flora (1440p DX12) ----
     TrRhiPhase23Stats p23st{};
-    double vtFloraFps = 0.0, vtFloraMs = 0.0;
+    FrameResult vt;
     {
-        uint64_t h = tr_rhi_create_scene(W, H, 8192u, 0u);
+        SceneGuard scene(tr_rhi_create_scene(W, H, 8192u, validation));
+        const auto h = scene.handle;
         // Upload 4 BC7 terrain layer textures
         std::vector<uint8_t> tSand, tMoss, tRock, tScree;
         make_proc_surface_rgba(512, 1, 0.68f,0.58f,0.44f, 0.82f,0.72f,0.56f, tSand);
@@ -881,23 +959,24 @@ int run_benchmarks(const std::string &jsonOutPath) {
         uint32_t idMoss  = tr_rhi_upload_rgba_as_bc7_bindless(h, 512, 512, 1, 1, 0xA02, tMoss.data(), tMoss.size());
         uint32_t idRock  = tr_rhi_upload_rgba_as_bc7_bindless(h, 512, 512, 1, 1, 0xA03, tRock.data(), tRock.size());
         uint32_t idScree = tr_rhi_upload_rgba_as_bc7_bindless(h, 512, 512, 1, 1, 0xA04, tScree.data(), tScree.size());
+        require(std::min({idSand, idMoss, idRock, idScree}) >= 3u, "terrain texture upload failed");
         uint32_t layers[4] = {
             idSand  | (TR_RHI_BINDLESS_FLAT_NORMAL << 16),
             idMoss  | (TR_RHI_BINDLESS_FLAT_NORMAL << 16),
             idRock  | (TR_RHI_BINDLESS_FLAT_NORMAL << 16),
             idScree | (TR_RHI_BINDLESS_FLAT_NORMAL << 16),
         };
-        tr_rhi_set_terrain_layers(h, layers, 4u);
+        RHI_OK(tr_rhi_set_terrain_layers(h, layers, 4u));
 
         std::vector<TrRhiPbrVertex> tv; std::vector<uint32_t> ti;
         build_basin_terrain_pbr(128, 320.0f, tv, ti);
-        tr_rhi_upload_pbr_mesh(h, 0u, tv.data(), tv.size(), ti.data(), ti.size());
+        RHI_OK(tr_rhi_upload_pbr_mesh(h, 0u, tv.data(), tv.size(), ti.data(), ti.size()));
         TrRhiMeshMaterial tmat{};
         tmat.pbr_albedo_slot = idSand; tmat.pbr_normal_slot = TR_RHI_BINDLESS_FLAT_NORMAL; tmat.pbr_orm_slot = TR_RHI_BINDLESS_NEUTRAL_ORM;
         tmat.pbr_flags = TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_BINDLESS | TR_RHI_PBR_FLAG_VCOLOR;
         tmat.uv_scale = 14.0f; tmat.roughness_override = 0.88f;
         tmat.base_color[0]=tmat.base_color[1]=tmat.base_color[2]=tmat.base_color[3]=1.0f;
-        tr_rhi_set_mesh_material(h, 0u, &tmat);
+        RHI_OK(tr_rhi_set_mesh_material(h, 0u, &tmat));
 
         // Upload foliage mesh on slot 1
         std::vector<TrRhiPbrVertex> fv;
@@ -908,21 +987,21 @@ int run_benchmarks(const std::string &jsonOutPath) {
             pv.color = pack_rgba8(180, 220, 140, 255);
             fv.push_back(pv);
         }
-        tr_rhi_upload_pbr_mesh(h, 1u, fv.data(), fv.size(), mTuft.indices.data(), mTuft.indices.size());
+        RHI_OK(tr_rhi_upload_pbr_mesh(h, 1u, fv.data(), fv.size(), mTuft.indices.data(), mTuft.indices.size()));
         TrRhiMeshMaterial fmat{};
         fmat.pbr_albedo_slot = idMoss; fmat.pbr_normal_slot = TR_RHI_BINDLESS_FLAT_NORMAL; fmat.pbr_orm_slot = TR_RHI_BINDLESS_NEUTRAL_ORM;
         fmat.pbr_flags = TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_BINDLESS;
         fmat.uv_scale = 1.0f; fmat.roughness_override = 0.68f;
         fmat.base_color[0]=0.52f; fmat.base_color[1]=0.74f; fmat.base_color[2]=0.34f; fmat.base_color[3]=1.0f;
-        tr_rhi_set_mesh_material(h, 1u, &fmat);
+        RHI_OK(tr_rhi_set_mesh_material(h, 1u, &fmat));
 
         TrRhiPhase23Config p23{};
         p23.vt_enabled = 1u; p23.water_refract_enabled = 1u; p23.gpu_flora_enabled = 1u; p23.skirt_blend_enabled = 1u;
-        tr_rhi_configure_phase23(h, &p23);
+        RHI_OK(tr_rhi_configure_phase23(h, &p23));
 
         // Suitability mask (256x256 full-allow)
         std::vector<uint8_t> mask(256u * 256u * 4u, 255u);
-        tr_rhi_upload_gpu_flora_mask(h, 256u, 256u, mask.data());
+        RHI_OK(tr_rhi_upload_gpu_flora_mask(h, 256u, 256u, mask.data()));
         TrRhiGpuFloraConfig fcfg{};
         fcfg.enabled = 1u; fcfg.layer_count = 4u; fcfg.mask_w = 256u; fcfg.mask_h = 256u;
         fcfg.world_min_x = -160.0f; fcfg.world_min_z = -160.0f; fcfg.world_span = 320.0f;
@@ -938,7 +1017,7 @@ int run_benchmarks(const std::string &jsonOutPath) {
             fl[k].base_rgb[0] = 0.30f + k * 0.06f; fl[k].base_rgb[1] = 0.46f + k * 0.05f; fl[k].base_rgb[2] = 0.18f + k * 0.03f;
             fl[k].tint_mix = 0.45f; fl[k].water_level = 0.0f; fl[k].water_margin = 0.35f;
         }
-        tr_rhi_set_gpu_flora(h, &fcfg, fl);
+        RHI_OK(tr_rhi_set_gpu_flora(h, &fcfg, fl));
 
         TrRhiInstance tInst{};
         mat4_identity(tInst.model);
@@ -947,24 +1026,21 @@ int run_benchmarks(const std::string &jsonOutPath) {
         uint32_t mOff[1] = {0u}, mCnt[1] = {1u};
         uint32_t feats = TR_RHI_FEAT_SHADOWS | TR_RHI_FEAT_BLOOM | TR_RHI_FEAT_GPU_CULL | TR_RHI_FEAT_ATMO_SKY | TR_RHI_FEAT_GTAO | TR_RHI_FEAT_VSM;
         TrRhiLightingConfig lc{}; lc.enable_vsm = 1u;
-        tr_rhi_configure_lighting(h, &lc);
+        RHI_OK(tr_rhi_configure_lighting(h, &lc));
         TrRhiSceneParams p{}; float fpl[24];
         setup_scene_params(p, fpl, {0.0f, 26.0f, 76.0f}, {0.0f, 2.0f, 0.0f}, (float)W/(float)H, {0.6f,0.45f,0.5f}, 3.6f, feats, 0u, 1u, 1.0f);
-        TrRhiFrameStats warm{}, b{};
-        tr_rhi_bench_scene_gpu(h, 8u, &p, fpl, 24u, &tInst, 1u, mOff, 1u, mCnt, 1u, nullptr, 0u, &warm);
-        tr_rhi_bench_scene_gpu(h, 40u, &p, fpl, 24u, &tInst, 1u, mOff, 1u, mCnt, 1u, nullptr, 0u, &b);
-        tr_rhi_phase23_stats(h, &p23st);
-        vtFloraMs = (double)b.compute_render_us / 1000.0;
-        vtFloraFps = (vtFloraMs > 1e-4) ? (1000.0 / vtFloraMs) : 0.0;
-        std::cout << "[vt+flora 1440p] avg=" << vtFloraMs << "ms (" << vtFloraFps << " FPS) vtBakeUs=" << p23st.vt_last_bake_us
-                  << " floraPassUs=" << p23st.gpu_flora_pass_us << " floraInstances=" << p23st.gpu_flora_instances << "\n";
-        tr_rhi_destroy(h);
+        checked_batch(h, 8, p, fpl, &tInst, 1, mOff, mCnt, 1);
+        vt = checked_batch(h, 40, p, fpl, &tInst, 1, mOff, mCnt, 1);
+        RHI_OK(tr_rhi_phase23_stats(h, &p23st));
+        require(p23st.vt_active && p23st.gpu_flora_active && p23st.gpu_flora_instances && p23st.vt_last_bake_us, "VT/flora workload incomplete");
+        std::cout << "[vt+flora 1440p] verified=" << vt.frames << " wall=" << vt.wallMs << "ms FPS=" << vt.fps()
+                  << " floraInstances=" << p23st.gpu_flora_instances << "\n";
     }
 
     // Query Phase 16 Zero-Hitch Placed Texture Heap stats from hProbe
     TrRhiPhase16Stats p16st{};
-    tr_rhi_phase16_stats(hProbe, &p16st);
-    tr_rhi_destroy(hProbe);
+    RHI_OK(tr_rhi_phase16_stats(hProbe, &p16st));
+    require(p16st.placed_tex_pool_active && p16st.placed_tex_total_allocs, "placed texture pool inactive");
 
     // Emit clean JSON
     js << "{\n";
@@ -977,25 +1053,57 @@ int run_benchmarks(const std::string &jsonOutPath) {
     js << "    \"raytracingTier\": " << caps.raytracing_tier << ",\n";
     js << "    \"enhancedBarriers\": " << caps.enhanced_barriers << ",\n";
     js << "    \"bindlessTier\": " << caps.bindless_tier << ",\n";
+    js << "    \"validation\": " << (validation ? "true" : "false") << ",\n";
     js << "    \"vulkan13Available\": " << (vkAvail ? "true" : "false") << "\n";
     js << "  },\n";
-    js << "  \"benchmarks\": {\n";
-    js << "    \"dx12_1440p_ultra_rt\": { \"resolution\": \"2560x1440\", \"instances\": 1024, \"lights\": 64, \"avgMs\": " << dxRtMs << ", \"fps\": " << dxRtFps << ", \"draws\": " << dxRtDraws << ", \"rtActive\": " << dxRtOn << ", \"gpuUs\": " << dxPt.total_gpu_us << ", \"cpuEncodeUs\": " << dxPt.cpu_encode_us << " },\n";
-    js << "    \"vulkan_1440p_ultra_rt\": { \"resolution\": \"2560x1440\", \"instances\": 1024, \"lights\": 64, \"avgMs\": " << vkRtMs << ", \"fps\": " << vkRtFps << ", \"draws\": " << vkRtDraws << ", \"rtActive\": " << vkRtOn << ", \"gpuUs\": " << vkPt.total_gpu_us << ", \"cpuEncodeUs\": " << vkPt.cpu_encode_us << " },\n";
-    js << "    \"megascale_65k_1440p\": { \"resolution\": \"2560x1440\", \"instances\": 65536, \"boltLights\": 256, \"avgMs\": " << ms1440Tot << ", \"hwGpuMs\": " << ms1440Gpu << ", \"fps\": " << ms1440Fps << ", \"cpuEncodeUs\": " << ms1440Cpu << ", \"draws\": " << ms1440Draws << " },\n";
-    js << "    \"megascale_65k_1080p\": { \"resolution\": \"1920x1080\", \"instances\": 65536, \"boltLights\": 256, \"avgMs\": " << ms1080Tot << ", \"hwGpuMs\": " << ms1080Gpu << ", \"fps\": " << ms1080Fps << ", \"cpuEncodeUs\": " << ms1080Cpu << ", \"draws\": " << ms1080Draws << " },\n";
-    js << "    \"instanced_25k_720p\": { \"resolution\": \"1280x720\", \"instances\": 25000, \"boltLights\": 256, \"avgMs\": " << ms25kTot << ", \"hwGpuMs\": " << ms25kGpu << ", \"fps\": " << ms25kFps << ", \"cpuEncodeUs\": " << ms25kCpu << ", \"draws\": " << ms25kDraws << " },\n";
-    js << "    \"gpu_bc7_1k\": { \"textures\": " << kBc7Count << ", \"dim\": 1024, \"avgMsPerTex\": " << bc7PerTexMs << ", \"mpixPerSec\": " << bc7MpixPerSec << ", \"vramSavedBytes\": " << p20After.bc7_vram_saved_bytes << ", \"vramRatio\": 4.0 },\n";
-    js << "    \"gpu_sdf_64\": { \"gridDim\": 64, \"gpuUs\": " << sdf64.gpu_us << ", \"totalUs\": " << sdf64.total_us << ", \"vertices\": " << sdf64.vertex_count << ", \"triangles\": " << sdf64.triangle_count << ", \"watertight\": " << sdf64.watertight_ok << " },\n";
-    js << "    \"gpu_sdf_128\": { \"gridDim\": 128, \"gpuUs\": " << sdf128.gpu_us << ", \"totalUs\": " << sdf128.total_us << ", \"vertices\": " << sdf128.vertex_count << ", \"triangles\": " << sdf128.triangle_count << ", \"watertight\": " << sdf128.watertight_ok << " },\n";
-    js << "    \"gpu_skin_ik_1024\": { \"chains\": " << kIkCount << ", \"skinPassUs\": " << p12st.gpu_skin_pass_us << ", \"ikPassUs\": " << p21st.gpu_ik_pass_us << ", \"slotsSolved\": " << p21st.gpu_ik_slots_solved << " },\n";
-    js << "    \"gpu_vt_flora_1440p\": { \"resolution\": \"2560x1440\", \"avgMs\": " << vtFloraMs << ", \"fps\": " << vtFloraFps << ", \"vtActive\": " << p23st.vt_active << ", \"vtBakeUs\": " << p23st.vt_last_bake_us << ", \"floraPassUs\": " << p23st.gpu_flora_pass_us << ", \"floraInstances\": " << p23st.gpu_flora_instances << " },\n";
+    js << R"(  "timing": {
+    "gpu_ms": "Hardware timestamps; mean of gpuSamples distinct measured frames or SDF dispatch groups",
+    "cpu_submit_ms": "Host recording/submission, not GPU execution. Free-frame mean, offscreen timestamp-frame sample, BC7 mean per texture, or last combined skin/IK dispatch",
+    "wall_ms": "Frame batch elapsed time per frame including GPU drain; no image readback. SDF includes mesh readback, validation and upload call",
+    "fps": "1000 / wall_ms, not displayed refresh rate"
+  },
+  "benchmarks": {
+)";
+    auto frames_json = [&](const char *name, const char *resolution, const FrameResult &r) {
+        js << "    \"" << name << "\": { \"resolution\": \"" << resolution << "\", \"verifiedFrames\": " << r.frames
+           << ", \"wall_ms\": " << r.wallMs << ", \"fps\": " << r.fps() << ", \"draws\": " << r.draws
+           << ", \"gpu_ms\": " << r.gpuMs << ", \"gpuSamples\": " << r.gpuSamples << ", \"lastGpuFrame\": " << r.lastGpuFrame
+           << ", \"cpu_submit_ms\": " << r.cpuMs;
+    };
+    auto rt_json = [&](const char *name, const FrameResult &r) {
+        frames_json(name, "2560x1440", r);
+        js << ", \"instances\": 1024, \"lights\": 64, \"rtActive\": 1, \"path\": \"offscreen\" },\n";
+    };
+    rt_json("dx12_1440p_ultra_rt", dx);
+    rt_json("vulkan_1440p_ultra_rt", vk);
+    auto free_json = [&](const char *name, const char *resolution, uint32_t count, const FrameResult &r) {
+        frames_json(name, resolution, r);
+        js << ", \"instances\": " << count << ", \"boltLights\": " << r.boltLights
+           << ", \"poseInterpActive\": 1, \"path\": \"hidden_hwnd_free_frame\" },\n";
+    };
+    free_json("megascale_65k_1440p", "2560x1440", 65536, ms1440);
+    free_json("megascale_65k_1080p", "1920x1080", 65536, ms1080);
+    free_json("instanced_25k_720p", "1280x720", 25000, ms25k);
+    js << "    \"gpu_bc7_1k\": { \"textures\": " << kBc7Count << ", \"dim\": 1024, \"cpu_submit_ms\": " << bc7PerTexMs
+       << ", \"submitMpixPerSec\": " << bc7MpixPerSec << ", \"vramSavedBytes\": " << savedBytes << " },\n";
+    for (const auto &s : {sdf64, sdf128}) {
+        js << "    \"gpu_sdf_" << s.grid_dim << "\": { \"gridDim\": " << s.grid_dim << ", \"gpuSamples\": 5, \"gpu_ms\": " << s.gpu_us / 1000.0
+           << ", \"wall_ms\": " << s.total_us / 1000.0 << ", \"vertices\": " << s.vertex_count << ", \"triangles\": " << s.triangle_count
+           << ", \"skinned\": " << s.skinned << ", \"watertight\": " << s.watertight_ok << " },\n";
+    }
+    js << "    \"gpu_skin_ik_1024\": { \"chains\": " << kIkCount << ", \"cpu_submit_ms\": " << p12st.gpu_skin_pass_us / 1000.0
+       << ", \"slotsSolved\": " << p21st.gpu_ik_slots_solved << " },\n";
+    frames_json("gpu_vt_flora_1440p", "2560x1440", vt);
+    js << ", \"path\": \"offscreen\", \"vtActive\": " << p23st.vt_active << ", \"vtBake\": { \"cpu_submit_ms\": " << p23st.vt_last_bake_us / 1000.0
+       << " }, \"floraInstances\": " << p23st.gpu_flora_instances << " },\n";
     js << "    \"placed_tex_pool\": { \"active\": " << p16st.placed_tex_pool_active << ", \"heaps\": " << p16st.placed_tex_heaps << ", \"totalAllocs\": " << p16st.placed_tex_total_allocs << ", \"fallbacks\": " << p16st.placed_tex_fallbacks << ", \"capMb\": " << p16st.placed_tex_cap_mb << " }\n";
     js << "  }\n";
     js << "}\n";
 
     std::ofstream out(jsonOutPath);
     out << js.str();
+    out.close();
+    require(out.good(), "could not write benchmark JSON");
     std::cout << "Wrote " << jsonOutPath << "\n";
     return 0;
 }
@@ -1389,20 +1497,27 @@ int run_showcase_capture(const std::string &outDir, uint32_t W, uint32_t H, uint
 } // namespace
 
 int main(int argc, char **argv) {
+    uint32_t validation = 0;
     std::string benchJson;
     std::string captureDir;
     uint32_t capW = 960u, capH = 540u, capFrames = 60u;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--bench-json" && i + 1 < argc) benchJson = argv[++i];
+        else if (a == "--validation") validation = 1;
         else if (a == "--capture-showcase" && i + 1 < argc) captureDir = argv[++i];
         else if (a == "--width" && i + 1 < argc) capW = (uint32_t)std::atoi(argv[++i]);
         else if (a == "--height" && i + 1 < argc) capH = (uint32_t)std::atoi(argv[++i]);
         else if (a == "--frames" && i + 1 < argc) capFrames = (uint32_t)std::atoi(argv[++i]);
     }
     if (!benchJson.empty()) {
-        int rc = run_benchmarks(benchJson);
-        if (rc != 0) return rc;
+        try {
+            int rc = run_benchmarks(benchJson, validation);
+            if (rc != 0) return rc;
+        } catch (const std::exception &e) {
+            std::cerr << "ERROR: benchmark aborted: " << e.what() << '\n';
+            return 1;
+        }
     }
     if (!captureDir.empty()) {
         int rc = run_showcase_capture(captureDir, capW, capH, capFrames);

@@ -15,7 +15,7 @@ RESULTS = json.loads((ROOT / "benchmarks" / "compute-results.json").read_text("u
 OUT_GIF = ROOT / "docs" / "media" / "compute-benchmark-race.gif"
 OUT_GIF.parent.mkdir(parents=True, exist_ok=True)
 
-W, H = 860, 500
+W, H = 860, 570
 FPS = 20
 HOLD_START = 8
 RACE_FRAMES = 52
@@ -36,6 +36,7 @@ SERIES = [
     ("rattleWasm", "three.rt Rattle WASM", (88, 166, 255)),
     ("pureJs", "Pure JS (Node 22 V8)", (242, 201, 76)),
     ("threeJs", "Three.js r182 CPU", (255, 102, 130)),
+    ("rustNative", "Native Rust x64", (159, 220, 134)),
 ]
 
 WORKLOAD_IDS = [
@@ -91,6 +92,7 @@ short_map = {
     "rattleWasm": "Rattle WASM",
     "pureJs": "Pure JS",
     "threeJs": "Three.js r182",
+    "rustNative": "Native Rust x64",
 }
 
 def ease_out_cubic(x):
@@ -102,7 +104,9 @@ def render_frame(frame_idx):
 
     # Header
     d.text((22, 16), "three.rt Head-to-Head Compute Throughput Race", fill=TEXT, font=F_TITLE)
-    top_badge = "Safe Blood WASM (0 unsafe) · 7/7 vs Rust"
+    shared = [w['timings'] for w in by_id.values() if w['timings'].get('rustWasm')]
+    wins = sum(t['bloodWasm'] < t['rustWasm'] for t in shared)
+    top_badge = f"Blood WASM · {wins}/{len(shared)} faster vs Rust WASM"
     tbw = int(d.textlength(top_badge, font=F_SMALL)) + 16
     d.rounded_rectangle([W - 22 - tbw, 16, W - 22, 36], radius=7, fill=(18, 52, 54), outline=(56, 245, 215), width=1)
     d.text((W - 22 - tbw + 8, 20), top_badge, fill=(130, 255, 236), font=F_SMALL)
@@ -112,10 +116,11 @@ def render_frame(frame_idx):
 
     # Legend pills
     lx, ly = 22, 64
-    for key, label, col in SERIES:
+    for key, _label, col in SERIES:
+        txt = short_map[key]
         d.ellipse([lx, ly + 3, lx + 9, ly + 12], fill=col)
-        d.text((lx + 14, ly + 1), label.split(" (")[0], fill=(208, 218, 230), font=F_SMALL)
-        lx += int(d.textlength(label.split(" (")[0], font=F_SMALL)) + 26
+        d.text((lx + 13, ly + 1), txt, fill=(208, 218, 230), font=F_SMALL)
+        lx += int(d.textlength(txt, font=F_SMALL)) + 24
 
     # Animation clock: 0..1 across RACE_FRAMES
     raw_p = 0.0 if frame_idx < HOLD_START else min(1.0, (frame_idx - HOLD_START) / RACE_FRAMES)
@@ -156,7 +161,7 @@ def render_frame(frame_idx):
 
         # Compute speedups normalized against pureJs (so Pure JS = 1.0x; bars grow proportional to throughput = 1/ms!)
         entries = sorted(
-            [(k, timings[k]) for k in keys if timings.get(k) is not None],
+            [(k, timings[k]) for k in [*keys, 'rustNative'] if timings.get(k) is not None],
             key=lambda kv: kv[1],
         )
         max_thr = max(js_ms / ms for _, ms in entries)
@@ -188,7 +193,7 @@ def render_frame(frame_idx):
             d.text((track_x + track_w + 6, ry + 1), val_txt, fill=col if k == "bloodWasm" else (196, 206, 218), font=F_SMALL)
 
     # Footer bar
-    d.text((22, H - 19), "Measured median ms (9 interleaved rounds, bit-exact/1e-4 parity verified) · Reproduce: npm run bench", fill=MUTED, font=F_SMALL)
+    d.text((22, H - 19), "Median ms · 9 rounds · Native Rust timed separately · Particles: 100% survival · Reproduce: npm run bench", fill=MUTED, font=F_SMALL)
     return img
 
 tmp_dir = Path(tempfile.mkdtemp(prefix="threert-compute-gif-"))

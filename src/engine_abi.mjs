@@ -102,11 +102,13 @@ export async function initBloodEngine(wasmUrl = undefined, { required = false } 
     try {
       const target = isDefault ? new URL('../wasm/threert_blood.wasm', import.meta.url) : wasmUrl;
       if (target instanceof WebAssembly.Module) {
-        bloodModule = target;
         const inst = await WebAssembly.instantiate(target, {});
         bloodEngine = inst.exports;
+        bloodModule = target;
       } else if (target && target.memory) {
+        // Injected exports need not belong to the previously compiled module.
         bloodEngine = target;
+        bloodModule = null;
       } else if (isDefault && bloodModule) {
         const inst = await WebAssembly.instantiate(bloodModule, {});
         bloodEngine = inst.exports;
@@ -122,6 +124,7 @@ export async function initBloodEngine(wasmUrl = undefined, { required = false } 
       return bloodEngine;
     } catch (error) {
       bloodEngine = null;
+      bloodModule = null;
       if (required) throw error;
       return null;
     } finally {

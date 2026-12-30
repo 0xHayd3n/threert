@@ -251,7 +251,7 @@ def emit_abi(build):
     (build / "wasm_exports.rs").write_bytes((HERE / "wasm_exports.rs").read_bytes())
 
 
-def compile_crates(out, mode, emit_wasm_abi, wasm32, *, standalone=None):
+def compile_crates(out, mode, emit_wasm_abi, wasm32, *, standalone=None, no_tests=False):
     build = out / mode
     if wasm32:
         build /= WASM
@@ -294,6 +294,8 @@ def compile_crates(out, mode, emit_wasm_abi, wasm32, *, standalone=None):
         if standalone == "engine" and out == DEFAULT_OUT:
             output = HERE.parents[1] / "wasm/threert_engine.wasm"
             output.parent.mkdir(exist_ok=True)
+        if no_tests:
+            flags.extend(("--cfg", "threert_no_tests"))
         rustc(name, HERE / STANDALONE[standalone], "cdylib", output,
               "-C", "lto=fat", "-C", "strip=symbols")
         print(f"{output.stat().st_size} bytes")
@@ -319,16 +321,21 @@ def main():
     for name in STANDALONE:
         abi.add_argument(f"--{name}", dest="standalone", action="store_const", const=name,
                          help=f"build the standalone wasm32 {name} module")
+    parser.add_argument("--no-tests", action="store_true",
+                        help="omit the four test_* exports from --engine (production only)")
     parser.add_argument("--target", choices=("native", WASM),
                         help="build a WASM cdylib instead of native binaries (requires target stdlib)")
     args = parser.parse_args()
+    if args.no_tests and args.standalone != "engine":
+        parser.error("--no-tests requires --engine")
     if args.standalone and args.target == "native":
         parser.error(f"--{args.standalone} requires wasm32")
     out = args.out_dir or (HERE / "out" if args.standalone else DEFAULT_OUT)
     mode = args.math_mode or ("hw-math" if args.standalone else "exact-soft-math")
     wasm32 = bool(args.standalone) or args.target == WASM
     try:
-        compile_crates(out.resolve(), mode, args.emit_wasm_abi, wasm32, standalone=args.standalone)
+        compile_crates(out.resolve(), mode, args.emit_wasm_abi, wasm32,
+                       standalone=args.standalone, no_tests=args.no_tests)
     except (ValueError, OSError) as err:
         parser.error(str(err))
     except subprocess.CalledProcessError as err:

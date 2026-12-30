@@ -1,18 +1,10 @@
 // Section 11 generators are synchronous. Never expose a view of a borrowed slot:
 // the next allocation may grow memory and the next call can reuse its storage.
-import { bloodEngine, scratch, wasm } from './engine_abi.mjs';
+import { bloodEngine, bloodScratch, scratch, wasm } from './engine_abi.mjs';
 import {
   ClampToEdgeWrapping, Data3DTexture, DataTexture, HalfFloatType, LinearFilter,
   RepeatWrapping, RGBA16FFormat, RGBAFormat, UnsignedByteType,
 } from './scene.impl.mjs';
-
-function bloodScratch(bytes, fn) {
-  const bw = bloodEngine;
-  const alloc = Math.max(16, (bytes + 15) & ~15);
-  const ptr = bw.blood_alloc(alloc, 16) >>> 0;
-  if (!ptr) throw new Error(`Cannot allocate ${alloc} Blood WASM bytes`);
-  try { return fn(ptr, bw); } finally { bw.blood_free(ptr, alloc); }
-}
 
 function withBuffers(clear, fn) {
   const w = wasm();
@@ -41,20 +33,78 @@ function texture(data, width, height, depth, half) {
   return map;
 }
 
-export function generateAtmosphereLuts({
+// Each backend owns a separate LRU. Only the private binary16 copies are cached;
+// neither texture disposal nor writes to a returned image can affect another call.
+const atmosphereCaches = new WeakMap();
+
+export function generateAtmosphereLuts(options) {
+  return requestAtmosphereLuts(options);
+}
+
+// Internal entry shared with three-rattle/blood. The optional worker receives
+// validated, structured-cloneable inputs and returns just the three tables.
+export function requestAtmosphereLuts({
   planetId = 0, params, transW = 256, transH = 64, irrW = 64, irrH = 16,
-  rSlices = 16, muH = 64, muSW = 32, nuSlices = 8,
-} = {}) {
+  rSlices = 16, muH = 64, muSW = 32, nuSlices = 8, cache = true,
+} = {}, worker) {
   const dims = {transW,transH,irrW,irrH,rSlices,muH,muSW,nuSlices};
   for (const [name,value] of Object.entries(dims)) uint(value,name,1,2048);
+  const width = muSW * nuSlices;
+  uint(width, 'packed scattering width', 1, 2048);
+  // Section 11: 4,194,304 texels per table. Both 2D tables are bounded by
+  // their individual axes; the packed volume needs a separate product check.
+  uint(width * muH * rSlices, 'scattering texel count', 1, 4_194_304);
   if (params === undefined) {
     uint(planetId,'planetId',0,5);
-  } else if (!(Array.isArray(params) || params instanceof Float32Array) || params.length !== 25 || !params.every(Number.isFinite)) {
-    throw new RangeError('Expected 25 finite atmosphere parameters');
+  } else {
+    if (!(Array.isArray(params) || params instanceof Float32Array) || params.length !== 25 || !params.every(Number.isFinite)) {
+      throw new RangeError('Expected 25 finite atmosphere parameters');
+    }
+    // Snapshot before any WASM allocation or async work. Key the actual f32 bits.
+    params = Float32Array.from(params);
+    if (!params.every(Number.isFinite)) throw new RangeError('Expected 25 finite atmosphere parameters');
+    planetId = 0;
   }
+  const blood = bloodEngine?.blood_atmo_generate_luts ? bloodEngine : null;
+  const owner = blood ?? wasm();
+  let entries, pending, key;
+  function finish(tables) {
+    const raw = entries ? {
+      transmittance: tables.transmittance.slice(), irradiance: tables.irradiance.slice(),
+      scattering: tables.scattering.slice(),
+    } : tables;
+    if (entries) {
+      entries.delete(key);
+      entries.set(key, tables);
+      if (entries.size > 4) entries.delete(entries.keys().next().value);
+    }
+    return {
+      transmittance: texture(raw.transmittance, transW, transH, 0, true),
+      irradiance: texture(raw.irradiance, irrW, irrH, 0, true),
+      scattering: texture(raw.scattering, width, muH, rSlices, true), dims, raw,
+    };
+  }
+  if (cache) {
+    if (!atmosphereCaches.has(owner)) {
+      atmosphereCaches.set(owner, { entries: new Map(), pending: new Map() });
+    }
+    ({ entries, pending } = atmosphereCaches.get(owner));
+    key = `${Object.values(dims)}:${params ? new Uint32Array(params.buffer) : planetId}`;
+    if (entries.has(key)) return finish(entries.get(key));
+  }
+  if (blood && worker) {
+    // Concurrent requests share the computation, never the caller's views.
+    if (pending?.has(key)) return pending.get(key).then(finish);
+    const work = worker({ ...dims, params, planetId, cache: false });
+    if (pending) pending.set(key, work.finally(() => pending.delete(key)));
+    return (pending?.get(key) ?? work).then(finish);
+  }
+  return finish(generateTables(dims, planetId, params));
+}
+
+function generateTables({transW, transH, irrW, irrH, rSlices, muH, muSW, nuSlices}, planetId, packed) {
+  const width = muSW * nuSlices;
   if (bloodEngine?.blood_atmo_generate_luts) {
-    const packed = params === undefined ? null : Float32Array.from(params);
-    const width = muSW * nuSlices;
     const transLen = 4 * transW * transH;
     const irrLen = 4 * irrW * irrH;
     const scatLen = 4 * width * muH * rSlices;
@@ -72,7 +122,7 @@ export function generateAtmosphereLuts({
       const irrPtr = ptr + irrOff;
       const scatPtr = ptr + scatOff;
       const ok = bw.blood_atmo_generate_luts(
-        params === undefined ? planetId : 0,
+        planetId,
         packed ? ptr : dimsPtr, packed ? 25 : 0,
         dimsPtr, 8,
         transPtr, transLen,
@@ -80,26 +130,19 @@ export function generateAtmosphereLuts({
         scatPtr, scatLen,
       );
       if (ok !== 1) {
-        throw new RangeError(params === undefined ? 'Invalid atmosphere LUT dimensions or values' : 'Invalid atmosphere parameters');
+        throw new RangeError(packed ? 'Invalid atmosphere parameters' : 'Invalid atmosphere LUT dimensions or values');
       }
-      const raw = {
+      return {
         transmittance: new Uint16Array(bw.memory.buffer, transPtr, transLen).slice(),
         irradiance: new Uint16Array(bw.memory.buffer, irrPtr, irrLen).slice(),
         scattering: new Uint16Array(bw.memory.buffer, scatPtr, scatLen).slice(),
       };
-      return {
-        transmittance: texture(raw.transmittance, transW, transH, 0, true),
-        irradiance: texture(raw.irradiance, irrW, irrH, 0, true),
-        scattering: texture(raw.scattering, width, muH, rSlices, true), dims, raw,
-      };
     });
   }
   return withBuffers('atmo_clear', w => {
-    if (params === undefined) {
+    if (!packed) {
       if (!w.atmo_set_planet_preset(planetId)) throw new RangeError('Invalid atmosphere preset');
     } else {
-      // Snapshot before allocating: the input itself may be a WASM view.
-      const packed = Float32Array.from(params);
       scratch(packed.byteLength, ptr => {
         new Float32Array(w.memory.buffer,ptr,packed.length).set(packed);
         if (!w.atmo_set_custom_params(ptr,packed.length)) throw new RangeError('Invalid atmosphere parameters');
@@ -108,16 +151,10 @@ export function generateAtmosphereLuts({
     if (!w.atmo_generate_luts(transW,transH,irrW,irrH,rSlices,muH,muSW,nuSlices)) {
       throw new RangeError('Invalid atmosphere LUT dimensions or values');
     }
-    const width = muSW*nuSlices;
-    const raw = {
+    return {
       transmittance:copy(w,'atmo_transmittance',Uint16Array,w.atmo_transmittance_len(),4*transW*transH),
       irradiance:copy(w,'atmo_irradiance',Uint16Array,w.atmo_irradiance_len(),4*irrW*irrH),
       scattering:copy(w,'atmo_scattering',Uint16Array,w.atmo_scattering_len(),4*width*muH*rSlices),
-    };
-    return {
-      transmittance:texture(raw.transmittance,transW,transH,0,true),
-      irradiance:texture(raw.irradiance,irrW,irrH,0,true),
-      scattering:texture(raw.scattering,width,muH,rSlices,true), dims, raw,
     };
   });
 }

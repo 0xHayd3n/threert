@@ -84,49 +84,48 @@ def ease_out_cubic(x):
 env = RESULTS["environment"]
 b = RESULTS["benchmarks"]
 
+def fps_row(key, label, color):
+    r = b[key]
+    return label, r['fps'], f"{r['wall_ms']:.2f} ms wall", color
+
+
 FPS_ROWS = [
-    ("DX12 1440p VT Terrain + 16K GPU Flora", b["gpu_vt_flora_1440p"]["fps"], f"{b['gpu_vt_flora_1440p']['avgMs']:.2f} ms", EMERALD),
-    ("DX12 65,536 Instanced (1080p · 6 draws)", b["megascale_65k_1080p"]["fps"], f"{b['megascale_65k_1080p']['avgMs']:.2f} ms", SKY),
-    ("DX12 1440p Ultra RT (VSM + GI + DXR)", b["dx12_1440p_ultra_rt"]["fps"], f"{b['dx12_1440p_ultra_rt']['avgMs']:.2f} ms", AMBER),
-    ("Vulkan 1.3 1440p Ultra RT (SPIR-V)", b["vulkan_1440p_ultra_rt"]["fps"], f"{b['vulkan_1440p_ultra_rt']['avgMs']:.2f} ms", PURPLE),
-    ("DX12 65,536 Instanced (1440p · 6 draws)", b["megascale_65k_1440p"]["fps"], f"{b['megascale_65k_1440p']['avgMs']:.2f} ms", CORAL),
+    fps_row('gpu_vt_flora_1440p', f"DX12 1440p VT + {b['gpu_vt_flora_1440p']['floraInstances']:,} flora", EMERALD),
+    fps_row('megascale_65k_1080p', 'DX12 65,536 interpolated poses (1080p)', SKY),
+    fps_row('dx12_1440p_ultra_rt', 'DX12 1440p Ultra RT (VSM + GI + DXR)', AMBER),
+    fps_row('vulkan_1440p_ultra_rt', 'Vulkan 1.3 1440p Ultra RT (SPIR-V)', PURPLE),
+    fps_row('megascale_65k_1440p', 'DX12 65,536 interpolated poses (1440p)', CORAL),
 ]
+FPS_ROWS.sort(key=lambda row: row[1], reverse=True)
+
+
+def sdf_card(dim, color):
+    r = b[f'gpu_sdf_{dim}']
+    if not r['watertight'] or not r['skinned']:
+        raise ValueError('Unverified SDF mesh')
+    return (f'SDF + Surface Nets ({dim}³)', f"{r['gpu_ms']:.3f} ms GPU",
+            f"{r['vertices']:,} verts · {r['triangles']:,} tris · {r['wall_ms']:.2f} ms wall", color)
 
 COMPUTE_CARDS = [
     (
-        "GPU Compute BC7 Mode 5/6",
-        f"{b['gpu_bc7_1k']['mpixPerSec']:.0f} MPix/s",
-        f"{b['gpu_bc7_1k']['avgMsPerTex']:.2f} ms / 1024² + mips · 4× VRAM saved",
-        min(1.0, b["gpu_bc7_1k"]["mpixPerSec"] / 1100.0),
+        "BC7 Mode 5/6 submission",
+        f"{b['gpu_bc7_1k']['submitMpixPerSec']:.0f} MPix/s",
+        f"{b['gpu_bc7_1k']['cpu_submit_ms']:.3f} ms CPU submit / 1024² + mips",
         CYAN,
     ),
     (
-        "GPU Skinning + 1,024 2-Bone IK",
-        f"{b['gpu_skin_ik_1024']['ikPassUs'] / 1000.0:.2f} ms",
-        f"{b['gpu_skin_ik_1024']['slotsSolved']}/{b['gpu_skin_ik_1024']['chains']} analytic IK chains solved on GPU",
-        0.92,
+        "Skinning + two-bone IK",
+        f"{b['gpu_skin_ik_1024']['cpu_submit_ms']:.3f} ms CPU",
+        f"{b['gpu_skin_ik_1024']['slotsSolved']:,} chains · combined dispatch recording",
         EMERALD,
     ),
+    sdf_card(64, SKY),
+    sdf_card(128, PURPLE),
     (
-        "GPU SDF + Surface Nets (64³)",
-        f"{b['gpu_sdf_64']['gpuUs'] / 1000.0:.2f} ms",
-        f"{b['gpu_sdf_64']['vertices']:,} verts · {b['gpu_sdf_64']['triangles']:,} tris (watertight)",
-        0.88,
-        SKY,
-    ),
-    (
-        "2-Level VT Terrain Clipmap Bake",
-        f"{b['gpu_vt_flora_1440p']['vtBakeUs'] / 1000.0:.2f} ms",
-        f"{b['gpu_vt_flora_1440p']['floraInstances']:,} GPU-scattered 3D flora · 0 CPU inst",
-        0.84,
+        "Terrain clipmap bake",
+        f"{b['gpu_vt_flora_1440p']['vtBake']['cpu_submit_ms']:.3f} ms CPU",
+        "Last bake · CPU recording, not GPU execution",
         AMBER,
-    ),
-    (
-        "GPU SDF + Surface Nets (128³)",
-        f"{b['gpu_sdf_128']['gpuUs'] / 1000.0:.2f} ms",
-        f"{b['gpu_sdf_128']['vertices']:,} verts · {b['gpu_sdf_128']['triangles']:,} tris (watertight)",
-        0.74,
-        PURPLE,
     ),
 ]
 
@@ -146,12 +145,12 @@ def render_frame(frame_idx):
     raw_p = 0.0 if frame_idx < HOLD_START else min(1.0, (frame_idx - HOLD_START) / RACE_FRAMES)
     anim = ease_out_cubic(raw_p)
 
-    # Left panel: Real-Time Frame Rate Bars (linear 0..240 FPS for 1080p/1440p + 720p parity banner)
+    # Left panel: frame throughput derived from wall time.
     lx0, ly0, lx1, ly1 = 22, 68, 520, 446
     d.rounded_rectangle([lx0, ly0, lx1, ly1], radius=10, fill=CARD, outline=BORDER, width=1)
-    d.text((lx0 + 14, ly0 + 11), "Real-Time 1080p / 1440p Throughput (FPS — higher is faster)", fill=TEXT, font=F_SEC)
+    d.text((lx0 + 14, ly0 + 11), "1080p / 1440p render throughput · wall time per frame", fill=TEXT, font=F_SEC)
 
-    max_fps = 240.0
+    max_fps = max(240.0, 1.05 * FPS_ROWS[0][1])
     bar_x0 = lx0 + 16
     bar_x1 = lx1 - 16
     bar_span = bar_x1 - bar_x0
@@ -185,16 +184,16 @@ def render_frame(frame_idx):
             d.line([(bar_x0 + 4, ty0 + 2), (bar_x0 + bw - 4, ty0 + 2)], fill=hi, width=1)
         row_y += row_h
 
-    # Dedicated highlight callout inside left panel for 720p WebGPU-parity 25K instanced run
+    # Dedicated highlight for the verified 720p swapchain run.
     p720 = b["instanced_25k_720p"]
     bx0, by0, bx1, by1 = bar_x0, ly1 - 54, bar_x1, ly1 - 12
     d.rounded_rectangle([bx0, by0, bx1, by1], radius=7, fill=(14, 30, 36), outline=(56, 245, 215), width=1)
-    d.text((bx0 + 10, by0 + 5), "WebGPU-Parity 25,000 Instanced (720p · 4 draws)", fill=(205, 238, 235), font=F_LABEL)
+    d.text((bx0 + 10, by0 + 5), f"DX12 25,000 poses · 720p · {p720['verifiedFrames']} verified frames", fill=(205, 238, 235), font=F_LABEL)
     p720_fps = p720["fps"] * anim
     p720_txt = f"{p720_fps:5.1f} FPS"
     ptw = int(d.textlength(p720_txt, font=F_BIG))
     d.text((bx1 - ptw - 10, by0 + 4), p720_txt, fill=CYAN, font=F_BIG)
-    d.text((bx0 + 10, by0 + 23), f"{p720['avgMs']:.2f} ms frame · {p720['hwGpuMs']:.2f} ms HW GPU · {p720['cpuEncodeUs']} µs CPU encode", fill=MUTED, font=F_SMALL)
+    d.text((bx0 + 10, by0 + 23), f"{p720['wall_ms']:.3f} ms wall · {p720['gpu_ms']:.3f} ms GPU · {p720['cpu_submit_ms']:.3f} ms CPU encode", fill=MUTED, font=F_SMALL)
 
     # Right panel: GPU Compute Kernels & Asset Pipeline
     rx0, ry0, rx1, ry1 = 536, 68, W - 22, 446
@@ -204,28 +203,20 @@ def render_frame(frame_idx):
     cy = ry0 + 36
     card_h = 60
     card_gap = 7
-    for idx, (title, metric, detail, fill_frac, col) in enumerate(COMPUTE_CARDS):
-        cp = ease_out_cubic(max(0.0, min(1.0, (raw_p - idx * 0.08) / 0.68)))
+    for title, metric, detail, col in COMPUTE_CARDS:
         cx0, cx1 = rx0 + 12, rx1 - 12
         d.rounded_rectangle([cx0, cy, cx1, cy + card_h], radius=7, fill=CARD_ALT, outline=GRID, width=1)
         d.rounded_rectangle([cx0, cy + 6, cx0 + 4, cy + card_h - 6], radius=2, fill=col)
-        d.text((cx0 + 12, cy + 6), title, fill=(215, 224, 234), font=F_LABEL)
+        d.text((cx0 + 12, cy + 10), title, fill=(215, 224, 234), font=F_LABEL)
         mw = int(d.textlength(metric, font=F_BIG))
-        d.text((cx1 - mw - 10, cy + 4), metric, fill=col, font=F_BIG)
-        d.text((cx0 + 12, cy + 25), detail, fill=MUTED, font=F_SMALL)
-
-        mx0, mx1 = cx0 + 12, cx1 - 12
-        my0, my1 = cy + 44, cy + 52
-        d.rounded_rectangle([mx0, my0, mx1, my1], radius=3, fill=BG)
-        fw = max(6, int((mx1 - mx0) * fill_frac * cp))
-        d.rounded_rectangle([mx0, my0, mx0 + fw, my1], radius=3, fill=col)
+        d.text((cx1 - mw - 10, cy + 9), metric, fill=col, font=F_BIG)
+        d.text((cx0 + 12, cy + 34), detail, fill=MUTED, font=F_SMALL)
         cy += card_h + card_gap
 
     # Bottom highlights strip (reproducible solo RTX 3070 suite telemetry)
     d.rounded_rectangle([22, 458, W - 22, H - 14], radius=8, fill=CARD, outline=BORDER, width=1)
     foot = (
-        "threert_app RTX 3070:  SM 6.6 Mesh Shaders + Hi-Z 320 FPS (2.03× vs VS) · "
-        "4K Native 144 / TAAU 199 FPS · DirectStorage GDeflate 113 µs"
+        "Instancing: hidden DX12 swapchain · RT & terrain: offscreen · GPU: timestamps · SDF wall: incl. readback, validation and upload"
     )
     d.text((34, 469), foot, fill=(192, 206, 222), font=F_SMALL)
 

@@ -56,7 +56,7 @@ function benchInterleaved(fns, warmup, iters, rounds = 9) {
 
 function inspectWasm(label, filePath) {
   const bytes = fs.readFileSync(filePath);
-  // Warm module measurement across 5 compiles for median cold compile + instantiate time
+  // Repeated compile + instantiate in one process; V8 may reuse compiled code.
   const coldSamples = [];
   let mod, inst;
   for (let i = 0; i < 5; i++) {
@@ -108,10 +108,11 @@ try {
   execFileSync('rustc', [
     '-C', 'opt-level=3',
     '-C', 'target-cpu=native',
+    '-F', 'unsafe_code',
     path.join(__dirname, 'competitors', 'rust_native.rs'),
     '-o', rsBinOut,
   ], { stdio: 'pipe' });
-  rustNative = JSON.parse(execFileSync(rsBinOut, [], { encoding: 'utf8' }).trim());
+  rustNative = JSON.parse(execFileSync(rsBinOut, [scratchDir], { encoding: 'utf8' }).trim());
 } catch (err) {
   console.warn('[bench] Rust competitor skipped:', err.message);
 }
@@ -153,6 +154,20 @@ try {
 
 const blood = inspectWasm('three.rt Blood WASM', path.join(repoRoot, 'wasm', 'threert_blood.wasm'));
 const rattle = inspectWasm('three.rt Rattle WASM', path.join(repoRoot, 'wasm', 'threert_engine.wasm'));
+
+function nativeOutput(name, Type) {
+  const bytes = fs.readFileSync(path.join(scratchDir, name));
+  return new Type(bytes.buffer, bytes.byteOffset, bytes.byteLength / Type.BYTES_PER_ELEMENT);
+}
+
+function verifyFloats(label, actual, reference) {
+  assert.equal(actual.length, reference.length, `${label} length`);
+  for (let i = 0; i < reference.length; i++) {
+    if (!(Math.abs(actual[i] - reference[i]) < 1e-4)) {
+      assert.fail(`${label}[${i}]: ${actual[i]} vs ${reference[i]}`);
+    }
+  }
+}
 
 // ---- Pure JS Reference Implementations (zero-alloc hot loops) ----
 function jsCullSpheresSoA(planes, xs, ys, zs, rs, count, out) {
@@ -356,11 +371,17 @@ const results = {
   let threeFn = null;
   const jsOut = new Uint8Array(count);
   const visRef = jsCullSpheresSoA(planes, xs, ys, zs, rs, count, jsOut);
-  assert.equal(blood.w.blood_cull_spheres_soa(bp, 24, bx, count, by, count, bz, count, br, count, bo, count), visRef);
-  assert.equal(blood.w.blood_cull_spheres(bp, 24, bs, count * 4, bo, count), visRef);
-  assert.equal(rattle.w.rattle_cull_spheres(rp, rsP, count, ro), visRef);
-  if (rustWasm) assert.equal(rustWasm.w.rs_cull_spheres_soa(rwP, rwX, rwY, rwZ, rwR, count, rwO), visRef);
-  if (asWasm) assert.equal(asWasm.w.as_cull_spheres_soa(asP, asX, asY, asZ, asR, count, asO), visRef);
+  function checkMask(target, ptr, run) {
+    new Uint8Array(target.w.memory.buffer, ptr, count).fill(255);
+    assert.equal(run(), visRef, target.label);
+    assert.deepEqual(new Uint8Array(target.w.memory.buffer, ptr, count), jsOut, `${target.label} mask`);
+  }
+  checkMask(blood, bo, () => blood.w.blood_cull_spheres_soa(bp, 24, bx, count, by, count, bz, count, br, count, bo, count));
+  checkMask(blood, bo, () => blood.w.blood_cull_spheres(bp, 24, bs, count * 4, bo, count));
+  checkMask(rattle, ro, () => rattle.w.rattle_cull_spheres(rp, rsP, count, ro));
+  if (rustWasm) checkMask(rustWasm, rwO, () => rustWasm.w.rs_cull_spheres_soa(rwP, rwX, rwY, rwZ, rwR, count, rwO));
+  if (asWasm) checkMask(asWasm, asO, () => asWasm.w.as_cull_spheres_soa(asP, asX, asY, asZ, asR, count, asO));
+  if (rustNative) assert.deepEqual(nativeOutput('cull.u8', Uint8Array), jsOut, 'Native Rust mask');
 
   if (THREE) {
     const frustum = new THREE.Frustum(
@@ -372,18 +393,18 @@ const results = {
       new THREE.Plane(new THREE.Vector3(0, 0, -1), 50),
     );
     const sphObjs = Array.from({ length: count }, (_, i) => new THREE.Sphere(new THREE.Vector3(xs[i], ys[i], zs[i]), rs[i]));
-    let tv = 0;
-    for (let i = 0; i < count; i++) if (frustum.intersectsSphere(sphObjs[i])) tv++;
-    assert.equal(tv, visRef);
+    const threeOut = new Uint8Array(count);
     threeFn = () => {
       let v = 0;
       for (let i = 0; i < count; i++) {
         const hit = frustum.intersectsSphere(sphObjs[i]) ? 1 : 0;
-        jsOut[i] = hit;
+        threeOut[i] = hit;
         v += hit;
       }
       return v;
     };
+    assert.equal(threeFn(), visRef);
+    assert.deepEqual(threeOut, jsOut, 'Three.js mask');
   }
 
   const [bloodSoaMs, bloodAosMs, rustWasmMs, rattleMs, asMs, jsMs, threeMs] = benchInterleaved([
@@ -401,7 +422,7 @@ const results = {
     name: 'Frustum Sphere Culling (10k × 400)',
     unit: 'ms',
     ops: count * iters,
-    parity: `EXACT (${visRef}/${count} visible)`,
+    parity: `EXACT masks (${visRef}/${count} visible)`,
     timings: {
       bloodWasm: bloodSoaMs,
       bloodAosWasm: bloodAosMs,
@@ -471,18 +492,17 @@ const results = {
     : () => blood.w.blood_mat4_mul_batch(ba, count * 16, bb, count * 16, bj, count * 3, bo, count * 16);
   assert.equal(runBloodMat4(), count);
   assert.equal(rattle.w.rattle_mat4_mul_batch_simd(ra, count, rb, count, rj, count, ro, count), count);
-  const bView = new Float32Array(blood.w.memory.buffer, bo, count * 16);
-  for (let i = 0; i < 160; i++) assert.ok(Math.abs(bView[i] - jsOut[i]) < 1e-4);
+  verifyFloats('Blood mat4', new Float32Array(blood.w.memory.buffer, bo, jsOut.length), jsOut);
+  verifyFloats('Rattle mat4', new Float32Array(rattle.w.memory.buffer, ro, jsOut.length), jsOut);
   if (rustWasm) {
-    rustWasm.w.rs_mat4_mul_batch(rwa, rwb, count, rwo);
-    const rv = new Float32Array(rustWasm.w.memory.buffer, rwo, 160);
-    for (let i = 0; i < 160; i++) assert.ok(Math.abs(rv[i] - jsOut[i]) < 1e-4);
+    assert.equal(rustWasm.w.rs_mat4_mul_batch(rwa, rwb, count, rwo), count);
+    verifyFloats('Rust WASM mat4', new Float32Array(rustWasm.w.memory.buffer, rwo, jsOut.length), jsOut);
   }
   if (asWasm) {
-    asWasm.w.as_mat4_mul_batch(asa, asb, count, aso);
-    const av = new Float32Array(asWasm.w.memory.buffer, aso, 160);
-    for (let i = 0; i < 160; i++) assert.ok(Math.abs(av[i] - jsOut[i]) < 1e-4);
+    assert.equal(asWasm.w.as_mat4_mul_batch(asa, asb, count, aso), count);
+    verifyFloats('AssemblyScript mat4', new Float32Array(asWasm.w.memory.buffer, aso, jsOut.length), jsOut);
   }
+  if (rustNative) verifyFloats('Native Rust mat4', nativeOutput('mat4.f32', Float32Array), jsOut);
 
   let threeFn = null;
   if (THREE) {
@@ -492,6 +512,8 @@ const results = {
     threeFn = () => {
       for (let i = 0; i < count; i++) mO[i].multiplyMatrices(mA[i], mB[i]);
     };
+    threeFn();
+    for (let i = 0; i < count; i++) verifyFloats(`Three.js mat4 ${i}`, mO[i].elements, jsOut.subarray(i * 16, i * 16 + 16));
   }
 
   const [bloodMs, rustWasmMs, rattleMs, asMs, jsMs, threeMs] = benchInterleaved([
@@ -583,8 +605,18 @@ const results = {
   };
   runJs();
   assert.equal(blood.w.blood_skin_eval_batch(bw, bones * 16, bi, bones * 16, bones, bm, pal, pal, 0, 0, bo, pal * 16), pal);
-  const bRes = new Float32Array(blood.w.memory.buffer, bo, pal * 16);
-  for (let i = 0; i < pal * 16; i++) assert.ok(Math.abs(bRes[i] - jsOut[i]) < 1e-4);
+  verifyFloats('Blood skin', new Float32Array(blood.w.memory.buffer, bo, jsOut.length), jsOut);
+  assert.equal(rattle.w.rattle_skin_eval_batch(rw, ri, bones, rm, pal, 0, ro), pal);
+  verifyFloats('Rattle skin', new Float32Array(rattle.w.memory.buffer, ro, jsOut.length), jsOut);
+  if (rustWasm) {
+    assert.equal(rustWasm.w.rs_skin_eval_batch(rww, rwi, bones, rwm, pal, rwo), pal);
+    verifyFloats('Rust WASM skin', new Float32Array(rustWasm.w.memory.buffer, rwo, jsOut.length), jsOut);
+  }
+  if (asWasm) {
+    assert.equal(asWasm.w.as_skin_eval_batch(asw, asi, bones, asm, pal, aso), pal);
+    verifyFloats('AssemblyScript skin', new Float32Array(asWasm.w.memory.buffer, aso, jsOut.length), jsOut);
+  }
+  if (rustNative) verifyFloats('Native Rust skin', nativeOutput('skin.f32', Float32Array), jsOut);
 
   let threeFn = null;
   if (THREE) {
@@ -596,7 +628,7 @@ const results = {
     const invObjs = Array.from({ length: bones }, (_, i) => new THREE.Matrix4().fromArray(inv, bmap[i] * 16));
     const skel = new THREE.Skeleton(boneObjs, invObjs);
     skel.update();
-    for (let i = 0; i < pal * 16; i++) assert.ok(Math.abs(skel.boneMatrices[i] - jsOut[i]) < 1e-4);
+    verifyFloats('Three.js skin', skel.boneMatrices, jsOut);
     threeFn = () => skel.update();
   }
 
@@ -665,6 +697,7 @@ const results = {
   }
 
   jsDecodeBC3(blocks, w, h, jsOut);
+  if (rustNative) assert.deepEqual(nativeOutput('bc3.u8', Uint8Array), jsOut, 'Native Rust BC3');
   assert.equal(blood.w.blood_decode_bc(3, bIn, inLen, w, h, bOut, outLen), outLen);
   assert.deepEqual(new Uint8Array(blood.w.memory.buffer, bOut, outLen), jsOut);
   assert.equal(rattle.w.rattle_decode_bc(3, rIn, inLen, w, h), outLen);
@@ -735,6 +768,7 @@ const results = {
   }
 
   jsF32ToF16(src, jsOut, n);
+  if (rustNative) assert.deepEqual(nativeOutput('half.u16', Uint16Array), jsOut, 'Native Rust FP16');
   assert.equal(blood.w.blood_f32_to_f16(bIn, n, bOut, n), n);
   assert.deepEqual(new Uint16Array(blood.w.memory.buffer, bOut, n), jsOut);
   if (rustWasm) {
@@ -749,9 +783,12 @@ const results = {
   let threeFn = null;
   if (THREE?.DataUtils?.toHalfFloat) {
     const toHalf = THREE.DataUtils.toHalfFloat;
+    const threeOut = new Uint16Array(n);
     threeFn = () => {
-      for (let i = 0; i < n; i++) jsOut[i] = toHalf(src[i]);
+      for (let i = 0; i < n; i++) threeOut[i] = toHalf(src[i]);
     };
+    threeFn();
+    assert.deepEqual(threeOut, jsOut, 'Three.js FP16 fixture');
   }
 
   const [bloodMs, rustWasmMs, asMs, jsMs, threeMs] = benchInterleaved([
@@ -848,6 +885,11 @@ const results = {
     jsIdx.sort((a, b) => keys[a] - keys[b]);
   };
 
+  jsRadixSort();
+  assert.deepEqual(jsIdx, bOrder, 'JS radix order');
+  jsBuiltinSort();
+  assert.deepEqual(jsIdx, bOrder, 'JS built-in order');
+  if (rustNative) assert.deepEqual(nativeOutput('order.u32', Uint32Array), bOrder, 'Native Rust order');
   const [bloodMs, rustWasmMs, asMs, jsRadixMs, jsSortMs] = benchInterleaved([
     () => blood.w.blood_radix_sort_u32(bK, n, n, bO, n, bS, n * 2 + 512),
     rustWasm ? () => rustWasm.w.rs_radix_sort_u32(rwK, n, rwO, rwS) : null,
@@ -941,10 +983,21 @@ const results = {
     );
   } : null;
 
-  assert.equal(runBlood(), n);
-  assert.equal(runJs(), n);
-  if (runRust) assert.equal(runRust(), n);
-  if (runAs) assert.equal(runAs(), n);
+  const columns = [px, py, pz, vx, vy, vz, age, life];
+  const initial = columns.map(col => col.slice());
+  const backends = [[blood, bPtrs, runBlood], [rustWasm, rwPtrs, runRust], [asWasm, asPtrs, runAs]].filter(([target]) => target);
+  function checkParticles(expected, nativeFile) {
+    assert.equal(runJs(), expected);
+    const order = outAlive.subarray(0, expected);
+    for (const [target, ptrs, run] of backends) {
+      assert.equal(run(), expected, target.label);
+      const buffer = target.w.memory.buffer;
+      assert.deepEqual(new Uint32Array(buffer, ptrs[8], expected), order, `${target.label} alive order`);
+      for (let i = 0; i < 7; i++) verifyFloats(`${target.label} column ${i}`, new Float32Array(buffer, ptrs[i], n), columns[i]);
+    }
+    if (rustNative) assert.deepEqual(nativeOutput(nativeFile, Uint32Array), order, 'Native Rust alive order');
+  }
+  checkParticles(n, 'alive.u32');
 
   const [bloodMs, rustWasmMs, asMs, jsMs] = benchInterleaved([runBlood, runRust, runAs, runJs], 15, iters);
   results.workloads.push({
@@ -952,7 +1005,7 @@ const results = {
     name: 'SoA Particle Physics Step (50k × 200)',
     unit: 'ms',
     ops: n * iters,
-    parity: 'EXACT alive compaction + float32 parity',
+    parity: '100% survival; exact alive order, WASM state < 1e-4 after one step',
     timings: {
       bloodWasm: bloodMs,
       rustWasm: rustWasmMs,
@@ -964,6 +1017,24 @@ const results = {
     },
   });
 
+  // Keep the all-alive workload comparable. Separately exercise mixed lanes
+  // with exactly half the lifetimes expired in a deterministic shuffled order.
+  columns.forEach((col, i) => col.set(initial[i]));
+  life.fill(0, 0, n / 2);
+  const shuffle = makeRngU32(0x5050);
+  for (let i = n - 1; i > 0; i--) {
+    const j = shuffle() % (i + 1);
+    [life[i], life[j]] = [life[j], life[i]];
+  }
+  for (const [target, ptrs] of backends) {
+    columns.forEach((col, i) => new Float32Array(target.w.memory.buffer, ptrs[i], n).set(col));
+  }
+  checkParticles(n / 2, 'half.u32');
+  const [bloodWasm, rustWasmMs50, assemblyScript, pureJs] = benchInterleaved([runBlood, runRust, runAs, runJs], 15, iters);
+  results.diagnostics = { particles50: {
+    count: n, alive: n / 2, iters,
+    timings: { bloodWasm, rustWasm: rustWasmMs50, assemblyScript, pureJs, rustNative: rustNative ? +rustNative.half_ms.toFixed(3) : null },
+  } };
   for (const p of bPtrs) blood.w.blood_free(p, n * 4);
 }
 
@@ -1105,6 +1176,9 @@ for (const w of results.workloads) {
   const vsJs = t.pureJs && t.bloodWasm ? `${(t.pureJs / t.bloodWasm).toFixed(2)}×` : '—';
   console.log(`| ${w.name} | **${fmt(t.bloodWasm)}** | ${fmt(t.rustWasm)} | ${fmt(t.rattleWasm)} | ${fmt(t.assemblyScript)} | ${fmt(t.pureJs)} | ${fmt(t.threeJs)} | ${fmt(t.rustNative)} | **${vsJs}** |`);
 }
+const half = results.diagnostics.particles50;
+console.log(`\nParticle compaction diagnostic: 50% survival (${half.alive}/${half.count} × ${half.iters}, median ms)`);
+console.log(Object.entries(half.timings).map(([name, ms]) => `${name}: ${fmt(ms)}`).join(' | '));
 if (!process.env.THREERT_BENCH_OUT) {
   fs.rmSync(scratchDir, { recursive: true, force: true });
 }

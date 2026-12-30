@@ -1,4 +1,4 @@
-import type { BloodEngineExports } from './index.js';
+import type { AtmosphereLuts, AtmosphereOptions, BloodEngineExports } from './index.js';
 export type { BloodEngineExports, WasmMemoryExports } from './index.js';
 export { initBloodEngine } from './index.js';
 
@@ -13,6 +13,8 @@ export declare function bloodScratch<T>(
   fn: (ptr: number, w: BloodEngineExports) => T,
 ): T;
 export declare function isBloodReady(): boolean;
+/** Uses a module worker when a compiled Blood module and Worker are available; otherwise runs locally. */
+export declare function generateAtmosphereLutsAsync(options?: AtmosphereOptions): Promise<AtmosphereLuts>;
 export declare function ensureCompiledBloodModule(
   wasmUrl?: URL | string | WebAssembly.Module,
 ): Promise<WebAssembly.Module | null>;

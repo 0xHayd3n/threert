@@ -851,8 +851,12 @@ uint32_t tr_jolt_step(uint64_t handle, float dt, uint32_t collision_steps) {
     auto *ctx = reinterpret_cast<threert_jolt::JoltContext *>(handle);
     const uint64_t t0 = threert_jolt::now_us();
     const int steps = static_cast<int>(std::clamp(collision_steps, 1u, 4u));
-    ctx->physics.Update(dt, steps, ctx->temp_alloc.get(), ctx->job_sys.get());
+    const JPH::EPhysicsUpdateError errors = ctx->physics.Update(dt, steps, ctx->temp_alloc.get(), ctx->job_sys.get());
     ctx->last_step_us = threert_jolt::now_us() - t0;
+    if (errors != JPH::EPhysicsUpdateError::None) {
+        std::fprintf(stderr, "[threert_jolt] PhysicsSystem::Update error bits: 0x%08X\n", static_cast<unsigned>(errors));
+        return 0u;
+    }
     ++ctx->total_steps;
     return 1u;
 }

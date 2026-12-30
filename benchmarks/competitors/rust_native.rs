@@ -1,18 +1,27 @@
 // Native Rust x86-64 reference benchmark ceiling (`rustc -C opt-level=3 -C target-cpu=native`).
 // Runs the exact same workloads, data sizes, seeds, and iteration counts as benchmarks/run-compute-bench.mjs
-// and emits JSON to stdout.
+// and emits JSON to stdout. Optional output directory for untimed parity checks.
 use std::hint::black_box;
 use std::time::Instant;
 
 struct Rng(u32);
 impl Rng {
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
-        (self.0 as f64 / 4294967296.0) as f32
+    // JS scales in f64 before assignment to a Float32Array.
+    fn sample(&mut self, offset: f64, scale: f64) -> f32 {
+        ((self.next_u32() as f64 / 4294967296.0 + offset) * scale) as f32
+    }
+    fn matrix_pair(&mut self, count: usize) -> (Vec<f32>, Vec<f32>) {
+        (0..count * 16).map(|_| (self.sample(-0.5, 4.0), self.sample(-0.5, 4.0))).unzip()
     }
     fn next_u32(&mut self) -> u32 {
         self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
         self.0
+    }
+}
+
+fn save(name: &str, bytes: impl AsRef<[u8]>) {
+    if let Some(dir) = std::env::args_os().nth(1) {
+        std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
     }
 }
 
@@ -86,10 +95,10 @@ fn main() {
         let mut zs = vec![0.0f32; count];
         let mut rs = vec![0.0f32; count];
         for i in 0..count {
-            xs[i] = (rng.next_f32() - 0.5) * 160.0;
-            ys[i] = (rng.next_f32() - 0.5) * 160.0;
-            zs[i] = (rng.next_f32() - 0.5) * 160.0;
-            rs[i] = rng.next_f32() * 12.0;
+            xs[i] = rng.sample(-0.5, 160.0);
+            ys[i] = rng.sample(-0.5, 160.0);
+            zs[i] = rng.sample(-0.5, 160.0);
+            rs[i] = rng.sample(0.0, 12.0);
         }
         let mut out = vec![0u8; count];
         let (p0x, p0y, p0z, p0d) = (p[0], p[1], p[2], p[3]);
@@ -98,7 +107,7 @@ fn main() {
         let (p3x, p3y, p3z, p3d) = (p[12], p[13], p[14], p[15]);
         let (p4x, p4y, p4z, p4d) = (p[16], p[17], p[18], p[19]);
         let (p5x, p5y, p5z, p5d) = (p[20], p[21], p[22], p[23]);
-        bench(|| {
+        let elapsed = bench(|| {
             let mut vis = 0u32;
             for i in 0..count {
                 let (x, y, z, r) = (xs[i], ys[i], zs[i], rs[i]);
@@ -113,41 +122,46 @@ fn main() {
                 out[i] = v;
                 vis += v as u32;
             }
+            black_box(out.as_slice());
             vis as u64
-        }, 40, 400, 9)
+        }, 30, 400, 9);
+        save("cull.u8", out);
+        elapsed
     };
 
     // 2. Batched 4x4 Matrix Multiply (8,192 x 100)
     let mat4_ms = {
         let count = 8_192usize;
         let mut rng = Rng(0x123456);
-        let a: Vec<f32> = (0..count * 16).map(|_| (rng.next_f32() - 0.5) * 4.0).collect();
-        let b: Vec<f32> = (0..count * 16).map(|_| (rng.next_f32() - 0.5) * 4.0).collect();
+        let (a, b) = rng.matrix_pair(count);
         let mut out = vec![0.0f32; count * 16];
-        bench(|| {
+        let elapsed = bench(|| {
             for i in 0..count {
                 let o = i * 16;
                 mul_mat4(&a[o..o + 16], &b[o..o + 16], &mut out[o..o + 16]);
             }
-            out[0].to_bits() as u64
-        }, 20, 100, 9)
+            black_box(out.as_slice())[0].to_bits() as u64
+        }, 15, 100, 9);
+        save("mat4.f32", out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+        elapsed
     };
 
     // 3. Skeletal Skin Palette (64 bones x 4,000)
     let skin_ms = {
         let bones = 64usize;
         let mut rng = Rng(0x646464);
-        let world: Vec<f32> = (0..bones * 16).map(|_| (rng.next_f32() - 0.5) * 4.0).collect();
-        let inv: Vec<f32> = (0..bones * 16).map(|_| (rng.next_f32() - 0.5) * 4.0).collect();
+        let (world, inv) = rng.matrix_pair(bones);
         let bmap: Vec<usize> = (0..bones).map(|i| (i * 7 + 3) % bones).collect();
         let mut out = vec![0.0f32; bones * 16];
-        bench(|| {
+        let elapsed = bench(|| {
             for s in 0..bones {
                 let base = bmap[s] * 16;
                 mul_mat4(&world[base..base + 16], &inv[base..base + 16], &mut out[s * 16..s * 16 + 16]);
             }
-            out[0].to_bits() as u64
-        }, 100, 4000, 9)
+            black_box(out.as_slice())[0].to_bits() as u64
+        }, 100, 4000, 9);
+        save("skin.f32", out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+        elapsed
     };
 
     // 4. BC3 / DXT5 Decode (256x256 x 80)
@@ -156,7 +170,7 @@ fn main() {
         let mut rng = Rng(0xBC3BC3);
         let blocks: Vec<u8> = (0..(w / 4) * (h / 4) * 16).map(|_| (rng.next_u32() >> 24) as u8).collect();
         let mut out = vec![0u8; w * h * 4];
-        bench(|| {
+        let elapsed = bench(|| {
             let mut i = 0usize;
             let mut alpha = [0u8; 8];
             let mut cr = [0u8; 4]; let mut cg = [0u8; 4]; let mut cb = [0u8; 4];
@@ -196,22 +210,26 @@ fn main() {
                     }
                 }
             }
-            out[0] as u64
-        }, 10, 80, 9)
+            black_box(out.as_slice())[0] as u64
+        }, 10, 80, 9);
+        save("bc3.u8", out);
+        elapsed
     };
 
     // 5. Float32 -> Float16 Packing (262,144 floats x 80)
     let f16_ms = {
         let n = 262_144usize;
         let mut rng = Rng(0xF16F16);
-        let src: Vec<f32> = (0..n).map(|_| (rng.next_f32() - 0.5) * 1000.0).collect();
+        let src: Vec<f32> = (0..n).map(|_| rng.sample(-0.5, 1000.0)).collect();
         let mut dst = vec![0u16; n];
-        bench(|| {
+        let elapsed = bench(|| {
             for i in 0..n {
                 dst[i] = f32_to_f16_clamped(src[i].to_bits());
             }
-            dst[0] as u64
-        }, 10, 80, 9)
+            black_box(dst.as_slice())[0] as u64
+        }, 10, 80, 9);
+        save("half.u16", dst.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        elapsed
     };
 
     // 6. LSD Radix Sort (100,000 u32 keys x 20)
@@ -222,7 +240,7 @@ fn main() {
         let mut order = vec![0u32; n];
         let mut tmp = vec![0u32; n];
         let mut hist = [0u32; 256];
-        bench(|| {
+        let elapsed = bench(|| {
             for i in 0..n { order[i] = i as u32; }
             for pass in 0..4u32 {
                 let shift = pass * 8;
@@ -238,25 +256,33 @@ fn main() {
                     dst[p] = idx;
                 }
             }
-            order[0] as u64
-        }, 5, 20, 9)
+            black_box(order.as_slice())[0] as u64
+        }, 4, 20, 9);
+        save("order.u32", order.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+        elapsed
     };
 
     // 7. SoA Particle Physics Step (50,000 particles x 200 steps)
-    let particle_ms = {
+    let particles = |half: bool| {
         let n = 50_000usize;
         let mut rng = Rng(0x998877);
-        let mut px: Vec<f32> = (0..n).map(|_| (rng.next_f32() - 0.5) * 100.0).collect();
-        let mut py: Vec<f32> = (0..n).map(|_| (rng.next_f32() - 0.5) * 100.0).collect();
-        let mut pz: Vec<f32> = (0..n).map(|_| rng.next_f32() * 50.0).collect();
-        let mut vx: Vec<f32> = (0..n).map(|_| (rng.next_f32() - 0.5) * 10.0).collect();
-        let mut vy: Vec<f32> = (0..n).map(|_| (rng.next_f32() - 0.5) * 10.0).collect();
-        let mut vz: Vec<f32> = (0..n).map(|_| rng.next_f32() * 8.0).collect();
+        let mut column = |offset, scale| (0..n).map(|_| rng.sample(offset, scale)).collect::<Vec<_>>();
+        let mut px = column(-0.5, 100.0);
+        let mut py = column(-0.5, 100.0);
+        let mut pz = column(0.0, 50.0);
+        let mut vx = column(-0.5, 10.0);
+        let mut vy = column(-0.5, 10.0);
+        let mut vz = column(0.0, 8.0);
         let mut age = vec![0.0f32; n];
-        let life: Vec<f32> = (0..n).map(|_| 2.0 + rng.next_f32() * 6.0).collect();
+        let mut life: Vec<f32> = (0..n).map(|_| (2.0 + rng.next_u32() as f64 / 4294967296.0 * 6.0) as f32).collect();
+        if half {
+            life[..n / 2].fill(0.0);
+            let mut shuffle = Rng(0x5050);
+            for i in (1..n).rev() { life.swap(i, shuffle.next_u32() as usize % (i + 1)); }
+        }
         let mut alive_out = vec![0u32; n];
         let (dt, drag, gx, gy, gz) = (0.016f32, 0.995f32, 0.0f32, 0.0f32, -9.81f32);
-        bench(|| {
+        let elapsed = bench(|| {
             age.fill(0.0);
             let (gxd, gyd, gzd) = (gx * dt, gy * dt, gz * dt);
             for i in 0..n {
@@ -270,16 +296,21 @@ fn main() {
             let mut alive = 0usize;
             for i in 0..n {
                 if age[i] < life[i] {
-                    unsafe { *alive_out.get_unchecked_mut(alive) = i as u32; }
+                    alive_out[alive] = i as u32;
                     alive += 1;
                 }
             }
+            black_box((&px[..], &py[..], &pz[..], &vx[..], &vy[..], &vz[..], &age[..], &alive_out[..]));
             alive as u64
-        }, 20, 200, 9)
+        }, 15, 200, 9);
+        let live = if half { n / 2 } else { n };
+        save(if half { "half.u32" } else { "alive.u32" },
+             alive_out[..live].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        elapsed
     };
 
     println!(
-        "{{\"cull_ms\":{:.4},\"mat4_ms\":{:.4},\"skin_ms\":{:.4},\"bc3_ms\":{:.4},\"f16_ms\":{:.4},\"radix_ms\":{:.4},\"particle_ms\":{:.4}}}",
-        cull_ms, mat4_ms, skin_ms, bc3_ms, f16_ms, radix_ms, particle_ms
+        "{{\"cull_ms\":{:.4},\"mat4_ms\":{:.4},\"skin_ms\":{:.4},\"bc3_ms\":{:.4},\"f16_ms\":{:.4},\"radix_ms\":{:.4},\"particle_ms\":{:.4},\"half_ms\":{:.4}}}",
+        cull_ms, mat4_ms, skin_ms, bc3_ms, f16_ms, radix_ms, particles(false), particles(true)
     );
 }
