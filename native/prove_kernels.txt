@@ -205,3 +205,23 @@ threert_scene.TransformGraph3D.parent_of
 threert_scene.TransformGraph3D.world_matrix
 threert_scene.TransformGraph3D.world_position
 threert_scene.TransformGraph3D.update_world_transforms
+
+# pkgs/threert_scene/replay.blood
+threert_scene.ReplayFrame.set_key
+threert_scene.ReplayFrame.is_key_down
+threert_scene.ReplayFrame.set_mouse_button
+threert_scene.ReplayFrame.is_mouse_button_down
+threert_scene.replay_fnv1a_64
+threert_scene.replay_write_header
+threert_scene.replay_write_frame
+threert_scene.replay_encode_into
+threert_scene.replay_decode_header
+threert_scene.replay_decode_frames
+threert_scene.replay_decode_into
+threert_scene.InputReplay.from_bytes
+threert_scene.InputReplay.to_bytes
+threert_scene.InputReplay.next_frame
+threert_scene.InputReplay.checksum64
+threert_scene.InputRecorder.with_capacity
+threert_scene.InputRecorder.record_frame
+threert_scene.image_diff_rgba8

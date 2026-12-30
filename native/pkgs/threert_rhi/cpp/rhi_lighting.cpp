@@ -12,6 +12,7 @@
 #include <nvrhi/d3d12.h>
 #endif
 
+#ifdef THREERT_HAS_DXIL
 #include "g_vsm_scroll_cs_dxil.h"
 #include "g_vsm_mark_cs_dxil.h"
 #include "g_vsm_alloc_cs_dxil.h"
@@ -27,17 +28,23 @@
 #include "g_zpre_rigid_vs_dxil.h"
 #include "g_zpre_skinned_vs_dxil.h"
 #include "g_zpre_pbr_vs_dxil.h"
+#endif
 
+#ifdef THREERT_HAS_DXIL
 #include "g_cluster_aabb_cs_dxil.h"
 #include "g_cluster_cull_cs_dxil.h"
 #include "g_cluster_cull_scars_cs_dxil.h"
 #include "g_emit_bolt_lights_cs_dxil.h"
+#endif
 
+#ifdef THREERT_HAS_DXIL
 #include "g_gi_clear_cs_dxil.h"
 #include "g_gi_splat_inst_cs_dxil.h"
 #include "g_gi_splat_lgt_cs_dxil.h"
 #include "g_gi_prop_cs_dxil.h"
+#endif
 
+#ifdef THREERT_HAS_DXIL
 #include "g_froxel_inject_cs_dxil.h"
 #include "g_froxel_int_cs_dxil.h"
 #include "g_vol_apply_cs_dxil.h"
@@ -46,6 +53,7 @@
 #include "g_smoke_jacobi_cs_dxil.h"
 #include "g_smoke_proj_cs_dxil.h"
 #include "g_smoke_comp_cs_dxil.h"
+#endif
 
 #include "g_vsm_scroll_cs_spv.h"
 #include "g_vsm_mark_cs_spv.h"
@@ -641,48 +649,48 @@ bool init_phase4_lighting(RhiContext &ctx) {
     }
 
     // 6. Create Dual SM 6.6 Shaders (DXIL on DX12, Vulkan 1.3 SPIR-V on Vulkan)
-    auto mk_cs = [&](const unsigned char *dxil, size_t dsz, const unsigned char *spv, size_t ssz, const char *entry) {
-        return create_dual_shader(ctx, nvrhi::ShaderType::Compute, entry, dxil, dsz, spv, ssz);
+    auto mk_cs = [&](ShaderBytes bytes, const char *entry) {
+        return create_dual_shader(ctx, nvrhi::ShaderType::Compute, entry, bytes);
     };
-    auto mk_vs = [&](const unsigned char *dxil, size_t dsz, const unsigned char *spv, size_t ssz, const char *entry) {
-        return create_dual_shader(ctx, nvrhi::ShaderType::Vertex, entry, dxil, dsz, spv, ssz);
+    auto mk_vs = [&](ShaderBytes bytes, const char *entry) {
+        return create_dual_shader(ctx, nvrhi::ShaderType::Vertex, entry, bytes);
     };
 
-    p.cs_vsm_scroll       = mk_cs(g_vsm_scroll_cs, sizeof(g_vsm_scroll_cs), g_vsm_scroll_cs_spv, sizeof(g_vsm_scroll_cs_spv), "cs_vsm_scroll_invalidate");
-    p.cs_vsm_mark         = mk_cs(g_vsm_mark_cs,   sizeof(g_vsm_mark_cs),   g_vsm_mark_cs_spv,   sizeof(g_vsm_mark_cs_spv),   "cs_vsm_mark_pages");
-    p.cs_vsm_alloc        = mk_cs(g_vsm_alloc_cs,  sizeof(g_vsm_alloc_cs),  g_vsm_alloc_cs_spv,  sizeof(g_vsm_alloc_cs_spv),  "cs_vsm_alloc_pages");
-    p.cs_vsm_args         = mk_cs(g_vsm_args_cs, sizeof(g_vsm_args_cs), g_vsm_args_cs_spv, sizeof(g_vsm_args_cs_spv), "cs_vsm_build_indirect_args");
-    p.cs_vsm_build        = mk_cs(g_vsm_build_cs,  sizeof(g_vsm_build_cs),  g_vsm_build_cs_spv,  sizeof(g_vsm_build_cs_spv),  "cs_vsm_build_draws");
-    p.cs_mdi_pack_indexed = mk_cs(g_mdi_pack_indexed_cs, sizeof(g_mdi_pack_indexed_cs), g_mdi_pack_indexed_cs_spv, sizeof(g_mdi_pack_indexed_cs_spv), "cs_mdi_pack_indexed");
-    p.vs_vsm_clear        = mk_vs(g_vsm_clear_vs,  sizeof(g_vsm_clear_vs),  g_vsm_clear_vs_spv,  sizeof(g_vsm_clear_vs_spv),  "vs_vsm_clear_tile");
-    p.vs_vsm_clear_static = mk_vs(g_vsm_clear_static_vs, sizeof(g_vsm_clear_static_vs), g_vsm_clear_static_vs_spv, sizeof(g_vsm_clear_static_vs_spv), "vs_vsm_clear_static_tile");
-    p.ps_vsm_copy_static  = create_dual_shader(ctx, nvrhi::ShaderType::Pixel, "ps_vsm_copy_static", g_vsm_copy_static_ps, sizeof(g_vsm_copy_static_ps), g_vsm_copy_static_ps_spv, sizeof(g_vsm_copy_static_ps_spv));
-    p.vs_vsm_rigid    = mk_vs(g_vsm_rigid_vs,  sizeof(g_vsm_rigid_vs),  g_vsm_rigid_vs_spv,  sizeof(g_vsm_rigid_vs_spv),  "vs_vsm_rigid");
-    p.vs_vsm_skinned  = mk_vs(g_vsm_skinned_vs,sizeof(g_vsm_skinned_vs),g_vsm_skinned_vs_spv,sizeof(g_vsm_skinned_vs_spv),"vs_vsm_skinned");
-    p.vs_vsm_pbr      = mk_vs(g_vsm_pbr_vs,    sizeof(g_vsm_pbr_vs),    g_vsm_pbr_vs_spv,    sizeof(g_vsm_pbr_vs_spv),    "vs_vsm_pbr");
-    p.vs_zpre_rigid   = mk_vs(g_zpre_rigid_vs, sizeof(g_zpre_rigid_vs), g_zpre_rigid_vs_spv, sizeof(g_zpre_rigid_vs_spv), "vs_zpre_rigid");
-    p.vs_zpre_skinned = mk_vs(g_zpre_skinned_vs,sizeof(g_zpre_skinned_vs),g_zpre_skinned_vs_spv,sizeof(g_zpre_skinned_vs_spv),"vs_zpre_skinned");
-    p.vs_zpre_pbr     = mk_vs(g_zpre_pbr_vs,   sizeof(g_zpre_pbr_vs),   g_zpre_pbr_vs_spv,   sizeof(g_zpre_pbr_vs_spv),   "vs_zpre_pbr");
+    p.cs_vsm_scroll       = mk_cs(TR_SHADER_BYTES(ctx, g_vsm_scroll_cs), "cs_vsm_scroll_invalidate");
+    p.cs_vsm_mark         = mk_cs(TR_SHADER_BYTES(ctx, g_vsm_mark_cs),   "cs_vsm_mark_pages");
+    p.cs_vsm_alloc        = mk_cs(TR_SHADER_BYTES(ctx, g_vsm_alloc_cs),  "cs_vsm_alloc_pages");
+    p.cs_vsm_args         = mk_cs(TR_SHADER_BYTES(ctx, g_vsm_args_cs), "cs_vsm_build_indirect_args");
+    p.cs_vsm_build        = mk_cs(TR_SHADER_BYTES(ctx, g_vsm_build_cs),  "cs_vsm_build_draws");
+    p.cs_mdi_pack_indexed = mk_cs(TR_SHADER_BYTES(ctx, g_mdi_pack_indexed_cs), "cs_mdi_pack_indexed");
+    p.vs_vsm_clear        = mk_vs(TR_SHADER_BYTES(ctx, g_vsm_clear_vs),  "vs_vsm_clear_tile");
+    p.vs_vsm_clear_static = mk_vs(TR_SHADER_BYTES(ctx, g_vsm_clear_static_vs), "vs_vsm_clear_static_tile");
+    p.ps_vsm_copy_static  = create_dual_shader(ctx, nvrhi::ShaderType::Pixel, "ps_vsm_copy_static", TR_SHADER_BYTES(ctx, g_vsm_copy_static_ps));
+    p.vs_vsm_rigid    = mk_vs(TR_SHADER_BYTES(ctx, g_vsm_rigid_vs),  "vs_vsm_rigid");
+    p.vs_vsm_skinned  = mk_vs(TR_SHADER_BYTES(ctx, g_vsm_skinned_vs),"vs_vsm_skinned");
+    p.vs_vsm_pbr      = mk_vs(TR_SHADER_BYTES(ctx, g_vsm_pbr_vs),    "vs_vsm_pbr");
+    p.vs_zpre_rigid   = mk_vs(TR_SHADER_BYTES(ctx, g_zpre_rigid_vs), "vs_zpre_rigid");
+    p.vs_zpre_skinned = mk_vs(TR_SHADER_BYTES(ctx, g_zpre_skinned_vs),"vs_zpre_skinned");
+    p.vs_zpre_pbr     = mk_vs(TR_SHADER_BYTES(ctx, g_zpre_pbr_vs),   "vs_zpre_pbr");
 
-    p.cs_cluster_aabb     = mk_cs(g_cluster_aabb_cs,       sizeof(g_cluster_aabb_cs),       g_cluster_aabb_cs_spv,       sizeof(g_cluster_aabb_cs_spv),       "cs_cluster_build_aabb");
-    p.cs_cluster_cull     = mk_cs(g_cluster_cull_cs,       sizeof(g_cluster_cull_cs),       g_cluster_cull_cs_spv,       sizeof(g_cluster_cull_cs_spv),       "cs_cluster_cull_lights");
-    p.cs_cluster_scars    = mk_cs(g_cluster_cull_scars_cs, sizeof(g_cluster_cull_scars_cs), g_cluster_cull_scars_cs_spv, sizeof(g_cluster_cull_scars_cs_spv), "cs_cluster_cull_scars");
-    p.cs_emit_bolt_lights = mk_cs(g_emit_bolt_lights_cs,   sizeof(g_emit_bolt_lights_cs),   g_emit_bolt_lights_cs_spv,   sizeof(g_emit_bolt_lights_cs_spv),   "cs_emit_bolt_lights");
+    p.cs_cluster_aabb     = mk_cs(TR_SHADER_BYTES(ctx, g_cluster_aabb_cs),       "cs_cluster_build_aabb");
+    p.cs_cluster_cull     = mk_cs(TR_SHADER_BYTES(ctx, g_cluster_cull_cs),       "cs_cluster_cull_lights");
+    p.cs_cluster_scars    = mk_cs(TR_SHADER_BYTES(ctx, g_cluster_cull_scars_cs), "cs_cluster_cull_scars");
+    p.cs_emit_bolt_lights = mk_cs(TR_SHADER_BYTES(ctx, g_emit_bolt_lights_cs),   "cs_emit_bolt_lights");
 
-    p.cs_gi_clear      = mk_cs(g_gi_clear_cs,      sizeof(g_gi_clear_cs),      g_gi_clear_cs_spv,      sizeof(g_gi_clear_cs_spv),      "cs_gi_clear");
-    p.cs_gi_splat_inst = mk_cs(g_gi_splat_inst_cs, sizeof(g_gi_splat_inst_cs), g_gi_splat_inst_cs_spv, sizeof(g_gi_splat_inst_cs_spv), "cs_gi_splat_instances");
-    p.cs_gi_splat_lgt  = mk_cs(g_gi_splat_lgt_cs,  sizeof(g_gi_splat_lgt_cs),  g_gi_splat_lgt_cs_spv,  sizeof(g_gi_splat_lgt_cs_spv),  "cs_gi_splat_lights");
-    p.cs_gi_prop       = mk_cs(g_gi_prop_cs,       sizeof(g_gi_prop_cs),       g_gi_prop_cs_spv,       sizeof(g_gi_prop_cs_spv),       "cs_gi_propagate");
+    p.cs_gi_clear      = mk_cs(TR_SHADER_BYTES(ctx, g_gi_clear_cs),      "cs_gi_clear");
+    p.cs_gi_splat_inst = mk_cs(TR_SHADER_BYTES(ctx, g_gi_splat_inst_cs), "cs_gi_splat_instances");
+    p.cs_gi_splat_lgt  = mk_cs(TR_SHADER_BYTES(ctx, g_gi_splat_lgt_cs),  "cs_gi_splat_lights");
+    p.cs_gi_prop       = mk_cs(TR_SHADER_BYTES(ctx, g_gi_prop_cs),       "cs_gi_propagate");
 
-    p.cs_froxel_inject = mk_cs(g_froxel_inject_cs, sizeof(g_froxel_inject_cs), g_froxel_inject_cs_spv, sizeof(g_froxel_inject_cs_spv), "cs_froxel_inject");
-    p.cs_froxel_int    = mk_cs(g_froxel_int_cs,    sizeof(g_froxel_int_cs),    g_froxel_int_cs_spv,    sizeof(g_froxel_int_cs_spv),    "cs_froxel_integrate");
-    p.cs_vol_apply     = mk_cs(g_vol_apply_cs,     sizeof(g_vol_apply_cs),     g_vol_apply_cs_spv,     sizeof(g_vol_apply_cs_spv),     "cs_volumetric_apply");
+    p.cs_froxel_inject = mk_cs(TR_SHADER_BYTES(ctx, g_froxel_inject_cs), "cs_froxel_inject");
+    p.cs_froxel_int    = mk_cs(TR_SHADER_BYTES(ctx, g_froxel_int_cs),    "cs_froxel_integrate");
+    p.cs_vol_apply     = mk_cs(TR_SHADER_BYTES(ctx, g_vol_apply_cs),     "cs_volumetric_apply");
 
-    p.cs_smoke_advect  = mk_cs(g_smoke_advect_cs, sizeof(g_smoke_advect_cs), g_smoke_advect_cs_spv, sizeof(g_smoke_advect_cs_spv), "cs_smoke_advect");
-    p.cs_smoke_div     = mk_cs(g_smoke_div_cs,    sizeof(g_smoke_div_cs),    g_smoke_div_cs_spv,    sizeof(g_smoke_div_cs_spv),    "cs_smoke_divergence");
-    p.cs_smoke_jacobi  = mk_cs(g_smoke_jacobi_cs, sizeof(g_smoke_jacobi_cs), g_smoke_jacobi_cs_spv, sizeof(g_smoke_jacobi_cs_spv), "cs_smoke_jacobi");
-    p.cs_smoke_proj    = mk_cs(g_smoke_proj_cs,   sizeof(g_smoke_proj_cs),   g_smoke_proj_cs_spv,   sizeof(g_smoke_proj_cs_spv),   "cs_smoke_project");
-    p.cs_smoke_comp    = mk_cs(g_smoke_comp_cs,   sizeof(g_smoke_comp_cs),   g_smoke_comp_cs_spv,   sizeof(g_smoke_comp_cs_spv),   "cs_smoke_composite");
+    p.cs_smoke_advect  = mk_cs(TR_SHADER_BYTES(ctx, g_smoke_advect_cs), "cs_smoke_advect");
+    p.cs_smoke_div     = mk_cs(TR_SHADER_BYTES(ctx, g_smoke_div_cs),    "cs_smoke_divergence");
+    p.cs_smoke_jacobi  = mk_cs(TR_SHADER_BYTES(ctx, g_smoke_jacobi_cs), "cs_smoke_jacobi");
+    p.cs_smoke_proj    = mk_cs(TR_SHADER_BYTES(ctx, g_smoke_proj_cs),   "cs_smoke_project");
+    p.cs_smoke_comp    = mk_cs(TR_SHADER_BYTES(ctx, g_smoke_comp_cs),   "cs_smoke_composite");
 
     if (!p.cs_vsm_scroll || !p.cs_vsm_mark || !p.cs_vsm_alloc || !p.cs_vsm_args || !p.cs_vsm_build ||
         !p.vs_vsm_clear || !p.vs_vsm_rigid || !p.vs_vsm_skinned || !p.vs_vsm_pbr ||
@@ -2042,16 +2050,15 @@ void encode_phase4_pre_scene_passes(
         nvrhi::d3d12::ICommandList *d3d_cl = (ctx.caps.backend_id == TR_RHI_BACKEND_D3D12)
             ? static_cast<nvrhi::d3d12::ICommandList *>(cmd->getNativeObject(nvrhi::ObjectTypes::Nvrhi_D3D12_CommandList))
             : nullptr;
-#else
-        void *d3d_cl = nullptr;
-#endif
         const bool use_vsm_mdi = (sc.phase11_cfg.mdi_enabled != 0u) && (d3d_cl != nullptr) &&
                                  p.pso_vsm_mdi_pack && p.vsm_mdi_args_buf && p.vsm_mdi_counts_buf;
 
+#endif
         auto raster_vsm_meshes = [&](nvrhi::IFramebuffer *target_fb, uint32_t filter_mode) {
             const auto &table = p.vsm_tables[filter_mode];
             const uint32_t entry_count = static_cast<uint32_t>(table.entries.size() / 2u);
             if (!entry_count) return;
+#ifdef _WIN32
             if (use_vsm_mdi && table.pack) {
                 nvrhi::IGraphicsPipeline *bucket_psos[3] = { p.pso_vsm_rigid.Get(), p.pso_vsm_skinned.Get(), p.pso_vsm_pbr.Get() };
                 nvrhi::IBuffer *bucket_vbs[3] = { sc.mega_vb_rigid.buf.Get(), sc.mega_vb_skinned.buf.Get(), sc.mega_vb_pbr.buf.Get() };
@@ -2066,7 +2073,6 @@ void encode_phase4_pre_scene_passes(
                     cmd->setPushConstants(pp, sizeof(pp));
                     cmd->dispatch((entry_count + 63u) / 64u, 1u, 1u);
                 }
-#ifdef _WIN32
                 for (uint32_t b = 0u; b < 3u; ++b) {
                     if (bucket_caps[b] == 0u || !bucket_psos[b] || !bucket_vbs[b]) continue;
                     nvrhi::GraphicsState gs;
@@ -2086,10 +2092,9 @@ void encode_phase4_pre_scene_passes(
                     ++out_vsm_draws;
                     ++sc.phase11_stats.mdi_vsm_calls;
                 }
-#endif
                 return;
             }
-
+#endif
             for (uint32_t entry = 0u; entry < entry_count; ++entry) {
                 const uint32_t m = table.entries[entry * 2u];
                 const auto &ms = sc.meshes[m];

@@ -5,13 +5,15 @@
 #include "rhi_placed_heap.h"
 #include "rhi_update_list.h"
 
-#include <nvrhi/d3d12.h>
 #include <nvrhi/utils.h>
 #include <nvrhi/validation.h>
 
+#ifdef _WIN32
+#include <nvrhi/d3d12.h>
 #include <dxgi1_6.h>
 #include <dcomp.h>
 #include <wrl/client.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -27,7 +29,9 @@
 
 namespace threert_rhi {
 
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 
 constexpr uint32_t kSwapchainBuffers = 3u;
 constexpr uint32_t kAgilitySdkVersion = 621u;
@@ -1226,9 +1230,7 @@ struct SceneState {
         1u, 1000u, 1u, 0u, 16.0f, 1u, 1u, 0.85f, 0.0f, 18.0f, { 0u, 0u }
     };
     TrRhiPhase16Stats  phase16_stats = {};
-#ifdef _WIN32
     PlacedTextureHeapPool placed_tex_pool;
-#endif
     DeferredReleaseQueue deferred_release;
     HitchTracker         hitch;
 
@@ -1310,12 +1312,14 @@ struct RhiContext {
 
     RhiMessageCallback message_cb;
 
+#ifdef _WIN32
     ComPtr<IDXGIFactory6> dxgi_factory;
     ComPtr<IDXGIAdapter4> adapter;
     ComPtr<ID3D12Device> d3d_device;
     ComPtr<ID3D12CommandQueue> graphics_queue;
     ComPtr<ID3D12CommandQueue> compute_queue;
     ComPtr<ID3D12CommandQueue> copy_queue;
+#endif
 
     nvrhi::DeviceHandle raw_device;
     nvrhi::DeviceHandle device;
@@ -1348,15 +1352,17 @@ struct RhiContext {
     bool dcomp_topmost = false;
     float hdr_output_min_nits = 0.0f;
     bool swapchain_occluded = false;
-    DXGI_FORMAT swapchain_dxgi_fmt = DXGI_FORMAT_UNKNOWN;
     nvrhi::Format swapchain_nvrhi_fmt = nvrhi::Format::RGBA8_UNORM;
     uint32_t fg_proxy_kind = TR_RHI_FG_PROXY_RAW;
 
+#ifdef _WIN32
+    DXGI_FORMAT swapchain_dxgi_fmt = DXGI_FORMAT_UNKNOWN;
     ComPtr<IDXGISwapChain3> swapchain;
     ComPtr<IDCompositionDevice> dcomp_device;
     ComPtr<IDCompositionTarget> dcomp_target;
     ComPtr<IDCompositionVisual> dcomp_visual;
     std::vector<ComPtr<ID3D12Resource>> swapchain_resources;
+#endif
     std::vector<nvrhi::TextureHandle> swapchain_textures;
     std::vector<nvrhi::FramebufferHandle> swapchain_fbs;
     nvrhi::GraphicsPipelineHandle surface_pipeline;
@@ -1371,19 +1377,32 @@ struct RhiContext {
     TrRhiCaps caps = {};
 
     // Phase 11.1 Persistent D3D12 PSO Pipeline Library (.dxilpso) & 11.4 VRS Hardware Capabilities
+#ifdef _WIN32
     std::unique_ptr<D3D12PsoCacheState, D3D12PsoCacheDeleter> pso_cache;
+#endif
     uint32_t vrs_tier = 0u;
     uint32_t vrs_tile_size = 16u;
     uint32_t pso_init_us = 0u;
 
     // Phase 14.1: Hard 2-frame-in-flight DX12 CPU-GPU latency fence (prevents unbounded DComp queue pileup,
     // guarantees minimum input latency, and gates safe GPU BLAS/resource retirement!)
+#ifdef _WIN32
     ComPtr<ID3D12Fence> frame_fence;
     HANDLE frame_fence_event = nullptr;
+    bool has_frame_fence() const { return frame_fence != nullptr; }
+    uint64_t completed_fence() const { return frame_fence ? frame_fence->GetCompletedValue() : UINT64_MAX; }
+    bool device_removed() const { return d3d_device && FAILED(d3d_device->GetDeviceRemovedReason()); }
+#else
+    // Vulkan uses NVRHI command-list lifetimes and per-surface event queries.
+    bool has_frame_fence() const { return false; }
+    uint64_t completed_fence() const { return UINT64_MAX; }
+    bool device_removed() const { return false; }
+#endif
     uint64_t frame_fence_value = 0ull;
     static constexpr uint64_t kMaxFramesInFlight = 2ull;
 };
 
+#ifdef _WIN32
 inline void wait_frame_latency_fence(RhiContext &ctx) {
     if (!ctx.frame_fence || !ctx.frame_fence_event) return;
     if (ctx.frame_fence_value >= RhiContext::kMaxFramesInFlight) {
@@ -1401,9 +1420,13 @@ inline void signal_frame_latency_fence(RhiContext &ctx) {
     const uint64_t next = ++ctx.frame_fence_value;
     ctx.graphics_queue->Signal(ctx.frame_fence.Get(), next);
 }
+#else
+inline void wait_frame_latency_fence(RhiContext &) {}
+inline void signal_frame_latency_fence(RhiContext &) {}
+#endif
 
 inline uint64_t next_retire_fence(const RhiContext &ctx) {
-    return ctx.frame_fence ? (ctx.frame_fence_value + RhiContext::kMaxFramesInFlight) : 0ull;
+    return ctx.has_frame_fence() ? (ctx.frame_fence_value + RhiContext::kMaxFramesInFlight) : 0ull;
 }
 
 // The descriptor itself, not just the texture backing it, must outlive prior GPU reads.
@@ -1419,7 +1442,7 @@ inline uint32_t drain_deferred_releases(RhiContext &ctx, uint32_t budget_us) {
     if (!ctx.scene) return 0u;
     auto &sc = *ctx.scene;
     if (sc.deferred_release.pending_count() == 0u) return 0u;
-    const uint64_t completed = ctx.frame_fence ? ctx.frame_fence->GetCompletedValue() : UINT64_MAX;
+    const uint64_t completed = ctx.completed_fence();
     const uint32_t freed = sc.deferred_release.drain(
         completed,
         budget_us,
@@ -1455,18 +1478,25 @@ inline void flush_all_deferred_and_pools(RhiContext &ctx) {
 #endif
 }
 
+// DXC names the two arrays <symbol> and <symbol>_spv. Keep each byte count
+// tied to its own array, and never reference a DXIL symbol in SPIR-V-only builds.
+struct ShaderBytes {
+    const unsigned char *data;
+    size_t size;
+};
+#ifdef THREERT_HAS_DXIL
+#define TR_SHADER_BYTES(ctx, symbol) ((ctx).caps.backend_id == TR_RHI_BACKEND_VULKAN \
+    ? ShaderBytes{symbol##_spv, sizeof(symbol##_spv)} : ShaderBytes{symbol, sizeof(symbol)})
+#else
+#define TR_SHADER_BYTES(ctx, symbol) ShaderBytes{symbol##_spv, sizeof(symbol##_spv)}
+#endif
+
 inline nvrhi::ShaderHandle create_dual_shader(
-    RhiContext &ctx,
-    nvrhi::ShaderType ty,
-    const char *entry,
-    const unsigned char *dxil, size_t dxil_sz,
-    const unsigned char *spv,  size_t spv_sz)
+    RhiContext &ctx, nvrhi::ShaderType ty, const char *entry, ShaderBytes bytes)
 {
-    const bool is_vk = (ctx.caps.backend_id == TR_RHI_BACKEND_VULKAN);
     return ctx.device->createShader(
         nvrhi::ShaderDesc().setShaderType(ty).setEntryName(entry).setDebugName(entry),
-        is_vk ? spv : dxil,
-        is_vk ? spv_sz : dxil_sz);
+        bytes.data, bytes.size);
 }
 
 inline nvrhi::Format depth_srv_format(const RhiContext &ctx) {
@@ -1515,11 +1545,13 @@ uint32_t upscaler_frame_gen_active(const RhiContext &ctx);
 void upscaler_sync_nextgen_stats(RhiContext &ctx);
 void upscaler_invalidate_caches(RhiContext &ctx);
 bool rebuild_scene_resolution_targets(RhiContext &ctx, uint32_t render_w, uint32_t render_h, uint32_t display_w, uint32_t display_h);
+#ifdef _WIN32
 std::wstring find_upscaler_dll_path(const wchar_t *dll_name, const wchar_t *dev_subdir);
+bool fg_create_hwnd_swapchain(RhiContext &ctx, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &scd, uint32_t want_backend);
+#endif
 
 // Phase 17 Frame Generation Swapchain & HUD-Less UI Split Hooks
 uint32_t fg_resolve_desired_backend(const RhiContext &ctx);
-bool fg_create_hwnd_swapchain(RhiContext &ctx, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &scd, uint32_t want_backend);
 void fg_before_swapchain_resize(RhiContext &ctx);
 void fg_after_swapchain_resize(RhiContext &ctx);
 void fg_destroy_swapchain_proxy(RhiContext &ctx);

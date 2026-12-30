@@ -10,6 +10,7 @@
 #include "rhi_internal.h"
 #include "rhi_pso_parallel.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_rt_skin_cs_dxil.h"
 #include "g_rt_trace_cs_dxil.h"
 #include "g_rt_temporal_cs_dxil.h"
@@ -21,6 +22,7 @@
 #include "g_restir_gi_spat_cs_dxil.h"
 #include "g_pathtrace_cs_dxil.h"
 #include "g_tlas_build_cs_dxil.h"
+#endif
 
 #include "g_rt_skin_cs_spv.h"
 #include "g_rt_trace_cs_spv.h"
@@ -846,20 +848,20 @@ bool init_phase5_rt(RhiContext &ctx) {
     }
 
     // 2. Create Dual SM 6.6 Shaders (DXIL on DX12, Vulkan 1.3 SPIR-V on Vulkan)
-    auto make_cs = [&](const unsigned char *dxil, size_t dsz, const unsigned char *spv, size_t ssz, const char *entry) {
-        return create_dual_shader(ctx, nvrhi::ShaderType::Compute, entry, dxil, dsz, spv, ssz);
+    auto make_cs = [&](ShaderBytes bytes, const char *entry) {
+        return create_dual_shader(ctx, nvrhi::ShaderType::Compute, entry, bytes);
     };
-    rt->cs_rt_skin        = make_cs(g_rt_skin_cs,        sizeof(g_rt_skin_cs),        g_rt_skin_cs_spv,        sizeof(g_rt_skin_cs_spv),        "cs_rt_skin_verts");
-    rt->cs_rt_trace       = make_cs(g_rt_trace_cs,       sizeof(g_rt_trace_cs),       g_rt_trace_cs_spv,       sizeof(g_rt_trace_cs_spv),       "cs_rt_trace");
-    rt->cs_rt_temporal    = make_cs(g_rt_temporal_cs,    sizeof(g_rt_temporal_cs),    g_rt_temporal_cs_spv,    sizeof(g_rt_temporal_cs_spv),    "cs_rt_temporal");
-    rt->cs_rt_atrous      = make_cs(g_rt_atrous_cs,      sizeof(g_rt_atrous_cs),      g_rt_atrous_cs_spv,      sizeof(g_rt_atrous_cs_spv),      "cs_rt_atrous");
-    rt->cs_rt_composite   = make_cs(g_rt_composite_cs,   sizeof(g_rt_composite_cs),   g_rt_composite_cs_spv,   sizeof(g_rt_composite_cs_spv),   "cs_rt_composite");
-    rt->cs_restir_di_temp = make_cs(g_restir_di_temp_cs, sizeof(g_restir_di_temp_cs), g_restir_di_temp_cs_spv, sizeof(g_restir_di_temp_cs_spv), "cs_restir_di_temporal");
-    rt->cs_restir_di_spat = make_cs(g_restir_di_spat_cs, sizeof(g_restir_di_spat_cs), g_restir_di_spat_cs_spv, sizeof(g_restir_di_spat_cs_spv), "cs_restir_di_spatial");
-    rt->cs_restir_gi_temp = make_cs(g_restir_gi_temp_cs, sizeof(g_restir_gi_temp_cs), g_restir_gi_temp_cs_spv, sizeof(g_restir_gi_temp_cs_spv), "cs_restir_gi_temporal");
-    rt->cs_restir_gi_spat = make_cs(g_restir_gi_spat_cs, sizeof(g_restir_gi_spat_cs), g_restir_gi_spat_cs_spv, sizeof(g_restir_gi_spat_cs_spv), "cs_restir_gi_spatial");
-    rt->cs_pathtrace      = make_cs(g_pathtrace_cs,      sizeof(g_pathtrace_cs),      g_pathtrace_cs_spv,      sizeof(g_pathtrace_cs_spv),      "cs_pathtrace_accum");
-    rt->cs_tlas_build     = make_cs(g_tlas_build_cs,     sizeof(g_tlas_build_cs),     g_tlas_build_cs_spv,     sizeof(g_tlas_build_cs_spv),     "cs_tlas_build");
+    rt->cs_rt_skin        = make_cs(TR_SHADER_BYTES(ctx, g_rt_skin_cs),        "cs_rt_skin_verts");
+    rt->cs_rt_trace       = make_cs(TR_SHADER_BYTES(ctx, g_rt_trace_cs),       "cs_rt_trace");
+    rt->cs_rt_temporal    = make_cs(TR_SHADER_BYTES(ctx, g_rt_temporal_cs),    "cs_rt_temporal");
+    rt->cs_rt_atrous      = make_cs(TR_SHADER_BYTES(ctx, g_rt_atrous_cs),      "cs_rt_atrous");
+    rt->cs_rt_composite   = make_cs(TR_SHADER_BYTES(ctx, g_rt_composite_cs),   "cs_rt_composite");
+    rt->cs_restir_di_temp = make_cs(TR_SHADER_BYTES(ctx, g_restir_di_temp_cs), "cs_restir_di_temporal");
+    rt->cs_restir_di_spat = make_cs(TR_SHADER_BYTES(ctx, g_restir_di_spat_cs), "cs_restir_di_spatial");
+    rt->cs_restir_gi_temp = make_cs(TR_SHADER_BYTES(ctx, g_restir_gi_temp_cs), "cs_restir_gi_temporal");
+    rt->cs_restir_gi_spat = make_cs(TR_SHADER_BYTES(ctx, g_restir_gi_spat_cs), "cs_restir_gi_spatial");
+    rt->cs_pathtrace      = make_cs(TR_SHADER_BYTES(ctx, g_pathtrace_cs),      "cs_pathtrace_accum");
+    rt->cs_tlas_build     = make_cs(TR_SHADER_BYTES(ctx, g_tlas_build_cs),     "cs_tlas_build");
     if (!rt->cs_rt_skin || !rt->cs_rt_trace || !rt->cs_rt_temporal || !rt->cs_rt_atrous || !rt->cs_rt_composite ||
         !rt->cs_restir_di_temp || !rt->cs_restir_di_spat || !rt->cs_restir_gi_temp || !rt->cs_restir_gi_spat || !rt->cs_pathtrace || !rt->cs_tlas_build) {
         return false;
@@ -1252,7 +1254,7 @@ bool build_rt_tlas_and_blases(
     out_refits = 0u;
     out_pruned = 0u;
     const uint32_t retire_slot = static_cast<uint32_t>(sc.frame_index & 7u);
-    const uint64_t gpu_done_fence = ctx.frame_fence ? ctx.frame_fence->GetCompletedValue() : UINT64_MAX;
+    const uint64_t gpu_done_fence = ctx.completed_fence();
     for (uint32_t rs = 0u; rs < 8u; ++rs) {
         if (rt.retired_slot_fence[rs] != 0ull && gpu_done_fence >= rt.retired_slot_fence[rs]) {
             const uint64_t rfv = rt.retired_slot_fence[rs];
@@ -1404,7 +1406,7 @@ bool build_rt_tlas_and_blases(
                 asd.addBottomLevelGeometry(gdesc)
                    .setBuildFlags(nvrhi::rt::AccelStructBuildFlags::PreferFastTrace | nvrhi::rt::AccelStructBuildFlags::AllowCompaction)
                    .setDebugName("Phase5_StaticBLAS");
-                if (ctx.d3d_device && FAILED(ctx.d3d_device->GetDeviceRemovedReason())) {
+                if (ctx.device_removed()) {
                     rt.hw_supported = false;
                     return false;
                 }
@@ -1727,7 +1729,7 @@ bool build_rt_tlas_and_blases(
                             asd.addBottomLevelGeometry(gdesc)
                                .setBuildFlags(nvrhi::rt::AccelStructBuildFlags::AllowUpdate | nvrhi::rt::AccelStructBuildFlags::PreferFastBuild)
                                .setDebugName("Phase5_SkinnedBLAS");
-                            if (ctx.d3d_device && FAILED(ctx.d3d_device->GetDeviceRemovedReason())) {
+                            if (ctx.device_removed()) {
                                 rt.hw_supported = false;
                                 return;
                             }
@@ -1784,7 +1786,7 @@ bool build_rt_tlas_and_blases(
                         asd.addBottomLevelGeometry(gdesc)
                            .setBuildFlags(nvrhi::rt::AccelStructBuildFlags::PreferFastTrace | nvrhi::rt::AccelStructBuildFlags::AllowCompaction)
                            .setDebugName("Phase5_StaticBLAS");
-                        if (ctx.d3d_device && FAILED(ctx.d3d_device->GetDeviceRemovedReason())) {
+                        if (ctx.device_removed()) {
                             rt.hw_supported = false;
                             return;
                         }

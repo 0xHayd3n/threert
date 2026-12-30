@@ -1,0 +1,140 @@
+name: Native Linux Vulkan 1.3 & Headless Golden Frame
+
+on:
+  push:
+    paths:
+      - 'native/**'
+      - 'src/addon_replay.mjs'
+      - 'tools/sync-shims.mjs'
+      - 'tools/check-blood-sync.mjs'
+      - '.github/workflows/native-linux-vulkan.yml'
+  pull_request:
+    paths:
+      - 'native/**'
+      - 'src/addon_replay.mjs'
+      - 'tools/sync-shims.mjs'
+      - 'tools/check-blood-sync.mjs'
+      - '.github/workflows/native-linux-vulkan.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux-vulkan-lavapipe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Linux C++20, CMake/Ninja, and Mesa Lavapipe Vulkan packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build clang-18 \
+            libvulkan1 mesa-vulkan-drivers curl jq ca-certificates
+
+      - name: Verify native/c_shared shims (SHA-256 sync + C11/C23/C++20 compile)
+        run: |
+          set -euo pipefail
+          node tools/sync-shims.mjs --check
+          node tools/check-blood-sync.mjs
+          node --test tests/test_native_abi_sync.mjs
+          for hdr in tr_spsc_audio.h tr_platform_shim.h tr_linux_platform.h tr_macos_platform.h tr_android_platform.h; do
+            printf '#include "%s"\n' "$hdr" | gcc -std=c11 -Wall -Wextra -Werror -x c -fsyntax-only -I native/c_shared -
+            printf '#include "%s"\n' "$hdr" | clang-18 -std=c2x -Wall -Wextra -Werror -x c -fsyntax-only -I native/c_shared -
+            printf '#include "%s"\n' "$hdr" | clang++-18 -std=c++20 -Wall -Wextra -Werror -x c++ -fsyntax-only -I native/c_shared -
+          done
+          printf '#include "tr_spsc_audio.hpp"\n' | g++ -std=c++20 -Wall -Wextra -Werror -x c++ -fsyntax-only -I native/c_shared -
+          for hdr in tr_platform_shim.h tr_linux_platform.h tr_macos_platform.h tr_android_platform.h; do
+            printf '#include "%s"\n' "$hdr" | g++ -std=c++20 -Wall -Wextra -Werror -x c++ -fsyntax-only -I native/c_shared -
+          done
+
+      - name: Bootstrap pinned native Linux C++ dependencies from native/deps.json
+        run: |
+          set -euo pipefail
+          mkdir -p native/third_party
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          import path from 'node:path';
+          const deps = JSON.parse(readFileSync('native/deps.json', 'utf8'));
+          for (const src of deps.sources) {
+            if (src.directory === 'DirectX-Headers') continue;
+            const dest = path.resolve('native/third_party', src.directory);
+            execFileSync('git', ['clone', '--filter=blob:none', src.url, dest], { stdio: 'inherit' });
+            execFileSync('git', ['-C', dest, 'checkout', '--detach', src.commit], { stdio: 'inherit' });
+            if (src.patch) {
+              execFileSync('git', ['-C', dest, 'apply', path.resolve('native', src.patch)], { stdio: 'inherit' });
+            }
+          }
+          JS
+
+      - name: Fetch Linux DirectXShaderCompiler (SPIR-V SM 6.6)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DXC_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^linux_dxc_.*\\.x86_64\\.tar\\.gz$")) | .browser_download_url' \
+            | head -n 1)
+          test -n "$DXC_URL"
+          mkdir -p "$RUNNER_TEMP/dxc"
+          curl -fsSL "$DXC_URL" | tar -xz -C "$RUNNER_TEMP/dxc"
+          DXC_BIN=$(find "$RUNNER_TEMP/dxc" -type f -name dxc | head -n 1)
+          test -x "$DXC_BIN"
+          echo "DXC_BIN=$DXC_BIN" >> "$GITHUB_ENV"
+
+      - name: Build Linux Vulkan 1.3 RHI (libthreert_rhi.a) & Jolt Physics (libthreert_jolt.a)
+        run: |
+          set -euo pipefail
+          bash native/build-linux.sh rhi Release "-DDXC_EXECUTABLE=$DXC_BIN"
+          bash native/build-linux.sh jolt Release
+          test -s native/pkgs/threert_rhi/lib/libthreert_rhi.a
+          test -s native/pkgs/threert_physics/lib/libthreert_jolt.a
+
+      - name: Run headless Mesa Lavapipe Vulkan 1.3 smoke + golden-frame imageDiff gate
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O2 -Wall -Wextra \
+            -I native/pkgs/threert_rhi/cpp \
+            native/tools/lavapipe_smoke.cpp \
+            native/pkgs/threert_rhi/lib/libthreert_rhi.a \
+            -ldl -lpthread \
+            -o "$RUNNER_TEMP/lavapipe_smoke"
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+            "$RUNNER_TEMP/lavapipe_smoke" --size 64 \
+            --out-a "$RUNNER_TEMP/frame_a.rgba" \
+            --out-b "$RUNNER_TEMP/frame_b.rgba"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { initBloodEngine } from './src/blood_runtime.mjs';
+          import { InputRecorder, ReplayFrame, decodeReplay, imageDiff } from './src/addon_replay.mjs';
+          const wasmBytes = await readFile('./wasm/threert_blood.wasm');
+          const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+          await initBloodEngine(instance.exports, { required: true });
+          const a = await readFile(`${process.env.RUNNER_TEMP}/frame_a.rgba`);
+          const b = await readFile(`${process.env.RUNNER_TEMP}/frame_b.rgba`);
+          const diff = imageDiff(a, b, 64, 64, { channelTolerance: 0, maxMismatchRatio: 0, minPsnrDb: 999 });
+          assert.equal(diff.passed, true);
+          assert.equal(diff.mismatchPixels, 0);
+          assert.equal(diff.psnrDb, 999);
+          const rec = new InputRecorder(2026n);
+          rec.recordFrame(ReplayFrame.zero(1 / 60).setKey(0, true));
+          const dec = decodeReplay(rec.toBytes());
+          assert.equal(dec.seed, 2026n);
+          assert.equal(dec.nextFrame().isKeyDown(0), true);
+          console.log('Lavapipe golden-frame imageDiff + FRPL replay gate PASSED:', diff);
+          JS

@@ -28,10 +28,9 @@ struct PlacedTexAlloc {
     void reset() { heap_id = 0xFFFFFFFFu; offset = 0ull; size = 0ull; }
 };
 
-#ifdef _WIN32
-
 class PlacedTextureHeapPool {
 public:
+#ifdef _WIN32
     static constexpr uint64_t kChunkBytes     = 64ull * 1024ull * 1024ull; // 64 MiB per ID3D12Heap
     static constexpr uint64_t kMaxPooledTex   = 32ull * 1024ull * 1024ull; // >32 MiB falls back to committed
     static constexpr uint64_t kDefaultAlign   = 65536ull;                  // D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
@@ -48,6 +47,7 @@ public:
         std::vector<FreeRange> free_ranges; // Always sorted by offset, coalesced on free
     };
 
+#endif
     struct Stats {
         uint32_t heap_count = 0u;
         uint32_t live_allocs = 0u;
@@ -58,6 +58,15 @@ public:
         uint64_t capacity_bytes = 0ull;
     };
 
+#ifndef _WIN32
+    // Vulkan textures are allocated by NVRHI, never by this DX12 heap pool.
+    void init(void *, bool = true) {}
+    void shutdown() {}
+    void set_enabled(bool) {}
+    bool is_enabled() const { return false; }
+    void free_allocation(const PlacedTexAlloc &) {}
+    Stats stats() const { return {}; }
+#else
     void init(ID3D12Device *dev, bool prewarm = true) {
         std::lock_guard<std::mutex> lk(mu_);
         device_ = dev;
@@ -258,9 +267,8 @@ private:
     uint32_t total_allocs_ = 0u;
     uint32_t total_frees_ = 0u;
     uint32_t committed_fallbacks_ = 0u;
+#endif
 };
-
-#endif // _WIN32
 
 // ============================================================================
 // Phase 16.2: Fence-Guarded, Time-Budgeted Deferred Resource Graveyard
@@ -326,7 +334,6 @@ public:
             }
             queue_.pop_back();
 
-            const PlacedTexAlloc pa = e.placed_alloc;
             const uint32_t slot = e.recycle_bindless_slot;
             // Destroy GPU handles strictly BEFORE returning placed heap range or bindless slot
             e.bset = nullptr;
@@ -335,8 +342,8 @@ public:
             e.tex  = nullptr;
 #ifdef _WIN32
             e.d3d_obj.Reset();
-            if (tex_pool && pa.valid()) {
-                tex_pool->free_allocation(pa);
+            if (tex_pool && e.placed_alloc.valid()) {
+                tex_pool->free_allocation(e.placed_alloc);
             }
 #endif
             if (slot != 0xFFFFFFFFu) {

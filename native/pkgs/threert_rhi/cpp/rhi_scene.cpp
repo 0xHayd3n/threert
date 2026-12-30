@@ -5,8 +5,10 @@
 #ifdef _WIN32
 #include <nvrhi/d3d12.h>
 #endif
-#include <intrin.h>
+#include <bit>
+#include <cstdlib>
 
+#ifdef THREERT_HAS_DXIL
 #include "g_cull_cs_dxil.h"
 #include "g_cull_pass2_cs_dxil.h"
 #include "g_hiz_mip0_cs_dxil.h"
@@ -68,6 +70,7 @@
 #include "g_entity_hud_fs_dxil.h"
 #include "g_ui_composite_vs_dxil.h"
 #include "g_ui_composite_fs_dxil.h"
+#endif
 
 #include "g_cull_cs_spv.h"
 #include "g_cull_pass2_cs_spv.h"
@@ -333,15 +336,21 @@ struct VrsPushCpu {
     uint32_t vrs_mode;
 };
 
-inline nvrhi::d3d12::ICommandList *get_d3d12_mdi_cmd_list(const RhiContext &ctx, nvrhi::ICommandList *cmd) {
 #ifdef _WIN32
+inline nvrhi::d3d12::ICommandList *get_d3d12_mdi_cmd_list(const RhiContext &ctx, nvrhi::ICommandList *cmd) {
     if (ctx.caps.backend_id != TR_RHI_BACKEND_D3D12 || !cmd) return nullptr;
     return static_cast<nvrhi::d3d12::ICommandList *>(
         cmd->getNativeObject(nvrhi::ObjectTypes::Nvrhi_D3D12_CommandList));
+}
+#endif
+
+inline bool env_enabled(const char *name) {
+#ifdef _WIN32
+    char value[8] = {};
+    return GetEnvironmentVariableA(name, value, sizeof(value)) > 0 && value[0] == '1';
 #else
-    (void)ctx;
-    (void)cmd;
-    return nullptr;
+    const char *value = std::getenv(name);
+    return value && value[0] == '1';
 #endif
 }
 
@@ -429,6 +438,7 @@ uint32_t encode_vbuffer_geometry_pass(
     uint32_t draws = 0u;
     out_mdi_vbuf_calls = 0u;
 
+#ifdef _WIN32
     auto *d3d_cl = get_d3d12_mdi_cmd_list(ctx, cmd);
     const bool use_mdi = use_gpu_cull && (sc.phase11_cfg.mdi_enabled != 0u) && (d3d_cl != nullptr) &&
                          sc.pso_mdi_pack_meshlet && sc.bs_mdi_pack_vbuf &&
@@ -530,6 +540,10 @@ uint32_t encode_vbuffer_geometry_pass(
         out_mdi_meshes_batched += entry_count;
         return draws;
     }
+#else
+    (void)is_free_frame;
+    (void)out_mdi_meshes_batched;
+#endif
 
     for (size_t m = 0u; m < n_meshes; ++m) {
         const auto &ms = sc.meshes[m];
@@ -609,6 +623,8 @@ uint32_t encode_opaque_geometry_pass(
         return 0u;
     }
 
+    bool did_mdi_meshlets = false;
+#ifdef _WIN32
     auto *d3d_cl = get_d3d12_mdi_cmd_list(ctx, cmd);
     nvrhi::IBindingSet *pack_bs = is_pass2 ? sc.bs_mdi_pack_pass2.Get() : sc.bs_mdi_pack_pass1.Get();
     nvrhi::IBuffer *mdi_args = is_pass2 ? sc.mdi_pass2_args_buf.Get() : sc.mdi_meshlet_args_buf.Get();
@@ -617,7 +633,6 @@ uint32_t encode_opaque_geometry_pass(
                                  (sc.phase11_cfg.mdi_enabled != 0u) && (d3d_cl != nullptr) &&
                                  sc.pso_mdi_pack_meshlet && pack_bs && sc.mdi_bucket_entries_buf && mdi_args && mdi_cnts;
 
-    bool did_mdi_meshlets = false;
     if (can_mdi_meshlet) {
         nvrhi::IMeshletPipeline *bucket_psos[SceneState::kMdiMaxBuckets] = {
             sc.pso_meshlet_pbr.Get(),
@@ -702,6 +717,10 @@ uint32_t encode_opaque_geometry_pass(
         }
     }
 
+#else
+    (void)io_mdi_calls;
+    (void)io_mdi_meshes_batched;
+#endif
     const bool record_fwd_cache = !is_free_frame && !is_pass2 && !is_water_only && skip_vbuffer_meshes;
     if (record_fwd_cache) {
         sc.cached_fwd_opaque_meshes.clear();
@@ -920,12 +939,7 @@ uint32_t encode_scene_frame(
         ScopedHitch _hd(&sc.hitch, kHitchDeferredFree);
         drain_deferred_releases(ctx, sc.phase16_cfg.deferred_release_budget_us);
     }
-    static int s_prof_enc = -1;
-    if (s_prof_enc < 0) {
-        char b[8] = {};
-        s_prof_enc = (GetEnvironmentVariableA("THREERT_PROFILE_ENCODE", b, sizeof(b)) > 0 && b[0] == '1') ? 1 : 0;
-    }
-    const bool prof_enc = (s_prof_enc == 1);
+    static const bool prof_enc = env_enabled("THREERT_PROFILE_ENCODE");
     uint64_t prof_open = 0, prof_cull = 0, prof_vbuf_p4 = 0, prof_opaque = 0, prof_rt = 0, prof_vfx = 0, prof_up = 0, prof_post = 0, prof_sub = 0;
     // Sample GPU pass timers every 15th free-run frame (coprime to 2, 4, 16 so even/odd cadence frames sample unbiased!)
     const bool sample_pass_timers = !is_free_frame || ((sc.frame_index % 15u) == 0u) || !sc.pass_timings.valid;
@@ -1670,8 +1684,7 @@ uint32_t encode_scene_frame(
                 uint64_t mask = dirty_words[w];
                 dirty_words[w] = 0ull;
                 while (mask != 0ull) {
-                    unsigned long bit = 0u;
-                    _BitScanForward64(&bit, mask);
+                    const auto bit = std::countr_zero(mask);
                     mask &= (mask - 1ull);
                     const uint32_t s = static_cast<uint32_t>(w * 64u + bit);
                     if (run_start == UINT32_MAX) {
@@ -2851,6 +2864,7 @@ uint32_t encode_scene_frame(
             std::fflush(stderr);
         }
     }
+#ifdef _WIN32
     if (ctx.d3d_device && (!is_free_frame || (sc.frame_index & 63u) == 17u)) {
         static bool logged_dev_removed = false;
         HRESULT dr = ctx.d3d_device->GetDeviceRemovedReason();
@@ -2899,6 +2913,7 @@ uint32_t encode_scene_frame(
         }
     }
 
+#endif
     // Advance temporal history for the next frame (prev_view_proj, prev_cam_pos, prev_skin_mats)
     std::memcpy(sc.prev_unjittered_vp, sp.unjittered_vp, 16u * sizeof(float));
     std::memcpy(sc.prev_cam_pos, sp.base.cam_pos, 4u * sizeof(float));
@@ -2915,8 +2930,7 @@ uint32_t encode_scene_frame(
             sc.skin_slot_updated_frame[w] = 0ull;
             sc.skin_slot_dirty_prev[w] |= mask;
             while (mask != 0ull) {
-                unsigned long bit = 0u;
-                _BitScanForward64(&bit, mask);
+                const auto bit = std::countr_zero(mask);
                 mask &= (mask - 1ull);
                 const uint32_t s = static_cast<uint32_t>(w * 64u + bit);
                 const uint32_t nb = sc.skin_slot_bone_count[s] > 0u ? sc.skin_slot_bone_count[s] : TR_RHI_MAX_BONES;
@@ -3021,8 +3035,7 @@ bool init_foliage_stamp_map(RhiContext &ctx) {
 
     sc.cs_foliage_stamps = create_dual_shader(
         ctx, nvrhi::ShaderType::Compute, "cs_foliage_stamp_update",
-        g_foliage_stamps_cs, sizeof(g_foliage_stamps_cs),
-        g_foliage_stamps_cs_spv, sizeof(g_foliage_stamps_cs_spv));
+        TR_SHADER_BYTES(ctx, g_foliage_stamps_cs));
     if (!sc.cs_foliage_stamps) return false;
 
     nvrhi::BindingLayoutDesc ld;
@@ -3144,8 +3157,7 @@ bool init_phase7_destruction(RhiContext &ctx) {
 
     sc.cs_crater_stamp = create_dual_shader(
         ctx, nvrhi::ShaderType::Compute, "cs_crater_stamp",
-        g_crater_stamp_cs, sizeof(g_crater_stamp_cs),
-        g_crater_stamp_cs_spv, sizeof(g_crater_stamp_cs_spv));
+        TR_SHADER_BYTES(ctx, g_crater_stamp_cs));
     if (!sc.cs_crater_stamp) return false;
 
     nvrhi::BindingLayoutDesc ld;
@@ -3937,12 +3949,8 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
 
     // Phase 16: Initialize 64 MiB Placed D3D12 Texture Heap Pool & zero-overhead rdtsc Hitch Profiler
     {
-        bool log_hitch = false;
+        const bool log_hitch = env_enabled("THREERT_HITCH_LOG");
 #ifdef _WIN32
-        char hb[8] = {};
-        if (GetEnvironmentVariableA("THREERT_HITCH_LOG", hb, sizeof(hb)) > 0 && hb[0] == '1') {
-            log_hitch = true;
-        }
         if (ctx.caps.backend_id == TR_RHI_BACKEND_D3D12 && ctx.d3d_device) {
             sc.placed_tex_pool.init(ctx.d3d_device.Get(), true);
         }
@@ -4019,6 +4027,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     }
     sc.async_compute_ready = false;
     sc.async_copy_ready = false;
+#ifdef _WIN32
     if (ctx.caps.backend_id == TR_RHI_BACKEND_D3D12) {
         if (ctx.compute_queue) {
             nvrhi::CommandListParameters cp;
@@ -4038,6 +4047,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         }
     }
 
+#endif
     // 1. Samplers
     {
         nvrhi::SamplerDesc sd;
@@ -4221,57 +4231,54 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     }
 
     // 5. Shaders (Dual SM 6.6: DXIL on DX12, Vulkan 1.3 SPIR-V on Vulkan)
-    auto mk_sh = [&](nvrhi::ShaderType ty, const char *entry, const unsigned char *dxil, size_t dsz, const unsigned char *spv, size_t ssz) {
-        return create_dual_shader(ctx, ty, entry, dxil, dsz, spv, ssz);
-    };
-    sc.cs_cull           = mk_sh(nvrhi::ShaderType::Compute, "cs_cull_indirect",  g_cull_cs,           sizeof(g_cull_cs),           g_cull_cs_spv,           sizeof(g_cull_cs_spv));
-    sc.cs_cull_pass2     = mk_sh(nvrhi::ShaderType::Compute, "cs_cull_pass2",     g_cull_pass2_cs,     sizeof(g_cull_pass2_cs),     g_cull_pass2_cs_spv,     sizeof(g_cull_pass2_cs_spv));
-    sc.cs_hiz_mip0       = mk_sh(nvrhi::ShaderType::Compute, "cs_hiz_mip0",       g_hiz_mip0_cs,       sizeof(g_hiz_mip0_cs),       g_hiz_mip0_cs_spv,       sizeof(g_hiz_mip0_cs_spv));
-    sc.cs_hiz_down       = mk_sh(nvrhi::ShaderType::Compute, "cs_hiz_down",       g_hiz_down_cs,       sizeof(g_hiz_down_cs),       g_hiz_down_cs_spv,       sizeof(g_hiz_down_cs_spv));
-    sc.cs_pmrem          = mk_sh(nvrhi::ShaderType::Compute, "cs_bake_pmrem",     g_pmrem_cs,          sizeof(g_pmrem_cs),          g_pmrem_cs_spv,          sizeof(g_pmrem_cs_spv));
-    sc.vs_shadow         = mk_sh(nvrhi::ShaderType::Vertex,  "vs_shadow",         g_shadow_vs,         sizeof(g_shadow_vs),         g_shadow_vs_spv,         sizeof(g_shadow_vs_spv));
-    sc.vs_shadow_skinned = mk_sh(nvrhi::ShaderType::Vertex,  "vs_shadow_skinned", g_shadow_skinned_vs, sizeof(g_shadow_skinned_vs), g_shadow_skinned_vs_spv, sizeof(g_shadow_skinned_vs_spv));
-    sc.vs_shadow_pbr     = mk_sh(nvrhi::ShaderType::Vertex,  "vs_shadow_pbr",     g_shadow_pbr_vs,     sizeof(g_shadow_pbr_vs),     g_shadow_pbr_vs_spv,     sizeof(g_shadow_pbr_vs_spv));
-    sc.vs_sky            = mk_sh(nvrhi::ShaderType::Vertex,  "vs_sky",            g_sky_vs,            sizeof(g_sky_vs),            g_sky_vs_spv,            sizeof(g_sky_vs_spv));
-    sc.fs_sky            = mk_sh(nvrhi::ShaderType::Pixel,   "fs_sky",            g_sky_fs,            sizeof(g_sky_fs),            g_sky_fs_spv,            sizeof(g_sky_fs_spv));
-    sc.vs_pbr            = mk_sh(nvrhi::ShaderType::Vertex,  "vs_pbr",            g_pbr_vs,            sizeof(g_pbr_vs),            g_pbr_vs_spv,            sizeof(g_pbr_vs_spv));
-    sc.vs_pbr_skinned    = mk_sh(nvrhi::ShaderType::Vertex,  "vs_pbr_skinned",    g_pbr_skinned_vs,    sizeof(g_pbr_skinned_vs),    g_pbr_skinned_vs_spv,    sizeof(g_pbr_skinned_vs_spv));
-    sc.fs_pbr            = mk_sh(nvrhi::ShaderType::Pixel,   "fs_pbr",            g_pbr_fs,            sizeof(g_pbr_fs),            g_pbr_fs_spv,            sizeof(g_pbr_fs_spv));
-    sc.vs_pbr_ext        = mk_sh(nvrhi::ShaderType::Vertex,  "vs_pbr_ext",        g_pbr_ext_vs,        sizeof(g_pbr_ext_vs),        g_pbr_ext_vs_spv,        sizeof(g_pbr_ext_vs_spv));
-    sc.fs_pbr_ext        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_pbr_ext",        g_pbr_ext_fs,        sizeof(g_pbr_ext_fs),        g_pbr_ext_fs_spv,        sizeof(g_pbr_ext_fs_spv));
-    sc.fs_pbr_foliage    = mk_sh(nvrhi::ShaderType::Pixel,   "fs_pbr_foliage",    g_pbr_foliage_fs,    sizeof(g_pbr_foliage_fs),    g_pbr_foliage_fs_spv,    sizeof(g_pbr_foliage_fs_spv));
-    sc.vs_vfx            = mk_sh(nvrhi::ShaderType::Vertex,  "vs_vfx",            g_vfx_vs,            sizeof(g_vfx_vs),            g_vfx_vs_spv,            sizeof(g_vfx_vs_spv));
-    sc.fs_vfx            = mk_sh(nvrhi::ShaderType::Pixel,   "fs_vfx",            g_vfx_fs,            sizeof(g_vfx_fs),            g_vfx_fs_spv,            sizeof(g_vfx_fs_spv));
-    sc.vs_alpha          = mk_sh(nvrhi::ShaderType::Vertex,  "vs_alpha",          g_alpha_vs,          sizeof(g_alpha_vs),          g_alpha_vs_spv,          sizeof(g_alpha_vs_spv));
-    sc.fs_alpha          = mk_sh(nvrhi::ShaderType::Pixel,   "fs_alpha",          g_alpha_fs,          sizeof(g_alpha_fs),          g_alpha_fs_spv,          sizeof(g_alpha_fs_spv));
-    sc.vs_alpha_inst     = mk_sh(nvrhi::ShaderType::Vertex,  "vs_alpha_inst",     g_alpha_inst_vs,     sizeof(g_alpha_inst_vs),     g_alpha_inst_vs_spv,     sizeof(g_alpha_inst_vs_spv));
-    sc.fs_alpha_inst     = mk_sh(nvrhi::ShaderType::Pixel,   "fs_alpha_inst",     g_alpha_inst_fs,     sizeof(g_alpha_inst_fs),     g_alpha_inst_fs_spv,     sizeof(g_alpha_inst_fs_spv));
-    sc.vs_line           = mk_sh(nvrhi::ShaderType::Vertex,  "vs_line",           g_line_vs,           sizeof(g_line_vs),           g_line_vs_spv,           sizeof(g_line_vs_spv));
-    sc.fs_line           = mk_sh(nvrhi::ShaderType::Pixel,   "fs_line",           g_line_fs,           sizeof(g_line_fs),           g_line_fs_spv,           sizeof(g_line_fs_spv));
-    sc.cs_gtao           = mk_sh(nvrhi::ShaderType::Compute, "cs_gtao",           g_gtao_cs,           sizeof(g_gtao_cs),           g_gtao_cs_spv,           sizeof(g_gtao_cs_spv));
-    sc.cs_gtao_blur      = mk_sh(nvrhi::ShaderType::Compute, "cs_gtao_blur",      g_gtao_blur_cs,      sizeof(g_gtao_blur_cs),      g_gtao_blur_cs_spv,      sizeof(g_gtao_blur_cs_spv));
-    sc.cs_bloom          = mk_sh(nvrhi::ShaderType::Compute, "cs_bloom",          g_bloom_cs,          sizeof(g_bloom_cs),          g_bloom_cs_spv,          sizeof(g_bloom_cs_spv));
-    sc.cs_linear_depth   = mk_sh(nvrhi::ShaderType::Compute, "cs_linear_depth",   g_linear_depth_cs,   sizeof(g_linear_depth_cs),   g_linear_depth_cs_spv,   sizeof(g_linear_depth_cs_spv));
-    sc.cs_taau           = mk_sh(nvrhi::ShaderType::Compute, "cs_taau",           g_taau_cs,           sizeof(g_taau_cs),           g_taau_cs_spv,           sizeof(g_taau_cs_spv));
-    sc.cs_rcas           = mk_sh(nvrhi::ShaderType::Compute, "cs_rcas",           g_rcas_cs,           sizeof(g_rcas_cs),           g_rcas_cs_spv,           sizeof(g_rcas_cs_spv));
-    sc.cs_luma_hist      = mk_sh(nvrhi::ShaderType::Compute, "cs_luma_histogram", g_luma_hist_cs,      sizeof(g_luma_hist_cs),      g_luma_hist_cs_spv,      sizeof(g_luma_hist_cs_spv));
-    sc.cs_luma_adapt     = mk_sh(nvrhi::ShaderType::Compute, "cs_luma_adapt",     g_luma_adapt_cs,     sizeof(g_luma_adapt_cs),     g_luma_adapt_cs_spv,     sizeof(g_luma_adapt_cs_spv));
-    sc.vs_post           = mk_sh(nvrhi::ShaderType::Vertex,  "vs_post",           g_post_vs,           sizeof(g_post_vs),           g_post_vs_spv,           sizeof(g_post_vs_spv));
-    sc.fs_post           = mk_sh(nvrhi::ShaderType::Pixel,   "fs_post",           g_post_fs,           sizeof(g_post_fs),           g_post_fs_spv,           sizeof(g_post_fs_spv));
-    sc.vs_overlay        = mk_sh(nvrhi::ShaderType::Vertex,  "vs_overlay",        g_overlay_vs,        sizeof(g_overlay_vs),        g_overlay_vs_spv,        sizeof(g_overlay_vs_spv));
-    sc.fs_overlay        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_overlay",        g_overlay_fs,        sizeof(g_overlay_fs),        g_overlay_fs_spv,        sizeof(g_overlay_fs_spv));
-    sc.vs_ui_vector        = mk_sh(nvrhi::ShaderType::Vertex,  "vs_ui_vector",        g_ui_vector_vs,         sizeof(g_ui_vector_vs),         g_ui_vector_vs_spv,         sizeof(g_ui_vector_vs_spv));
-    sc.fs_ui_vector        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_ui_vector",        g_ui_vector_fs,         sizeof(g_ui_vector_fs),         g_ui_vector_fs_spv,         sizeof(g_ui_vector_fs_spv));
-    sc.cs_mdi_pack_meshlet = mk_sh(nvrhi::ShaderType::Compute, "cs_mdi_pack_meshlet", g_mdi_pack_meshlet_cs,  sizeof(g_mdi_pack_meshlet_cs),  g_mdi_pack_meshlet_cs_spv,  sizeof(g_mdi_pack_meshlet_cs_spv));
-    sc.cs_vrs_rate         = mk_sh(nvrhi::ShaderType::Compute, "cs_vrs_rate_image",   g_vrs_rate_cs,          sizeof(g_vrs_rate_cs),          g_vrs_rate_cs_spv,          sizeof(g_vrs_rate_cs_spv));
-    sc.cs_interp_instances = mk_sh(nvrhi::ShaderType::Compute, "cs_interp_instances", g_interp_instances_cs,  sizeof(g_interp_instances_cs),  g_interp_instances_cs_spv,  sizeof(g_interp_instances_cs_spv));
-    sc.vs_entity_ao        = mk_sh(nvrhi::ShaderType::Vertex,  "vs_entity_ground_ao", g_entity_ao_vs,         sizeof(g_entity_ao_vs),         g_entity_ao_vs_spv,         sizeof(g_entity_ao_vs_spv));
-    sc.fs_entity_ao        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_entity_ground_ao", g_entity_ao_fs,         sizeof(g_entity_ao_fs),         g_entity_ao_fs_spv,         sizeof(g_entity_ao_fs_spv));
-    sc.vs_entity_hud       = mk_sh(nvrhi::ShaderType::Vertex,  "vs_entity_hud_gpu",   g_entity_hud_vs,        sizeof(g_entity_hud_vs),        g_entity_hud_vs_spv,        sizeof(g_entity_hud_vs_spv));
-    sc.fs_entity_hud       = mk_sh(nvrhi::ShaderType::Pixel,   "fs_entity_hud_gpu",   g_entity_hud_fs,        sizeof(g_entity_hud_fs),        g_entity_hud_fs_spv,        sizeof(g_entity_hud_fs_spv));
-    sc.vs_ui_composite     = mk_sh(nvrhi::ShaderType::Vertex,  "vs_ui_composite",     g_ui_composite_vs,      sizeof(g_ui_composite_vs),      g_ui_composite_vs_spv,      sizeof(g_ui_composite_vs_spv));
-    sc.fs_ui_composite     = mk_sh(nvrhi::ShaderType::Pixel,   "fs_ui_composite",     g_ui_composite_fs,      sizeof(g_ui_composite_fs),      g_ui_composite_fs_spv,      sizeof(g_ui_composite_fs_spv));
-    sc.cs_reset_indirect   = mk_sh(nvrhi::ShaderType::Compute, "cs_reset_indirect",   g_reset_indirect_cs,    sizeof(g_reset_indirect_cs),    g_reset_indirect_cs_spv,    sizeof(g_reset_indirect_cs_spv));
+    sc.cs_cull           = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_cull_indirect",  TR_SHADER_BYTES(ctx, g_cull_cs));
+    sc.cs_cull_pass2     = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_cull_pass2",     TR_SHADER_BYTES(ctx, g_cull_pass2_cs));
+    sc.cs_hiz_mip0       = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_hiz_mip0",       TR_SHADER_BYTES(ctx, g_hiz_mip0_cs));
+    sc.cs_hiz_down       = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_hiz_down",       TR_SHADER_BYTES(ctx, g_hiz_down_cs));
+    sc.cs_pmrem          = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_bake_pmrem",     TR_SHADER_BYTES(ctx, g_pmrem_cs));
+    sc.vs_shadow         = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_shadow",         TR_SHADER_BYTES(ctx, g_shadow_vs));
+    sc.vs_shadow_skinned = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_shadow_skinned", TR_SHADER_BYTES(ctx, g_shadow_skinned_vs));
+    sc.vs_shadow_pbr     = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_shadow_pbr",     TR_SHADER_BYTES(ctx, g_shadow_pbr_vs));
+    sc.vs_sky            = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_sky",            TR_SHADER_BYTES(ctx, g_sky_vs));
+    sc.fs_sky            = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_sky",            TR_SHADER_BYTES(ctx, g_sky_fs));
+    sc.vs_pbr            = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_pbr",            TR_SHADER_BYTES(ctx, g_pbr_vs));
+    sc.vs_pbr_skinned    = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_pbr_skinned",    TR_SHADER_BYTES(ctx, g_pbr_skinned_vs));
+    sc.fs_pbr            = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_pbr",            TR_SHADER_BYTES(ctx, g_pbr_fs));
+    sc.vs_pbr_ext        = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_pbr_ext",        TR_SHADER_BYTES(ctx, g_pbr_ext_vs));
+    sc.fs_pbr_ext        = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_pbr_ext",        TR_SHADER_BYTES(ctx, g_pbr_ext_fs));
+    sc.fs_pbr_foliage    = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_pbr_foliage",    TR_SHADER_BYTES(ctx, g_pbr_foliage_fs));
+    sc.vs_vfx            = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_vfx",            TR_SHADER_BYTES(ctx, g_vfx_vs));
+    sc.fs_vfx            = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_vfx",            TR_SHADER_BYTES(ctx, g_vfx_fs));
+    sc.vs_alpha          = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_alpha",          TR_SHADER_BYTES(ctx, g_alpha_vs));
+    sc.fs_alpha          = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_alpha",          TR_SHADER_BYTES(ctx, g_alpha_fs));
+    sc.vs_alpha_inst     = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_alpha_inst",     TR_SHADER_BYTES(ctx, g_alpha_inst_vs));
+    sc.fs_alpha_inst     = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_alpha_inst",     TR_SHADER_BYTES(ctx, g_alpha_inst_fs));
+    sc.vs_line           = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_line",           TR_SHADER_BYTES(ctx, g_line_vs));
+    sc.fs_line           = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_line",           TR_SHADER_BYTES(ctx, g_line_fs));
+    sc.cs_gtao           = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_gtao",           TR_SHADER_BYTES(ctx, g_gtao_cs));
+    sc.cs_gtao_blur      = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_gtao_blur",      TR_SHADER_BYTES(ctx, g_gtao_blur_cs));
+    sc.cs_bloom          = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_bloom",          TR_SHADER_BYTES(ctx, g_bloom_cs));
+    sc.cs_linear_depth   = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_linear_depth",   TR_SHADER_BYTES(ctx, g_linear_depth_cs));
+    sc.cs_taau           = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_taau",           TR_SHADER_BYTES(ctx, g_taau_cs));
+    sc.cs_rcas           = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_rcas",           TR_SHADER_BYTES(ctx, g_rcas_cs));
+    sc.cs_luma_hist      = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_luma_histogram", TR_SHADER_BYTES(ctx, g_luma_hist_cs));
+    sc.cs_luma_adapt     = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_luma_adapt",     TR_SHADER_BYTES(ctx, g_luma_adapt_cs));
+    sc.vs_post           = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_post",           TR_SHADER_BYTES(ctx, g_post_vs));
+    sc.fs_post           = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_post",           TR_SHADER_BYTES(ctx, g_post_fs));
+    sc.vs_overlay        = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_overlay",        TR_SHADER_BYTES(ctx, g_overlay_vs));
+    sc.fs_overlay        = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_overlay",        TR_SHADER_BYTES(ctx, g_overlay_fs));
+    sc.vs_ui_vector        = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_ui_vector",        TR_SHADER_BYTES(ctx, g_ui_vector_vs));
+    sc.fs_ui_vector        = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_ui_vector",        TR_SHADER_BYTES(ctx, g_ui_vector_fs));
+    sc.cs_mdi_pack_meshlet = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_mdi_pack_meshlet", TR_SHADER_BYTES(ctx, g_mdi_pack_meshlet_cs));
+    sc.cs_vrs_rate         = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_vrs_rate_image",   TR_SHADER_BYTES(ctx, g_vrs_rate_cs));
+    sc.cs_interp_instances = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_interp_instances", TR_SHADER_BYTES(ctx, g_interp_instances_cs));
+    sc.vs_entity_ao        = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_entity_ground_ao", TR_SHADER_BYTES(ctx, g_entity_ao_vs));
+    sc.fs_entity_ao        = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_entity_ground_ao", TR_SHADER_BYTES(ctx, g_entity_ao_fs));
+    sc.vs_entity_hud       = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_entity_hud_gpu",   TR_SHADER_BYTES(ctx, g_entity_hud_vs));
+    sc.fs_entity_hud       = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_entity_hud_gpu",   TR_SHADER_BYTES(ctx, g_entity_hud_fs));
+    sc.vs_ui_composite     = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_ui_composite",     TR_SHADER_BYTES(ctx, g_ui_composite_vs));
+    sc.fs_ui_composite     = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_ui_composite",     TR_SHADER_BYTES(ctx, g_ui_composite_fs));
+    sc.cs_reset_indirect   = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_reset_indirect",   TR_SHADER_BYTES(ctx, g_reset_indirect_cs));
 
     if (!sc.cs_cull || !sc.cs_cull_pass2 || !sc.cs_hiz_mip0 || !sc.cs_hiz_down || !sc.cs_pmrem ||
         !sc.vs_shadow || !sc.vs_shadow_skinned || !sc.vs_shadow_pbr ||
@@ -4285,17 +4292,17 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     }
 
     if (ctx.caps.mesh_shader_tier >= 10u) {
-        sc.as_meshlet         = mk_sh(nvrhi::ShaderType::Amplification, "as_meshlet_cull",    g_meshlet_as,         sizeof(g_meshlet_as),         g_meshlet_as_spv,         sizeof(g_meshlet_as_spv));
-        sc.ms_pbr_meshlet     = mk_sh(nvrhi::ShaderType::Mesh,          "ms_pbr_meshlet",     g_meshlet_pbr_ms,     sizeof(g_meshlet_pbr_ms),     g_meshlet_pbr_ms_spv,     sizeof(g_meshlet_pbr_ms_spv));
-        sc.ms_pbr_ext_meshlet = mk_sh(nvrhi::ShaderType::Mesh,          "ms_pbr_ext_meshlet", g_meshlet_pbr_ext_ms, sizeof(g_meshlet_pbr_ext_ms), g_meshlet_pbr_ext_ms_spv, sizeof(g_meshlet_pbr_ext_ms_spv));
-        sc.ms_vbuf_rigid      = mk_sh(nvrhi::ShaderType::Mesh,          "ms_vbuf_rigid",      g_vbuf_rigid_ms,      sizeof(g_vbuf_rigid_ms),      g_vbuf_rigid_ms_spv,      sizeof(g_vbuf_rigid_ms_spv));
-        sc.ms_vbuf_pbr_ext    = mk_sh(nvrhi::ShaderType::Mesh,          "ms_vbuf_pbr_ext",    g_vbuf_pbr_ext_ms,    sizeof(g_vbuf_pbr_ext_ms),    g_vbuf_pbr_ext_ms_spv,    sizeof(g_vbuf_pbr_ext_ms_spv));
-        sc.ps_vbuf_opaque     = mk_sh(nvrhi::ShaderType::Pixel,         "ps_vbuf_opaque",     g_vbuf_opaque_ps,     sizeof(g_vbuf_opaque_ps),     g_vbuf_opaque_ps_spv,     sizeof(g_vbuf_opaque_ps_spv));
-        sc.ps_vbuf_alpha      = mk_sh(nvrhi::ShaderType::Pixel,         "ps_vbuf_alpha",      g_vbuf_alpha_ps,      sizeof(g_vbuf_alpha_ps),      g_vbuf_alpha_ps_spv,      sizeof(g_vbuf_alpha_ps_spv));
-        sc.cs_vbuf_shade      = mk_sh(nvrhi::ShaderType::Compute,       "cs_vbuffer_shade",   g_vbuf_shade_cs,      sizeof(g_vbuf_shade_cs),      g_vbuf_shade_cs_spv,      sizeof(g_vbuf_shade_cs_spv));
-        sc.cs_vbuf_classify = mk_sh(nvrhi::ShaderType::Compute, "cs_vbuffer_classify", g_vbuf_classify_cs, sizeof(g_vbuf_classify_cs), g_vbuf_classify_cs_spv, sizeof(g_vbuf_classify_cs_spv));
-        sc.cs_vbuf_shade_terrain = mk_sh(nvrhi::ShaderType::Compute, "cs_vbuffer_shade_terrain", g_vbuf_shade_terrain_cs, sizeof(g_vbuf_shade_terrain_cs), g_vbuf_shade_terrain_cs_spv, sizeof(g_vbuf_shade_terrain_cs_spv));
-        sc.cs_vbuf_shade_tiled = mk_sh(nvrhi::ShaderType::Compute, "cs_vbuffer_shade_tiled", g_vbuf_shade_tiled_cs, sizeof(g_vbuf_shade_tiled_cs), g_vbuf_shade_tiled_cs_spv, sizeof(g_vbuf_shade_tiled_cs_spv));
+        sc.as_meshlet         = create_dual_shader(ctx, nvrhi::ShaderType::Amplification, "as_meshlet_cull",    TR_SHADER_BYTES(ctx, g_meshlet_as));
+        sc.ms_pbr_meshlet     = create_dual_shader(ctx, nvrhi::ShaderType::Mesh,          "ms_pbr_meshlet",     TR_SHADER_BYTES(ctx, g_meshlet_pbr_ms));
+        sc.ms_pbr_ext_meshlet = create_dual_shader(ctx, nvrhi::ShaderType::Mesh,          "ms_pbr_ext_meshlet", TR_SHADER_BYTES(ctx, g_meshlet_pbr_ext_ms));
+        sc.ms_vbuf_rigid      = create_dual_shader(ctx, nvrhi::ShaderType::Mesh,          "ms_vbuf_rigid",      TR_SHADER_BYTES(ctx, g_vbuf_rigid_ms));
+        sc.ms_vbuf_pbr_ext    = create_dual_shader(ctx, nvrhi::ShaderType::Mesh,          "ms_vbuf_pbr_ext",    TR_SHADER_BYTES(ctx, g_vbuf_pbr_ext_ms));
+        sc.ps_vbuf_opaque     = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,         "ps_vbuf_opaque",     TR_SHADER_BYTES(ctx, g_vbuf_opaque_ps));
+        sc.ps_vbuf_alpha      = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,         "ps_vbuf_alpha",      TR_SHADER_BYTES(ctx, g_vbuf_alpha_ps));
+        sc.cs_vbuf_shade      = create_dual_shader(ctx, nvrhi::ShaderType::Compute,       "cs_vbuffer_shade",   TR_SHADER_BYTES(ctx, g_vbuf_shade_cs));
+        sc.cs_vbuf_classify = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_vbuffer_classify", TR_SHADER_BYTES(ctx, g_vbuf_classify_cs));
+        sc.cs_vbuf_shade_terrain = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_vbuffer_shade_terrain", TR_SHADER_BYTES(ctx, g_vbuf_shade_terrain_cs));
+        sc.cs_vbuf_shade_tiled = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_vbuffer_shade_tiled", TR_SHADER_BYTES(ctx, g_vbuf_shade_tiled_cs));
     }
 
     // 6. Input Layouts
@@ -5731,6 +5738,7 @@ uint32_t tr_rhi_render_scene_present(
         return 1u;
     }
 
+#ifdef _WIN32
     if (!ctx->swapchain) {
         return 0u;
     }
@@ -5826,6 +5834,9 @@ uint32_t tr_rhi_render_scene_present(
         stats_out->status = 0u;
     }
     return 1u;
+#else
+    return 0u;
+#endif
 }
 
 uint32_t tr_rhi_bench_scene_gpu(
@@ -6735,6 +6746,7 @@ uint32_t tr_rhi_render_free_frame(
         return 1u;
     }
 
+#ifdef _WIN32
     if (!ctx->swapchain) return 0u;
 
     threert_rhi::wait_frame_latency_fence(*ctx);
@@ -6825,6 +6837,9 @@ uint32_t tr_rhi_render_free_frame(
         stats_out->status = 0u;
     }
     return 1u;
+#else
+    return 0u;
+#endif
 }
 
 // ============================================================================
@@ -6906,9 +6921,7 @@ uint32_t tr_rhi_configure_phase16(uint64_t handle, const TrRhiPhase16Config *cfg
     next.icon_cutoff_max_radius = std::clamp(next.icon_cutoff_max_radius, 1.0f, 250.0f);
 
     sc.phase16_cfg = next;
-#ifdef _WIN32
     sc.placed_tex_pool.set_enabled(next.placed_tex_pool_enabled != 0u);
-#endif
     sc.hitch.enabled      = (next.hitch_profiler_enabled != 0u);
     sc.hitch.log_stderr   = (next.hitch_log_stderr != 0u);
     sc.hitch.threshold_ms = next.hitch_threshold_ms;
@@ -6925,7 +6938,6 @@ uint32_t tr_rhi_phase16_stats(uint64_t handle, TrRhiPhase16Stats *stats_out) {
     }
     auto &sc = *ctx->scene;
     auto &st = sc.phase16_stats;
-#ifdef _WIN32
     const auto ps = sc.placed_tex_pool.stats();
     st.placed_tex_pool_active  = sc.placed_tex_pool.is_enabled() ? 1u : 0u;
     st.placed_tex_heaps        = ps.heap_count;
@@ -6935,16 +6947,6 @@ uint32_t tr_rhi_phase16_stats(uint64_t handle, TrRhiPhase16Stats *stats_out) {
     st.placed_tex_fallbacks    = ps.committed_fallbacks;
     st.placed_tex_used_mb      = static_cast<uint32_t>((ps.used_bytes + (512ull * 1024ull)) / (1024ull * 1024ull));
     st.placed_tex_cap_mb       = static_cast<uint32_t>(ps.capacity_bytes / (1024ull * 1024ull));
-#else
-    st.placed_tex_pool_active  = 0u;
-    st.placed_tex_heaps        = 0u;
-    st.placed_tex_live_allocs  = 0u;
-    st.placed_tex_total_allocs = 0u;
-    st.placed_tex_total_frees  = 0u;
-    st.placed_tex_fallbacks    = 0u;
-    st.placed_tex_used_mb      = 0u;
-    st.placed_tex_cap_mb       = 0u;
-#endif
     st.deferred_pending           = static_cast<uint32_t>(sc.deferred_release.pending_count());
     st.deferred_total_queued      = static_cast<uint32_t>(sc.deferred_release.total_queued);
     st.deferred_total_freed       = static_cast<uint32_t>(sc.deferred_release.total_freed);

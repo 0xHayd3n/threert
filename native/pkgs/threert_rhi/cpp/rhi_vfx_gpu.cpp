@@ -2,10 +2,12 @@
 #include "rhi_internal.h"
 #include "rhi_pso_parallel.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_gpu_vfx_emit_cs_dxil.h"
 #include "g_gpu_vfx_sim_cs_dxil.h"
 #include "g_gpu_vfx_draw_vs_dxil.h"
 #include "g_gpu_vfx_draw_fs_dxil.h"
+#endif
 
 #include "g_gpu_vfx_emit_cs_spv.h"
 #include "g_gpu_vfx_sim_cs_spv.h"
@@ -143,10 +145,10 @@ bool init_gpu_vfx_system(RhiContext &ctx) {
         ctx.device->waitForIdle();
     }
 
-    v.cs_emit = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_gpu_vfx_emit", g_gpu_vfx_emit_cs, sizeof(g_gpu_vfx_emit_cs), g_gpu_vfx_emit_cs_spv, sizeof(g_gpu_vfx_emit_cs_spv));
-    v.cs_sim  = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_gpu_vfx_sim",  g_gpu_vfx_sim_cs,  sizeof(g_gpu_vfx_sim_cs),  g_gpu_vfx_sim_cs_spv,  sizeof(g_gpu_vfx_sim_cs_spv));
-    v.vs_draw = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_gpu_vfx_draw", g_gpu_vfx_draw_vs, sizeof(g_gpu_vfx_draw_vs), g_gpu_vfx_draw_vs_spv, sizeof(g_gpu_vfx_draw_vs_spv));
-    v.fs_draw = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_gpu_vfx_draw", g_gpu_vfx_draw_fs, sizeof(g_gpu_vfx_draw_fs), g_gpu_vfx_draw_fs_spv, sizeof(g_gpu_vfx_draw_fs_spv));
+    v.cs_emit = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_gpu_vfx_emit", TR_SHADER_BYTES(ctx, g_gpu_vfx_emit_cs));
+    v.cs_sim  = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_gpu_vfx_sim",  TR_SHADER_BYTES(ctx, g_gpu_vfx_sim_cs));
+    v.vs_draw = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_gpu_vfx_draw", TR_SHADER_BYTES(ctx, g_gpu_vfx_draw_vs));
+    v.fs_draw = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_gpu_vfx_draw", TR_SHADER_BYTES(ctx, g_gpu_vfx_draw_fs));
     if (!v.cs_emit || !v.cs_sim || !v.vs_draw || !v.fs_draw) {
         sc.gpu_vfx.reset();
         return false;

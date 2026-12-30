@@ -1,6 +1,6 @@
 # three.rt (`3RT`) — Native Blood & DX12 / Vulkan 1.3 RHI Workspace
 
-Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc`; Linux is experimental and incomplete) forming the desktop runtime of **`three.rt` (`3RT`)** (paired with the `three-rattle` web/WASM package). Workspace packages use the `threert_*` prefix for clean Blood module and C-ABI linkage.
+Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` DX12/Vulkan 1.3 + `x86_64-unknown-linux-gnu` Vulkan 1.3 SPIR-V RHI & Jolt) forming the desktop runtime of **`three.rt` (`3RT`)** (paired with the `three-rattle` web/WASM package). Workspace packages use the `threert_*` prefix for clean Blood module and C-ABI linkage.
 
 > **100% Game-Agnostic:** Every package under `native/pkgs/` is strictly reusable engine infrastructure with zero game-specific logic, assets, or hardcoded local paths.
 
@@ -10,12 +10,12 @@ Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc`; Li
 
 | Package | Responsibility |
 | --- | --- |
-| `threert_rhi` | Primary native **3RT RHI** over NVIDIA NVRHI (**18 C++20 modules, 6 core headers, 123 HLSL SM 6.6 entry points dual-compiled to DXIL + Vulkan 1.3 SPIR-V**): DirectX 12 Agility SDK + DXR 1.1 & Vulkan 1.3; bindless descriptor heaps (16,384 meshes/textures); **65,536-instance** GPU-driven MDI pipeline with GPU TRS pose interpolation (`interp_instances.hlsl`), GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX & 512 GPU-emitted bolt point lights; **zero-hitch DX12 core** (64 MiB `ID3D12Heap` Placed Texture Heap Pool, `<= 1.0 ms/frame` Deferred Release Graveyard, `~7 ns` `rdtsc` hitch-bucket profiler, dirty-span ring SSBO updater, parallel PSO compilation); Visibility Buffer (V-Buffer), Virtual Shadow Maps (4 × 4K virtual clipmaps), Clustered Forward+ (4,096 lights + projected decals), 2-cascade Brixel GI, ReSTIR DI/GI, GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, VRS; **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, NVIDIA Reflex, OptiScaler/MFG-Unlocker interop, HUD-less color + isolated UI overlay split via `ui_composite.hlsl`); **GPU Compute BC7 Mode 5/6 auto-transcoder** (`bc7_encode.hlsl`, 4× VRAM reduction + async DirectStorage GDeflate cache readback); **GPU Compute 2-bone skeletal IK** (2,048 chains with crater-map lookup) & **GPU SDF + Surface Nets** organic mesh generator with 4-bone capsule skin baking (`sdf_surfacenets.hlsl`); **2-level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`) + **32,768-instance GPU Compute Flora** (`flora_scatter.hlsl`); GPU-projected entity HUD SSBO & soft ground AO plates (`entity_overlay.hlsl`); DirectStorage 1.4.0 GPU GDeflate streaming; volumetric clouds & 3D galaxy raymarching |
+| `threert_rhi` | Primary native **3RT RHI** over NVIDIA NVRHI (**18 C++20 modules, 7 headers incl. `rhi_linux.h`, 128 HLSL SM 6.6 entry points dual-compiled to DXIL + Vulkan 1.3 SPIR-V on Windows and SPIR-V-only on Linux**): DirectX 12 Agility SDK + DXR 1.1 & cross-platform Vulkan 1.3; bindless descriptor heaps (16,384 meshes/textures); **65,536-instance** GPU-driven MDI pipeline with GPU TRS pose interpolation (`interp_instances.hlsl`), GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX & 512 GPU-emitted bolt point lights; **zero-hitch DX12 core** (64 MiB `ID3D12Heap` Placed Texture Heap Pool, `<= 1.0 ms/frame` Deferred Release Graveyard, `~7 ns` `rdtsc` hitch-bucket profiler, dirty-span ring SSBO updater, parallel PSO compilation); Visibility Buffer (V-Buffer), Virtual Shadow Maps (4 × 4K virtual clipmaps), Clustered Forward+ (4,096 lights + projected decals), 2-cascade Brixel GI, ReSTIR DI/GI, GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, VRS; **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, NVIDIA Reflex, OptiScaler/MFG-Unlocker interop, HUD-less color + isolated UI overlay split via `ui_composite.hlsl`); **GPU Compute BC7 Mode 5/6 auto-transcoder** (`bc7_encode.hlsl`, 4× VRAM reduction + async DirectStorage GDeflate cache readback); **GPU Compute 2-bone skeletal IK** (2,048 chains with crater-map lookup) & **GPU SDF + Surface Nets** organic mesh generator with 4-bone capsule skin baking (`sdf_surfacenets.hlsl`); **2-level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`) + **32,768-instance GPU Compute Flora** (`flora_scatter.hlsl`); GPU-projected entity HUD SSBO & soft ground AO plates (`entity_overlay.hlsl`); DirectStorage 1.4.0 GPU GDeflate streaming; volumetric clouds & 3D galaxy raymarching |
 | `threert_wgpu` | Typed Blood bindings over `wgpu-native` (fallback DX12/Vulkan renderer with PBR texture arrays, procedural skyboxes, volumetric VFX, compute bloom, and AgX/ACES tonemapping) |
 | `threert_gpu` | High-level `RhiEngineRenderer` / `EngineRenderer`, procedural geometry generators (`mesh_uv_sphere`, `mesh_wedge_hull`, `mesh_torus_ring`, `mesh_terrain_pad`), and frame benchmarking |
 | `threert_math` | SIMD-friendly `Vec3`, `Quat`, `Mat4`, `Aabb`, `Frustum`, deterministic RNG & transforms |
 | `threert_cull` | Batch frustum culling & bounding-sphere visibility compaction |
-| `threert_scene` | Structure-of-Arrays (`SoaScene`) hierarchy, dynamic instance packing, orbit/free `Camera`, and point lights |
+| `threert_scene` | Structure-of-Arrays (`SoaScene`) hierarchy with sparse dirty-pruned `TransformGraph3D`, terrain-conforming decals (`decal.blood`), camera-facing 3D ribbons (`ribbon.blood`), deterministic `"FRPL"` v1 binary replays & RGBA8 golden-frame `image_diff_rgba8` (`replay.blood`), dynamic instance packing, orbit/free `Camera`, and point lights |
 | `threert_rig` | Hierarchical skeletal skinning & posed vertex evaluation |
 | `threert_atmosphere` | Pure-Blood Bruneton atmospheric scattering LUTs and orbital horizon helpers |
 | `threert_assets` | Pure-Blood decoders & VFS: DDS (BC1–BC5/DX10/uncompressed), TGA, HDR RGBE, archive `pread` VFS, skeletal model/clip parsers (GLB, ALO, ALA), heightfield terrain meshes (TED, TRM), BPK1, MEG, and XML |
@@ -69,8 +69,25 @@ python ..\benchmarks\render-native-gif.py  # Pillow + FFmpeg on PATH
 
 The benchmark requires a Windows desktop session and hardware supporting both DX12 and Vulkan 1.3 ray queries. The 25k/65k tests render to a hidden HWND swapchain and verify 60 free frames, active GPU interpolation and four distinct hardware timer samples per workload. The RT and terrain tests render offscreen. `gpu_ms` is hardware timestamp time, `cpu_submit_ms` is host recording/submission and `wall_ms` includes GPU completion (plus readback, validation and the upload call for SDF). CPU-only timings are not GPU kernel latencies.
 
-### Linux (`Vulkan 1.3`) — experimental / incomplete
+### Linux / SteamOS (`x86_64-unknown-linux-gnu` · Vulkan 1.3 SPIR-V)
 
-[build-linux.sh](build-linux.sh) describes the intended Linux/SteamOS targets, not a working end-to-end build. Win32 and D3D12 includes and types still need to be isolated from the shared RHI. The Vulkan benchmark above runs on Windows, not Linux.
+All 18 `threert_rhi` C++20 modules are isolated from Win32/D3D12/Windows vendor SDK headers via `#ifdef _WIN32` guards, default to SPIR-V-only compilation (`-DTHREERT_BUILD_DXIL=OFF`, optionally accepting `-DTHREERT_PREBUILT_SHADERS_DIR=<dir>`), dynamically load `libvulkan.so.1` (`dlopen`), and bundle into a relocatable `pkgs/threert_rhi/lib/libthreert_rhi.a` preserving all `153/153` `tr_rhi_*` C ABI exports and `77` struct layouts.
 
-From the repository root, `npm test` checks the JavaScript/WebGPU suite, native benchmark telemetry and local path hygiene for the npm release and native bootstrap files, including `patches/`.
+```bash
+# Build relocatable Vulkan 1.3 RHI archive & Jolt Physics archive (Ubuntu 24.04 / SteamOS)
+bash native/build-linux.sh rhi Release -DDXC_EXECUTABLE=<dxc-bin>
+bash native/build-linux.sh jolt Release
+
+# Run headless Mesa Lavapipe Vulkan 1.3 determinism smoke test
+g++ -std=c++20 -O2 -Wall -Wextra -I native/pkgs/threert_rhi/cpp \
+  native/tools/lavapipe_smoke.cpp native/pkgs/threert_rhi/lib/libthreert_rhi.a \
+  -ldl -lpthread -o native/out/lavapipe_smoke
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json native/out/lavapipe_smoke --size 64
+```
+
+**Verification boundary (honest scope):**
+- **Verified locally (WSL Ubuntu GCC 13 & Clang 18 + Mesa Lavapipe `llvmpipe`, Vulkan 1.3 backend):** All 18 RHI C++20 modules compile with `0` warnings; relocatable `libthreert_rhi.a` and `libthreert_jolt.a` build cleanly; headless 64×64 compute, draw, readback, scene rendering, bindless upload, meshlet probe, X11 presentation, and shutdown pass. Automated CI runs on `ubuntu-24.04` in [../.github/workflows/native-linux-vulkan.yml](../.github/workflows/native-linux-vulkan.yml).
+- **Untested locally:** Wayland presentation, physical Linux / Steam Deck GPU hardware, and full Blood Linux `threert_app` linking.
+- **Tier 2 Experimental Shim Contracts (`native/c_shared/`):** See [c_shared/README.md](c_shared/README.md). `tr_spsc_audio.h` is mirrored byte-for-byte into `pkgs/threert_audio/c/tr_spsc_audio.h` (`npm run check:shims`); `tr_macos_platform.h` and `tr_android_platform.h` are compile-only ABI contracts untested on Apple Silicon or Android hardware.
+
+From the repository root, `npm test` checks the JavaScript/WebGPU suite, native ABI & Blood sync, `native/c_shared/` SHA-256 shim parity, native benchmark telemetry, and local path hygiene for the npm release and native bootstrap files, including `patches/`.

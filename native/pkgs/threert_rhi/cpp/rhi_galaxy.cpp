@@ -6,12 +6,14 @@
 #include "rhi_internal.h"
 #include "rhi_pso_parallel.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_galaxy_vol_cs_dxil.h"
 #include "g_galaxy_stars_cs_dxil.h"
 #include "g_galaxy_vol_vs_dxil.h"
 #include "g_galaxy_vol_fs_dxil.h"
 #include "g_galaxy_stars_vs_dxil.h"
 #include "g_galaxy_stars_fs_dxil.h"
+#endif
 
 #include "g_galaxy_vol_cs_spv.h"
 #include "g_galaxy_stars_cs_spv.h"
@@ -93,18 +95,13 @@ bool init_galaxy_renderer(RhiContext &ctx) {
 
     std::unique_ptr<GalaxyState, GalaxyDeleter> gs(new GalaxyState());
 
-    auto mk_sh = [&](nvrhi::ShaderType ty, const char *entry,
-                     const unsigned char *dxil, size_t dxil_sz,
-                     const unsigned char *spv, size_t spv_sz) {
-        return create_dual_shader(ctx, ty, entry, dxil, dxil_sz, spv, spv_sz);
-    };
 
-    gs->cs_vol   = mk_sh(nvrhi::ShaderType::Compute, "cs_galaxy_volume", g_galaxy_vol_cs,   sizeof(g_galaxy_vol_cs),   g_galaxy_vol_cs_spv,   sizeof(g_galaxy_vol_cs_spv));
-    gs->cs_stars = mk_sh(nvrhi::ShaderType::Compute, "cs_galaxy_stars",  g_galaxy_stars_cs, sizeof(g_galaxy_stars_cs), g_galaxy_stars_cs_spv, sizeof(g_galaxy_stars_cs_spv));
-    gs->vs_vol   = mk_sh(nvrhi::ShaderType::Vertex,  "vs_galaxy_vol",    g_galaxy_vol_vs,   sizeof(g_galaxy_vol_vs),   g_galaxy_vol_vs_spv,   sizeof(g_galaxy_vol_vs_spv));
-    gs->fs_vol   = mk_sh(nvrhi::ShaderType::Pixel,   "fs_galaxy_vol",    g_galaxy_vol_fs,   sizeof(g_galaxy_vol_fs),   g_galaxy_vol_fs_spv,   sizeof(g_galaxy_vol_fs_spv));
-    gs->vs_stars = mk_sh(nvrhi::ShaderType::Vertex,  "vs_galaxy_stars",  g_galaxy_stars_vs, sizeof(g_galaxy_stars_vs), g_galaxy_stars_vs_spv, sizeof(g_galaxy_stars_vs_spv));
-    gs->fs_stars = mk_sh(nvrhi::ShaderType::Pixel,   "fs_galaxy_stars",  g_galaxy_stars_fs, sizeof(g_galaxy_stars_fs), g_galaxy_stars_fs_spv, sizeof(g_galaxy_stars_fs_spv));
+    gs->cs_vol   = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_galaxy_volume", TR_SHADER_BYTES(ctx, g_galaxy_vol_cs));
+    gs->cs_stars = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_galaxy_stars",  TR_SHADER_BYTES(ctx, g_galaxy_stars_cs));
+    gs->vs_vol   = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_galaxy_vol",    TR_SHADER_BYTES(ctx, g_galaxy_vol_vs));
+    gs->fs_vol   = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_galaxy_vol",    TR_SHADER_BYTES(ctx, g_galaxy_vol_fs));
+    gs->vs_stars = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "vs_galaxy_stars",  TR_SHADER_BYTES(ctx, g_galaxy_stars_vs));
+    gs->fs_stars = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "fs_galaxy_stars",  TR_SHADER_BYTES(ctx, g_galaxy_stars_fs));
     if (!gs->cs_vol || !gs->cs_stars || !gs->vs_vol || !gs->fs_vol || !gs->vs_stars || !gs->fs_stars) {
         return false;
     }

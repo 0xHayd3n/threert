@@ -3,9 +3,11 @@
 #include "rhi_internal.h"
 #include "rhi_pso_parallel.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_cloud_shadow_cs_dxil.h"
 #include "g_clouds_march_cs_dxil.h"
 #include "g_clouds_comp_cs_dxil.h"
+#endif
 
 #include "g_cloud_shadow_cs_spv.h"
 #include "g_clouds_march_cs_spv.h"
@@ -97,11 +99,11 @@ bool init_phase6_clouds(RhiContext &ctx) {
     }
 
     st->cs_shadow = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_cloud_shadow_map",
-        g_cloud_shadow_cs, sizeof(g_cloud_shadow_cs), g_cloud_shadow_cs_spv, sizeof(g_cloud_shadow_cs_spv));
+        TR_SHADER_BYTES(ctx, g_cloud_shadow_cs));
     st->cs_march  = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_clouds_raymarch",
-        g_clouds_march_cs, sizeof(g_clouds_march_cs), g_clouds_march_cs_spv, sizeof(g_clouds_march_cs_spv));
+        TR_SHADER_BYTES(ctx, g_clouds_march_cs));
     st->cs_comp   = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_clouds_composite",
-        g_clouds_comp_cs, sizeof(g_clouds_comp_cs), g_clouds_comp_cs_spv, sizeof(g_clouds_comp_cs_spv));
+        TR_SHADER_BYTES(ctx, g_clouds_comp_cs));
     if (!st->cs_shadow || !st->cs_march || !st->cs_comp) return false;
 
     // Disjoint per-pass binding layouts so Async Compute NEVER touches Graphics-owned HDR/Depth textures!

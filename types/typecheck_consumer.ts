@@ -66,6 +66,13 @@ import {
   initAudioEngine, isAudioReady, measurePeakRms, mixGainAccumulate,
   type AudioCapabilities, type AudioPeakRms, type AudioPlanarResult,
 } from 'three-rattle/audio';
+import {
+  REPLAY_MAGIC, REPLAY_VERSION, REPLAY_HEADER_BYTES, REPLAY_FRAME_BYTES, REPLAY_FRAME_WORDS,
+  MAX_REPLAY_FRAMES, REPLAY_FLAG_CLOSE, REPLAY_FLAG_GP_CONNECTED, REPLAY_FLAG_GP_POST_DZ,
+  ReplayErrorCode, ReplayDecodeError, ReplayFrame, InputRecorder, InputReplay,
+  replayChecksum64, encodeReplay, decodeReplay, tryDecodeReplay, imageDiff,
+  type ImageDiffResult, type ReplayDecodeResult,
+} from 'three-rattle/replay';
 import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, mulMat4Batch, packTrsMatrices, radixSortU32, stepParticlesSoA } from 'three-rattle/blood';
 import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
 import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
@@ -760,6 +767,26 @@ export function rigExample(device: T.WebGPUDevice | null, encoder: unknown, bone
     damping: Rig.SUSPENSION_PROFILES.tracked.pz, shader: Rig.WEBGPU_ANIM_COMPUTE_WGSL };
 }
 
+export function phase5ReplayAndImageDiffExample() {
+  const rec = new InputRecorder(1234n);
+  const f = ReplayFrame.zero(1 / 60).setKey(4, true).setMouseButton(0, true).setGamepadButton(0, true);
+  f.flags = REPLAY_FLAG_GP_CONNECTED | REPLAY_FLAG_GP_POST_DZ | REPLAY_FLAG_CLOSE;
+  rec.recordFrame(f);
+  const raw: Uint8Array = encodeReplay(rec);
+  const hash: bigint = replayChecksum64(raw);
+  const decoded: InputReplay = decodeReplay(raw);
+  const tried: ReplayDecodeResult = tryDecodeReplay(raw);
+  const diff: ImageDiffResult = imageDiff(new Uint8Array(16), new Uint8Array(16), 2, 2, {
+    channelTolerance: 1, maxMismatchRatio: 0, minPsnrDb: 40, writeDiff: true,
+  });
+  const err = new ReplayDecodeError(ReplayErrorCode.TRUNCATED);
+  return {
+    magic: REPLAY_MAGIC, version: REPLAY_VERSION, hdr: REPLAY_HEADER_BYTES,
+    frameBytes: REPLAY_FRAME_BYTES, frameWords: REPLAY_FRAME_WORDS, maxFrames: MAX_REPLAY_FRAMES,
+    hash, decoded, tried, diff, errCode: err.code,
+  };
+}
+
 export async function physicsSubpathExample(mesh: Mesh) {
   await initPhysicsEngine();
   const ready: boolean = isPhysicsReady();
@@ -912,6 +939,8 @@ function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   type MeshToolsScene = typeof import('three-rattle/mesh-tools').Scene;
   // @ts-expect-error Audio does not export Scene.
   type AudioScene = typeof import('three-rattle/audio').Scene;
+  // @ts-expect-error Replay does not export Scene.
+  type ReplayScene = typeof import('three-rattle/replay').Scene;
   // @ts-expect-error Unsupported rotation order.
   new T.Euler(0, 0, 0, 'XXZ');
   // @ts-expect-error A typed uniform retains the value kind.

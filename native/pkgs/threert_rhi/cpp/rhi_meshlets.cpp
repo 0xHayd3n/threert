@@ -346,7 +346,7 @@ void build_cluster_lod_dag_cpu(
             simp_local.resize(src_idx_cnt);
             float rel_err = 0.0f;
             const bool is_whole_mesh = (grp_members.size() == total_cur);
-            const unsigned int simp_opts = is_whole_mesh ? 0u : meshopt_SimplifyLockBorder;
+            const unsigned int simp_opts = is_whole_mesh ? 0u : static_cast<unsigned>(meshopt_SimplifyLockBorder);
             const size_t out_idx_cnt = meshopt_simplify(
                 simp_local.data(),
                 local_tris.data(),
@@ -575,7 +575,7 @@ bool ensure_mega_capacity(RhiContext &ctx, GrowableMegaBuffer &mb, uint32_t need
         cmd->copyBuffer(new_buf, 0u, mb.buf, 0u, static_cast<uint64_t>(mb.count) * mb.stride);
         cmd->close();
         ctx.device->executeCommandList(cmd);
-        if (ctx.frame_fence) {
+        if (ctx.has_frame_fence()) {
             DeferredReleaseEntry dre;
             dre.fence_value = next_retire_fence(ctx);
             dre.buf = std::move(mb.buf);

@@ -1,0 +1,342 @@
+// FRPL v1 format adapted from jonathanperis/fletch@v0.1.0-beta.18,
+// pkg/fletch_core/replay.blood (MIT, Copyright (c) 2026 Jonathan Peris; see NOTICE).
+namespace threert_scene
+
+pub const REPLAY_MAGIC_0: u8 = 0x46u8
+pub const REPLAY_MAGIC_1: u8 = 0x52u8
+pub const REPLAY_MAGIC_2: u8 = 0x50u8
+pub const REPLAY_MAGIC_3: u8 = 0x4Cu8
+pub const REPLAY_VERSION: u32 = 1u32
+pub const REPLAY_HEADER_BYTES: u64 = 20u64
+pub const REPLAY_FRAME_BYTES: u64 = 44u64
+pub const MAX_REPLAY_FRAMES: u32 = 432000u32
+
+pub const REPLAY_FLAG_CLOSE: u8 = 1u8
+pub const REPLAY_FLAG_GP_CONNECTED: u8 = 2u8
+pub const REPLAY_FLAG_GP_POST_DZ: u8 = 4u8
+
+pub const REPLAY_ERR_INVALID_HEADER: i32 = -1i32
+pub const REPLAY_ERR_UNSUPPORTED_VERSION: i32 = -2i32
+pub const REPLAY_ERR_TRUNCATED: i32 = -3i32
+pub const REPLAY_ERR_FRAME_LIMIT: i32 = -4i32
+pub const REPLAY_ERR_INVALID_FRAME: i32 = -5i32
+pub const REPLAY_ERR_OUTPUT_TOO_SMALL: i32 = -6i32
+
+@repr(C, nopad) @derive(Copy, abi.C)
+pub struct ReplayFrame {
+    pub dt: f32
+    pub mouse_x: f32 = 0.0f32
+    pub mouse_y: f32 = 0.0f32
+    pub wheel: f32 = 0.0f32
+    pub mouse_buttons: u8 = 0u8
+    pub flags: u8 = 0u8
+    pub gp_buttons: u16 = 0u16
+    pub gp_axis_x: f32 = 0.0f32
+    pub gp_axis_y: f32 = 0.0f32
+    pub key_bits: [u32; 4]
+}
+
+pub fn ReplayFrame.zero(dt: f32) -> ReplayFrame {
+    ReplayFrame { dt, key_bits: [0u32; 4] }
+}
+
+pub fn ReplayFrame.set_key(mut f: ReplayFrame, key_idx: u32, down: bool) {
+    let word = (key_idx >> 5u32).to_u64()
+    if word >= 4u64 { return }
+    let mask = 1u32 << (key_idx & 31u32)
+    let old = f.key_bits[word]
+    f.key_bits[word] = if down { old | mask } else { old & (mask ^ 0xFFFFFFFFu32) }
+}
+
+pub fn ReplayFrame.is_key_down(f: view ReplayFrame, key_idx: u32) -> bool {
+    let word = (key_idx >> 5u32).to_u64()
+    word < 4u64 && (f.key_bits[word] & (1u32 << (key_idx & 31u32))) != 0u32
+}
+
+pub fn ReplayFrame.set_mouse_button(mut f: ReplayFrame, btn: u32, down: bool) {
+    if btn >= 8u32 { return }
+    let mask = 1u8 << btn.to_u8()
+    f.mouse_buttons = if down { f.mouse_buttons | mask } else { f.mouse_buttons & (mask ^ 0xFFu8) }
+}
+
+pub fn ReplayFrame.is_mouse_button_down(f: view ReplayFrame, btn: u32) -> bool {
+    btn < 8u32 && (f.mouse_buttons & (1u8 << btn.to_u8())) != 0u8
+}
+
+@inline
+priv fn replay_finite(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+// Recording and serialization normalize live input. Decoding instead rejects
+// corrupt samples, including negative time steps, before clamping the axes.
+priv fn replay_sanitize(frame: ReplayFrame) -> ReplayFrame {
+    let f = frame
+    f.dt = if f.dt < 0.0f32 { 0.0f32 } else { replay_finite(f.dt) }
+    f.mouse_x = replay_finite(f.mouse_x)
+    f.mouse_y = replay_finite(f.mouse_y)
+    f.wheel = replay_finite(f.wheel)
+    f.gp_axis_x = std.f32.clamp(replay_finite(f.gp_axis_x), -1.0f32, 1.0f32)
+    f.gp_axis_y = std.f32.clamp(replay_finite(f.gp_axis_y), -1.0f32, 1.0f32)
+    f
+}
+
+@inline @overflow(wrap)
+priv fn replay_hash_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ byte.to_u64()) * 0x100000001b3u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn replay_fnv1a_64(bytes: [u8]) -> u64 {
+    let hash = 0xcbf29ce484222325u64
+    for i in 0u64..bytes.len() { hash = replay_hash_byte(hash, bytes[i]) }
+    hash
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replay_write_header(seed: u64, count: u32, mut dst: [u8]) {
+    assert dst.len() >= REPLAY_HEADER_BYTES
+    dst[0] = REPLAY_MAGIC_0
+    dst[1] = REPLAY_MAGIC_1
+    dst[2] = REPLAY_MAGIC_2
+    dst[3] = REPLAY_MAGIC_3
+    std.bytes.store_u32_le_slice(mut dst, 4, REPLAY_VERSION)
+    std.bytes.store_u64_le_slice(mut dst, 8, seed)
+    std.bytes.store_u32_le_slice(mut dst, 16, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replay_write_frame(frame: ReplayFrame, mut dst: [u8], pos: u64) {
+    assert pos <= dst.len() && pos + REPLAY_FRAME_BYTES <= dst.len()
+    let f = replay_sanitize(frame)
+    std.bytes.store_u32_le_slice(mut dst, pos, std.f32.to_bits(f.dt))
+    std.bytes.store_u32_le_slice(mut dst, pos + 4u64, std.f32.to_bits(f.mouse_x))
+    std.bytes.store_u32_le_slice(mut dst, pos + 8u64, std.f32.to_bits(f.mouse_y))
+    std.bytes.store_u32_le_slice(mut dst, pos + 12u64, std.f32.to_bits(f.wheel))
+    dst[pos + 16u64] = f.mouse_buttons
+    dst[pos + 17u64] = f.flags
+    std.bytes.store_u16_le_slice(mut dst, pos + 18u64, f.gp_buttons)
+    std.bytes.store_u32_le_slice(mut dst, pos + 20u64, std.f32.to_bits(f.gp_axis_x))
+    std.bytes.store_u32_le_slice(mut dst, pos + 24u64, std.f32.to_bits(f.gp_axis_y))
+    for j in 0u64..4u64 {
+        std.bytes.store_u32_le_slice(mut dst, pos + 28u64 + 4u64 * j, f.key_bits[j])
+    }
+}
+
+/// Returns the bytes written, or a negative status without touching the output.
+@budget(max_heap_allocs: 0)
+pub fn replay_encode_into(seed: u64, frames: [ReplayFrame], mut out_bytes: [u8]) -> i32 {
+    if frames.len() > MAX_REPLAY_FRAMES.to_u64() { return REPLAY_ERR_FRAME_LIMIT }
+    let size = REPLAY_HEADER_BYTES + frames.len() * REPLAY_FRAME_BYTES
+    if out_bytes.len() < size { return REPLAY_ERR_OUTPUT_TOO_SMALL }
+    replay_write_header(seed, frames.len().to_u32(), mut out_bytes)
+    for i in 0u64..frames.len() {
+        replay_write_frame(frames[i], mut out_bytes, REPLAY_HEADER_BYTES + i * REPLAY_FRAME_BYTES)
+    }
+    size.to_i32()
+}
+
+/// Checks the full stream length, but not the samples. Both outputs are
+/// committed only on success (status 0), before any owning decoder allocates.
+@budget(max_heap_allocs: 0)
+pub fn replay_decode_header(bytes: [u8], mut out_seed: [u64], mut out_count: [u32]) -> i32 {
+    if bytes.len() < REPLAY_HEADER_BYTES { return REPLAY_ERR_TRUNCATED }
+    if bytes[0] != REPLAY_MAGIC_0 || bytes[1] != REPLAY_MAGIC_1 ||
+       bytes[2] != REPLAY_MAGIC_2 || bytes[3] != REPLAY_MAGIC_3 { return REPLAY_ERR_INVALID_HEADER }
+    if std.bytes.load_u32_le(bytes, 4) != REPLAY_VERSION { return REPLAY_ERR_UNSUPPORTED_VERSION }
+    let count = std.bytes.load_u32_le(bytes, 16)
+    if count > MAX_REPLAY_FRAMES { return REPLAY_ERR_FRAME_LIMIT }
+    let size = REPLAY_HEADER_BYTES + count.to_u64() * REPLAY_FRAME_BYTES
+    if bytes.len() < size { return REPLAY_ERR_TRUNCATED }
+    if bytes.len() != size { return REPLAY_ERR_INVALID_FRAME }
+    if out_seed.len() < 1u64 || out_count.len() < 1u64 { return REPLAY_ERR_OUTPUT_TOO_SMALL }
+    out_seed[0] = std.bytes.load_u64_le(bytes, 8)
+    out_count[0] = count
+    0i32
+}
+
+// Only called with the bounded count from replay_decode_header.
+@budget(max_heap_allocs: 0)
+priv fn replay_decode_frames(bytes: [u8], count: u64, mut dst: [ReplayFrame]) -> i32 {
+    if dst.len() < count { return REPLAY_ERR_OUTPUT_TOO_SMALL }
+    for i in 0u64..count {
+        let pos = REPLAY_HEADER_BYTES + i * REPLAY_FRAME_BYTES
+        assert pos + REPLAY_FRAME_BYTES <= bytes.len()
+        let dt = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos))
+        let mouse_x = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos + 4u64))
+        let mouse_y = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos + 8u64))
+        let wheel = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos + 12u64))
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos + 20u64))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos + 24u64))
+        if !std.f32.is_finite(dt) || dt < 0.0f32 || !std.f32.is_finite(mouse_x) ||
+           !std.f32.is_finite(mouse_y) || !std.f32.is_finite(wheel) ||
+           !std.f32.is_finite(x) || !std.f32.is_finite(y) { return REPLAY_ERR_INVALID_FRAME }
+        let key_bits = [0u32; 4]
+        for j in 0u64..4u64 { key_bits[j] = std.bytes.load_u32_le(bytes, pos + 28u64 + j * 4u64) }
+        dst[i] = ReplayFrame {
+            dt, mouse_x, mouse_y, wheel, key_bits,
+            mouse_buttons: bytes[pos + 16u64], flags: bytes[pos + 17u64],
+            gp_buttons: std.bytes.load_u16_le(bytes, pos + 18u64),
+            gp_axis_x: std.f32.clamp(x, -1.0f32, 1.0f32),
+            gp_axis_y: std.f32.clamp(y, -1.0f32, 1.0f32),
+        }
+    }
+    count.to_i32()
+}
+
+/// Returns the frame count. On error, discard any prefix in out_frames;
+/// out_seed is only committed after the last frame passes validation.
+@budget(max_heap_allocs: 0)
+pub fn replay_decode_into(bytes: [u8], mut out_seed: [u64], mut out_frames: [ReplayFrame]) -> i32 {
+    let seed = [0u64]
+    let count = [0u32]
+    let status = replay_decode_header(bytes, mut seed, mut count)
+    if status < 0i32 { return status }
+    if out_seed.len() < 1u64 { return REPLAY_ERR_OUTPUT_TOO_SMALL }
+    let decoded = replay_decode_frames(bytes, count[0].to_u64(), mut out_frames)
+    if decoded >= 0i32 { out_seed[0] = seed[0] }
+    decoded
+}
+
+pub struct InputReplay {
+    pub version: u32 = REPLAY_VERSION
+    pub seed: u64
+    pub frames: Vec<ReplayFrame>
+    pub cursor: u64 = 0u64
+}
+
+/// Returns (replay, 0) on success or an empty replay and a negative status.
+pub fn InputReplay.from_bytes(bytes: [u8]) -> (InputReplay, i32) {
+    let seed = [0u64]
+    let count = [0u32]
+    let status = replay_decode_header(bytes, mut seed, mut count)
+    if status < 0i32 { return (InputReplay { seed: 0u64, frames: [] }, status) }
+    let n = count[0].to_u64()
+    let frames = Vec.filled<ReplayFrame>(n, ReplayFrame.zero(0.0f32))
+    let decoded = replay_decode_frames(bytes, n, mut frames.view_of_mut())
+    if decoded < 0i32 { return (InputReplay { seed: 0u64, frames: [] }, decoded) }
+    (InputReplay { seed: seed[0], frames: move frames }, 0i32)
+}
+
+/// A manually constructed replay over the limit has no v1 encoding.
+pub fn InputReplay.to_bytes(r: view InputReplay) -> Vec<u8> {
+    let n = r.frames.len()
+    if n > MAX_REPLAY_FRAMES.to_u64() { return [] }
+    let size = REPLAY_HEADER_BYTES + n * REPLAY_FRAME_BYTES
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let written = replay_encode_into(r.seed, r.frames.view_of(), mut bytes.view_of_mut())
+    assert written == size.to_i32()
+    bytes
+}
+
+@budget(max_heap_allocs: 0)
+pub fn InputReplay.next_frame(mut r: InputReplay) -> Option<ReplayFrame> {
+    if r.cursor >= r.frames.len() { return .None }
+    let frame = r.frames[r.cursor]
+    r.cursor = r.cursor + 1u64
+    .Some(frame)
+}
+
+pub fn InputReplay.reset(mut r: InputReplay) { r.cursor = 0u64 }
+pub fn InputReplay.is_finished(r: view InputReplay) -> bool { r.cursor >= r.frames.len() }
+
+/// FNV-1a of the entire v1 stream, independent of the playback cursor. Reuse
+/// one stack record instead of materializing a second copy of the replay.
+@budget(max_heap_allocs: 0)
+pub fn InputReplay.checksum64(r: view InputReplay) -> u64 {
+    let frames = r.frames.view_of()
+    if frames.len() > MAX_REPLAY_FRAMES.to_u64() { return replay_fnv1a_64([]) }
+    let header = [0u8; 20]
+    replay_write_header(r.seed, frames.len().to_u32(), mut header)
+    let hash = replay_fnv1a_64(header)
+    let scratch = [0u8; 44]
+    for i in 0u64..frames.len() {
+        replay_write_frame(frames[i], mut scratch, 0u64)
+        for j in 0u64..REPLAY_FRAME_BYTES { hash = replay_hash_byte(hash, scratch[j]) }
+    }
+    hash
+}
+
+pub struct InputRecorder {
+    pub seed: u64
+    pub frames: Vec<ReplayFrame>
+    pub dropped_frames: u64 = 0u64
+}
+
+pub fn InputRecorder.new(seed: u64) -> InputRecorder { InputRecorder { seed, frames: [] } }
+
+pub fn InputRecorder.with_capacity(seed: u64, cap: u64) -> InputRecorder {
+    InputRecorder { seed, frames: Vec.with_capacity<ReplayFrame>(std.num.min(cap, MAX_REPLAY_FRAMES.to_u64())) }
+}
+
+pub fn InputRecorder.record_frame(mut rec: InputRecorder, frame: ReplayFrame) {
+    if rec.frames.len() >= MAX_REPLAY_FRAMES.to_u64() {
+        let dropped = rec.dropped_frames
+        if dropped < std.u64.MAX { rec.dropped_frames = dropped + 1u64 }
+        return
+    }
+    rec.frames.push(replay_sanitize(frame))
+}
+
+pub fn InputRecorder.finish(move rec: InputRecorder) -> InputReplay {
+    InputReplay { seed: rec.seed, frames: move rec.frames }
+}
+
+@repr(C, nopad) @derive(Copy, Eq, abi.C, abi.Hlsl)
+pub struct ImageDiffMetrics {
+    pub total_pixels: u32 = 0u32
+    pub mismatch_pixels: u32 = 0u32
+    pub max_channel_delta: u32 = 0u32
+    pub valid: u32 = 0u32
+    pub mse: f32 = 0.0f32
+    pub psnr_db: f32 = 0.0f32
+    pub mismatch_ratio: f32 = 0.0f32
+    pub mean_abs_delta: f32 = 0.0f32
+}
+
+/// Tolerance applies only to classification and visualization. All four
+/// channels contribute to the errors. A short diff buffer is left untouched.
+@budget(max_heap_allocs: 0)
+pub fn image_diff_rgba8(a: [u8], b: [u8], width: u32, height: u32, channel_tolerance: u32,
+    mut out_diff_rgba: [u8]) -> ImageDiffMetrics {
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0u64 || pixels > 67108864u64 { return ImageDiffMetrics {} }
+    let size = pixels * 4u64
+    if a.len() < size || b.len() < size { return ImageDiffMetrics {} }
+    let visualize = out_diff_rgba.len() >= size
+    let mismatches = 0u32
+    let max_delta = 0u32
+    let sum_sq = 0u64
+    let sum_abs = 0u64
+    for i in 0u64..pixels {
+        let pos = i * 4u64
+        let end = pos + 4u64
+        assert end <= a.len() && end <= b.len()
+        let peak = 0u8
+        for j in pos..end {
+            let delta = std.i32.abs(a[j].to_i32() - b[j].to_i32()).to_u8()
+            peak = std.num.max(peak, delta)
+            // At most 2^28 channels; even the squared sum is strictly below 2^44.
+            let d = delta.to_u64()
+            sum_abs = sum_abs.wrapping_add(d)
+            sum_sq = sum_sq.wrapping_add(d * d)
+        }
+        max_delta = std.num.max(max_delta, peak.to_u32())
+        let mismatch = peak.to_u32() > channel_tolerance
+        if mismatch { mismatches = mismatches + 1u32 }
+        if visualize {
+            assert end <= out_diff_rgba.len()
+            out_diff_rgba[pos] = if mismatch { 255u8 } else { a[pos] >> 2u8 }
+            out_diff_rgba[pos + 1u64] = if mismatch { std.num.min(255u32, peak.to_u32() * 4u32).to_u8() } else { a[pos + 1u64] >> 2u8 }
+            out_diff_rgba[pos + 2u64] = if mismatch { 32u8 } else { a[pos + 2u64] >> 2u8 }
+            out_diff_rgba[pos + 3u64] = 255u8
+        }
+    }
+    let mse = sum_sq.to_f64() / size.to_f64()
+    ImageDiffMetrics {
+        total_pixels: pixels.to_u32(), mismatch_pixels: mismatches, max_channel_delta: max_delta, valid: 1u32,
+        mse: mse.to_f32(), mean_abs_delta: (sum_abs.to_f64() / size.to_f64()).to_f32(),
+        psnr_db: if sum_sq == 0u64 { 999.0f32 } else { (10.0 * std.f64.log10(65025.0 / mse)).to_f32() },
+        mismatch_ratio: (mismatches.to_f64() / pixels.to_f64()).to_f32(),
+    }
+}

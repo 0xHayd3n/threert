@@ -13,6 +13,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <chrono>
 #endif
 
 namespace threert_rhi {
@@ -40,7 +42,10 @@ inline const char *hitch_bucket_name(uint32_t b) {
 }
 
 inline uint64_t rdtsc_now() {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#ifndef _WIN32
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     return __rdtsc();
 #elif defined(__x86_64__) || defined(__i386__)
     uint32_t lo = 0u, hi = 0u;
@@ -72,8 +77,10 @@ inline double rdtsc_ticks_per_us() {
             const double ratio = static_cast<double>(t1 - t0) / elapsed_us;
             if (ratio > 100.0 && ratio < 20000.0) return ratio;
         }
-#endif
         return 3000.0;
+#else
+        return 1000.0; // steady_clock nanoseconds per microsecond
+#endif
     }();
     return cached;
 }

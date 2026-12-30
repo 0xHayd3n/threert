@@ -126,3 +126,8 @@ test('shared Blood: a changed specialization fails even if its line match percen
   const original = checkBloodSync().find(r => r.wasm === failures[0].wasm);
   assert.equal(failures[0].percent, original.percent);
 });
+
+test('native c_shared shims: canonical headers exist and every package mirror matches by SHA-256', () => {
+  const report = run('tools/sync-shims.mjs', '--check');
+  assert.match(report, /headers present; \d+ mirror\(s\) in sync \(SHA-256\)/);
+});

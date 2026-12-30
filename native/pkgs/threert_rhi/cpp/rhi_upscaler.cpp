@@ -6,6 +6,7 @@
 //   - Built-in HLSL SM 6.6 Temporal Super Resolution (TAAU + RCAS) on 100% of GPUs
 #include "rhi_internal.h"
 
+#ifdef _WIN32
 #include <d3d12.h>
 
 // Official vendored vendor C/C++ headers (types & signatures only — ZERO import library linkage!)
@@ -30,6 +31,7 @@
 #include <xefg_swapchain_d3d12.h>
 #include <xell.h>
 #include <xell_d3d12.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +44,7 @@ namespace threert_rhi {
 
 namespace {
 
+#ifdef _WIN32
 bool file_exists_w(const std::wstring &path) {
     DWORD attrs = GetFileAttributesW(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
@@ -61,6 +64,7 @@ std::wstring parent_dir_w(const std::wstring &path) {
     return (slash != std::wstring::npos) ? path.substr(0, slash) : std::wstring();
 }
 
+#endif
 float halton_seq(uint32_t index, uint32_t base) {
     float f = 1.0f;
     float r = 0.0f;
@@ -73,6 +77,7 @@ float halton_seq(uint32_t index, uint32_t base) {
     return r;
 }
 
+#ifdef _WIN32
 // Reconstructs DX12 right-handed [0,1] perspective matrix in Streamline row-vector layout
 sl::float4x4 make_sl_perspective_zo(float fov_y, float aspect, float z_near, float z_far) {
     float fy = 1.0f / std::tan(std::max(fov_y, 0.05f) * 0.5f);
@@ -428,9 +433,15 @@ struct UpscalerState {
     std::atomic<uint64_t> fg_generated_frames{ 0ull };
 };
 
+#else
+} // namespace
+struct UpscalerState {};
+#endif
+
 SceneState::SceneState() = default;
 SceneState::~SceneState() = default;
 
+#ifdef _WIN32
 std::wstring find_upscaler_dll_path(const wchar_t *dll_name, const wchar_t *dev_subdir) {
     if (!dll_name || !*dll_name) return {};
     std::wstring ed = exe_dir_w();
@@ -733,6 +744,20 @@ uint32_t select_active_upscaler(const RhiContext &ctx, uint32_t requested) {
     return TR_RHI_UPSCALER_TAAU;
 }
 
+#else
+// SPIR-V TAAU + RCAS needs no vendor runtime or interposer state.
+uint32_t upscaler_available_mask(const RhiContext &) { return 1u << TR_RHI_UPSCALER_TAAU; }
+bool init_upscaler_system(RhiContext &ctx) {
+    if (!ctx.scene) return false;
+    ctx.scene->temporal_stats.available_backends = upscaler_available_mask(ctx);
+    return true;
+}
+void shutdown_upscaler_system(RhiContext &) {}
+uint32_t select_active_upscaler(const RhiContext &, uint32_t requested) {
+    return requested == TR_RHI_UPSCALER_OFF ? TR_RHI_UPSCALER_OFF : TR_RHI_UPSCALER_TAAU;
+}
+#endif
+
 void compute_render_resolution(
     uint32_t display_w,
     uint32_t display_h,
@@ -779,6 +804,7 @@ void compute_halton_jitter(
     out_jy = halton_seq(idx, 3u) - 0.5f;
 }
 
+#ifdef _WIN32
 static bool ensure_ffx_context(RhiContext &ctx, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
     auto &u = *ctx.scene->upscaler;
     if (!u.ffx_create || !u.ffx_destroy || !u.ffx_dispatch) return false;
@@ -1056,6 +1082,12 @@ bool configure_upscaler_backend(
     return true;
 }
 
+#else
+bool configure_upscaler_backend(RhiContext &, uint32_t mode, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    return mode == TR_RHI_UPSCALER_OFF || mode == TR_RHI_UPSCALER_TAAU;
+}
+#endif
+
 static void dispatch_builtin_taau_rcas(SceneState &sc, nvrhi::ICommandList *cmd) {
     uint32_t write_idx = sc.taa_history_idx;
     const uint32_t gx = (sc.display_w + 7u) / 8u;
@@ -1076,6 +1108,7 @@ static void dispatch_builtin_taau_rcas(SceneState &sc, nvrhi::ICommandList *cmd)
     sc.taa_history_idx ^= 1u;
 }
 
+#ifdef _WIN32
 static void transition_inputs_for_vendor_sdk(SceneState &sc, nvrhi::ICommandList *cmd,
     nvrhi::ResourceStates input_state = nvrhi::ResourceStates::ShaderResource, bool include_gbuf_nrm = false) {
     // All vendor integrations receive hardware depth, not the linear-depth intermediate.
@@ -1090,6 +1123,8 @@ static void transition_inputs_for_vendor_sdk(SceneState &sc, nvrhi::ICommandList
     cmd->commitBarriers();
 }
 
+#endif
+
 bool dispatch_upscaler_pass(
     RhiContext &ctx,
     nvrhi::ICommandList *cmd,
@@ -1098,14 +1133,14 @@ bool dispatch_upscaler_pass(
     uint32_t &out_active_used)
 {
     auto &sc = *ctx.scene;
-    auto &u = *sc.upscaler;
-
     uint32_t desired = select_active_upscaler(ctx, sc.temporal_cfg.upscaler_mode);
     out_active_used = desired;
     if (desired == TR_RHI_UPSCALER_OFF) {
         return true;
     }
 
+#ifdef _WIN32
+    auto &u = *sc.upscaler;
     ID3D12GraphicsCommandList *d3d_cmd = cmd->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList);
     ID3D12Resource *hdr_res   = sc.hdr_tex->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource);
     ID3D12Resource *depth_res = sc.depth_tex->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource);
@@ -1377,12 +1412,17 @@ bool dispatch_upscaler_pass(
         }
     }
 
+#else
+    (void)sp;
+    (void)reset_history;
+#endif
     // 4. Built-in HLSL SM 6.6 TAAU + RCAS (100% GPU coverage, zero external DLLs, instant fallback!)
     dispatch_builtin_taau_rcas(sc, cmd);
     out_active_used = TR_RHI_UPSCALER_TAAU;
     return true;
 }
 
+#ifdef _WIN32
 bool upscaler_reflex_sleep(RhiContext &ctx) {
     if (!ctx.scene || !ctx.scene->upscaler) return false;
     auto &u = *ctx.scene->upscaler;
@@ -2332,5 +2372,36 @@ void fg_xell_marker(RhiContext &ctx, uint32_t marker_kind, uint64_t frame_idx) {
         : static_cast<uint32_t>(frame_idx & 0xFFFFFFFFu);
     u.xell_add_marker(u.xell_ctx, fid, m);
 }
+
+#else
+bool upscaler_reflex_sleep(RhiContext &) { return false; }
+bool upscaler_reflex_set_fps_cap(RhiContext &, uint32_t) { return false; }
+void upscaler_reflex_marker(RhiContext &, uint32_t, uint64_t) {}
+bool upscaler_reflex_active(const RhiContext &) { return false; }
+bool upscaler_rr_supported(const RhiContext &) { return false; }
+bool upscaler_rr_will_run(const RhiContext &, bool) { return false; }
+void upscaler_invalidate_caches(RhiContext &) {}
+uint32_t upscaler_frame_gen_supported_mask(const RhiContext &) { return 0u; }
+uint32_t upscaler_frame_gen_active(const RhiContext &) { return 0u; }
+void upscaler_sync_nextgen_stats(RhiContext &ctx) {
+    if (ctx.scene) ctx.scene->nextgen_stats.frame_gen_multiplier = 1u;
+}
+uint32_t fg_resolve_desired_backend(const RhiContext &) { return 0u; }
+void fg_before_surface_release(RhiContext &) {}
+void fg_before_swapchain_resize(RhiContext &) {}
+void fg_after_swapchain_resize(RhiContext &) {}
+void fg_destroy_swapchain_proxy(RhiContext &) {}
+bool fg_wants_hudless_ui_split(const RhiContext &) { return false; }
+bool fg_swapchain_composites_ui(const RhiContext &) { return false; }
+void fg_prepare_and_tag_frame(RhiContext &, nvrhi::ICommandList *, const GpuSceneParamsV2 &, bool, nvrhi::ITexture *, bool) {}
+void fg_post_present_sync(RhiContext &, uint64_t, bool, bool) {}
+void fg_sync_phase17_stats(RhiContext &ctx) {
+    if (ctx.scene) ctx.scene->phase17_stats.surface_mode = ctx.surface_mode;
+}
+bool fg_xell_sleep(RhiContext &) { return false; }
+void fg_begin_frame(RhiContext &) {}
+bool fg_xell_set_fps_cap(RhiContext &, uint32_t) { return false; }
+void fg_xell_marker(RhiContext &, uint32_t, uint64_t) {}
+#endif
 
 } // namespace threert_rhi

@@ -1,0 +1,328 @@
+namespace threert_scene
+
+test "abi: FRPL frame and golden-frame metrics have fixed C and shader layouts" {
+    assert std.mem.size_of<ReplayFrame>() == 44 && std.mem.align_of<ReplayFrame>() == 4
+    let frame = abi.C.c_decl(Option<ReplayFrame>.None)
+    assert frame.contains("offsetof(ReplayFrame, dt) == 0,")
+    assert frame.contains("offsetof(ReplayFrame, mouse_x) == 4,")
+    assert frame.contains("offsetof(ReplayFrame, mouse_y) == 8,")
+    assert frame.contains("offsetof(ReplayFrame, wheel) == 12,")
+    assert frame.contains("offsetof(ReplayFrame, mouse_buttons) == 16,")
+    assert frame.contains("offsetof(ReplayFrame, flags) == 17,")
+    assert frame.contains("offsetof(ReplayFrame, gp_buttons) == 18,")
+    assert frame.contains("offsetof(ReplayFrame, gp_axis_x) == 20,")
+    assert frame.contains("offsetof(ReplayFrame, gp_axis_y) == 24,")
+    assert frame.contains("offsetof(ReplayFrame, key_bits) == 28,")
+    assert std.mem.size_of<ImageDiffMetrics>() == 32 && std.mem.align_of<ImageDiffMetrics>() == 4
+    let metrics = abi.C.c_decl(Option<ImageDiffMetrics>.None)
+    assert metrics.contains("offsetof(ImageDiffMetrics, valid) == 12,")
+    assert metrics.contains("offsetof(ImageDiffMetrics, mse) == 16,")
+    assert metrics.contains("offsetof(ImageDiffMetrics, mean_abs_delta) == 28,")
+    assert abi.Hlsl.hlsl_decl(Option<ImageDiffMetrics>.None).contains("float psnr_db;")
+}
+
+priv fn replay_assert_bits(a: ReplayFrame, b: ReplayFrame) {
+    assert std.f32.to_bits(a.dt) == std.f32.to_bits(b.dt)
+    assert std.f32.to_bits(a.mouse_x) == std.f32.to_bits(b.mouse_x)
+    assert std.f32.to_bits(a.mouse_y) == std.f32.to_bits(b.mouse_y)
+    assert std.f32.to_bits(a.wheel) == std.f32.to_bits(b.wheel)
+    assert a.mouse_buttons == b.mouse_buttons && a.flags == b.flags && a.gp_buttons == b.gp_buttons
+    assert std.f32.to_bits(a.gp_axis_x) == std.f32.to_bits(b.gp_axis_x)
+    assert std.f32.to_bits(a.gp_axis_y) == std.f32.to_bits(b.gp_axis_y)
+    for i in 0u64..4u64 { assert a.key_bits[i] == b.key_bits[i] }
+}
+
+test "replay: FRPL v1 byte fixture and independent FNV-1a vectors" {
+    assert replay_fnv1a_64([]) == 0xcbf29ce484222325u64
+    assert replay_fnv1a_64(['f', 'o', 'o', 'b', 'a', 'r']) == 0x85944171f73967e8u64
+    let seed = 0xfedcba9876543210u64
+    let frame = ReplayFrame {
+        dt: 0.5f32, mouse_x: -12.5f32, mouse_y: 3.25f32, wheel: -1.0f32, mouse_buttons: 0x81u8,
+        flags: REPLAY_FLAG_CLOSE | REPLAY_FLAG_GP_CONNECTED | REPLAY_FLAG_GP_POST_DZ,
+        gp_buttons: 0xabcdu16, gp_axis_x: 0.25f32, gp_axis_y: -0.75f32,
+        key_bits: [0x80000001u32, 0x00010002u32, 0xaabbccddu32, 0xf0e0d0c0u32],
+    }
+    let expected: [u8; 64] = [
+        0x46, 0x52, 0x50, 0x4c, 1, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 0, 0, 0,
+        0, 0, 0, 0x3f, 0, 0, 0x48, 0xc1, 0, 0, 0x50, 0x40, 0, 0, 0x80, 0xbf,
+        0x81, 7, 0xcd, 0xab, 0, 0, 0x80, 0x3e, 0, 0, 0x40, 0xbf,
+        1, 0, 0, 0x80, 2, 0, 1, 0, 0xdd, 0xcc, 0xbb, 0xaa, 0xc0, 0xd0, 0xe0, 0xf0,
+    ]
+    let bytes = [0x55u8; 65]
+    assert replay_encode_into(seed, [frame], mut bytes) == 64i32
+    assert bytes[64] == 0x55u8 && std.bytes.eq(bytes[0u64..64u64], expected)
+    assert replay_fnv1a_64(expected) == 0xf9a80c8fd32baac7u64
+    let seeds = [0u64]
+    let counts = [0u32]
+    assert replay_decode_header(expected, mut seeds, mut counts) == 0i32
+    assert seeds[0] == seed && counts[0] == 1u32
+    let out = [ReplayFrame.zero(2.0f32); 2]
+    seeds[0] = 0u64
+    assert replay_decode_into(expected, mut seeds, mut out) == 1i32
+    assert seeds[0] == seed && out[1].dt == 2.0f32
+    replay_assert_bits(out[0], frame)
+}
+
+test "replay: key and mouse bit boundaries ignore out-of-range inputs" {
+    let f = ReplayFrame.zero(1.0f32)
+    for k in 0u32..128u32 { f.set_key(k, true); assert f.is_key_down(k) }
+    for k in 0u32..8u32 { f.set_mouse_button(k, true); assert f.is_mouse_button_down(k) }
+    f.set_key(128, false)
+    f.set_key(0xffffffffu32, false)
+    f.set_mouse_button(8, false)
+    f.set_mouse_button(256, false)
+    assert !f.is_key_down(128) && !f.is_key_down(0xffffffffu32) && !f.is_mouse_button_down(8)
+    assert f.mouse_buttons == 255u8
+    for k in 0u64..4u64 { assert f.key_bits[k] == 0xffffffffu32 }
+    for k in 0u32..128u32 { f.set_key(k, false); assert !f.is_key_down(k) }
+    for k in 0u32..8u32 { f.set_mouse_button(k, false); assert !f.is_mouse_button_down(k) }
+    replay_assert_bits(f, ReplayFrame.zero(1.0f32))
+}
+
+priv fn replay_expect_error(bytes: [u8], code: i32) {
+    let seed = [12u64]
+    let frames = [ReplayFrame.zero(0.0f32)]
+    assert replay_decode_into(bytes, mut seed, mut frames) == code
+    assert seed[0] == 12u64
+    let (r, status) = InputReplay.from_bytes(bytes)
+    assert status == code && r.frames.len() == 0u64 && r.is_finished()
+}
+
+test "replay: malformed headers, truncated frames, excess bytes and short outputs" {
+    let bytes = [0xabu8; 65]
+    let out = [ReplayFrame.zero(0.25f32)]
+    let seed = [0u64]
+    let count = [0u32]
+    assert replay_encode_into(1, out, mut bytes[0u64..63u64]) == -6i32 && bytes[0] == 0xabu8
+    assert replay_encode_into(1, out, mut bytes) == 64i32
+    for n in 0u64..64u64 { replay_expect_error(bytes[0u64..n], -3i32) }
+    replay_expect_error(bytes, -5i32)
+    let stream = bytes[0u64..64u64]
+    assert replay_decode_header(stream, mut seed[0u64..0u64], mut count) == -6i32
+    assert replay_decode_header(stream, mut seed, mut count[0u64..0u64]) == -6i32
+    assert replay_decode_into(stream, mut seed[0u64..0u64], mut out) == -6i32
+    assert replay_decode_into(stream, mut seed, mut out[0u64..0u64]) == -6i32
+    assert seed[0] == 0u64 && count[0] == 0u32
+    for i in 0u64..4u64 {
+        let save = bytes[i]
+        bytes[i] = 0u8
+        replay_expect_error(bytes[0u64..64u64], -1i32)
+        bytes[i] = save
+    }
+    bytes[7] = 1u8
+    replay_expect_error(bytes[0u64..64u64], -2i32)
+    bytes[7] = 0u8
+    std.bytes.store_u32_le_slice(mut bytes, 16, 432000u32)
+    replay_expect_error(bytes, -3i32)
+    std.bytes.store_u32_le_slice(mut bytes, 16, 432001u32)
+    replay_expect_error(bytes, -4i32)
+}
+
+test "replay: recorder enforces the frame cap and encoder rejects an oversized slice" {
+    let frames = Vec.filled<ReplayFrame>(432001u64, ReplayFrame.zero(0.0f32))
+    let bytes = [0u8; 20]
+    assert replay_encode_into(7, frames.view_of(), mut bytes) == -4i32
+    frames.truncate(432000u64)
+    let rec = InputRecorder { seed: 7u64, frames: move frames }
+    rec.record_frame(ReplayFrame.zero(1.0f32))
+    assert rec.frames.len() == 432000u64 && rec.dropped_frames == 1u64
+}
+
+test "replay: decode rejects negative time, NaN and either infinity in each float, clamps finite axes" {
+    let bytes = [0u8; 64]
+    assert replay_encode_into(42, [ReplayFrame.zero(0.0f32)], mut bytes) == 64i32
+    for pos in [20u64, 24u64, 28u64, 32u64, 40u64, 44u64] {
+        for bits in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+            std.bytes.store_u32_le_slice(mut bytes, pos, bits)
+            replay_expect_error(bytes, -5i32)
+        }
+        std.bytes.store_u32_le_slice(mut bytes, pos, 0u32)
+    }
+    std.bytes.store_u32_le_slice(mut bytes, 20, std.f32.to_bits(-0.25f32))
+    replay_expect_error(bytes, -5i32)
+    std.bytes.store_u32_le_slice(mut bytes, 20, 0u32)
+    std.bytes.store_u32_le_slice(mut bytes, 40, std.f32.to_bits(-2.0f32))
+    std.bytes.store_u32_le_slice(mut bytes, 44, std.f32.to_bits(4.0f32))
+    let (r, status) = InputReplay.from_bytes(bytes)
+    assert status == 0i32 && r.frames[0].gp_axis_x == -1.0f32 && r.frames[0].gp_axis_y == 1.0f32
+}
+
+test "replay: recording and direct encoding sanitize identically; reset reproduces playback and hash" {
+    let inf = std.f32.from_bits(0x7f800000u32)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let a = ReplayFrame.zero(-1.0f32)
+    a.mouse_x = inf; a.mouse_y = -inf; a.wheel = nan
+    a.gp_axis_x = -2.0f32; a.gp_axis_y = 2.0f32
+    a.set_key(127, true)
+    let b = ReplayFrame.zero(inf)
+    b.gp_axis_x = nan; b.gp_axis_y = -inf
+    b.set_mouse_button(5, true)
+    let rec = InputRecorder.with_capacity(123, 2)
+    rec.record_frame(a); rec.record_frame(b)
+    let first = ReplayFrame.zero(0.0f32)
+    first.gp_axis_x = -1.0f32; first.gp_axis_y = 1.0f32
+    first.set_key(127, true)
+    let last = ReplayFrame.zero(0.0f32)
+    last.set_mouse_button(5, true)
+    replay_assert_bits(rec.frames[0], first)
+    replay_assert_bits(rec.frames[1], last)
+    let saved = InputRecorder.finish(move rec)
+    let bytes = saved.to_bytes()
+    let direct = [0u8; 108]
+    assert replay_encode_into(123, [a, b], mut direct) == 108i32
+    assert std.bytes.eq(direct, bytes.view_of())
+    let (r, status) = InputReplay.from_bytes(bytes.view_of())
+    assert status == 0i32 && r.version == 1u32 && r.seed == 123u64 && r.cursor == 0u64
+    let hash = replay_fnv1a_64(direct)
+    assert saved.checksum64() == hash
+    for i in 0u64..2u64 {
+        assert !r.is_finished()
+        replay_assert_bits(r.next_frame().unwrap_or(ReplayFrame.zero(-1.0f32)), first)
+        assert r.cursor == 1u64 && r.checksum64() == hash
+        replay_assert_bits(r.next_frame().unwrap_or(ReplayFrame.zero(-1.0f32)), last)
+        assert r.is_finished() && r.next_frame().is_none() && r.cursor == 2u64
+        r.reset()
+    }
+    let empty = InputRecorder.new(8).finish()
+    let raw = empty.to_bytes()
+    assert raw.len() == 20u64 && empty.next_frame().is_none() && empty.is_finished()
+    let (decoded, code) = InputReplay.from_bytes(raw.view_of())
+    assert code == 0i32 && decoded.seed == 8u64 && decoded.is_finished()
+}
+
+test "replay: golden image includes alpha, strict tolerance, dimmed pixels and saturated highlights" {
+    let a = [16u8, 80u8, 255u8, 0u8, 12u8, 4u8, 0u8, 10u8]
+    let b = a
+    let diff = [0u8; 8]
+    let same = image_diff_rgba8(a, b, 2, 1, 0, mut diff)
+    assert same.valid == 1u32 && same.total_pixels == 2u32 && same.mismatch_pixels == 0u32
+    assert same.mse == 0.0f32 && same.mean_abs_delta == 0.0f32 && same.psnr_db == 999.0f32
+    assert same.max_channel_delta == 0u32 && same.mismatch_ratio == 0.0f32
+    b[7] = 18u8
+    let m = image_diff_rgba8(a, b, 2, 1, 7, mut diff)
+    assert m.valid == 1u32 && m.mismatch_pixels == 1u32 && m.mismatch_ratio == 0.5f32
+    assert m.mse == 8.0f32 && m.mean_abs_delta == 1.0f32 && m.max_channel_delta == 8u32
+    assert std.f32.abs(m.psnr_db - 39.099903f32) < 0.00001f32
+    assert std.bytes.eq(diff, [4u8, 20u8, 63u8, 255u8, 255u8, 32u8, 32u8, 255u8])
+    let accepted = image_diff_rgba8(a, b, 1, 2, 8, mut diff)
+    assert accepted.mismatch_pixels == 0u32 && accepted.mse == m.mse && accepted.psnr_db == m.psnr_db
+    assert std.bytes.eq(diff, [4u8, 20u8, 63u8, 255u8, 3u8, 1u8, 0u8, 255u8])
+    b[2] = 0u8
+    let over = image_diff_rgba8(a, b, 2, 1, 8, mut diff)
+    assert over.max_channel_delta == 255u32 && over.mismatch_pixels == 1u32
+    assert std.bytes.eq(diff[0u64..4u64], [255u8, 255u8, 32u8, 255u8])
+}
+
+test "replay: invalid images are zeroed and short visualizations are untouched" {
+    let a = [0u8; 4]
+    let b = [255u8; 4]
+    let diff = [17u8; 4]
+    let invalid = ImageDiffMetrics {}
+    assert image_diff_rgba8(a, b, 0, 1, 0, mut diff) == invalid
+    assert image_diff_rgba8(a, b, 1, 0, 0, mut diff) == invalid
+    assert image_diff_rgba8(a, b, 0xffffffffu32, 0xffffffffu32, 0, mut diff) == invalid
+    assert image_diff_rgba8(a[0u64..3u64], b, 1, 1, 0, mut diff) == invalid
+    assert image_diff_rgba8(a, b[0u64..3u64], 1, 1, 0, mut diff) == invalid
+    let m = image_diff_rgba8(a, b, 1, 1, 300, mut diff[0u64..3u64])
+    assert m.valid == 1u32 && m.mse == 65025.0f32 && m.psnr_db == 0.0f32 && m.mismatch_pixels == 0u32
+    assert std.bytes.eq(diff, [17u8; 4])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replay_tick(mut r: InputReplay) {
+    let f = r.next_frame().unwrap_or(ReplayFrame.zero(-1.0f32))
+    assert f.dt == 0.125f32
+    let bytes = [0u8; 64]
+    let seed = [0u64]
+    let decoded = [ReplayFrame.zero(0.0f32)]
+    assert replay_encode_into(r.seed, [f], mut bytes) == 64i32
+    assert replay_fnv1a_64(bytes) == r.checksum64()
+    assert replay_decode_into(bytes, mut seed, mut decoded) == 1i32
+    assert seed[0] == r.seed && decoded[0].dt == f.dt
+    let diff = [0u8; 64]
+    assert image_diff_rgba8(bytes, bytes, 4, 4, 0, mut diff).psnr_db == 999.0f32
+    r.reset()
+}
+
+test "budget: replay kernels, checksum, playback and image diff reuse caller storage" {
+    let rec = InputRecorder.with_capacity(7, 1)
+    rec.record_frame(ReplayFrame.zero(0.125f32))
+    let r = InputRecorder.finish(move rec)
+    let before = std.perf.heap_allocs()
+    for i in 0u64..4u64 { replay_tick(mut r) }
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn replay_check_arbitrary(bytes: [u8]) {
+    let seed = [0u64]
+    let frames = [ReplayFrame.zero(0.0f32); 4]
+    let result = replay_decode_into(bytes, mut seed, mut frames)
+    if result < 0i32 { assert result >= -6i32; return }
+    assert result <= 4i32 && bytes.len() == 20u64 + result.to_u64() * 44u64
+    for i in 0u64..result.to_u64() {
+        let f = frames[i]
+        assert std.f32.is_finite(f.dt) && f.dt >= 0.0f32
+        assert std.f32.is_finite(f.mouse_x) && std.f32.is_finite(f.mouse_y) && std.f32.is_finite(f.wheel)
+        assert std.f32.abs(f.gp_axis_x) <= 1.0f32 && std.f32.abs(f.gp_axis_y) <= 1.0f32
+    }
+}
+
+@tag("property")
+test "property: replay decoder accepts arbitrary slices, truncated streams and arbitrary frame bits" (seed: u64, mut random: std.Tape) {
+    let bytes = [0u8; 196]
+    for i in 0u64..196u64 { bytes[i] = random.draw<u8>() }
+    replay_check_arbitrary(bytes[0u64..random.pick(197)])
+    let header = [0u8; 196]
+    assert replay_encode_into(seed, [ReplayFrame.zero(0.0f32); 4], mut header) == 196i32
+    for i in 0u64..20u64 { bytes[i] = header[i] }
+    replay_check_arbitrary(bytes[0u64..random.pick(196)])
+    replay_check_arbitrary(bytes)
+}
+
+@tag("property")
+test "property: replay samples round-trip bit-for-bit with identical encoded FNV-1a" (seed: u64, mut random: std.Tape) {
+    let frames = [ReplayFrame.zero(0.0f32); 8]
+    let n = random.pick(9)
+    for i in 0u64..n {
+        let f = ReplayFrame.zero(random.pick(1024).to_f32() / 1024.0f32)
+        f.mouse_x = std.f32.from_bits(random.draw<u32>() & 0xff7fffffu32)
+        f.mouse_y = std.f32.from_bits(random.draw<u32>() & 0xff7fffffu32)
+        f.wheel = random.int_span(-128, 128).to_f32()
+        f.gp_axis_x = random.int_span(-1000, 1000).to_f32() / 1000.0f32
+        f.gp_axis_y = random.int_span(-1000, 1000).to_f32() / 1000.0f32
+        f.mouse_buttons = random.draw<u8>(); f.flags = random.draw<u8>(); f.gp_buttons = random.draw<u16>()
+        for j in 0u64..4u64 { f.key_bits[j] = random.draw<u32>() }
+        frames[i] = f
+    }
+    let bytes = [0u8; 372]
+    let size = 20u64 + n * 44u64
+    assert replay_encode_into(seed, frames[0u64..n], mut bytes) == size.to_i32()
+    let decoded = [ReplayFrame.zero(0.0f32); 8]
+    let seeds = [0u64]
+    assert replay_decode_into(bytes[0u64..size], mut seeds, mut decoded) == n.to_i32()
+    assert seeds[0] == seed
+    for i in 0u64..n { replay_assert_bits(frames[i], decoded[i]) }
+    let again = [0u8; 372]
+    assert replay_encode_into(seeds[0], decoded[0u64..n], mut again) == size.to_i32()
+    assert std.bytes.eq(bytes[0u64..size], again[0u64..size])
+    assert replay_fnv1a_64(bytes[0u64..size]) == replay_fnv1a_64(again[0u64..size])
+}
+
+@tag("property")
+test "property: replay RGBA metrics are symmetric, bounded and exact on identical buffers" (seed: u64, mut random: std.Tape) {
+    let w = random.pick(8).to_u32() + 1u32
+    let h = random.pick(8).to_u32() + 1u32
+    let tolerance = random.pick(257).to_u32()
+    let a = [0u8; 256]
+    let b = [0u8; 256]
+    let diff = [0u8; 256]
+    for i in 0u64..(w * h * 4u32).to_u64() { a[i] = random.draw<u8>(); b[i] = random.draw<u8>() }
+    let m = image_diff_rgba8(a, b, w, h, tolerance, mut diff)
+    let rev = image_diff_rgba8(b, a, w, h, tolerance, mut diff[0u64..0u64])
+    assert m == rev && m.valid == 1u32 && m.total_pixels == w * h
+    assert m.mismatch_pixels <= m.total_pixels && m.max_channel_delta <= 255u32
+    assert m.mismatch_ratio >= 0.0f32 && m.mismatch_ratio <= 1.0f32
+    assert m.mse >= 0.0f32 && m.mse <= 65025.0f32 && m.mean_abs_delta <= 255.0f32
+    let exact = image_diff_rgba8(a, a, w, h, 0, mut diff)
+    assert exact.mismatch_pixels == 0u32 && exact.max_channel_delta == 0u32 && exact.psnr_db == 999.0f32
+}

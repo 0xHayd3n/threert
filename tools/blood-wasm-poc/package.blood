@@ -99,6 +99,10 @@ Package {
             "blood_softbody_step_xpbd",
             "blood_nav_find_nearest",
             "blood_nav_step_crowd",
+            "blood_replay_fnv1a64",
+            "blood_replay_encode",
+            "blood_replay_decode",
+            "blood_image_diff_rgba8",
         ]
     }
 }

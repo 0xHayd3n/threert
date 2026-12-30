@@ -1,9 +1,9 @@
 // Three-Rattle Native RHI — Phase 6D Cross-Platform NVRHI Vulkan 1.3 Backend
 // Dynamically loads `vulkan-1.dll` (Windows) / `libvulkan.so.1` (Linux/SteamOS) at runtime:
 //   - ZERO hard external PE DLL imports (VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1 + VK_NO_PROTOTYPES)
-//   - Runs all 53 dual-compiled HLSL SM 6.6 -> Vulkan 1.3 SPIR-V shaders (PBR, CSM, VSM, Clustered
+//   - Runs HLSL SM 6.6 -> Vulkan 1.3 SPIR-V shaders (PBR, CSM, VSM, Clustered
 //     Lights, Brixel GI, Froxel Volumetrics, TAAU, AgX, Mesh Shaders, and VK_KHR_ray_query RT!)
-//   - Supports headless offscreen rendering AND native VK_KHR_win32_surface + VK_KHR_swapchain present
+//   - Headless offscreen rendering or optional Win32, Wayland and Xlib WSI.
 #include "rhi_internal.h"
 
 #ifndef VULKAN_HPP_DISPATCH_LOADER_DYNAMIC
@@ -19,6 +19,17 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#endif
+#ifdef __linux__
+#include "rhi_linux.h"
+// Include just the Khronos C WSI declarations, not Xlib's macro-heavy headers.
+// Resolve both optional entry points through the loader, not Vulkan-Hpp's
+// platform-specific dispatch table (which must match the NVRHI build).
+using Display = _XDisplay;
+using Window = unsigned long;
+using VisualID = unsigned long;
+#include <vulkan/vulkan_xlib.h>
+#include <vulkan/vulkan_wayland.h>
 #endif
 
 #include <algorithm>
@@ -94,6 +105,10 @@ struct VulkanRuntimeState {
     int              graphics_queue_family = -1;
     bool             has_surface_ext = false;
     bool             has_swapchain_ext = false;
+#ifdef __linux__
+    PFN_vkCreateXlibSurfaceKHR create_xlib = nullptr;
+    PFN_vkCreateWaylandSurfaceKHR create_wayland = nullptr;
+#endif
 
     // Optional native Vulkan window surface & swapchain
     static constexpr uint32_t kVkFramesInFlight = 2u;
@@ -246,6 +261,7 @@ bool build_vulkan_swapchain_images(RhiContext &ctx, uint32_t width, uint32_t hei
 
     uint32_t real_count = 0u;
     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &real_count, nullptr);
+    if (!real_count) return false;
     vk.swapchain_images.resize(real_count);
     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &real_count, vk.swapchain_images.data());
 
@@ -324,10 +340,23 @@ bool build_vulkan_swapchain_images(RhiContext &ctx, uint32_t width, uint32_t hei
     return true;
 }
 
+bool finish_surface(RhiContext &ctx, uint32_t mode, uint32_t width, uint32_t height, uint32_t vsync) {
+    auto &vk = *ctx.vk_rt;
+    VkBool32 supported = VK_FALSE;
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceSupportKHR(
+        vk.phys_device, static_cast<uint32_t>(vk.graphics_queue_family), vk.surface, &supported);
+    if (!supported || !build_vulkan_swapchain_images(ctx, width, height, vsync)) {
+        vulkan_detach_surface(ctx);
+        return false;
+    }
+    ctx.surface_mode = ctx.caps.surface_mode = mode;
+    return true;
+}
+
 } // namespace
 
-bool vulkan_attach_hwnd(RhiContext &ctx, uint64_t hwnd_u64, uint32_t width, uint32_t height, uint32_t vsync) {
 #ifdef _WIN32
+bool vulkan_attach_hwnd(RhiContext &ctx, uint64_t hwnd_u64, uint32_t width, uint32_t height, uint32_t vsync) {
     if (!ctx.vk_rt || !hwnd_u64) return false;
     auto &vk = *ctx.vk_rt;
     if (!vk.has_surface_ext || !vk.has_swapchain_ext) return false;
@@ -342,26 +371,43 @@ bool vulkan_attach_hwnd(RhiContext &ctx, uint64_t hwnd_u64, uint32_t width, uint
         return false;
     }
 
-    VkBool32 supported = VK_FALSE;
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfaceSupportKHR(
-        vk.phys_device, static_cast<uint32_t>(vk.graphics_queue_family), vk.surface, &supported);
-    if (!supported) {
-        vulkan_detach_surface(ctx);
-        return false;
-    }
-
-    if (!build_vulkan_swapchain_images(ctx, width, height, vsync)) {
-        vulkan_detach_surface(ctx);
-        return false;
-    }
-    ctx.surface_mode = TR_RHI_SURFACE_HWND;
-    ctx.caps.surface_mode = TR_RHI_SURFACE_HWND;
-    return true;
-#else
-    (void)ctx; (void)hwnd_u64; (void)width; (void)height; (void)vsync;
-    return false;
-#endif
+    return finish_surface(ctx, TR_RHI_SURFACE_HWND, width, height, vsync);
 }
+#elif defined(__linux__)
+bool attach_linux_surface(uint64_t handle, const TrPlatformSurface &surface,
+                          uint32_t width, uint32_t height, uint32_t vsync) {
+    auto *ctx = reinterpret_cast<RhiContext *>(handle);
+    if (!ctx || !ctx->vk_rt) return false;
+    auto &vk = *ctx->vk_rt;
+    if (surface.kind == TR_SURFACE_HEADLESS) {
+        vulkan_detach_surface(*ctx);
+        return true;
+    }
+    if (!width || !height || !surface.display || !surface.window || !vk.has_swapchain_ext) return false;
+    VkSurfaceKHR next = VK_NULL_HANDLE;
+    uint32_t mode;
+    if (surface.kind == TR_SURFACE_WAYLAND && vk.create_wayland) {
+        VkWaylandSurfaceCreateInfoKHR info = {};
+        info.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+        info.display = static_cast<wl_display *>(surface.display);
+        info.surface = reinterpret_cast<wl_surface *>(surface.window);
+        if (vk.create_wayland(vk.instance, &info, nullptr, &next) != VK_SUCCESS) return false;
+        mode = kSurfaceWayland;
+    } else if (surface.kind == TR_SURFACE_X11 && vk.create_xlib) {
+        VkXlibSurfaceCreateInfoKHR info = {};
+        info.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+        info.dpy = static_cast<Display *>(surface.display);
+        info.window = surface.window;
+        if (vk.create_xlib(vk.instance, &info, nullptr, &next) != VK_SUCCESS) return false;
+        mode = kSurfaceX11;
+    } else {
+        return false;
+    }
+    vulkan_detach_surface(*ctx);
+    vk.surface = next;
+    return finish_surface(*ctx, mode, width, height, vsync);
+}
+#endif
 
 bool vulkan_resize_surface(RhiContext &ctx, uint32_t width, uint32_t height, uint32_t vsync) {
     if (!ctx.vk_rt || ctx.vk_rt->surface == VK_NULL_HANDLE) return false;
@@ -372,7 +418,10 @@ bool vulkan_resize_surface(RhiContext &ctx, uint32_t width, uint32_t height, uin
     ctx.swapchain_fbs.clear();
     ctx.swapchain_textures.clear();
     if (ctx.device) ctx.device->runGarbageCollection();
-    return build_vulkan_swapchain_images(ctx, width, height, vsync);
+    if (build_vulkan_swapchain_images(ctx, width, height, vsync)) return true;
+    // Do not leave partially recreated image or semaphore arrays accessible.
+    vulkan_detach_surface(ctx);
+    return false;
 }
 
 bool vulkan_acquire_backbuffer(RhiContext &ctx, uint32_t &out_index) {
@@ -512,6 +561,16 @@ uint64_t tr_rhi_create_vulkan(uint32_t width, uint32_t height, uint32_t enable_v
         enabled_iexts.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
         vk.has_surface_ext = true;
     }
+#elif defined(__linux__)
+    if (threert_rhi::has_ext(avail_iexts, VK_KHR_SURFACE_EXTENSION_NAME)) {
+        for (TrSurfaceKind kind : {TR_SURFACE_WAYLAND, TR_SURFACE_X11}) {
+            const char *name = tr_linux_vk_surface_extension(kind);
+            if (!threert_rhi::has_ext(avail_iexts, name)) continue;
+            if (!vk.has_surface_ext) enabled_iexts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+            enabled_iexts.push_back(name);
+            vk.has_surface_ext = true;
+        }
+    }
 #endif
 
     VkApplicationInfo app_info = {};
@@ -532,6 +591,13 @@ uint64_t tr_rhi_create_vulkan(uint32_t width, uint32_t height, uint32_t enable_v
         return 0u;
     }
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk::Instance(vk.instance));
+#ifdef __linux__
+    if (vk.has_surface_ext) {
+        auto get = threert_rhi::vk_loader().get_instance_proc_addr;
+        vk.create_xlib = reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(get(vk.instance, "vkCreateXlibSurfaceKHR"));
+        vk.create_wayland = reinterpret_cast<PFN_vkCreateWaylandSurfaceKHR>(get(vk.instance, "vkCreateWaylandSurfaceKHR"));
+    }
+#endif
 
     // 2. Pick best Vulkan 1.3 physical device (prefer discrete GPU)
     uint32_t pd_count = 0u;
@@ -640,7 +706,7 @@ uint64_t tr_rhi_create_vulkan(uint32_t width, uint32_t height, uint32_t enable_v
     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(best_pd, &sup_f2);
 
     std::vector<const char *> enabled_dexts;
-    if (threert_rhi::has_ext(avail_dexts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+    if (vk.has_surface_ext && threert_rhi::has_ext(avail_dexts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         enabled_dexts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         vk.has_swapchain_ext = true;
     }

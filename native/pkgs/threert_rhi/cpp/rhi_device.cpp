@@ -3,15 +3,18 @@
 
 #include <meshoptimizer.h>
 
+#ifdef THREERT_HAS_DXIL
 #include "g_phase0_vs_dxil.h"
 #include "g_phase0_ps_dxil.h"
 #include "g_phase0_cs_dxil.h"
+#endif
 #include "g_phase0_vs_spv.h"
 #include "g_phase0_ps_spv.h"
 #include "g_phase0_cs_spv.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +25,7 @@
 namespace threert_rhi {
 
 uint64_t now_us() {
+#ifdef _WIN32
     static LARGE_INTEGER freq = {};
     if (freq.QuadPart == 0) {
         QueryPerformanceFrequency(&freq);
@@ -29,6 +33,10 @@ uint64_t now_us() {
     LARGE_INTEGER ctr = {};
     QueryPerformanceCounter(&ctr);
     return static_cast<uint64_t>((ctr.QuadPart * 1000000LL) / freq.QuadPart);
+#else
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+#endif
 }
 
 void RhiMessageCallback::message(nvrhi::MessageSeverity severity, const char *messageText) {
@@ -41,6 +49,7 @@ void RhiMessageCallback::message(nvrhi::MessageSeverity severity, const char *me
 // ============================================================================
 // Phase 11.1: Persistent D3D12 PSO Pipeline Library (.dxilpso)
 // ============================================================================
+#ifdef _WIN32
 struct D3D12PsoCacheState {
     static constexpr uint32_t kMagic   = 0x4F535054u; // 'TPSO'
     static constexpr uint32_t kVersion = 1u;
@@ -336,6 +345,12 @@ void query_pso_cache_stats(const RhiContext &ctx, uint32_t &active, uint32_t &hi
 bool flush_pso_cache_internal(RhiContext &ctx) {
     return ctx.pso_cache ? ctx.pso_cache->flush_to_disk() : false;
 }
+#else
+void query_pso_cache_stats(const RhiContext &, uint32_t &active, uint32_t &hits, uint32_t &misses, uint32_t &kb) {
+    active = hits = misses = kb = 0u;
+}
+bool flush_pso_cache_internal(RhiContext &) { return false; }
+#endif
 
 namespace {
 
@@ -343,6 +358,7 @@ struct SmokeParamsCpu {
     float viewport_time[4];
 };
 
+#ifdef _WIN32
 std::string wide_to_utf8(const wchar_t *wstr) {
     if (!wstr || !*wstr) return {};
     int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
@@ -422,6 +438,7 @@ HRESULT create_d3d12_device_with_optional_agility(
 
     return D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&out_device));
 }
+#endif
 
 } // namespace
 
@@ -444,9 +461,9 @@ bool init_smoke_resources(RhiContext &ctx) {
     ctx.cmd_list = ctx.device->createCommandList();
     if (!ctx.cmd_list) return false;
 
-    ctx.vs_smoke = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "VSMain", g_phase0_vs, sizeof(g_phase0_vs), g_phase0_vs_spv, sizeof(g_phase0_vs_spv));
-    ctx.ps_smoke = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "PSMain", g_phase0_ps, sizeof(g_phase0_ps), g_phase0_ps_spv, sizeof(g_phase0_ps_spv));
-    ctx.cs_smoke = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "CSMain", g_phase0_cs, sizeof(g_phase0_cs), g_phase0_cs_spv, sizeof(g_phase0_cs_spv));
+    ctx.vs_smoke = create_dual_shader(ctx, nvrhi::ShaderType::Vertex,  "VSMain", TR_SHADER_BYTES(ctx, g_phase0_vs));
+    ctx.ps_smoke = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,   "PSMain", TR_SHADER_BYTES(ctx, g_phase0_ps));
+    ctx.cs_smoke = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "CSMain", TR_SHADER_BYTES(ctx, g_phase0_cs));
     if (!ctx.vs_smoke || !ctx.ps_smoke || !ctx.cs_smoke) return false;
 
     nvrhi::BufferDesc cb_desc;
@@ -518,6 +535,7 @@ bool init_smoke_resources(RhiContext &ctx) {
     return ctx.offscreen_rt && ctx.offscreen_fb && ctx.readback_staging && ctx.offscreen_pipeline;
 }
 
+#ifdef _WIN32
 namespace {
 
 void flush_graphics_queue(RhiContext &ctx) {
@@ -657,6 +675,10 @@ void refresh_display_hdr_caps(RhiContext &ctx) {
     }
 }
 
+#else
+void refresh_display_hdr_caps(RhiContext &) {}
+#endif
+
 namespace {
 
 bool execute_smoke_frame(
@@ -707,6 +729,7 @@ bool execute_smoke_frame(
     return true;
 }
 
+#ifdef _WIN32
 LRESULT CALLBACK test_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -727,6 +750,7 @@ BOOL CALLBACK enum_thread_wnd_cb(HWND hwnd, LPARAM lparam) {
     }
     return TRUE;
 }
+#endif
 
 } // namespace
 
@@ -736,6 +760,7 @@ extern "C" {
 
 uint32_t tr_rhi_probe_vendor_dlls(void) {
     uint32_t flags = 0u;
+#ifdef _WIN32
     std::wstring exe_dir = threert_rhi::exe_directory_w();
     if (!exe_dir.empty() && threert_rhi::file_exists_w(exe_dir + L"\\D3D12\\D3D12Core.dll")) {
         flags |= TR_RHI_DLL_AGILITY_SDK;
@@ -758,9 +783,11 @@ uint32_t tr_rhi_probe_vendor_dlls(void) {
         threert_rhi::try_probe_dll(L"dstorage.dll")) {
         flags |= TR_RHI_DLL_DSTORAGE;
     }
+#endif
     return flags;
 }
 
+#if defined(_WIN32) && defined(THREERT_HAS_DXIL)
 uint64_t tr_rhi_create(uint32_t width, uint32_t height, uint32_t enable_validation) {
     if (width == 0u || height == 0u) return 0u;
 
@@ -968,6 +995,11 @@ uint64_t tr_rhi_create(uint32_t width, uint32_t height, uint32_t enable_validati
     return reinterpret_cast<uint64_t>(ctx.release());
 }
 
+#else
+// This entry point requests D3D12. Vulkan is selected explicitly by create_vulkan.
+uint64_t tr_rhi_create(uint32_t, uint32_t, uint32_t) { return 0u; }
+#endif
+
 uint64_t tr_rhi_create_scene(
     uint32_t width,
     uint32_t height,
@@ -987,11 +1019,16 @@ uint64_t tr_rhi_create_scene(
     return handle;
 }
 
+#ifdef _WIN32
 uint32_t tr_rhi_set_pso_cache_dir(const char *dir_utf8) {
     std::lock_guard<std::mutex> lk(threert_rhi::g_pso_cache_dir_mu);
     threert_rhi::g_pso_cache_dir_utf8 = (dir_utf8 && *dir_utf8) ? std::string(dir_utf8) : std::string();
     return 1u;
 }
+
+#else
+uint32_t tr_rhi_set_pso_cache_dir(const char *) { return 0u; }
+#endif
 
 uint32_t tr_rhi_flush_pso_cache(uint64_t handle) {
     if (!handle) return 0u;
@@ -1003,10 +1040,13 @@ void tr_rhi_destroy(uint64_t handle) {
     if (!handle) return;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     threert_rhi::flush_pso_cache_internal(*ctx);
+    if (ctx->vk_rt && ctx->device) ctx->device->waitForIdle();
+#ifdef _WIN32
     if (ctx->caps.backend_id != TR_RHI_BACKEND_VULKAN) {
         // Tear down HWND/DComp swapchains & Frame Generation proxies BEFORE unloading upscaler/FG DLLs!
         threert_rhi::detach_surface_internal(*ctx);
     }
+#endif
     threert_rhi::shutdown_gpu_flora_system(*ctx);
     threert_rhi::shutdown_terrain_vt_system(*ctx);
     threert_rhi::shutdown_phase6_clouds(*ctx);
@@ -1028,11 +1068,13 @@ void tr_rhi_destroy(uint64_t handle) {
         ctx->device->waitForIdle();
     }
     threert_rhi::flush_all_deferred_and_pools(*ctx);
+#ifdef _WIN32
     if (ctx->frame_fence_event) {
         CloseHandle(ctx->frame_fence_event);
         ctx->frame_fence_event = nullptr;
     }
     ctx->frame_fence.Reset();
+#endif
     ctx->scene.reset();
     delete ctx;
 }
@@ -1076,7 +1118,11 @@ uint32_t tr_rhi_has_bc_compression(uint64_t handle) {
 uint32_t tr_rhi_surface_format(uint64_t handle) {
     if (!handle) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+#ifdef _WIN32
     return static_cast<uint32_t>(ctx->swapchain_dxgi_fmt);
+#else
+    return ctx->swapchain_fbs.empty() ? 0u : static_cast<uint32_t>(ctx->swapchain_nvrhi_fmt);
+#endif
 }
 
 uint32_t tr_rhi_render_smoke_rgba8(
@@ -1119,12 +1165,17 @@ uint32_t tr_rhi_render_smoke_rgba8(
         stats_out->total_us = t2 - t0;
         stats_out->draw_calls = 1u;
         stats_out->compute_dispatches = 1u;
+#ifdef _WIN32
         stats_out->swapchain_format = static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
+#else
+        stats_out->swapchain_format = static_cast<uint32_t>(nvrhi::Format::RGBA8_UNORM);
+#endif
         stats_out->status = 0u;
     }
     return 1u;
 }
 
+#ifdef _WIN32
 uint32_t tr_rhi_attach_hwnd(
     uint64_t handle,
     uint64_t hwnd_u64,
@@ -1314,12 +1365,19 @@ uint32_t tr_rhi_attach_dcomp_underlay_hwnd(
     return attach_dcomp_hwnd_impl(handle, hwnd_u64, width, height, hdr_mode, FALSE);
 }
 
+#else
+uint32_t tr_rhi_attach_hwnd(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0u; }
+uint32_t tr_rhi_attach_dcomp_hwnd(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) { return 0u; }
+uint32_t tr_rhi_attach_dcomp_underlay_hwnd(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) { return 0u; }
+#endif
+
 uint32_t tr_rhi_resize_surface(uint64_t handle, uint32_t width, uint32_t height, uint32_t vsync) {
     if (!handle || width == 0u || height == 0u) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (ctx->caps.backend_id == TR_RHI_BACKEND_VULKAN) {
         return threert_rhi::vulkan_resize_surface(*ctx, width, height, vsync) ? 1u : 0u;
     }
+#ifdef _WIN32
     if (!ctx->swapchain) return 0u;
 
     threert_rhi::fg_before_swapchain_resize(*ctx);
@@ -1341,9 +1399,17 @@ uint32_t tr_rhi_resize_surface(uint64_t handle, uint32_t width, uint32_t height,
         ctx->dcomp_device->Commit();
     }
     return 1u;
+#else
+    return 0u;
+#endif
 }
 
 uint32_t tr_rhi_set_surface_mode(uint64_t handle, uint32_t surface_mode, uint32_t vsync) {
+#ifndef _WIN32
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx || ctx->swapchain_fbs.empty() || surface_mode != ctx->surface_mode) return 0u;
+    return ctx->surface_vsync == vsync || threert_rhi::vulkan_resize_surface(*ctx, ctx->surface_w, ctx->surface_h, vsync);
+#else
     if (!handle) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (ctx->caps.backend_id == TR_RHI_BACKEND_VULKAN) {
@@ -1374,6 +1440,7 @@ uint32_t tr_rhi_set_surface_mode(uint64_t handle, uint32_t surface_mode, uint32_
         threert_rhi::fg_sync_phase17_stats(*ctx);
     }
     return ok;
+#endif
 }
 
 void tr_rhi_detach_surface(uint64_t handle) {
@@ -1383,7 +1450,9 @@ void tr_rhi_detach_surface(uint64_t handle) {
         threert_rhi::vulkan_detach_surface(*ctx);
         return;
     }
+#ifdef _WIN32
     threert_rhi::detach_surface_internal(*ctx);
+#endif
 }
 
 uint32_t tr_rhi_query_display_hdr(
@@ -1401,6 +1470,7 @@ uint32_t tr_rhi_query_display_hdr(
     return 1u;
 }
 
+#ifdef _WIN32
 uint32_t tr_rhi_set_surface_hdr_mode(uint64_t handle, uint32_t hdr_mode, uint32_t force_enable) {
     if (!handle) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
@@ -1495,6 +1565,12 @@ uint32_t tr_rhi_set_surface_hdr_mode(uint64_t handle, uint32_t hdr_mode, uint32_
     return 1u;
 }
 
+#else
+uint32_t tr_rhi_set_surface_hdr_mode(uint64_t handle, uint32_t hdr_mode, uint32_t) {
+    return handle && hdr_mode == TR_RHI_HDR_OFF;
+}
+#endif
+
 uint32_t tr_rhi_present_smoke(uint64_t handle, float time_sec, TrRhiSmokeStats *stats_out) {
     if (!handle) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
@@ -1519,6 +1595,7 @@ uint32_t tr_rhi_present_smoke(uint64_t handle, float time_sec, TrRhiSmokeStats *
         }
         return 1u;
     }
+#ifdef _WIN32
     if (!ctx->swapchain || ctx->swapchain_fbs.empty() || !ctx->surface_pipeline) return 0u;
 
     const uint64_t t0 = threert_rhi::now_us();
@@ -1551,8 +1628,12 @@ uint32_t tr_rhi_present_smoke(uint64_t handle, float time_sec, TrRhiSmokeStats *
         stats_out->status = 0u;
     }
     return 1u;
+#else
+    return 0u;
+#endif
 }
 
+#ifdef _WIN32
 uint64_t tr_rhi_create_test_hwnd(uint32_t width, uint32_t height, uint32_t layered_dcomp) {
     static std::once_flag reg_once;
     static const wchar_t *kClassName = L"ThreeRtRhiPhase0TestWindow";
@@ -1586,6 +1667,11 @@ void tr_rhi_destroy_test_hwnd(uint64_t hwnd_u64) {
         DestroyWindow(hwnd);
     }
 }
+
+#else
+uint64_t tr_rhi_create_test_hwnd(uint32_t, uint32_t, uint32_t) { return 0u; }
+void tr_rhi_destroy_test_hwnd(uint64_t) {}
+#endif
 
 uint32_t tr_rhi_build_meshlets_probe(
     const float *positions_xyz,
@@ -1649,6 +1735,7 @@ uint32_t tr_rhi_build_meshlets_probe(
     return meshlet_count > 0u ? 1u : 0u;
 }
 
+#ifdef _WIN32
 uint32_t tr_rhi_probe_thread_window(TrRhiWindowProbe *out) {
     if (!out) return 0u;
     threert_rhi::EnumThreadCtx c;
@@ -1681,5 +1768,13 @@ uint32_t tr_rhi_probe_hwnd_dcomp(uint64_t hwnd_u64) {
     }
     return bits;
 }
+
+#else
+uint32_t tr_rhi_probe_thread_window(TrRhiWindowProbe *out) {
+    if (out) *out = {};
+    return 0u;
+}
+uint32_t tr_rhi_probe_hwnd_dcomp(uint64_t) { return 0u; }
+#endif
 
 } // extern "C"

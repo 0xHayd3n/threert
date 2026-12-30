@@ -5,9 +5,11 @@
 
 #include "rhi_internal.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_bc7_downsample_cs_dxil.h"
-#include "g_bc7_downsample_cs_spv.h"
 #include "g_bc7_encode_cs_dxil.h"
+#endif
+#include "g_bc7_downsample_cs_spv.h"
 #include "g_bc7_encode_cs_spv.h"
 
 #include <algorithm>
@@ -31,9 +33,11 @@ struct Bc7EncodePushCpu {
 };
 static_assert(sizeof(Bc7EncodePushCpu) == 32u, "Bc7EncodePushCpu size mismatch");
 
-constexpr uint32_t kMaxPendingBc7Readbacks = 16u;
 constexpr uint32_t kBc7MaxDim = 4096u;
 constexpr uint32_t kBc7MaxMips = 13u;
+
+#ifdef _WIN32
+constexpr uint32_t kMaxPendingBc7Readbacks = 16u;
 
 uint32_t calc_mip_count(uint32_t w, uint32_t h, uint32_t gen_mips) {
     if (!gen_mips) return 1u;
@@ -46,6 +50,7 @@ uint32_t calc_mip_count(uint32_t w, uint32_t h, uint32_t gen_mips) {
     return m;
 }
 
+#endif
 uint64_t calc_tight_bc7_bytes(uint32_t w, uint32_t h, uint32_t mips) {
     uint64_t total = 0ull;
     for (uint32_t m = 0u; m < mips; ++m) {
@@ -116,6 +121,7 @@ void Bc7EncoderDeleter::operator()(Bc7EncoderState *p) const {
 
 namespace {
 
+#ifdef _WIN32
 bool rebuild_bc7_binding_sets(RhiContext &ctx, Bc7EncoderState &st) {
     if (!ctx.device || !st.bl_down || !st.bl_enc || !st.mip_buf[0] || !st.mip_buf[1] || !st.bc7_out_buf) {
         return false;
@@ -151,7 +157,7 @@ bool ensure_bc7_scratch_capacity(
 
     auto retire_buf = [&](nvrhi::BufferHandle &old_buf) {
         if (!old_buf) return;
-        if (ctx.frame_fence) {
+        if (ctx.has_frame_fence()) {
             DeferredReleaseEntry dre;
             dre.fence_value = next_retire_fence(ctx);
             dre.buf = std::move(old_buf);
@@ -210,6 +216,7 @@ bool ensure_bc7_scratch_capacity(
     return true;
 }
 
+#endif
 bool ensure_bc7_encoder_init(RhiContext &ctx) {
     if (!ctx.scene || !ctx.device) return false;
     auto &sc = *ctx.scene;
@@ -230,12 +237,10 @@ bool ensure_bc7_encoder_init(RhiContext &ctx) {
 
     st->cs_down = create_dual_shader(
         ctx, nvrhi::ShaderType::Compute, "cs_bc7_downsample",
-        g_bc7_downsample_cs, sizeof(g_bc7_downsample_cs),
-        g_bc7_downsample_cs_spv, sizeof(g_bc7_downsample_cs_spv));
+        TR_SHADER_BYTES(ctx, g_bc7_downsample_cs));
     st->cs_enc = create_dual_shader(
         ctx, nvrhi::ShaderType::Compute, "cs_bc7_encode",
-        g_bc7_encode_cs, sizeof(g_bc7_encode_cs),
-        g_bc7_encode_cs_spv, sizeof(g_bc7_encode_cs_spv));
+        TR_SHADER_BYTES(ctx, g_bc7_encode_cs));
     if (!st->cs_down || !st->cs_enc) {
         sc.bc7_enc.reset(st.release());
         sc.phase20_stats.bc7_encoder_ready = 0u;

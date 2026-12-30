@@ -8,6 +8,7 @@
 //   2. Automatic Vulkan-clean `CpuAsyncStreamQueue` fallback when DirectStorage DLLs are absent.
 #include "rhi_internal.h"
 
+#ifdef _WIN32
 #pragma warning(push, 3)
 #include <dstorage.h>
 #pragma warning(pop)
@@ -1222,12 +1223,70 @@ uint32_t tr_rhi_stream_flush(uint64_t handle) {
     return threert_rhi::finalize_completed_items(*ctx, nullptr);
 }
 
-uint32_t tr_rhi_stream_stats(uint64_t handle, TrRhiStreamStats *stats_out) {
+} // extern "C"
+#else
+#include <fstream>
+#include <limits>
+
+namespace threert_rhi {
+// Linux uses the regular NVRHI bindless upload path, not a DirectStorage
+// queue. A successful submit returns a real texture slot, never a placeholder.
+void StreamQueueDeleter::operator()(StreamQueueState *) const {}
+bool init_stream_queue(RhiContext &) { return true; }
+void shutdown_stream_queue(RhiContext &) {}
+void cancel_pending_stream_slot(RhiContext &, uint32_t) {}
+void flush_stream_submits(RhiContext &) {}
+uint32_t poll_stream_queue_on_cmd(RhiContext &, nvrhi::ICommandList *) { return 0u; }
+bool dstorage_runtime_available(const RhiContext &) { return false; }
+} // namespace threert_rhi
+
+extern "C" {
+uint32_t tr_rhi_stream_submit_memory_texture(uint64_t handle, uint32_t format, uint32_t w, uint32_t h,
+    uint32_t mips, uint32_t compression, uint32_t, const uint8_t *data, size_t len) {
+    if (compression != TR_RHI_COMPRESS_NONE) return 0u;
+    return tr_rhi_upload_compressed_bindless(handle, format, w, h, mips, data, len);
+}
+
+uint32_t tr_rhi_stream_submit_memory_dds(uint64_t handle, const uint8_t *data, size_t len, uint32_t srgb) {
+    return tr_rhi_upload_dds_bindless(handle, data, len, srgb);
+}
+
+uint32_t tr_rhi_stream_submit_file_dds(uint64_t handle, const uint8_t *path, size_t len,
+    uint64_t offset, uint32_t bytes, uint32_t srgb) {
+    if (!handle || !path || !len || offset > uint64_t(std::numeric_limits<std::streamoff>::max())) return 0u;
+    std::ifstream file(std::string(reinterpret_cast<const char *>(path), len), std::ios::binary | std::ios::ate);
+    const auto end = file.tellg();
+    if (end < 0 || offset > uint64_t(end)) return 0u;
+    const uint64_t available = uint64_t(end) - offset;
+    const uint64_t count = bytes ? bytes : available;
+    if (count < 128u || count > available || count > UINT32_MAX) return 0u;
+    file.seekg(static_cast<std::streamoff>(offset));
+    std::vector<uint8_t> data(count);
+    if (!file.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(count))) return 0u;
+    return tr_rhi_stream_submit_memory_dds(handle, data.data(), data.size(), srgb);
+}
+
+uint32_t tr_rhi_stream_submit_file_gdeflate(uint64_t, const uint8_t *, size_t, uint64_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0u; }
+uint32_t tr_rhi_stream_cook_gdeflate_texture(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    const uint8_t *, size_t, uint8_t *, size_t, size_t *len, uint32_t *footprint) {
+    if (len) *len = 0u;
+    if (footprint) *footprint = 0u;
+    return 0u;
+}
+uint32_t tr_rhi_stream_gdeflate_compress(uint64_t, const uint8_t *, size_t, uint8_t *, size_t, size_t *len) {
+    if (len) *len = 0u;
+    return 0u;
+}
+uint32_t tr_rhi_stream_poll(uint64_t) { return 0u; }
+uint32_t tr_rhi_stream_flush(uint64_t) { return 0u; }
+} // extern "C"
+#endif
+
+extern "C" uint32_t tr_rhi_stream_stats(uint64_t handle, TrRhiStreamStats *stats_out) {
     if (!handle || !stats_out) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->scene) return 0u;
     *stats_out = ctx->scene->stream_stats;
     return 1u;
 }
-
-} // extern "C"

@@ -37,8 +37,11 @@ jobs:
           RUSTFLAGS="--remap-path-prefix=$PWD=/threert --remap-path-prefix=$HOME=/build" npm run build:wasm
           rm -rf tools/rt2rs/out
           test -s wasm/threert_engine.wasm
-      - name: Check the real binary, public exports and ABI fixtures
-        run: npm test
+      - name: Check the real binary, public exports, shims, and ABI fixtures
+        run: |
+          npm run check:shims
+          npm run check:sync
+          npm test
       - name: Type-check the package and consumer
         run: npm exec --yes --package=typescript@5.9.3 -- tsc -p types/tsconfig.json --noEmit --strict
       - name: Pack and import outside the checkout
@@ -67,7 +70,7 @@ jobs:
             assert.ok(!existsSync(new URL(file, manifest)), `Unexpected packed file: ${file}`);
           }
           const entries = Object.entries(pkg.exports).filter(([, entry]) => entry.import);
-          assert.equal(entries.length, 47);
+          assert.equal(entries.length, 48);
           for (const [sub, entry] of entries) {
             const api = await import(pkg.name + sub.slice(1));
             assert.ok(Object.keys(api).length, sub);
@@ -77,6 +80,12 @@ jobs:
               for (const [name, value] of Object.entries(api)) assert.equal(THREE[name], value, `${sub}.${name}`);
             }
           }
+          // Verify zero host imports across all five shipped WASM binaries.
+          for (const wasmSub of ['wasm', 'blood-wasm', 'physics-wasm', 'mesh-wasm', 'audio-wasm']) {
+            const bytes = await readFile(new URL(import.meta.resolve(`three-rattle/${wasmSub}`)));
+            const mod = await WebAssembly.compile(bytes);
+            assert.deepEqual(WebAssembly.Module.imports(mod), [], `${wasmSub} must have 0 host imports`);
+          }
           async function load(path) {
             const bytes = await readFile(new URL(import.meta.resolve(`three-rattle/${path}`)));
             return (await WebAssembly.instantiate(bytes)).instance.exports;
@@ -85,6 +94,24 @@ jobs:
           for (const test of ['test_v04_parity','test_crates_a','test_crates_b']) assert.equal(engine[test](), 1);
           const bloodExports = await load('blood-wasm');
           assert.equal(await THREE.initRattleEngine(bloodExports, { required: true, bloodOnly: true }), bloodExports);
+          // Verify three-rattle/replay FRPL v1 codec and imageDiff in packed consumer.
+          const Replay = await import('three-rattle/replay');
+          const rec = new Replay.InputRecorder(99n);
+          rec.recordFrame(Replay.ReplayFrame.zero(1 / 60).setKey(2, true));
+          const wire = rec.toBytes();
+          const dec = Replay.decodeReplay(wire);
+          assert.equal(dec.seed, 99n);
+          assert.equal(dec.nextFrame().isKeyDown(2), true);
+          const img = new Uint8Array(16).fill(128);
+          assert.equal(Replay.imageDiff(img, img, 2, 2).psnrDb, 999);
+          // Verify three-rattle/core stays strictly under 100 KB gzip.
+          const { gzipSync } = await import('node:zlib');
+          const coreRes = await build({
+            stdin: { contents: "import { WebGPURenderer, Scene, PerspectiveCamera, Mesh, BoxGeometry, MeshStandardMaterial, DirectionalLight } from 'three-rattle/core'; console.log(WebGPURenderer, Scene, PerspectiveCamera, Mesh, BoxGeometry, MeshStandardMaterial, DirectionalLight);", resolveDir: process.cwd() },
+            bundle: true, treeShaking: true, minify: true, write: false, platform: 'browser', format: 'esm', target: 'es2022',
+          });
+          const coreGz = gzipSync(coreRes.outputFiles[0].contents).byteLength;
+          assert.ok(coreGz < 100_000, `three-rattle/core gzip exceeded 100 KB: ${coreGz} B`);
 
           // One bundle per symbol: another import must not accidentally retain its setup code.
           async function single(name) {

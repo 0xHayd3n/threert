@@ -5,7 +5,9 @@
 // Strictly game-agnostic; dual DXIL + Vulkan 1.3 SPIR-V SM 6.6.
 #include "rhi_internal.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_flora_scatter_cs_dxil.h"
+#endif
 #include "g_flora_scatter_cs_spv.h"
 
 #include <algorithm>
@@ -224,14 +226,8 @@ bool init_gpu_flora_system(RhiContext &ctx) {
         end_upload_cmd(ctx);
     }
 
-    const bool use_spv = (ctx.caps.backend_id == TR_RHI_BACKEND_VULKAN);
-    nvrhi::ShaderDesc sd;
-    sd.shaderType = nvrhi::ShaderType::Compute;
-    sd.entryName  = "cs_flora_scatter";
-    fl->cs_scatter = ctx.device->createShader(
-        sd,
-        use_spv ? static_cast<const void *>(g_flora_scatter_cs_spv) : static_cast<const void *>(g_flora_scatter_cs),
-        use_spv ? sizeof(g_flora_scatter_cs_spv) : sizeof(g_flora_scatter_cs));
+    fl->cs_scatter = create_dual_shader(ctx, nvrhi::ShaderType::Compute, "cs_flora_scatter",
+        TR_SHADER_BYTES(ctx, g_flora_scatter_cs));
     if (!fl->cs_scatter) return false;
 
     {

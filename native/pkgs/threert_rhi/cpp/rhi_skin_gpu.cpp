@@ -4,7 +4,9 @@
 
 #include "rhi_internal.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_skin_pose_cs_dxil.h"
+#endif
 #include "g_skin_pose_cs_spv.h"
 
 #include <algorithm>
@@ -161,8 +163,7 @@ bool init_gpu_skin_system(RhiContext &ctx) {
 
     gs->cs_skin_pose = create_dual_shader(
         ctx, nvrhi::ShaderType::Compute, "cs_skin_pose",
-        g_skin_pose_cs, sizeof(g_skin_pose_cs),
-        g_skin_pose_cs_spv, sizeof(g_skin_pose_cs_spv));
+        TR_SHADER_BYTES(ctx, g_skin_pose_cs));
     if (!gs->cs_skin_pose) return false;
 
     nvrhi::BindingLayoutDesc ld;

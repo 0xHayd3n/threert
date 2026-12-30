@@ -366,9 +366,9 @@ bool bind_streamed_bindless_texture(
     // Unlike a released slot, a streaming placeholder is still addressable every frame.
     // Rename the table once per commit batch instead of racing readers of the white SRV.
     if (sc.bindless_stream_write_frame != sc.frame_index) {
-        if (!ctx.frame_fence) {
+        if (!ctx.has_frame_fence()) {
             if (!ctx.device->waitForIdle()) return false;
-        } else if (ctx.frame_fence->GetCompletedValue() < ctx.frame_fence_value) {
+        } else if (ctx.completed_fence() < ctx.frame_fence_value) {
             auto next = ctx.device->createDescriptorTable(sc.bl_bindless);
             if (!next) return false;
             ctx.device->resizeDescriptorTable(next, sc.bindless_capacity, false);
@@ -495,7 +495,7 @@ uint32_t evict_unused_bindless_internal(RhiContext &ctx, uint64_t target_vram_by
     });
 
     flush_upload_batch(ctx);
-    const bool use_deferred = (ctx.frame_fence != nullptr);
+    const bool use_deferred = ctx.has_frame_fence();
     if (!use_deferred) {
         ctx.device->waitForIdle();
     } else {
@@ -853,7 +853,7 @@ uint32_t tr_rhi_release_bindless_texture(uint64_t handle, uint32_t tex_id) {
 
     threert_rhi::flush_upload_batch(*ctx);
     threert_rhi::cancel_pending_stream_slot(*ctx, tex_id);
-    const bool use_deferred = (ctx->frame_fence != nullptr);
+    const bool use_deferred = ctx->has_frame_fence();
     if (!use_deferred) {
         ctx->device->waitForIdle();
     } else {

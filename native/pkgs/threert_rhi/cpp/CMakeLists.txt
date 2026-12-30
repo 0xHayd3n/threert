@@ -58,84 +58,88 @@ set(MESHOPT_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${THREERT_THIRD_PARTY}/meshoptimizer" "${CMAKE_BINARY_DIR}/meshoptimizer" EXCLUDE_FROM_ALL)
 
 # ---------------------------------------------------------------------------
-# 4. DXC Dual Compilation: HLSL SM 6.6 -> DXIL C Headers + Vulkan 1.3 SPIR-V C Headers
+# 4. HLSL SM 6.6 -> Vulkan 1.3 SPIR-V and optionally DXIL
 # ---------------------------------------------------------------------------
-if(NOT DXC_EXECUTABLE)
-    find_program(DXC_EXECUTABLE
-        NAMES dxc dxc.exe
-        HINTS
-            "${THREERT_THIRD_PARTY}/dxc/bin/x64"
-            "$ENV{WindowsSdkDir}/bin/$ENV{WindowsSDKVersion}/x64"
-            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]/bin/10.0.26100.0/x64"
-            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]/bin/10.0.22621.0/x64"
-    )
-endif()
-if(NOT DXC_EXECUTABLE)
-    message(FATAL_ERROR "dxc.exe / dxc not found; pass -DDXC_EXECUTABLE=<path> or ensure third_party/dxc/bin/x64 exists.")
-endif()
-message(STATUS "threert_rhi: using DXC = ${DXC_EXECUTABLE}")
-
-# Rebuild shader headers when DXC is upgraded in place, not only when its path changes.
-set(DXC_INPUTS "${DXC_EXECUTABLE}")
-get_filename_component(DXC_BIN_DIR "${DXC_EXECUTABLE}" DIRECTORY)
-foreach(dll dxcompiler.dll dxil.dll)
-    if(EXISTS "${DXC_BIN_DIR}/${dll}")
-        list(APPEND DXC_INPUTS "${DXC_BIN_DIR}/${dll}")
+option(THREERT_BUILD_DXIL "Compile DXIL shaders in addition to SPIR-V" ${WIN32})
+set(THREERT_PREBUILT_SHADERS_DIR "" CACHE PATH "Directory of precompiled DXC shader headers")
+if(THREERT_PREBUILT_SHADERS_DIR)
+    set(SHADER_GEN_DIR "${THREERT_PREBUILT_SHADERS_DIR}")
+    message(STATUS "threert_rhi: using prebuilt shader headers in ${SHADER_GEN_DIR}")
+else()
+    set(SHADER_GEN_DIR "${CMAKE_BINARY_DIR}/generated_shaders")
+    file(MAKE_DIRECTORY "${SHADER_GEN_DIR}")
+    if(WIN32)
+        find_program(DXC_EXECUTABLE
+            NAMES dxc dxc.exe
+            HINTS
+                "${THREERT_THIRD_PARTY}/dxc/bin/x64"
+                "$ENV{WindowsSdkDir}/bin/$ENV{WindowsSDKVersion}/x64"
+                "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]/bin/10.0.26100.0/x64"
+                "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]/bin/10.0.22621.0/x64"
+        )
+    else()
+        find_program(DXC_EXECUTABLE NAMES dxc)
     endif()
-endforeach()
+    if(NOT DXC_EXECUTABLE)
+        message(FATAL_ERROR "DXC not found; set DXC_EXECUTABLE or THREERT_PREBUILT_SHADERS_DIR.")
+    endif()
+    message(STATUS "threert_rhi: using DXC = ${DXC_EXECUTABLE}")
+    # Rebuild shaders when DXC is upgraded in place.
+    set(DXC_INPUTS "${DXC_EXECUTABLE}")
+    get_filename_component(DXC_BIN_DIR "${DXC_EXECUTABLE}" DIRECTORY)
+    foreach(dll dxcompiler.dll dxil.dll)
+        if(EXISTS "${DXC_BIN_DIR}/${dll}")
+            list(APPEND DXC_INPUTS "${DXC_BIN_DIR}/${dll}")
+        endif()
+    endforeach()
+endif()
 set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
-set(SHADER_GEN_DIR "${CMAKE_BINARY_DIR}/generated_shaders")
 set(COMMON_HLSLI   "${SHADER_SRC_DIR}/common.hlsli")
 set(PBR_SHADING_HLSLI "${SHADER_SRC_DIR}/pbr_shading.hlsli")
-file(MAKE_DIRECTORY "${SHADER_GEN_DIR}")
 
 function(threert_compile_hlsl_dual SHADER_FILE ENTRY PROFILE SYMBOL)
     set(DXIL_HEADER "${SHADER_GEN_DIR}/${SYMBOL}_dxil.h")
     set(SPV_HEADER  "${SHADER_GEN_DIR}/${SYMBOL}_spv.h")
     set(SPV_OUT     "${SHADER_GEN_DIR}/${SYMBOL}.spv")
+    set(headers "${SPV_HEADER}")
+    if(THREERT_BUILD_DXIL)
+        list(APPEND headers "${DXIL_HEADER}")
+    endif()
+    if(THREERT_PREBUILT_SHADERS_DIR)
+        foreach(header IN LISTS headers)
+            if(NOT EXISTS "${header}")
+                message(FATAL_ERROR "Missing prebuilt shader: ${header}")
+            endif()
+        endforeach()
+        return()
+    endif()
+
+    set(flags -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}")
+    set(dxil_command)
+    if(THREERT_BUILD_DXIL)
+        set(dxil_command COMMAND "${DXC_EXECUTABLE}" ${flags} -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}")
+    endif()
     add_custom_command(
-        OUTPUT "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}"
-        COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}" -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}"
-        COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0 -E "${ENTRY}" -T "${PROFILE}" -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
+        OUTPUT ${headers} "${SPV_OUT}"
+        ${dxil_command}
+        COMMAND "${DXC_EXECUTABLE}" ${flags} -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout ${ARGN}
+            -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0
+            -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
         DEPENDS ${DXC_INPUTS} "${SHADER_FILE}" "${COMMON_HLSLI}" "${PBR_SHADING_HLSLI}"
-        COMMENT "DXC SM 6.6 dual compile (${PROFILE} ${ENTRY} -> DXIL + Vulkan 1.3 SPIR-V)"
+        COMMENT "DXC SM 6.6 (${PROFILE} ${ENTRY})"
         VERBATIM
     )
-    list(APPEND THREERT_SHADER_OUTPUTS "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}")
+    list(APPEND THREERT_SHADER_OUTPUTS ${headers} "${SPV_OUT}")
     set(THREERT_SHADER_OUTPUTS "${THREERT_SHADER_OUTPUTS}" PARENT_SCOPE)
 endfunction()
 
-function(threert_compile_hlsl_mesh_dual SHADER_FILE ENTRY PROFILE SYMBOL)
-    set(DXIL_HEADER "${SHADER_GEN_DIR}/${SYMBOL}_dxil.h")
-    set(SPV_HEADER  "${SHADER_GEN_DIR}/${SYMBOL}_spv.h")
-    set(SPV_OUT     "${SHADER_GEN_DIR}/${SYMBOL}.spv")
-    add_custom_command(
-        OUTPUT "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}"
-        COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}" -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}"
-        COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0 -E "${ENTRY}" -T "${PROFILE}" -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
-        DEPENDS ${DXC_INPUTS} "${SHADER_FILE}" "${COMMON_HLSLI}" "${PBR_SHADING_HLSLI}"
-        COMMENT "DXC SM 6.6 mesh-shader dual compile (${PROFILE} ${ENTRY} -> DXIL + Vulkan 1.3 SPIR-V)"
-        VERBATIM
-    )
-    list(APPEND THREERT_SHADER_OUTPUTS "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}")
-    set(THREERT_SHADER_OUTPUTS "${THREERT_SHADER_OUTPUTS}" PARENT_SCOPE)
-endfunction()
+macro(threert_compile_hlsl_mesh_dual)
+    threert_compile_hlsl_dual(${ARGV} -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing)
+endmacro()
 
-function(threert_compile_hlsl_rayquery_dual SHADER_FILE ENTRY PROFILE SYMBOL)
-    set(DXIL_HEADER "${SHADER_GEN_DIR}/${SYMBOL}_dxil.h")
-    set(SPV_HEADER  "${SHADER_GEN_DIR}/${SYMBOL}_spv.h")
-    set(SPV_OUT     "${SHADER_GEN_DIR}/${SYMBOL}.spv")
-    add_custom_command(
-        OUTPUT "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}"
-        COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}" -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}"
-        COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout -fspv-extension=SPV_KHR_ray_query -fspv-extension=SPV_EXT_descriptor_indexing -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0 -E "${ENTRY}" -T "${PROFILE}" -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
-        DEPENDS ${DXC_INPUTS} "${SHADER_FILE}" "${COMMON_HLSLI}"
-        COMMENT "DXC SM 6.6 RayQuery dual compile (${PROFILE} ${ENTRY} -> DXIL + Vulkan 1.3 SPIR-V)"
-        VERBATIM
-    )
-    list(APPEND THREERT_SHADER_OUTPUTS "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}")
-    set(THREERT_SHADER_OUTPUTS "${THREERT_SHADER_OUTPUTS}" PARENT_SCOPE)
-endfunction()
+macro(threert_compile_hlsl_rayquery_dual)
+    threert_compile_hlsl_dual(${ARGV} -fspv-extension=SPV_KHR_ray_query -fspv-extension=SPV_EXT_descriptor_indexing)
+endmacro()
 
 set(THREERT_SHADER_OUTPUTS "")
 
@@ -339,8 +343,10 @@ add_library(threert_rhi_core STATIC
 add_dependencies(threert_rhi_core threert_rhi_shaders)
 target_include_directories(threert_rhi_core
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
-    PRIVATE
-        "${SHADER_GEN_DIR}"
+    PRIVATE "${SHADER_GEN_DIR}"
+)
+if(WIN32)
+    target_include_directories(threert_rhi_core PRIVATE
         "${THREERT_THIRD_PARTY}/fidelityfx/api/include"
         "${THREERT_THIRD_PARTY}/fidelityfx/upscalers/include"
         "${THREERT_THIRD_PARTY}/fidelityfx/framegeneration/include"
@@ -349,7 +355,11 @@ target_include_directories(threert_rhi_core
         "${THREERT_THIRD_PARTY}/xess/inc/xess_fg"
         "${THREERT_THIRD_PARTY}/xess/inc/xell"
         "${THREERT_THIRD_PARTY}/dstorage/include"
-)
+    )
+    if(THREERT_BUILD_DXIL)
+        target_compile_definitions(threert_rhi_core PRIVATE THREERT_HAS_DXIL=1)
+    endif()
+endif()
 target_compile_definitions(threert_rhi_core PRIVATE
     VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1
     VK_NO_PROTOTYPES
@@ -378,6 +388,9 @@ if(WIN32)
         Microsoft::DirectX-Headers
         Microsoft::DirectX-Guids
     )
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(threert_rhi_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -409,15 +422,29 @@ if(WIN32)
     add_custom_target(threert_rhi_bundle ALL DEPENDS "${THREERT_RHI_MERGED_LIB}")
 else()
     set(THREERT_RHI_MERGED_LIB "${THREERT_RHI_LIB_OUT}/libthreert_rhi.a")
+    # GNU and LLVM ar both support MRI ADDLIB. Use relative, space-free paths
+    # inside the build tree; only the resulting regular archive is installed.
+    set(bundle_dir "${CMAKE_CURRENT_BINARY_DIR}/bundle-$<CONFIG>")
+    file(GENERATE OUTPUT "${bundle_dir}/merge.mri" CONTENT
+"CREATE libthreert_rhi.a
+ADDLIB core.a
+ADDLIB vk.a
+ADDLIB nvrhi.a
+ADDLIB meshoptimizer.a
+SAVE
+END
+")
     add_custom_command(
         OUTPUT "${THREERT_RHI_MERGED_LIB}"
+        WORKING_DIRECTORY "${bundle_dir}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${THREERT_RHI_LIB_OUT}"
-        COMMAND "${CMAKE_AR}" rcsT "${THREERT_RHI_MERGED_LIB}"
-            "$<TARGET_FILE:threert_rhi_core>"
-            "$<TARGET_FILE:nvrhi_vk>"
-            "$<TARGET_FILE:nvrhi>"
-            "$<TARGET_FILE:meshoptimizer>"
-        DEPENDS threert_rhi_core nvrhi_vk nvrhi meshoptimizer
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:threert_rhi_core>" core.a
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:nvrhi_vk>" vk.a
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:nvrhi>" nvrhi.a
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:meshoptimizer>" meshoptimizer.a
+        COMMAND sh -c "exec \"$0\" -M < merge.mri" "${CMAKE_AR}"
+        COMMAND "${CMAKE_COMMAND}" -E copy libthreert_rhi.a "${THREERT_RHI_MERGED_LIB}"
+        DEPENDS threert_rhi_core nvrhi_vk nvrhi meshoptimizer "${bundle_dir}/merge.mri"
         COMMENT "Bundling static archive ${THREERT_RHI_MERGED_LIB}"
         VERBATIM
     )

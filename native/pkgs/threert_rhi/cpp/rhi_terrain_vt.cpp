@@ -7,8 +7,10 @@
 // Strictly game-agnostic; dual DXIL + Vulkan 1.3 SPIR-V SM 6.6.
 #include "rhi_internal.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_terrain_vt_bake_vs_dxil.h"
 #include "g_terrain_vt_bake_fs_dxil.h"
+#endif
 #include "g_terrain_vt_bake_vs_spv.h"
 #include "g_terrain_vt_bake_fs_spv.h"
 
@@ -176,17 +178,10 @@ bool init_terrain_vt_system(RhiContext &ctx) {
         if (!vt->fb[s]) return false;
     }
 
-    const bool use_spv = (ctx.caps.backend_id == TR_RHI_BACKEND_VULKAN);
-    auto mk_sh = [&](nvrhi::ShaderType st, const char *entry, const void *dx, size_t dxl, const void *sp, size_t spl) {
-        nvrhi::ShaderDesc sd;
-        sd.shaderType = st;
-        sd.entryName  = entry;
-        return ctx.device->createShader(sd, use_spv ? sp : dx, use_spv ? spl : dxl);
-    };
-    vt->vs_bake = mk_sh(nvrhi::ShaderType::Vertex, "vs_terrain_vt_bake",
-        g_terrain_vt_bake_vs, sizeof(g_terrain_vt_bake_vs), g_terrain_vt_bake_vs_spv, sizeof(g_terrain_vt_bake_vs_spv));
-    vt->fs_bake = mk_sh(nvrhi::ShaderType::Pixel,  "fs_terrain_vt_bake",
-        g_terrain_vt_bake_fs, sizeof(g_terrain_vt_bake_fs), g_terrain_vt_bake_fs_spv, sizeof(g_terrain_vt_bake_fs_spv));
+    vt->vs_bake = create_dual_shader(ctx, nvrhi::ShaderType::Vertex, "vs_terrain_vt_bake",
+        TR_SHADER_BYTES(ctx, g_terrain_vt_bake_vs));
+    vt->fs_bake = create_dual_shader(ctx, nvrhi::ShaderType::Pixel,  "fs_terrain_vt_bake",
+        TR_SHADER_BYTES(ctx, g_terrain_vt_bake_fs));
     if (!vt->vs_bake || !vt->fs_bake) return false;
 
     nvrhi::IBuffer *lcb = get_phase4_lighting_cb(sc);

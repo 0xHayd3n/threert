@@ -4,11 +4,17 @@
 
 #include "rhi_internal.h"
 
+#ifdef THREERT_HAS_DXIL
 #include "g_sdf_eval_grid_cs_dxil.h"
+#endif
 #include "g_sdf_eval_grid_cs_spv.h"
+#ifdef THREERT_HAS_DXIL
 #include "g_sdf_sn_verts_cs_dxil.h"
+#endif
 #include "g_sdf_sn_verts_cs_spv.h"
+#ifdef THREERT_HAS_DXIL
 #include "g_sdf_sn_quads_cs_dxil.h"
+#endif
 #include "g_sdf_sn_quads_cs_spv.h"
 
 #include <algorithm>
@@ -131,16 +137,13 @@ static bool ensure_sdf_generator(RhiContext &ctx, uint32_t want_dim) {
     if (!sg.initialized) {
         sg.cs_eval_grid = create_dual_shader(
             ctx, nvrhi::ShaderType::Compute, "cs_sdf_eval_grid",
-            g_sdf_eval_grid_cs, sizeof(g_sdf_eval_grid_cs),
-            g_sdf_eval_grid_cs_spv, sizeof(g_sdf_eval_grid_cs_spv));
+            TR_SHADER_BYTES(ctx, g_sdf_eval_grid_cs));
         sg.cs_sn_verts = create_dual_shader(
             ctx, nvrhi::ShaderType::Compute, "cs_surfacenets_verts",
-            g_sdf_sn_verts_cs, sizeof(g_sdf_sn_verts_cs),
-            g_sdf_sn_verts_cs_spv, sizeof(g_sdf_sn_verts_cs_spv));
+            TR_SHADER_BYTES(ctx, g_sdf_sn_verts_cs));
         sg.cs_sn_quads = create_dual_shader(
             ctx, nvrhi::ShaderType::Compute, "cs_surfacenets_quads",
-            g_sdf_sn_quads_cs, sizeof(g_sdf_sn_quads_cs),
-            g_sdf_sn_quads_cs_spv, sizeof(g_sdf_sn_quads_cs_spv));
+            TR_SHADER_BYTES(ctx, g_sdf_sn_quads_cs));
         if (!sg.cs_eval_grid || !sg.cs_sn_verts || !sg.cs_sn_quads) return false;
 
         nvrhi::BindingLayoutDesc ld;

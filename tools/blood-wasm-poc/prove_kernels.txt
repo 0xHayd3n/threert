@@ -129,3 +129,12 @@ threert_blood_poc.ribbon3d_build_mesh_impl
 threert_blood_poc.dirty_write_node
 threert_blood_poc.transform_graph_update_dirty_impl
 threert_blood_poc.soa_update_dirty_and_cull_impl
+
+# replay.blood
+threert_blood_poc.blood_replay_fnv1a64
+threert_blood_poc.replay_write_u32_le
+threert_blood_poc.replay_word
+threert_blood_poc.blood_replay_encode
+threert_blood_poc.blood_replay_decode
+threert_blood_poc.rgba_delta
+threert_blood_poc.blood_image_diff_rgba8
