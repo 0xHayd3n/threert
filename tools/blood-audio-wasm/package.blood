@@ -1,0 +1,12 @@
+Package {
+    name: "threert_audio_wasm"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "fletch_audio", source: .Git { url: "https://github.com/jonathanperis/fletch.git", tag: "v0.1.0-beta.18", path: "pkg/fletch_audio" } },
+        Dep { name: "math", source: .Blood },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["audio_*"] }
+}

@@ -1,0 +1,24 @@
+# Blood 0.0.22 wasm32. Every listed wrapper kernel must be nonempty and fully proved.
+# Render, planar output, meters and gain
+threert_audio_wasm.render
+threert_audio_wasm.audio_render_planar
+threert_audio_wasm.split_stereo
+threert_audio_wasm.audio_measure_peak_rms
+threert_audio_wasm.audio_mix_gain_accumulate
+
+# Playback, spatial state and adaptive music
+threert_audio_wasm.live_voice
+threert_audio_wasm.set_pitch
+threert_audio_wasm.spatial_pitch
+threert_audio_wasm.update_spatial
+threert_audio_wasm.start_stems
+
+# PCM, compressed frame boundaries, output and metadata
+threert_audio_wasm.valid_pcm
+threert_audio_wasm.valid_stereo
+threert_audio_wasm.complete_qoa
+threert_audio_wasm.complete_ogg
+threert_audio_wasm.complete_mp3
+threert_audio_wasm.audio_bytes_read
+threert_audio_wasm.copy_bytes
+threert_audio_wasm.write_info

@@ -7,3 +7,28 @@ test "abi: TrAudioAcousticsStats matches audio_shim.h" {
     assert decl.contains("offsetof(AcousticsStats, rays_traced) == 24,")
     assert decl.contains("offsetof(AcousticsStats, last_dsp_us) == 40,")
 }
+
+test "abi: TrAudioRingStats matches audio_shim.h" {
+    assert std.mem.size_of<RingStats>() == 64 && std.mem.align_of<RingStats>() == 8
+    assert abi.Hlsl.hlsl_decl(Option<RingStats>.None).contains("size=64 align=8\nstruct RingStats {")
+    let decl = abi.C.c_decl(Option<RingStats>.None)
+    assert decl.contains("offsetof(RingStats, ring_capacity_frames) == 0,")
+    assert decl.contains("offsetof(RingStats, queued_frames) == 4,")
+    assert decl.contains("offsetof(RingStats, device_active) == 8,")
+    assert decl.contains("offsetof(RingStats, device_lost) == 12,")
+    assert decl.contains("offsetof(RingStats, frames_pushed) == 16,")
+    assert decl.contains("offsetof(RingStats, frames_popped) == 24,")
+    assert decl.contains("offsetof(RingStats, underruns) == 32,")
+    assert decl.contains("offsetof(RingStats, overruns) == 40,")
+    assert decl.contains("offsetof(RingStats, hotplug_events) == 48,")
+    assert decl.contains("offsetof(RingStats, device_recoveries) == 56,")
+}
+
+test "abi: TrAudioPhase7Stats matches audio_shim.h" {
+    assert std.mem.size_of<Phase7Stats>() == 32 && std.mem.align_of<Phase7Stats>() == 4
+    assert abi.Hlsl.hlsl_decl(Option<Phase7Stats>.None).contains("size=32 align=4\nstruct Phase7Stats {")
+    let decl = abi.C.c_decl(Option<Phase7Stats>.None)
+    assert decl.contains("offsetof(Phase7Stats, cockpit_cutoff_hz) == 12,")
+    assert decl.contains("offsetof(Phase7Stats, early_reflection_energy) == 20,")
+    assert decl.contains("offsetof(Phase7Stats, reserved) == 24,")
+}

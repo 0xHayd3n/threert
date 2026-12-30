@@ -54,6 +54,15 @@ import {
   simplifyGeometry, simplifyMesh, validateKtx2,
   type BloodMeshoptDecoder, type LodChainResult, type ParsedKtx2, type SimplifiedMesh,
 } from 'three-rattle/mesh-tools';
+import {
+  AUDIO_WORKLET_LOW_WATER_FRAMES, AUDIO_WORKLET_PROCESSOR_NAME, AUDIO_WORKLET_PROCESSOR_SOURCE,
+  AUDIO_WORKLET_RING_FRAMES, AudioAttenuation, AudioBus, AudioDuckMode, AudioEffect,
+  AudioEffectKind, AudioListener3D, AudioMixer, AudioSfxPreset, AudioSource3D, AudioWaveKind,
+  AudioWorkletRingBuffer, AudioWorkletStreamer, createAudioWorkletStreamer, deinterleaveStereo,
+  encodeQoaStereo, ensureCompiledAudioModule, getAudioCapabilities, getCompiledAudioModule,
+  initAudioEngine, isAudioReady, measurePeakRms, mixGainAccumulate,
+  type AudioCapabilities, type AudioPeakRms, type AudioPlanarResult,
+} from 'three-rattle/audio';
 import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, mulMat4Batch, packTrsMatrices, radixSortU32, stepParticlesSoA } from 'three-rattle/blood';
 import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
 import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
@@ -813,6 +822,40 @@ export async function phase2AnimAndMeshToolsExample() {
   return { deltaQ, poseBlend, morphed, skinned, ready, mod, lodGeo, simple, chain, lodIdx, frac, sel, decV, decI, decBv, valid, parsed, bc3, bc7, seqFn, fmtNames };
 }
 
+export async function phase3AudioExamples(wavBytes: Uint8Array) {
+  await initAudioEngine(undefined, { required: true });
+  const ready: boolean = isAudioReady();
+  const mod: WebAssembly.Module | null = getCompiledAudioModule() ?? await ensureCompiledAudioModule();
+  const caps: AudioCapabilities = getAudioCapabilities();
+  const mixer = new AudioMixer(48000);
+  const clip = mixer.loadWav(wavBytes);
+  const sfx = mixer.loadSfxPreset(AudioSfxPreset.LASER);
+  const custom = mixer.loadSfxCustom({ wave: AudioWaveKind.SAWTOOTH, freqStart: 440, freqEnd: 220 });
+  mixer.setListener3D(new AudioListener3D({ position: [0, 0, 0] }));
+  const v2d: number = mixer.playSoundPriority(sfx, 2, { bus: AudioBus.SFX, volume: 0.8 });
+  const v3d: number = mixer.playSound3DPriority(clip, new AudioSource3D({ position: [5, 0, -2], attenuation: AudioAttenuation.INVERSE }), 3);
+  mixer.setBusDucking(AudioBus.MUSIC, AudioDuckMode.AUTO_ON_SFX, 0.25, 0.02, 0.2);
+  mixer.setMasterEffect(0, AudioEffect.reverb(0.75, 0.4, 0.3));
+  mixer.setBusEffect(AudioBus.AMBIENCE, 0, { type: 'softClip', drive: 1.5 });
+  const stemA = mixer.loadMusicWav(wavBytes);
+  const stemB = mixer.loadMusicQoa(encodeQoaStereo(48000, new Float32Array(256)));
+  const synced: number = mixer.playMusicSync([stemA, stemB]);
+  mixer.crossfadeMusic(stemA, stemB, 0.25);
+  const interleaved: Float32Array = mixer.renderInterleaved(256);
+  const planar: AudioPlanarResult = mixer.renderPlanar(256);
+  const split: AudioPlanarResult = deinterleaveStereo(interleaved);
+  const meter: AudioPeakRms = measurePeakRms(interleaved);
+  const accumFrames: number = mixGainAccumulate(interleaved, interleaved, 0.5, 128);
+  const ring = new AudioWorkletRingBuffer(AUDIO_WORKLET_RING_FRAMES, AUDIO_WORKLET_LOW_WATER_FRAMES);
+  const streamer: AudioWorkletStreamer = await createAudioWorkletStreamer(mixer, { offline: true });
+  streamer.dispose();
+  mixer.dispose();
+  return {
+    ready, mod, caps, custom, v2d, v3d, synced, planar, split, meter, accumFrames, ring,
+    kind: AudioEffectKind.REVERB, name: AUDIO_WORKLET_PROCESSOR_NAME, srcLen: AUDIO_WORKLET_PROCESSOR_SOURCE.length,
+  };
+}
+
 // Negative checks prevent accidentally widening the public contracts to untyped objects.
 function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   // @ts-expect-error Blood does not expose the Rattle allocator.
@@ -851,6 +894,8 @@ function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   type PhysicsScene = typeof import('three-rattle/physics').Scene;
   // @ts-expect-error Mesh tools do not export Scene.
   type MeshToolsScene = typeof import('three-rattle/mesh-tools').Scene;
+  // @ts-expect-error Audio does not export Scene.
+  type AudioScene = typeof import('three-rattle/audio').Scene;
   // @ts-expect-error Unsupported rotation order.
   new T.Euler(0, 0, 0, 'XXZ');
   // @ts-expect-error A typed uniform retains the value kind.

@@ -67,7 +67,7 @@ jobs:
             assert.ok(!existsSync(new URL(file, manifest)), `Unexpected packed file: ${file}`);
           }
           const entries = Object.entries(pkg.exports).filter(([, entry]) => entry.import);
-          assert.equal(entries.length, 46);
+          assert.equal(entries.length, 47);
           for (const [sub, entry] of entries) {
             const api = await import(pkg.name + sub.slice(1));
             assert.ok(Object.keys(api).length, sub);

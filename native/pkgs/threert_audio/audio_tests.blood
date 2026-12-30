@@ -153,3 +153,132 @@ test "phase 6c steam audio raytraced occlusion, kemar hrtf, and canyon reverb ta
         assert st1.reverb_preset == REVERB_CANYON
     }
 }
+
+test "stereo SPSC preserves both channels across wrap, clamps pushes and pads short pulls" {
+    provide { AudioHost } {
+        let aud = AudioEngine.open(48000u32, true)
+        assert aud.is_open()
+        defer aud.close()
+        let initial = aud.ring_stats()
+        let cap = initial.ring_capacity_frames.to_u64()
+        assert cap == 8192u64 && initial.queued_frames == 0u32
+        assert initial.device_active == 0u32 && initial.device_lost == 0u32
+
+        let src = Vec.with_capacity<f32>(cap * 4u64)
+        let dst = Vec.with_capacity<f32>(cap * 2u64 + 4u64)
+        for i in 0u64..(cap * 2u64) {
+            let v = (i + 1u64).to_f32() / 16384.0f32
+            src.push(v); src.push(-v)
+        }
+        for _i in 0u64..(cap * 2u64 + 4u64) { dst.push(9.0f32) }
+
+        // Leave four old frames near the end. Both the next write and read split in two.
+        let first = cap - 3u64
+        let taken = cap - 7u64
+        assert aud.push_ring_f32(src.view_of()[0u64..(first * 2u64)]) == first.to_u32()
+        assert aud.pop_ring_f32(mut dst.items.slice_mut(0u64, taken * 2u64)) == taken.to_u32()
+        for i in 0u64..(taken * 2u64) { assert dst[i] == src[i] }
+        assert aud.ring_stats().queued_frames == 4u32
+        assert aud.push_ring_f32(src.view_of()[(first * 2u64)..src.len()]) == (cap - 4u64).to_u32()
+        let full = aud.ring_stats()
+        assert full.queued_frames == cap.to_u32() && full.overruns == 1u64
+        assert full.frames_pushed == taken + cap && full.frames_popped == taken
+        assert aud.pump_ring(128u32) == 0u32
+        assert aud.pop_ring_f32(mut dst.items.slice_mut(0u64, dst.len())) == cap.to_u32()
+        for i in 0u64..(cap * 2u64) { assert dst[i] == src[taken * 2u64 + i] }
+        for i in (cap * 2u64)..dst.len() { assert dst[i] == 0.0f32 }
+        let drained = aud.ring_stats()
+        assert drained.queued_frames == 0u32 && drained.underruns == 1u64
+        assert drained.frames_popped == drained.frames_pushed && drained.frames_popped == taken + cap
+
+        // Pump through multiple mixer blocks, rather than pushing pre-mixed samples.
+        let pcm = synth_laser_pcm(48000u32, 0.12f32, 600.0f32, 240.0f32)
+        assert aud.load_pcm_f32(4u32, pcm.view_of(), 1u32, 48000u32) == pcm.len().to_u32()
+        assert aud.play_2d(4u32, 1.0f32, 1.0f32)
+        assert aud.pump_ring(1025u32) == 1025u32
+        assert aud.pop_ring_f32(mut dst.items.slice_mut(0u64, 2050u64)) == 1025u32
+        let energy = 0.0f32
+        for i in 0u64..2050u64 { energy = energy + dst[i] * dst[i] }
+        assert energy > 1.0f32
+        let final_stats = aud.ring_stats()
+        assert final_stats.frames_pushed == drained.frames_pushed + 1025u64
+        assert final_stats.frames_popped == final_stats.frames_pushed
+        assert final_stats.overruns == 1u64 && final_stats.underruns == 1u64
+    }
+}
+
+test "hotplug drains stale frames without resetting the Steam Audio voice or Phase 7 state" {
+    provide { AudioHost } {
+        let aud = AudioEngine.open(48000u32, true)
+        assert aud.is_open()
+        defer aud.close()
+        let pcm = synth_laser_pcm(48000u32, 0.25f32, 880.0f32, 330.0f32)
+        assert aud.load_pcm_f32(2u32, pcm.view_of(), 1u32, 48000u32) == pcm.len().to_u32()
+        assert aud.set_acoustics_preset(REVERB_BRIDGE)
+        assert aud.set_listener_velocity(threert_math.Vec3.zero())
+        assert aud.set_cockpit_filter(true, 2000.0f32)
+        assert aud.play_3d_ex(
+            2u32, threert_math.Vec3.new(1.0f32, 0.0f32, -2.0f32),
+            threert_math.Vec3.new(0.0f32, 0.0f32, 30.0f32),
+            0.8f32, 1.0f32, 2.0f32, 100.0f32, false,
+        )
+        assert aud.active_voices() == 1u32
+        assert aud.pump_ring(1024u32) == 1024u32
+        assert aud.poll_hotplug() == false
+        assert aud.simulate_hotplug()
+        let lost = aud.ring_stats()
+        assert lost.queued_frames == 1024u32 && lost.device_lost == 1u32
+        assert lost.hotplug_events == 1u64 && lost.device_recoveries == 0u64
+        assert aud.poll_hotplug()
+        assert aud.poll_hotplug() == false
+        let recovered = aud.ring_stats()
+        assert recovered.device_lost == 0u32 && recovered.queued_frames == 0u32
+        assert recovered.hotplug_events == 1u64 && recovered.device_recoveries == 1u64
+        assert recovered.frames_pushed == 1024u64 && recovered.frames_popped == 0u64
+        assert aud.active_voices() == 1u32
+        let acoustics = aud.acoustics_stats()
+        assert acoustics.steam_audio_active == 1u32 && acoustics.hrtf_active == 1u32
+        assert acoustics.reverb_preset == REVERB_BRIDGE && acoustics.rays_traced == 1u64
+        let phase = aud.phase7_stats()
+        assert phase.cockpit_filter_active == 1u32 && phase.cockpit_cutoff_hz == 2000.0f32
+        assert phase.doppler_voices == 1u32 && phase.last_doppler_pitch > 1.0f32
+        assert aud.pump_ring(1024u32) == 1024u32
+        let dst = [0.0f32; 2048]
+        assert aud.pop_ring_f32(mut dst) == 1024u32
+        let energy = 0.0f32
+        for i in 0u64..2048u64 {
+            assert dst[i] >= -1.0f32 && dst[i] <= 1.0f32
+            energy = energy + dst[i] * dst[i]
+        }
+        assert energy > 0.1f32
+        let after = aud.ring_stats()
+        assert after.frames_pushed == 2048u64 && after.frames_popped == 1024u64
+        assert after.queued_frames == 0u32 && after.underruns == 0u64 && after.overruns == 0u64
+    }
+}
+
+test "ring telemetry rejects invalid handles and empty slices without spurious events" {
+    provide { AudioHost } {
+        let aud = AudioEngine.open(0u32, true)
+        assert aud.is_open()
+        let buf = Vec.with_capacity<f32>(2u64)
+        buf.push(1.0f32); buf.push(-1.0f32)
+        assert aud.push_ring_f32(buf.view_of()[0u64..0u64]) == 0u32
+        assert aud.pop_ring_f32(mut buf.items.slice_mut(0u64, 0u64)) == 0u32
+        assert aud.pump_ring(0u32) == 0u32
+        let st = aud.ring_stats()
+        assert st.frames_pushed == 0u64 && st.frames_popped == 0u64 && st.queued_frames == 0u32
+        assert st.underruns == 0u64 && st.overruns == 0u64
+        assert st.hotplug_events == 0u64 && st.device_recoveries == 0u64
+        assert AudioHost.ring_stats(0u64, mut st) == 0u32
+        assert AudioHost.ring_stats(123u64, mut st) == 0u32
+        assert AudioHost.push_ring_f32(123u64, buf.view_of()) == 0u32
+        assert AudioHost.pop_ring_f32(0u64, mut buf.items.slice_mut(0u64, 2u64)) == 0u32
+        assert AudioHost.pump_ring(0u64, 32u32) == 0u32
+        assert AudioHost.simulate_hotplug(123u64) == 0u32
+        assert AudioHost.poll_hotplug(0u64) == 0u32
+        aud.close()
+        assert aud.ring_stats().ring_capacity_frames == 0u32
+        assert aud.simulate_hotplug() == false && aud.poll_hotplug() == false
+    }
+}

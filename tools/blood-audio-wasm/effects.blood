@@ -1,0 +1,44 @@
+namespace threert_audio_wasm
+
+priv fn effect(kind: u32, p0: f32, p1: f32, p2: f32) -> Option<fletch_audio.AudioEffect> {
+    if !std.f32.is_finite(p0) || !std.f32.is_finite(p1) || !std.f32.is_finite(p2) { return .None }
+    let fx: fletch_audio.AudioEffect = match kind {
+        0u32 => .None,
+        1u32 => .Gain { gain: p0 },
+        2u32 => .LowPass { cutoff_hz: p0 },
+        3u32 => .HighPass { cutoff_hz: p0 },
+        4u32 => .Delay { delay_ms: p0, feedback: p1, mix: p2 },
+        5u32 => .Reverb { room_size: p0, damping: p1, mix: p2 },
+        6u32 => .Chorus { rate_hz: p0, depth_ms: p1, mix: p2 },
+        7u32 => .SoftClip { drive: p0 },
+        8u32 => .LowPassQ { cutoff_hz: p0, q: p1 },
+        9u32 => .HighShelf { freq_hz: p0, gain_db: p1 },
+        _ => return .None,
+    }
+    .Some(fx)
+}
+
+@export("audio_set_master_effect")
+pub fn audio_set_master_effect(mixer: u64, slot: u32, kind: u32, p0: f32, p1: f32, p2: f32) -> u32 {
+    if slot.to_u64() >= fletch_audio.MAX_EFFECT_SLOTS { return 0u32 }
+    let .Some(fx) = effect(kind, p0, p1, p2) else { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.set_master_effect(slot, fx); 1u32 } ?? 0u32
+}
+
+@export("audio_clear_master_effects")
+pub fn audio_clear_master_effects(mixer: u64) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.clear_master_effects(); 1u32 } ?? 0u32
+}
+
+@export("audio_set_bus_effect")
+pub fn audio_set_bus_effect(mixer: u64, bus: u32, slot: u32, kind: u32, p0: f32, p1: f32, p2: f32) -> u32 {
+    if bus > 2u32 || slot.to_u64() >= fletch_audio.MAX_EFFECT_SLOTS { return 0u32 }
+    let .Some(fx) = effect(kind, p0, p1, p2) else { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.set_bus_effect(as_bus(bus), slot, fx); 1u32 } ?? 0u32
+}
+
+@export("audio_clear_bus_effects")
+pub fn audio_clear_bus_effects(mixer: u64, bus: u32) -> u32 {
+    if bus > 2u32 { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.clear_bus_effects(as_bus(bus)); 1u32 } ?? 0u32
+}

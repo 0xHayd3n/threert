@@ -1,0 +1,214 @@
+namespace threert_audio_wasm
+
+priv fn bounded(values: [f32]) -> bool {
+    for i in 0..values.len() {
+        if !std.f32.is_finite(values[i]) || std.f32.abs(values[i]) > 1.0f32 { return false }
+    }
+    true
+}
+
+priv fn audible(values: [f32]) -> bool {
+    if !bounded(values) { return false }
+    for i in 0..values.len() { if std.f32.abs(values[i]) > 0.001f32 { return true } }
+    false
+}
+
+test "mixer lifecycle and PCM handles reject stale IDs even when slots are reused" {
+    assert audio_max_voices() == 32u32 && audio_max_music_streams() == 16u32 && audio_max_effect_slots() == 4u32
+    assert audio_mixer_create(0) == 0u64
+    let h = audio_mixer_create(48000)
+    assert h != 0u64 && audio_mixer_sample_rate(h) == 48000u32
+    assert audio_load_stereo_f32(h, 48000, [0.0f32]) == 0u32
+    assert audio_load_mono_f32(h, 48000, [std.f32.INFINITY]) == 0u32
+    let s = audio_load_mono_f32(h, 24000, [0.5f32, -0.5f32])
+    let info = [0u32; 2]
+    assert s == 1u32 && audio_sound_info(h, s, mut info) == 1u32 && info[0] == 24000u32 && info[1] == 2u32
+    let v = audio_play_sound(h, s, 0, 0.9, 0.0, 1.0, 1, 0)
+    assert v == 0 && audio_mixer_active_voice_count(h) == 1u32
+    assert audio_pause_voice(h, v) == 1u32 && audio_is_voice_playing(h, v) == 0u32
+    assert audio_set_voice_volume(h, v, 0.6) == 1u32 && audio_set_voice_pan(h, v, -1.0) == 1u32
+    assert audio_set_voice_pitch(h, v, 2.0) == 1u32 && audio_resume_voice(h, v) == 1u32
+    assert audio_is_sound_playing(h, s) == 1u32 && audio_unload_sound(h, s) == 1u32
+    let t = audio_load_stereo_f32(h, 48000, [0.2f32, 0.8f32])
+    assert t == 2u32 && audio_sound_is_valid(h, s) == 0u32 && audio_sound_is_valid(h, t) == 1u32
+    assert audio_unload_sound(h, s) == 0u32 && audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 0, 0) == -1
+    assert audio_mixer_destroy(h) == 1u32 && audio_mixer_destroy(h) == 0u32
+    assert audio_mixer_sample_rate(h) == 0u32
+}
+
+test "WAV, FLAC, Vorbis I and LAME MP3 decode into audible clips and music with matching metadata" {
+    let h = audio_mixer_create(44100)
+    let wav = fixture(WAV_HEX); let flac = fixture(FLAC_HEX)
+    let ogg = fixture(OGG_HEX); let mp3 = fixture(MP3_HEX)
+    let clips = [audio_load_wav(h, wav), audio_load_flac(h, flac), audio_load_ogg(h, ogg), audio_load_mp3(h, mp3)]
+    let streams = [audio_load_music_wav(h, wav), audio_load_music_flac(h, flac), audio_load_music_ogg(h, ogg), audio_load_music_mp3(h, mp3)]
+    let frames = [64u32, 88u32, 8820u32, 4410u32]
+    let out = [0.0f32; 1024]; let info = [0u32; 2]
+    for i in 0..4u64 {
+        let s = clips[i]; let m = streams[i]
+        assert s != 0u32 && m != 0u32
+        assert audio_sound_info(h, s, mut info) == 1u32 && info[0] == 44100u32 && info[1] == frames[i]
+        assert audio_music_info(h, m, mut info) == 1u32 && info[0] == 44100u32 && info[1] == frames[i]
+        assert audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 0, 0) >= 0
+        assert audio_render_interleaved(h, mut out) == 512u32 && audible(out)
+        assert audio_unload_sound(h, s) == 1u32
+        assert audio_render_interleaved(h, mut out) == 512u32
+        assert audio_play_music(h, m) == 1u32 && audio_is_music_playing(h, m) == 1u32
+        assert audio_render_interleaved(h, mut out) == 512u32 && audible(out)
+        assert audio_unload_music(h, m) == 1u32 && audio_music_is_valid(h, m) == 0u32
+        assert audio_render_interleaved(h, mut out) == 512u32
+    }
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "QOA multi-frame encoding, eager and streaming decode, loop points and seeking" {
+    let h = audio_mixer_create(48000)
+    let pcm = Vec.filled(12000u64, 0.0f32)
+    for i in 0..6000u64 {
+        pcm[i * 2u64] = std.f32.sin(i.to_f32() * 0.0625f32) * 0.4f32
+        pcm[i * 2u64 + 1u64] = -pcm[i * 2u64]
+    }
+    let data = audio_qoa_encode_stereo_begin(48000, pcm)
+    let size = audio_bytes_len(data).to_u64()
+    assert data != 0u64 && size == 4888u64 && audio_mixer_destroy(data) == 0u32 && audio_bytes_destroy(h) == 0u32
+    let buf = Vec.filled(size, 0u8)
+    assert audio_bytes_read(data, mut buf[0..(size - 1u64)]) == 0u32 && buf[0] == 0u8
+    assert audio_bytes_read(data, mut buf) == 1u32 && buf[0] == 'q'
+    assert audio_bytes_destroy(data) == 1u32 && audio_bytes_len(data) == 0u32
+    let s = audio_load_qoa(h, buf); let m = audio_load_music_qoa(h, buf)
+    let info = [0u32; 2]
+    assert audio_sound_info(h, s, mut info) == 1u32 && info[1] == 6000u32
+    assert audio_music_info(h, m, mut info) == 1u32 && info[1] == 6000u32
+    assert audio_get_music_time_length(h, m) == 0.125f32
+    assert audio_set_music_looping(h, m, 1) == 1u32 && audio_set_music_loop_points(h, m, 0.01, 0.12) == 1u32
+    assert audio_set_music_bus(h, m, 2) == 1u32 && audio_set_music_volume(h, m, 0.75) == 1u32
+    assert audio_set_music_pitch(h, m, 1.5) == 1u32 && audio_play_music(h, m) == 1u32
+    assert audio_seek_music(h, m, 0.11) == 1u32 && audio_get_music_time_played(h, m) > 0.109f32
+    let out = [0.0f32; 2048]
+    assert audio_render_interleaved(h, mut out) == 1024u32 && audible(out)
+    assert audio_get_music_time_played(h, m) < 0.05f32
+    assert audio_pause_music(h, m) == 1u32 && audio_is_music_playing(h, m) == 0u32
+    assert audio_resume_music(h, m) == 1u32 && audio_stop_music(h, m) == 1u32
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "all eight SFX presets and five custom waveforms produce PCM" {
+    let h = audio_mixer_create(16000)
+    let out = [0.0f32; 512]
+    for i in 0..8u32 {
+        let s = audio_load_sfx_preset(h, 16000, i)
+        assert s != 0u32 && audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 0, 0) >= 0
+        assert audio_render_interleaved(h, mut out) == 256u32 && audible(out)
+        assert audio_stop_sound(h, s) == 1u32
+    }
+    for i in 0..5u32 {
+        let s = audio_load_sfx_custom(h, 16000, i, 400.0, 800.0, 0.2, 0.01, 0.02, 0.5, 0.05, 0.5, 3.0, 0.1, 0.5, 7u64)
+        assert s != 0u32 && audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 0, 0) >= 0
+        assert audio_render_interleaved(h, mut out) == 256u32 && audible(out)
+        assert audio_stop_all(h) == 1u32
+    }
+    assert audio_load_sfx_preset(h, 16000, 8) == 0u32 && audio_mixer_destroy(h) == 1u32
+}
+
+test "spatial pan, base pitch times Doppler and occlusion low-pass survive source updates" {
+    let h = audio_mixer_create(48000)
+    let s = audio_load_sine(h, 48000, 1100.0, 0.1, 0.6)
+    assert audio_set_listener_3d(h, 0.0,0.0,0.0, 0.0,0.0,-1.0, 0.0,1.0,0.0, 0.0,0.0,0.0, 340.0) == 1u32
+    let v = audio_play_sound_3d(h, s, 0, 1.0, 0.5, 1, 3, 2.0,0.0,0.0, -170.0,0.0,0.0, 1.0,50.0,1.0,1.0,0.0,0)
+    assert v == 0
+    let out = [0.0f32; 512]; let stats = [0.0f32; 4]
+    assert audio_render_interleaved(h, mut out) == 256u32 && audio_measure_peak_rms(out, mut stats) == 1u32
+    assert stats[0] < 0.001f32 && stats[1] > 0.59f32
+    assert audio_update_voice_3d(h, v, -2.0,0.0,0.0, 170.0,0.0,0.0, 1.0,50.0,1.0,1.0,1.0,0) == 1u32
+    let voice = std.hot.try_with_box<MixerBox, fletch_audio.Voice>(h) { b => b.engine.voices[0] } ?? fletch_audio.Voice {}
+    assert voice.spatial && voice.pitch == 1.0f32 && voice.pan < -0.99f32 && voice.lpf_alpha < 0.2f32
+    assert audio_set_voice_pitch(h, v, 0.75) == 1u32
+    let adjusted = std.hot.try_with_box<MixerBox, f32>(h) { b => b.engine.voices[0].pitch } ?? 0.0f32
+    assert adjusted == 1.5f32
+    assert audio_render_interleaved(h, mut out) == 256u32 && audible(out)
+    assert audio_render_interleaved(h, mut out) == 256u32 && audio_measure_peak_rms(out, mut stats) == 1u32
+    assert stats[0] > 0.01f32 && stats[0] < 0.22f32 && stats[1] < 0.001f32
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "Sfx triggers automatic bus ducking; manual release and gain routing" {
+    let h = audio_mixer_create(48000)
+    let s = audio_load_sine(h, 48000, 220.0, 0.02, 0.3)
+    assert audio_set_master_volume(h, 0.8) == 1u32 && audio_set_bus_volume(h, 1, 0.5) == 1u32
+    assert audio_get_bus_volume(h, 1) == 0.5f32 && audio_set_bus_volume(h, 3, 0.5) == 0u32
+    assert audio_set_bus_ducking(h, 1, 2, 0.25, 0.001, 0.001) == 1u32
+    assert audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 1, 0) == 0
+    let out = [0.0f32; 2048]
+    assert audio_render_interleaved(h, mut out) == 1024u32 && audio_get_bus_duck_gain(h) < 0.3f32
+    assert audio_stop_voice(h, 0) == 1u32
+    assert audio_render_interleaved(h, mut out) == 1024u32 && audio_get_bus_duck_gain(h) > 0.99f32
+    assert audio_set_bus_ducking(h, 2, 1, 0.4, 0.001, 0.002) == 1u32 && audio_trigger_bus_duck(h, 1) == 1u32
+    assert audio_render_interleaved(h, mut out) == 1024u32 && audio_get_bus_duck_gain(h) < 0.45f32
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "priority stealing is opt-out and respects live priority edits" {
+    let h = audio_mixer_create(48000)
+    let s = audio_load_sine(h, 48000, 440.0, 0.01, 0.1)
+    for i in 0..32u64 { assert audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 1, 5) == i.to_i32() }
+    assert audio_set_voice_stealing(h, 0) == 1u32 && audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 1, 9) == -1
+    assert audio_set_voice_stealing(h, 1) == 1u32 && audio_set_voice_priority(h, 7, 2) == 1u32
+    assert audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 1, 1) == -1
+    assert audio_play_sound(h, s, 0, 1.0, 0.0, 1.0, 1, 3) == 7
+    assert audio_mixer_active_voice_count(h) == 32u32 && audio_mixer_destroy(h) == 1u32
+}
+
+test "adaptive stems sync at frame zero, deduplicate, and crossfade at constant power" {
+    let h = audio_mixer_create(44100)
+    let wav = fixture(WAV_HEX)
+    let a = audio_load_music_wav(h, wav); let b = audio_load_music_wav(h, wav)
+    assert audio_set_music_looping(h, a, 1) == 1u32 && audio_set_music_looping(h, b, 1) == 1u32
+    assert audio_set_music_pan(h, a, -1.0) == 1u32 && audio_set_music_pan(h, b, 1.0) == 1u32
+    assert audio_seek_music(h, a, 0.001) == 1u32 && audio_get_music_time_played(h, a) > 0.0f32
+    assert audio_play_music_sync(h, [a, a, 0u32, b, 99u32]) == 2u32
+    assert audio_get_music_time_played(h, a) == 0.0f32 && audio_get_music_time_played(h, b) == 0.0f32
+    assert audio_fade_music(h, b, 0.0, 0.0) == 1u32 && audio_crossfade_music(h, a, b, 0.01) == 1u32
+    let out = [0.0f32; 1200]
+    assert audio_render_interleaved(h, mut out) == 600u32
+    let l = out[440]; let r = out[441]
+    assert l > 0.17f32 && r > 0.17f32 && std.f32.abs(l*l + r*r - 0.0625f32) < 0.001f32
+    assert audio_is_music_playing(h, a) == 0u32 && audio_is_music_playing(h, b) == 1u32
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "DSP chains feed planar render and clearing removes bus mute" {
+    let h = audio_mixer_create(48000)
+    let s = audio_load_sine(h, 48000, 440.0, 0.02, 0.4)
+    assert audio_play_sound(h, s, 2, 1.0, 0.0, 1.0, 1, 1) == 0
+    assert audio_set_master_effect(h, 0, 5, 0.8, 0.4, 0.3) == 1u32
+    assert audio_set_master_effect(h, 1, 6, 1.5, 3.0, 0.25) == 1u32
+    assert audio_set_master_effect(h, 2, 7, 1.5, 0.0, 0.0) == 1u32
+    assert audio_set_bus_effect(h, 2, 0, 4, 2.0, 0.5, 0.25) == 1u32
+    assert audio_set_bus_effect(h, 2, 1, 8, 2200.0, 0.7, 0.0) == 1u32
+    assert audio_set_bus_effect(h, 2, 2, 9, 4100.0, -3.0, 0.0) == 1u32
+    assert audio_set_bus_effect(h, 2, 3, 1, 0.0, 0.0, 0.0) == 1u32
+    assert audio_set_master_effect(h, 4, 7, 1.5, 0.0, 0.0) == 0u32
+    let scratch = [77.0f32; 1026]; let left = [0.0f32; 512]; let right = [0.0f32; 512]
+    assert audio_render_planar(h, mut left, mut right, mut scratch) == 512u32 && !audible(left) && bounded(right)
+    assert audio_set_bus_effect(h, 2, 3, 0, 0.0, 0.0, 0.0) == 1u32
+    assert audio_render_planar(h, mut left, mut right, mut scratch) == 512u32 && audible(left) && audible(right)
+    for i in 0..512u64 { assert left[i] == scratch[2u64*i] && right[i] == scratch[2u64*i + 1u64] }
+    assert scratch[1024] == 77.0f32 && audio_clear_bus_effects(h, 2) == 1u32 && audio_clear_master_effects(h) == 1u32
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "meters clamp and sanitize, gain accumulation saturates, short destinations stay unchanged" {
+    let stats = [77.0f32; 4]
+    let h = audio_mixer_create(48000)
+    let silence = [77.0f32; 8]
+    assert audio_render_interleaved(h, mut silence) == 4u32 && audio_measure_peak_rms(silence, mut stats) == 1u32
+    assert stats[0] == 0.0f32 && stats[1] == 0.0f32 && stats[2] == 0.0f32 && stats[3] == 0.0f32
+    assert audio_mixer_destroy(h) == 1u32
+    let src = [1.5f32, -0.25f32, std.f32.INFINITY, 0.25f32]
+    assert audio_measure_peak_rms(src, mut stats) == 1u32
+    assert stats[0] == 1.0f32 && stats[1] == 0.25f32 && std.f32.abs(stats[2] - 0.70710678f32) < 0.00001f32 && stats[3] == 0.25f32
+    let dst = [0.5f32; 4]
+    assert audio_mix_gain_accumulate(mut dst, src, 1.0, 3) == 0u32 && dst[0] == 0.5f32
+    assert audio_mix_gain_accumulate(mut dst, src, 1.0, 2) == 2u32
+    assert dst[0] == 1.0f32 && dst[1] == 0.25f32 && dst[2] == 0.0f32 && dst[3] == 0.75f32
+}

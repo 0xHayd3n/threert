@@ -1,20 +1,47 @@
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define MINIAUDIO_IMPLEMENTATION
+#define MA_NO_NULL  // A null backend isn't a live endpoint. Keep the mixer headless instead.
 #define MA_NO_ENCODING
 #include "miniaudio.h"
 #include "audio_shim.h"
+#include "tr_spsc_audio.h"
 #include "phonon.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <mmdeviceapi.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <time.h>
 #endif
 
+_Static_assert(sizeof(TrAudioAcousticsStats) == 48, "TrAudioAcousticsStats size");
+_Static_assert(sizeof(TrAudioPhase7Stats) == 32 && _Alignof(TrAudioPhase7Stats) == 4, "TrAudioPhase7Stats ABI");
+_Static_assert(sizeof(TrAudioRingStats) == 64 && _Alignof(TrAudioRingStats) == 8, "TrAudioRingStats ABI");
+#define TR_RING_OFFSET(field, offset) _Static_assert(offsetof(TrAudioRingStats, field) == offset, #field " offset")
+TR_RING_OFFSET(ring_capacity_frames, 0);
+TR_RING_OFFSET(queued_frames, 4);
+TR_RING_OFFSET(device_active, 8);
+TR_RING_OFFSET(device_lost, 12);
+TR_RING_OFFSET(frames_pushed, 16);
+TR_RING_OFFSET(frames_popped, 24);
+TR_RING_OFFSET(underruns, 32);
+TR_RING_OFFSET(overruns, 40);
+TR_RING_OFFSET(hotplug_events, 48);
+TR_RING_OFFSET(device_recoveries, 56);
+#undef TR_RING_OFFSET
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "Playback counters must be lock-free");
+
+#define TR_RING_CAPACITY 8192u
 #define TR_SA_FRAME_SIZE 512
 #define TR_SA_MAX_MESHES 64u
 
@@ -157,7 +184,60 @@ typedef struct TrAudioEngine {
     AudioVoice voices[TR_AUDIO_MAX_VOICES];
     AudioVoice music_voice;
     SteamAudioState sa;
+
+    TrSpscRing spsc;
+    _Atomic uint64_t frames_pushed, overruns;
+    _Atomic uint64_t hotplug_events, device_recoveries;
+    _Atomic uint32_t device_active, device_lost, watch_device, stopping, poll_requested;
+    // Do not make the consumer invalidate the producer's statistics cache line.
+    _Alignas(128) _Atomic uint64_t frames_popped;
+    _Atomic uint64_t underruns;
+    ma_device device;
+    ma_event ready;
+#ifdef _WIN32
+    SRWLOCK engine_lock;
+    HANDLE feeder, wake;
+#else
+    pthread_mutex_t engine_lock;
+    pthread_t feeder;
+    sem_t wake;
+#endif
+    struct TrAudioEngine *next;
 } TrAudioEngine;
+
+// Only the control thread and feeder take this lock. The callback doesn't touch
+// the graph, voices, Steam Audio state, or any synchronization object.
+static void lock_engine(TrAudioEngine *e) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&e->engine_lock);
+#else
+    pthread_mutex_lock(&e->engine_lock);
+#endif
+}
+
+static void unlock_engine(TrAudioEngine *e) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&e->engine_lock);
+#else
+    pthread_mutex_unlock(&e->engine_lock);
+#endif
+}
+
+// Validate opaque handles without dereferencing arbitrary addresses. As for the
+// other control APIs, callers must finish using an engine before destroying it.
+static ma_spinlock engines_lock;
+static TrAudioEngine *engines;
+
+static TrAudioEngine *lookup_engine(uint64_t handle, int remove) {
+    if (!handle) return NULL;
+    ma_spinlock_lock(&engines_lock);
+    TrAudioEngine **link = &engines;
+    while (*link && (uint64_t)(uintptr_t)*link != handle) link = &(*link)->next;
+    TrAudioEngine *e = *link;
+    if (e && remove) *link = e->next;
+    ma_spinlock_unlock(&engines_lock);
+    return e;
+}
 
 static uint64_t tr_audio_now_us(void) {
 #ifdef _WIN32
@@ -648,10 +728,395 @@ static void release_slot(AudioSlot *s) {
     s->sample_rate = 0u;
 }
 
+// The feeder and explicit producer calls serialize here. Never render beyond
+// available space: a full ring must not advance a voice's playback cursor.
+static uint32_t pump_locked(TrAudioEngine *e, uint32_t max_frames) {
+    uint32_t room = e->spsc.usable_cap - tr_spsc_queued(&e->spsc);
+    if (max_frames > room) max_frames = room;
+    uint32_t pushed = 0u;
+    float pcm[512 * 2];
+    while (pushed < max_frames) {
+        uint32_t n = max_frames - pushed;
+        if (n > 512u) n = 512u;
+        ma_uint64 got = 0u;
+        if (ma_engine_read_pcm_frames(&e->engine, pcm, n, &got) != MA_SUCCESS || !got) break;
+        uint32_t put = tr_spsc_push(&e->spsc, pcm, (uint32_t)got);
+        pushed += put;
+        if (put < got) atomic_fetch_add(&e->overruns, 1u);
+        if (put < n) break;
+    }
+    atomic_fetch_add_explicit(&e->frames_pushed, pushed, memory_order_relaxed);
+    return pushed;
+}
+
+static uint32_t consume_frames(TrAudioEngine *e, float *out, uint32_t frames) {
+    uint32_t got = tr_spsc_pop(&e->spsc, out, frames);
+    atomic_fetch_add_explicit(&e->frames_popped, got, memory_order_relaxed);
+    if (got < frames) atomic_fetch_add_explicit(&e->underruns, 1u, memory_order_relaxed);
+    return got;
+}
+
+// Real-time path: two bounded copies, silence on short reads, lock-free counters.
+static void playback_data(ma_device *device, void *output, const void *input, ma_uint32 frames) {
+    (void)input;
+    consume_frames((TrAudioEngine *)device->pUserData, (float *)output, frames);
+}
+
+static void wake_feeder(TrAudioEngine *e) {
+    if (e->headless) return;
+#ifdef _WIN32
+    SetEvent(e->wake);
+#else
+    sem_post(&e->wake);
+#endif
+}
+
+static void wait_feeder(TrAudioEngine *e, uint32_t ms) {
+#ifdef _WIN32
+    WaitForSingleObject(e->wake, ms);
+#else
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += (long)ms * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    sem_timedwait(&e->wake, &until);
+#endif
+}
+
+static void signal_hotplug(TrAudioEngine *e) {
+    atomic_fetch_add(&e->hotplug_events, 1u);
+    atomic_store(&e->device_lost, 1u);
+    wake_feeder(e);
+}
+
+static void playback_notification(const ma_device_notification *n) {
+    TrAudioEngine *e = (TrAudioEngine *)n->pDevice->pUserData;
+    if (!atomic_load(&e->watch_device)) return; // ignore our own intentional stop
+    if (n->type == ma_device_notification_type_stopped || n->type == ma_device_notification_type_rerouted) {
+        if (n->type == ma_device_notification_type_stopped) atomic_store(&e->device_active, 0u);
+        signal_hotplug(e);
+    }
+}
+
+#ifdef _WIN32
+// Adapted from Fletch's IMMNotificationClient (MIT notice in tr_spsc_audio.h).
+// The COM object can outlive its engine. Detach under the exclusive lock before
+// unregistering; never call out to COM while holding the callback's lock.
+typedef struct TrEndpointClient {
+    IMMNotificationClient iface;
+    volatile LONG refs;
+    SRWLOCK lock;
+    TrAudioEngine *engine;
+} TrEndpointClient;
+
+static HRESULT STDMETHODCALLTYPE endpoint_query(IMMNotificationClient *self, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    // Use the vendored WASAPI backend's local IIDs; no uuid.lib dependency.
+    if (!iid || (memcmp(iid, &MA_IID_IUnknown, sizeof(GUID)) &&
+                 memcmp(iid, &MA_IID_IMMNotificationClient, sizeof(GUID)))) return E_NOINTERFACE;
+    self->lpVtbl->AddRef(self);
+    *out = self;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE endpoint_addref(IMMNotificationClient *self) {
+    return (ULONG)InterlockedIncrement(&((TrEndpointClient *)self)->refs);
+}
+
+static ULONG STDMETHODCALLTYPE endpoint_release(IMMNotificationClient *self) {
+    TrEndpointClient *c = (TrEndpointClient *)self;
+    LONG refs = InterlockedDecrement(&c->refs);
+    if (!refs) free(c);
+    return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE endpoint_state(IMMNotificationClient *self, LPCWSTR id, DWORD state) {
+    (void)self; (void)id; (void)state; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE endpoint_change(IMMNotificationClient *self, LPCWSTR id) {
+    (void)self; (void)id; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE endpoint_property(IMMNotificationClient *self, LPCWSTR id, const PROPERTYKEY key) {
+    (void)self; (void)id; (void)key; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE endpoint_default(IMMNotificationClient *self, EDataFlow flow, ERole role, LPCWSTR id) {
+    (void)id;
+    if (flow == eRender && role == eConsole) {
+        TrEndpointClient *c = (TrEndpointClient *)self;
+        AcquireSRWLockShared(&c->lock);
+        if (c->engine) signal_hotplug(c->engine);
+        ReleaseSRWLockShared(&c->lock);
+    }
+    return S_OK;
+}
+
+static IMMNotificationClientVtbl endpoint_vtbl = {
+    endpoint_query, endpoint_addref, endpoint_release, endpoint_state,
+    endpoint_change, endpoint_change, endpoint_default, endpoint_property
+};
+
+static TrEndpointClient *watch_endpoint(TrAudioEngine *e, IMMDeviceEnumerator *enumerator) {
+    TrEndpointClient *c = (TrEndpointClient *)calloc(1u, sizeof(*c));
+    if (!c) return NULL;
+    c->iface.lpVtbl = &endpoint_vtbl;
+    c->refs = 1;
+    c->engine = e;
+    InitializeSRWLock(&c->lock);
+    if (FAILED(enumerator->lpVtbl->RegisterEndpointNotificationCallback(enumerator, &c->iface))) {
+        endpoint_release(&c->iface);
+        return NULL;
+    }
+    return c;
+}
+
+static void unwatch_endpoint(IMMDeviceEnumerator *enumerator, TrEndpointClient *c) {
+    if (c) {
+        AcquireSRWLockExclusive(&c->lock);
+        c->engine = NULL;
+        ReleaseSRWLockExclusive(&c->lock);
+        enumerator->lpVtbl->UnregisterEndpointNotificationCallback(enumerator, &c->iface);
+    }
+    if (enumerator) enumerator->lpVtbl->Release(enumerator);
+    if (c) endpoint_release(&c->iface);
+}
+#endif
+
+// Keep roughly 33 ms of lookahead, not the entire 8192-frame safety margin.
+static void top_up_locked(TrAudioEngine *e) {
+    uint32_t target = e->sample_rate / 30u;
+    if (target < 512u) target = 512u;
+    uint32_t queued = tr_spsc_queued(&e->spsc);
+    if (queued < target) pump_locked(e, target - queued);
+}
+
+static void close_playback(TrAudioEngine *e) {
+    if (!atomic_exchange(&e->watch_device, 0u)) return;
+    atomic_store(&e->device_active, 0u);
+    ma_device_uninit(&e->device); // waits for the last data callback to exit
+}
+
+static int open_playback(TrAudioEngine *e, int watching_endpoint) {
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_f32;
+    cfg.playback.channels = 2u;
+    cfg.sampleRate = e->sample_rate;
+    cfg.periodSizeInMilliseconds = 10u;
+    cfg.noPreSilencedOutputBuffer = MA_TRUE;
+    cfg.dataCallback = playback_data;
+    cfg.notificationCallback = playback_notification;
+    cfg.pUserData = e;
+    // Avoid two independent automatic WASAPI reroutes for the same change.
+    cfg.wasapi.noAutoStreamRouting = watching_endpoint ? MA_TRUE : MA_FALSE;
+    if (ma_device_init(NULL, &cfg, &e->device) != MA_SUCCESS) return 0;
+    atomic_store(&e->watch_device, 1u);
+    top_up_locked(e);
+    if (ma_device_start(&e->device) != MA_SUCCESS) {
+        close_playback(e);
+        tr_spsc_clear_consumer(&e->spsc);
+        return 0;
+    }
+    atomic_store(&e->device_active, 1u);
+    return 1;
+}
+
+// Only the feeder owns a live device. Claim the pending signal as 'recovering'
+// (2); a new notification during reopen stores 1 and survives the final CAS.
+static uint32_t recover_locked(TrAudioEngine *e, int watching_endpoint) {
+    if (!atomic_load(&e->device_lost)) return 0u;
+    atomic_store(&e->device_lost, 2u);
+    close_playback(e);
+    tr_spsc_clear_consumer(&e->spsc);
+    if (!e->headless && !open_playback(e, watching_endpoint)) {
+        atomic_store(&e->device_lost, 1u); // endpoint may not yet be available
+        return 0u;
+    }
+    atomic_fetch_add(&e->device_recoveries, 1u);
+    uint32_t recovering = 2u;
+    atomic_compare_exchange_strong(&e->device_lost, &recovering, 0u);
+    return 1u;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI feeder_main(LPVOID arg) {
+#else
+static void *feeder_main(void *arg) {
+#endif
+    TrAudioEngine *e = (TrAudioEngine *)arg;
+    int watching_endpoint = 0;
+#ifdef _WIN32
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *enumerator = NULL;
+    TrEndpointClient *client = NULL;
+    if ((SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) &&
+        SUCCEEDED(CoCreateInstance(&MA_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                   &MA_IID_IMMDeviceEnumerator, (void **)&enumerator)) && enumerator) {
+        client = watch_endpoint(e, enumerator);
+        watching_endpoint = client != NULL;
+    }
+#endif
+    // A missing endpoint leaves a fully operational manual mixer. Keep the
+    // listener alive so plugging in the first device can still start playback.
+    open_playback(e, watching_endpoint);
+    ma_event_signal(&e->ready);
+    while (!atomic_load(&e->stopping)) {
+        uint32_t requested = 1u;
+        int poll = atomic_compare_exchange_strong(&e->poll_requested, &requested, 2u);
+        lock_engine(e);
+        recover_locked(e, watching_endpoint);
+        if (atomic_load(&e->device_active)) top_up_locked(e);
+        unlock_engine(e);
+        if (poll) ma_event_signal(&e->ready);
+        wait_feeder(e, atomic_load(&e->device_active) ? 3u : 500u);
+    }
+    // Unregister and uninitialize on the same COM apartment that opened them.
+#ifdef _WIN32
+    unwatch_endpoint(enumerator, client);
+#endif
+    close_playback(e);
+#ifdef _WIN32
+    if (SUCCEEDED(hr)) CoUninitialize();
+#endif
+    return 0;
+}
+
+static int start_feeder(TrAudioEngine *e) {
+    if (ma_event_init(&e->ready) != MA_SUCCESS) return 0;
+#ifdef _WIN32
+    e->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (e->wake) {
+        e->feeder = CreateThread(NULL, 0, feeder_main, e, 0, NULL);
+        if (e->feeder) {
+            ma_event_wait(&e->ready);
+            return 1;
+        }
+        CloseHandle(e->wake);
+    }
+#else
+    if (sem_init(&e->wake, 0, 0) == 0) {
+        if (pthread_create(&e->feeder, NULL, feeder_main, e) == 0) {
+            ma_event_wait(&e->ready);
+            return 1;
+        }
+        sem_destroy(&e->wake);
+    }
+#endif
+    ma_event_uninit(&e->ready);
+    return 0;
+}
+
+static void stop_feeder(TrAudioEngine *e) {
+    if (e->headless) return;
+    atomic_store(&e->stopping, 1u);
+    wake_feeder(e);
+#ifdef _WIN32
+    WaitForSingleObject(e->feeder, INFINITE);
+    CloseHandle(e->feeder);
+    CloseHandle(e->wake);
+#else
+    pthread_join(e->feeder, NULL);
+    sem_destroy(&e->wake);
+#endif
+    ma_event_uninit(&e->ready);
+}
+
+uint32_t tr_audio_ring_stats(uint64_t handle, TrAudioRingStats *stats_out) {
+    TrAudioEngine *e = lookup_engine(handle, 0);
+    if (!e || !stats_out) return 0u;
+    stats_out->ring_capacity_frames = e->spsc.usable_cap;
+    stats_out->queued_frames = tr_spsc_queued(&e->spsc);
+    stats_out->device_active = atomic_load(&e->device_active);
+    stats_out->device_lost = atomic_load(&e->device_lost) != 0u;
+    stats_out->frames_pushed = atomic_load(&e->frames_pushed);
+    stats_out->frames_popped = atomic_load(&e->frames_popped);
+    stats_out->underruns = atomic_load(&e->underruns);
+    stats_out->overruns = atomic_load(&e->overruns);
+    stats_out->hotplug_events = atomic_load(&e->hotplug_events);
+    stats_out->device_recoveries = atomic_load(&e->device_recoveries);
+    return 1u;
+}
+
+uint32_t tr_audio_push_ring_f32(uint64_t handle, const float *stereo_pcm, size_t stereo_floats_len) {
+    TrAudioEngine *e = lookup_engine(handle, 0);
+    size_t frames = stereo_floats_len / 2u;
+    if (!e || !stereo_pcm || !frames) return 0u;
+    lock_engine(e);
+    uint32_t pushed = tr_spsc_push(&e->spsc, stereo_pcm, frames > UINT32_MAX ? UINT32_MAX : (uint32_t)frames);
+    atomic_fetch_add(&e->frames_pushed, pushed);
+    if (pushed < frames) atomic_fetch_add(&e->overruns, 1u);
+    unlock_engine(e);
+    return pushed;
+}
+
+uint32_t tr_audio_pop_ring_f32(uint64_t handle, float *stereo_out, size_t stereo_floats_len) {
+    TrAudioEngine *e = lookup_engine(handle, 0);
+    size_t frames = stereo_floats_len / 2u;
+    if (!e || !stereo_out || !frames || frames > UINT32_MAX || stereo_floats_len > SIZE_MAX / sizeof(float)) return 0u;
+    lock_engine(e);
+    // Never race the live consumer, even if the endpoint is currently stopping.
+    uint32_t got = 0u;
+    if (atomic_load(&e->watch_device)) memset(stereo_out, 0, frames * 2u * sizeof(float));
+    else got = consume_frames(e, stereo_out, (uint32_t)frames);
+    unlock_engine(e);
+    return got;
+}
+
+uint32_t tr_audio_pump_ring(uint64_t handle, uint32_t max_frames) {
+    TrAudioEngine *e = lookup_engine(handle, 0);
+    if (!e || !max_frames) return 0u;
+    lock_engine(e);
+    uint32_t pushed = pump_locked(e, max_frames);
+    unlock_engine(e);
+    return pushed;
+}
+
+uint32_t tr_audio_simulate_hotplug(uint64_t handle) {
+    TrAudioEngine *e = lookup_engine(handle, 0);
+    if (!e) return 0u;
+    signal_hotplug(e);
+    return 1u;
+}
+
+uint32_t tr_audio_poll_hotplug(uint64_t handle) {
+    TrAudioEngine *e = lookup_engine(handle, 0);
+    if (!e) return 0u;
+    if (e->headless) {
+        lock_engine(e);
+        uint32_t recovered = recover_locked(e, 0);
+        unlock_engine(e);
+        return recovered;
+    }
+    uint64_t before = atomic_load(&e->device_recoveries);
+    if (!atomic_load(&e->device_lost)) return 0u;
+    // The auto-reset event admits one waiter. Keep the request claimed until
+    // that waiter consumes the acknowledgement, without holding engine_lock.
+    uint32_t idle = 0u;
+    if (!atomic_compare_exchange_strong(&e->poll_requested, &idle, 1u)) return 0u;
+    wake_feeder(e);
+    ma_event_wait(&e->ready);
+    atomic_store(&e->poll_requested, 0u);
+    return atomic_load(&e->device_recoveries) != before;
+}
+
 uint64_t tr_audio_create(uint32_t sample_rate, uint32_t headless) {
     if (sample_rate == 0u) sample_rate = 48000u;
-    TrAudioEngine *e = (TrAudioEngine *)calloc(1u, sizeof(TrAudioEngine));
+    TrAudioEngine *e = (TrAudioEngine *)tr_spsc_alloc(_Alignof(TrAudioEngine), sizeof(TrAudioEngine));
     if (!e) return 0u;
+    memset(e, 0, sizeof(*e));
+    if (!tr_spsc_init(&e->spsc, TR_RING_CAPACITY)) {
+        tr_spsc_free(e);
+        return 0u;
+    }
+#ifdef _WIN32
+    InitializeSRWLock(&e->engine_lock);
+#else
+    if (pthread_mutex_init(&e->engine_lock, NULL) != 0) {
+        tr_spsc_destroy(&e->spsc);
+        tr_spsc_free(e);
+        return 0u;
+    }
+#endif
     e->sample_rate = sample_rate;
     e->headless = headless ? 1u : 0u;
 
@@ -659,18 +1124,13 @@ uint64_t tr_audio_create(uint32_t sample_rate, uint32_t headless) {
     cfg.channels = 2u;
     cfg.sampleRate = sample_rate;
     cfg.listenerCount = 1u;
-    if (e->headless) {
-        cfg.noDevice = MA_TRUE;
-    }
-
-    ma_result res = ma_engine_init(&cfg, &e->engine);
-    if (res != MA_SUCCESS && !e->headless) {
-        cfg.noDevice = MA_TRUE;
-        e->headless = 1u;
-        res = ma_engine_init(&cfg, &e->engine);
-    }
-    if (res != MA_SUCCESS) {
-        free(e);
+    cfg.noDevice = MA_TRUE;
+    if (ma_engine_init(&cfg, &e->engine) != MA_SUCCESS) {
+#ifndef _WIN32
+        pthread_mutex_destroy(&e->engine_lock);
+#endif
+        tr_spsc_destroy(&e->spsc);
+        tr_spsc_free(e);
         return 0u;
     }
     e->initialized = 1u;
@@ -683,6 +1143,11 @@ uint64_t tr_audio_create(uint32_t sample_rate, uint32_t headless) {
 
     // Phase 6C: Dynamically attach Valve Steam Audio v4.8.1 (graceful fallback if phonon.dll absent)
     steam_audio_init(e);
+    if (!e->headless && !start_feeder(e)) e->headless = 1u;
+    ma_spinlock_lock(&engines_lock);
+    e->next = engines;
+    engines = e;
+    ma_spinlock_unlock(&engines_lock);
     return (uint64_t)(uintptr_t)e;
 }
 
@@ -697,10 +1162,25 @@ uint32_t tr_audio_set_listener(
     e->listener_pos[0] = px; e->listener_pos[1] = py; e->listener_pos[2] = pz;
     e->listener_fwd[0] = fx; e->listener_fwd[1] = fy; e->listener_fwd[2] = fz;
     e->listener_up[0]  = ux; e->listener_up[1]  = uy; e->listener_up[2]  = uz;
+    lock_engine(e);
     ma_engine_listener_set_position(&e->engine, 0u, px, py, pz);
     ma_engine_listener_set_direction(&e->engine, 0u, fx, fy, fz);
     ma_engine_listener_set_world_up(&e->engine, 0u, ux, uy, uz);
+    unlock_engine(e);
     return 1u;
+}
+
+// Stop nodes referencing an old slot before freeing its memory. Decoding and
+// copying the replacement PCM do not need to stall the live mixer.
+static void replace_slot(TrAudioEngine *e, uint32_t slot, AudioSlot replacement) {
+    lock_engine(e);
+    for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
+        if (e->voices[i].in_use && e->voices[i].slot == slot) release_voice(&e->voices[i]);
+    }
+    if (e->music_voice.in_use && e->music_voice.slot == slot) release_voice(&e->music_voice);
+    release_slot(&e->slots[slot]);
+    e->slots[slot] = replacement;
+    unlock_engine(e);
 }
 
 static uint32_t decode_encoded_into_slot(
@@ -722,16 +1202,6 @@ static uint32_t decode_encoded_into_slot(
         return 0u;
     }
 
-    for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
-        if (e->voices[i].in_use && e->voices[i].slot == slot) {
-            release_voice(&e->voices[i]);
-        }
-    }
-    if (e->music_voice.in_use && e->music_voice.slot == slot) {
-        release_voice(&e->music_voice);
-    }
-    release_slot(&e->slots[slot]);
-
     size_t nbytes = (size_t)(frame_count * target_channels) * sizeof(float);
     float *copy = (float *)malloc(nbytes);
     if (!copy) {
@@ -741,10 +1211,7 @@ static uint32_t decode_encoded_into_slot(
     memcpy(copy, decoded, nbytes);
     ma_free(decoded, NULL);
 
-    e->slots[slot].pcm = copy;
-    e->slots[slot].frames = (uint64_t)frame_count;
-    e->slots[slot].channels = target_channels;
-    e->slots[slot].sample_rate = e->sample_rate;
+    replace_slot(e, slot, (AudioSlot){copy, frame_count, target_channels, e->sample_rate});
     return (uint32_t)frame_count;
 }
 
@@ -780,12 +1247,6 @@ uint32_t tr_audio_load_pcm_f32(
     TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
     if (sample_rate == 0u) sample_rate = e->sample_rate;
 
-    for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
-        if (e->voices[i].in_use && e->voices[i].slot == slot) release_voice(&e->voices[i]);
-    }
-    if (e->music_voice.in_use && e->music_voice.slot == slot) release_voice(&e->music_voice);
-    release_slot(&e->slots[slot]);
-
     uint64_t frames = (uint64_t)(sample_count / (size_t)channels);
     if (frames == 0u) return 0u;
     size_t nbytes = (size_t)(frames * channels) * sizeof(float);
@@ -793,10 +1254,7 @@ uint32_t tr_audio_load_pcm_f32(
     if (!copy) return 0u;
     memcpy(copy, samples, nbytes);
 
-    e->slots[slot].pcm = copy;
-    e->slots[slot].frames = frames;
-    e->slots[slot].channels = channels;
-    e->slots[slot].sample_rate = sample_rate;
+    replace_slot(e, slot, (AudioSlot){copy, frames, channels, sample_rate});
     return (uint32_t)frames;
 }
 
@@ -1049,7 +1507,9 @@ uint32_t tr_audio_set_listener_velocity(uint64_t handle, float vx, float vy, flo
     e->listener_vel[0] = vx;
     e->listener_vel[1] = vy;
     e->listener_vel[2] = vz;
+    lock_engine(e);
     ma_engine_listener_set_velocity(&e->engine, 0u, vx, vy, vz);
+    unlock_engine(e);
     return 1u;
 }
 
@@ -1103,6 +1563,10 @@ uint32_t tr_audio_phase7_stats(uint64_t handle, TrAudioPhase7Stats *stats_out) {
     return 1u;
 }
 
+static uint32_t play_3d_locked(TrAudioEngine *e, uint32_t slot, float x, float y, float z,
+                               float volume, float pitch, float min_dist, float max_dist,
+                               uint32_t looping, float *sa_stereo, uint64_t out_frames);
+
 uint32_t tr_audio_play_3d(
     uint64_t handle,
     uint32_t slot,
@@ -1118,6 +1582,20 @@ uint32_t tr_audio_play_3d(
     AudioSlot *s = &e->slots[slot];
     if (!s->pcm || s->frames == 0u) return 0u;
 
+    // Finite Steam Audio DSP stays on the control thread, outside the graph
+    // lock. The feeder reads only completed PCM from attached voices.
+    uint64_t out_frames = 0u;
+    float *sa_stereo = NULL;
+    if (e->sa.active && !looping && s->frames <= (uint64_t)e->sample_rate * 6u) {
+        sa_stereo = render_steam_audio_3d_stereo(e, s, x, y, z, volume, min_dist, &out_frames);
+    }
+    lock_engine(e);
+    uint32_t ok = play_3d_locked(e, slot, x, y, z, volume, pitch, min_dist, max_dist, looping, sa_stereo, out_frames);
+    unlock_engine(e);
+    return ok;
+}
+
+static AudioVoice *pick_voice_locked(TrAudioEngine *e) {
     int pick = -1;
     for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
         if (e->voices[i].in_use && !ma_sound_is_playing(&e->voices[i].sound)) {
@@ -1132,14 +1610,19 @@ uint32_t tr_audio_play_3d(
         pick = 0;
     }
 
-    AudioVoice *v = &e->voices[pick];
+    return &e->voices[pick];
+}
+
+static uint32_t play_3d_locked(TrAudioEngine *e, uint32_t slot, float x, float y, float z,
+                               float volume, float pitch, float min_dist, float max_dist,
+                               uint32_t looping, float *sa_stereo, uint64_t out_frames) {
+    AudioSlot *s = &e->slots[slot];
+    AudioVoice *v = pick_voice_locked(e);
     v->processed_pcm = NULL;
 
     // Phase 6C: Route finite 3D SFX through real Steam Audio (raytraced occlusion + KEMAR HRTF + reverb tail)
-    if (e->sa.active && !looping && s->frames <= (uint64_t)e->sample_rate * 6u) {
-        uint64_t out_frames = 0u;
-        float *sa_stereo = render_steam_audio_3d_stereo(e, s, x, y, z, volume, min_dist, &out_frames);
-        if (sa_stereo && out_frames > 0u) {
+    if (sa_stereo) {
+        if (out_frames > 0u) {
             ma_audio_buffer_config bcfg = ma_audio_buffer_config_init(ma_format_f32, 2u, out_frames, sa_stereo, NULL);
             bcfg.sampleRate = s->sample_rate;
             if (ma_audio_buffer_init(&bcfg, &v->buffer) == MA_SUCCESS) {
@@ -1159,8 +1642,8 @@ uint32_t tr_audio_play_3d(
                 }
                 ma_audio_buffer_uninit(&v->buffer);
             }
-            free(sa_stereo);
         }
+        free(sa_stereo);
     }
 
     // Fallback / streaming looping voice path: miniaudio 3D + Steam Audio raytraced occlusion gain if active
@@ -1204,32 +1687,8 @@ uint32_t tr_audio_play_3d(
     return 1u;
 }
 
-uint32_t tr_audio_play_2d(
-    uint64_t handle,
-    uint32_t slot,
-    float volume,
-    float pitch
-) {
-    if (handle == 0u || slot >= TR_AUDIO_MAX_SLOTS) return 0u;
-    TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
+static uint32_t play_flat_locked(TrAudioEngine *e, AudioVoice *v, uint32_t slot, float volume, float pitch, uint32_t looping) {
     AudioSlot *s = &e->slots[slot];
-    if (!s->pcm || s->frames == 0u) return 0u;
-
-    int pick = -1;
-    for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
-        if (e->voices[i].in_use && !ma_sound_is_playing(&e->voices[i].sound)) {
-            release_voice(&e->voices[i]);
-        }
-        if (!e->voices[i].in_use && pick < 0) {
-            pick = (int)i;
-        }
-    }
-    if (pick < 0) {
-        release_voice(&e->voices[0]);
-        pick = 0;
-    }
-
-    AudioVoice *v = &e->voices[pick];
     v->processed_pcm = NULL;
     ma_audio_buffer_config bcfg = ma_audio_buffer_config_init(ma_format_f32, s->channels, s->frames, s->pcm, NULL);
     bcfg.sampleRate = s->sample_rate;
@@ -1241,7 +1700,7 @@ uint32_t tr_audio_play_2d(
     ma_sound_set_spatialization_enabled(&v->sound, MA_FALSE);
     ma_sound_set_volume(&v->sound, volume);
     ma_sound_set_pitch(&v->sound, pitch > 0.05f ? pitch : 1.0f);
-    ma_sound_set_looping(&v->sound, MA_FALSE);
+    ma_sound_set_looping(&v->sound, looping ? MA_TRUE : MA_FALSE);
     if (ma_sound_start(&v->sound) != MA_SUCCESS) {
         ma_sound_uninit(&v->sound);
         ma_audio_buffer_uninit(&v->buffer);
@@ -1250,6 +1709,22 @@ uint32_t tr_audio_play_2d(
     v->in_use = 1u;
     v->slot = slot;
     return 1u;
+}
+
+uint32_t tr_audio_play_2d(
+    uint64_t handle,
+    uint32_t slot,
+    float volume,
+    float pitch
+) {
+    if (handle == 0u || slot >= TR_AUDIO_MAX_SLOTS) return 0u;
+    TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
+    AudioSlot *s = &e->slots[slot];
+    if (!s->pcm || s->frames == 0u) return 0u;
+    lock_engine(e);
+    uint32_t ok = play_flat_locked(e, pick_voice_locked(e), slot, volume, pitch, 0u);
+    unlock_engine(e);
+    return ok;
 }
 
 uint32_t tr_audio_play_music(
@@ -1263,42 +1738,29 @@ uint32_t tr_audio_play_music(
     AudioSlot *s = &e->slots[slot];
     if (!s->pcm || s->frames == 0u) return 0u;
 
+    lock_engine(e);
     release_voice(&e->music_voice);
-    AudioVoice *v = &e->music_voice;
-    v->processed_pcm = NULL;
-    ma_audio_buffer_config bcfg = ma_audio_buffer_config_init(ma_format_f32, s->channels, s->frames, s->pcm, NULL);
-    bcfg.sampleRate = s->sample_rate;
-    if (ma_audio_buffer_init(&bcfg, &v->buffer) != MA_SUCCESS) return 0u;
-    if (ma_sound_init_from_data_source(&e->engine, &v->buffer, 0u, NULL, &v->sound) != MA_SUCCESS) {
-        ma_audio_buffer_uninit(&v->buffer);
-        return 0u;
-    }
-    ma_sound_set_spatialization_enabled(&v->sound, MA_FALSE);
-    ma_sound_set_volume(&v->sound, volume);
-    ma_sound_set_pitch(&v->sound, 1.0f);
-    ma_sound_set_looping(&v->sound, looping ? MA_TRUE : MA_FALSE);
-    if (ma_sound_start(&v->sound) != MA_SUCCESS) {
-        ma_sound_uninit(&v->sound);
-        ma_audio_buffer_uninit(&v->buffer);
-        return 0u;
-    }
-    v->in_use = 1u;
-    v->slot = slot;
-    return 1u;
+    uint32_t ok = play_flat_locked(e, &e->music_voice, slot, volume, 1.0f, looping);
+    unlock_engine(e);
+    return ok;
 }
 
 void tr_audio_stop_music(uint64_t handle) {
     if (handle == 0u) return;
     TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
+    lock_engine(e);
     release_voice(&e->music_voice);
+    unlock_engine(e);
 }
 
 void tr_audio_set_music_volume(uint64_t handle, float volume) {
     if (handle == 0u) return;
     TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
+    lock_engine(e);
     if (e->music_voice.in_use) {
         ma_sound_set_volume(&e->music_voice.sound, volume);
     }
+    unlock_engine(e);
 }
 
 uint32_t tr_audio_read_pcm_f32(
@@ -1310,16 +1772,17 @@ uint32_t tr_audio_read_pcm_f32(
     TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
     ma_uint64 frames = (ma_uint64)(stereo_floats_len / 2u);
     ma_uint64 read_frames = 0u;
-    if (ma_engine_read_pcm_frames(&e->engine, stereo_out, frames, &read_frames) != MA_SUCCESS) {
-        return 0u;
-    }
-    return (uint32_t)read_frames;
+    lock_engine(e);
+    ma_result res = ma_engine_read_pcm_frames(&e->engine, stereo_out, frames, &read_frames);
+    unlock_engine(e);
+    return res == MA_SUCCESS ? (uint32_t)read_frames : 0u;
 }
 
 uint32_t tr_audio_active_voices(uint64_t handle) {
     if (handle == 0u) return 0u;
     TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
     uint32_t active = 0u;
+    lock_engine(e);
     for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
         if (e->voices[i].in_use) {
             if (ma_sound_is_playing(&e->voices[i].sound)) {
@@ -1333,6 +1796,7 @@ uint32_t tr_audio_active_voices(uint64_t handle) {
         if (ma_sound_is_playing(&e->music_voice.sound)) active++;
         else release_voice(&e->music_voice);
     }
+    unlock_engine(e);
     return active;
 }
 
@@ -1468,8 +1932,10 @@ uint32_t tr_audio_acoustics_stats(uint64_t handle, TrAudioAcousticsStats *stats_
 }
 
 void tr_audio_destroy(uint64_t handle) {
-    if (handle == 0u) return;
-    TrAudioEngine *e = (TrAudioEngine *)(uintptr_t)handle;
+    TrAudioEngine *e = lookup_engine(handle, 1);
+    if (!e) return;
+    stop_feeder(e);
+    tr_spsc_destroy(&e->spsc);
     release_voice(&e->music_voice);
     for (uint32_t i = 0u; i < TR_AUDIO_MAX_VOICES; i++) {
         release_voice(&e->voices[i]);
@@ -1482,5 +1948,8 @@ void tr_audio_destroy(uint64_t handle) {
     for (uint32_t i = 0u; i < TR_AUDIO_MAX_SLOTS; i++) {
         release_slot(&e->slots[i]);
     }
-    free(e);
+#ifndef _WIN32
+    pthread_mutex_destroy(&e->engine_lock);
+#endif
+    tr_spsc_free(e);
 }

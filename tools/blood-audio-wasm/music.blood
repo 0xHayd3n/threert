@@ -1,0 +1,152 @@
+namespace threert_audio_wasm
+
+@export("audio_music_is_valid")
+pub fn audio_music_is_valid(mixer: u64, music: u32) -> u32 {
+    std.hot.try_with_box<MixerBox, u32>(mixer) { b => status(b.music.get_cloned(music) is .Some(_)) } ?? 0u32
+}
+
+@export("audio_music_info")
+pub fn audio_music_info(mixer: u64, music: u32, mut out_u32: [u32]) -> u32 {
+    let found = std.hot.try_with_box<MixerBox, Option<fletch_audio.MusicId>>(mixer) { b => b.music.get_cloned(music) } ?? .None
+    let .Some(id) = found else { return 0u32 }
+    write_info(mut out_u32, id.sample_rate, id.total_frames)
+}
+
+@export("audio_unload_music")
+pub fn audio_unload_music(mixer: u64, music: u32) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let .Some(id) = b.music.get_cloned(music) else { return 0u32 }
+        if !b.engine.unload_music(id) { return 0u32 }
+        let _ = b.music.remove(music)
+        1u32
+    } ?? 0u32
+}
+
+@inline
+priv fn with_track(mixer: u64, music: u32, action: (mut fletch_audio.Mixer, fletch_audio.MusicId) -> bool) -> u32 {
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let ok = match b.music.get_cloned(music) {
+        .Some(id) => action(mut b.engine, id),
+        .None => false,
+    }
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    status(ok)
+}
+
+@export("audio_play_music")
+pub fn audio_play_music(mixer: u64, music: u32) -> u32 {
+    with_track(mixer, music) { mut m, id => m.play_music(id); m.is_music_playing(id) }
+}
+
+// Resolve into a fixed set of live slots. Duplicates and missing IDs do not
+// consume capacity or prevent a later stem in the input from being started.
+priv fn start_stems(mut b: MixerBox, musics: [u32]) -> u32 {
+    let ids = [fletch_audio.MusicId.NONE; 16]
+    for i in 0..musics.len() {
+        let .Some(id) = b.music.get_cloned(musics[i]) else { continue }
+        let slot = id.id.to_u64()
+        if slot < ids.len() { ids[slot] = id }
+    }
+    b.engine.play_music_sync(ids)
+}
+
+@export("audio_play_music_sync")
+pub fn audio_play_music_sync(mixer: u64, musics: [u32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let count = start_stems(mut b, musics)
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    count
+}
+
+@export("audio_pause_music")
+pub fn audio_pause_music(mixer: u64, music: u32) -> u32 {
+    with_track(mixer, music) { mut m, id => m.pause_music(id); true }
+}
+
+@export("audio_resume_music")
+pub fn audio_resume_music(mixer: u64, music: u32) -> u32 {
+    with_track(mixer, music) { mut m, id => m.resume_music(id); true }
+}
+
+@export("audio_stop_music")
+pub fn audio_stop_music(mixer: u64, music: u32) -> u32 {
+    with_track(mixer, music) { mut m, id => m.stop_music(id); true }
+}
+
+@export("audio_set_music_bus")
+pub fn audio_set_music_bus(mixer: u64, music: u32, bus: u32) -> u32 {
+    if bus > 2u32 { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.set_music_bus(id, as_bus(bus)); true }
+}
+
+@export("audio_set_music_looping")
+pub fn audio_set_music_looping(mixer: u64, music: u32, looping: u32) -> u32 {
+    with_track(mixer, music) { mut m, id => m.set_music_looping(id, looping != 0u32); true }
+}
+
+@export("audio_set_music_loop_points")
+pub fn audio_set_music_loop_points(mixer: u64, music: u32, start_sec: f32, end_sec: f32) -> u32 {
+    if !std.f32.is_finite(start_sec) || !std.f32.is_finite(end_sec) || start_sec < 0.0f32 || end_sec < 0.0f32 { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.set_music_loop_points(id, start_sec, end_sec, 0.0f32) }
+}
+
+@export("audio_fade_music")
+pub fn audio_fade_music(mixer: u64, music: u32, target_volume: f32, duration_sec: f32) -> u32 {
+    if !std.f32.is_finite(target_volume) || !std.f32.is_finite(duration_sec) || duration_sec < 0.0f32 { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.fade_music(id, target_volume, duration_sec, false) }
+}
+
+@export("audio_crossfade_music")
+pub fn audio_crossfade_music(mixer: u64, from_music: u32, to_music: u32, duration_sec: f32) -> u32 {
+    if from_music == to_music || !std.f32.is_finite(duration_sec) || duration_sec < 0.0f32 { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let .Some(a) = b.music.get_cloned(from_music) else { return 0u32 }
+        let .Some(z) = b.music.get_cloned(to_music) else { return 0u32 }
+        status(b.engine.crossfade_music(a, z, duration_sec))
+    } ?? 0u32
+}
+
+@export("audio_seek_music")
+pub fn audio_seek_music(mixer: u64, music: u32, seconds: f32) -> u32 {
+    if !std.f32.is_finite(seconds) || seconds < 0.0f32 { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.seek_music(id, seconds) }
+}
+
+@export("audio_is_music_playing")
+pub fn audio_is_music_playing(mixer: u64, music: u32) -> u32 {
+    with_track(mixer, music) { mut m, id => m.is_music_playing(id) }
+}
+
+@export("audio_set_music_volume")
+pub fn audio_set_music_volume(mixer: u64, music: u32, volume: f32) -> u32 {
+    if !std.f32.is_finite(volume) { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.set_music_volume(id, volume); true }
+}
+
+@export("audio_set_music_pitch")
+pub fn audio_set_music_pitch(mixer: u64, music: u32, pitch: f32) -> u32 {
+    if !std.f32.is_finite(pitch) { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.set_music_pitch(id, pitch); true }
+}
+
+@export("audio_set_music_pan")
+pub fn audio_set_music_pan(mixer: u64, music: u32, pan: f32) -> u32 {
+    if !std.f32.is_finite(pan) { return 0u32 }
+    with_track(mixer, music) { mut m, id => m.set_music_pan(id, pan); true }
+}
+
+@export("audio_get_music_time_length")
+pub fn audio_get_music_time_length(mixer: u64, music: u32) -> f32 {
+    std.hot.try_with_box<MixerBox, f32>(mixer) { b =>
+        let .Some(id) = b.music.get_cloned(music) else { return 0.0f32 }
+        b.engine.get_music_time_length(id)
+    } ?? 0.0f32
+}
+
+@export("audio_get_music_time_played")
+pub fn audio_get_music_time_played(mixer: u64, music: u32) -> f32 {
+    std.hot.try_with_box<MixerBox, f32>(mixer) { b =>
+        let .Some(id) = b.music.get_cloned(music) else { return 0.0f32 }
+        b.engine.get_music_time_played(id)
+    } ?? 0.0f32
+}

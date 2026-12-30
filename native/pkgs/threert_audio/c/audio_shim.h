@@ -177,6 +177,31 @@ uint32_t tr_audio_play_3d_ex(
 // Copies Phase 7 extended audio telemetry (Doppler, reflections, cockpit filter) into stats_out.
 uint32_t tr_audio_phase7_stats(uint64_t handle, TrAudioPhase7Stats *stats_out);
 
+// Stereo frame counts, not individual float samples. Snapshot counters are cumulative.
+typedef struct TrAudioRingStats {
+    uint32_t ring_capacity_frames;
+    uint32_t queued_frames;
+    uint32_t device_active;     // live playback device is open and running
+    uint32_t device_lost;       // disconnect or route change pending
+    uint64_t frames_pushed;
+    uint64_t frames_popped;     // excludes silence and recovery drains
+    uint64_t underruns;         // short consumer pulls
+    uint64_t overruns;          // clamped producer pushes
+    uint64_t hotplug_events;
+    uint64_t device_recoveries;
+} TrAudioRingStats; // 64 bytes exact, align 8
+
+uint32_t tr_audio_ring_stats(uint64_t handle, TrAudioRingStats *stats_out);
+uint32_t tr_audio_push_ring_f32(uint64_t handle, const float *stereo_pcm, size_t stereo_floats_len);
+// Headless/manual consumer only. Returns actual frames and pads short pulls with silence.
+// While live, the device owns the consumer and this call returns 0 without consuming.
+uint32_t tr_audio_pop_ring_f32(uint64_t handle, float *stereo_out, size_t stereo_floats_len);
+// Render only as many frames as will fit, without advancing past the available space.
+uint32_t tr_audio_pump_ring(uint64_t handle, uint32_t max_frames);
+// Live devices also recover automatically. Headless polling performs a deterministic drain.
+uint32_t tr_audio_poll_hotplug(uint64_t handle);
+uint32_t tr_audio_simulate_hotplug(uint64_t handle);
+
 // Stops all voices and frees all audio resources.
 void tr_audio_destroy(uint64_t handle);
 

@@ -1,0 +1,168 @@
+namespace threert_audio_wasm
+
+// A Tape parameter on a test forces the VM in 0.0.22. Use one shrinkable
+// native trial per CLI seed instead; release all boxes before returning.
+test "property: arbitrary bytes and corrupt headers are rejected by all ten loaders" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "codec rejection") { mut random =>
+        let h = audio_mixer_create(44100)
+        let bytes = random.bytes(512)
+        let valid = audio_load_wav(h, bytes) == 0u32 && audio_load_music_wav(h, bytes) == 0u32
+            && audio_load_flac(h, bytes) == 0u32 && audio_load_music_flac(h, bytes) == 0u32
+            && audio_load_qoa(h, bytes) == 0u32 && audio_load_music_qoa(h, bytes) == 0u32
+            && audio_load_ogg(h, bytes) == 0u32 && audio_load_music_ogg(h, bytes) == 0u32
+            && audio_load_mp3(h, bytes) == 0u32 && audio_load_music_mp3(h, bytes) == 0u32
+        let wav = fixture(WAV_HEX); let flac = fixture(FLAC_HEX)
+        let ogg = fixture(OGG_HEX); let mp3 = fixture(MP3_HEX)
+        wav[40] = random.draw<u8>(); wav[43] = 255u8
+        flac[7] = random.uint_span(35, 255).to_u8()
+        let offset = random.uint_span(27, ogg.len() - 1u64)
+        ogg[offset] = ogg[offset] ^ random.uint_span(1, 255).to_u8()
+        mp3[6] = random.uint_span(128, 255).to_u8()
+        let qoa = [113u8,111,97,102,0,0,0,20,2,0,187,128,0,20,0,56]
+        qoa[8] = random.uint_span(9, 255).to_u8()
+        valid = valid && audio_load_wav(h, wav) == 0u32 && audio_load_music_wav(h, wav) == 0u32
+            && audio_load_flac(h, flac) == 0u32 && audio_load_music_flac(h, flac) == 0u32
+            && audio_load_qoa(h, qoa) == 0u32 && audio_load_music_qoa(h, qoa) == 0u32
+            && audio_load_ogg(h, ogg) == 0u32 && audio_load_music_ogg(h, ogg) == 0u32
+            && audio_load_mp3(h, mp3) == 0u32 && audio_load_music_mp3(h, mp3) == 0u32
+        audio_mixer_destroy(h) == 1u32 && valid
+    }
+}
+
+test "property: truncated real WAV FLAC QOA Vorbis MP3 fail as clips and streams" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "truncated files") { mut random =>
+        let h = audio_mixer_create(44100)
+        let wav = fixture(WAV_HEX); let flac = fixture(FLAC_HEX)
+        let ogg = fixture(OGG_HEX); let mp3 = fixture(MP3_HEX)
+        let data = audio_qoa_encode_stereo_begin(44100, [0.125f32; 256])
+        let qoa = Vec.filled(audio_bytes_len(data).to_u64(), 0u8)
+        let valid = data != 0u64 && audio_bytes_read(data, mut qoa) == 1u32
+        let wn = random.pick(wav.len()); let fnn = random.pick(flac.len())
+        let qn = random.pick(qoa.len()); let on = random.pick(ogg.len())
+        // A prefix ending on an MPEG frame boundary is itself a valid file.
+        let mn = mp3.len() - random.uint_span(1, 200)
+        valid = valid && audio_load_wav(h, wav[0..wn]) == 0u32 && audio_load_music_wav(h, wav[0..wn]) == 0u32
+            && audio_load_flac(h, flac[0..fnn]) == 0u32 && audio_load_music_flac(h, flac[0..fnn]) == 0u32
+            && audio_load_qoa(h, qoa[0..qn]) == 0u32 && audio_load_music_qoa(h, qoa[0..qn]) == 0u32
+            && audio_load_ogg(h, ogg[0..on]) == 0u32 && audio_load_music_ogg(h, ogg[0..on]) == 0u32
+            && audio_load_mp3(h, mp3[0..mn]) == 0u32 && audio_load_music_mp3(h, mp3[0..mn]) == 0u32
+        audio_bytes_destroy(data) == 1u32 && audio_mixer_destroy(h) == 1u32 && valid
+    }
+}
+
+test "property: QOA handles preserve exact lengths, reject stale and foreign handles, and render bounded PCM" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "QOA handles") { mut random =>
+        let h = audio_mixer_create(44100)
+        let n = random.uint_span(1, 256)
+        let pcm = Vec.filled(2u64 * n, 0.0f32)
+        for i in 0..pcm.len() { pcm[i] = random.int_span(-128, 128).to_f32() / 128.0f32 }
+        let data = audio_qoa_encode_stereo_begin(44100, pcm)
+        let bytes = Vec.filled(audio_bytes_len(data).to_u64(), 0u8)
+        let valid = data != 0u64 && audio_bytes_read(data, mut bytes) == 1u32
+            && audio_mixer_destroy(data) == 0u32 && audio_bytes_destroy(h) == 0u32
+        let s = audio_load_qoa(h, bytes); let m = audio_load_music_qoa(h, bytes)
+        let info = [0u32; 2]; let out = [0.0f32; 256]
+        valid = valid && audio_sound_info(h, s, mut info) == 1u32 && info[1] == n.to_u32()
+            && audio_music_info(h, m, mut info) == 1u32 && info[1] == n.to_u32()
+            && audio_play_sound(h, s, 0, 0.5, 0.0, 1.0, 1, 0) == 0 && audio_play_music(h, m) == 1u32
+            && audio_render_interleaved(h, mut out) == 128u32 && bounded(out)
+            && audio_unload_music(h, m) == 1u32 && audio_load_music_qoa(h, bytes) != m && audio_play_music(h, m) == 0u32
+        let dropped = audio_bytes_destroy(data) == 1u32 && audio_mixer_destroy(h) == 1u32
+        let bad = [0u64, h, data, random.draw<u64>()]
+        for i in 0..bad.len() {
+            valid = valid && audio_bytes_len(bad[i]) == 0u32 && audio_render_interleaved(bad[i], mut out) == 0u32
+                && audio_mixer_destroy(bad[i]) == 0u32 && audio_bytes_destroy(bad[i]) == 0u32
+        }
+        valid && dropped
+    }
+}
+
+priv fn any_float(mut random: std.Tape) -> f32 { std.f32.from_bits(random.draw<u32>()) }
+
+test "property: spatial Doppler and randomized DSP chains keep planar mixer output finite and bounded" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "spatial mixer") { mut random =>
+        let rate = random.uint_span(8000, 96000).to_u32()
+        let h = audio_mixer_create(rate)
+        let sound = audio_load_sine(h, rate, 350.0, 0.01, 0.7)
+        let x = any_float(mut random); let v = any_float(mut random); let occ = any_float(mut random)
+        let model = random.pick(4).to_u32(); let bus = random.pick(3).to_u32()
+        let valid = audio_set_listener_3d(h, x, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, v, 0.0, v, v, v, x) == 1u32
+        let idx = audio_play_sound_3d(h, sound, bus, 0.8, 1.1, 1, 1, x, v, -1.0, v, x, 0.0, 1.0, 50.0, x, v, occ, model)
+        valid = valid && idx == 0 && audio_update_voice_3d(h, idx, v, x, -1.0, x, v, 0.0, v, occ, x, v, occ, model) == 1u32
+        for slot in 0..4u32 {
+            let kind = random.pick(10).to_u32()
+            let p = random.int_span(-100, 4000).to_f32()
+            let q = random.int_span(-10, 20).to_f32() * 0.1f32
+            valid = valid && audio_set_bus_effect(h, bus, slot, kind, p, q, 0.5) == 1u32
+                && audio_set_master_effect(h, slot, 9u32 - kind, p, q, 0.75) == 1u32
+        }
+        let n = random.uint_span(1, 512)
+        let l = Vec.filled(n, 77.0f32); let r = Vec.filled(n, 77.0f32)
+        let out = Vec.filled(n * 2u64, 77.0f32)
+        valid = valid && audio_render_planar(h, mut l, mut r, mut out) == n.to_u32() && bounded(l) && bounded(r)
+        for i in 0..n { valid = valid && l[i] == out[2u64*i] && r[i] == out[2u64*i + 1u64] }
+        audio_mixer_destroy(h) == 1u32 && valid
+    }
+}
+
+test "property: deinterleave, gain and meter invariants for arbitrary bit patterns and short buffers" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "stereo kernels") { mut random =>
+        let n = random.uint_span(1, 128)
+        let src = Vec.filled(n * 2u64, 0.0f32); let dst = Vec.filled(n * 2u64, 0.125f32)
+        for i in 0..src.len() { src[i] = any_float(mut random) }
+        let l = Vec.filled(n, 77.0f32); let r = Vec.filled(n, 77.0f32)
+        let stats = [77.0f32; 4]
+        let short = random.pick(n)
+        let valid = audio_deinterleave_stereo(src, mut l, mut r[0..short], n.to_u32()) == 0u32 && l[0] == 77.0f32
+            && audio_measure_peak_rms(src, mut stats[0..3]) == 0u32 && stats[0] == 77.0f32
+            && audio_deinterleave_stereo(src, mut l, mut r, n.to_u32()) == n.to_u32()
+            && audio_measure_peak_rms(src, mut stats) == 1u32 && bounded(stats)
+            && stats[0] >= stats[2] && stats[1] >= stats[3] && stats[2] >= 0.0f32 && stats[3] >= 0.0f32
+            && audio_mix_gain_accumulate(mut dst, src, -0.5, n.to_u32()) == n.to_u32() && bounded(dst)
+        for i in 0..n {
+            valid = valid && std.f32.to_bits(l[i]) == std.f32.to_bits(src[2u64*i])
+                && std.f32.to_bits(r[i]) == std.f32.to_bits(src[2u64*i + 1u64])
+        }
+        valid
+    }
+}
+
+// Keep calls to exported functions in test roots. Inline the driver, not the
+// callback budget: every individual invocation must incur zero allocations.
+@budget(max_heap_allocs: 0)
+priv fn allocation_free(run: () -> bool) -> bool { run() }
+
+@inline
+priv fn steady(run: () -> bool) needs { std.test.Asserts } {
+    for _i in 0..8u64 { assert allocation_free() { run() } }
+}
+
+test "zero alloc: steady 8 spatial voices, Reverb, Chorus, SoftClip and both render paths" {
+    let h = audio_mixer_create(48000)
+    let s = audio_load_sine(h, 48000, 440.0, 0.04, 0.1)
+    for i in 0..8u32 {
+        assert audio_play_sound_3d(h, s, i % 3u32, 0.8, 1.0, 1, 4, i.to_f32(), 0.0, -2.0, 0.0, 0.0, 2.0, 1.0, 50.0, 1.0, 1.0, 0.2, 2) == i.to_i32()
+    }
+    assert audio_set_master_effect(h, 0, 5, 0.6, 0.5, 0.25) == 1u32
+    assert audio_set_master_effect(h, 1, 6, 1.4, 6.0, 0.2) == 1u32
+    assert audio_set_master_effect(h, 2, 7, 1.1, 0.0, 0.0) == 1u32
+    let left = [0.0f32; 128]; let right = [0.0f32; 128]
+    let scratch = [0.0f32; 256]
+    assert audio_render_interleaved(h, mut scratch) == 128u32
+    steady() { audio_update_voice_3d(h, 3, 1.0, 2.0, -3.0, 0.0, 0.0, -5.0, 1.0, 100.0, 1.0, 1.0, 0.25, 2) == 1u32 }
+    steady() { audio_render_interleaved(h, mut scratch) == 128u32 }
+    steady() { audio_render_planar(h, mut left, mut right, mut scratch) == 128u32 && left[4] == scratch[8] && right[4] == scratch[9] }
+    assert audio_mixer_active_voice_count(h) == 8u32
+    assert audio_mixer_destroy(h) == 1u32
+}
+
+test "zero alloc: deinterleave, peak and RMS, stereo gain accumulate" {
+    let left = [0.0f32; 128]; let right = [0.0f32; 128]
+    let src = [0.25f32; 256]; let dst = [77.0f32; 256]; let stats = [0.0f32; 4]
+    let h = audio_mixer_create(48000)
+    assert audio_render_interleaved(h, mut dst) == 128u32 && audio_mixer_destroy(h) == 1u32
+    steady() { audio_deinterleave_stereo(src, mut left, mut right, 128) == 128u32 && left[127] == 0.25f32 }
+    steady() { audio_measure_peak_rms(src, mut stats) == 1u32 && stats[3] == 0.25f32 }
+    steady() { audio_mix_gain_accumulate(mut dst, src, 0.25, 128) == 128u32 }
+    assert dst[255] == 0.5f32
+}

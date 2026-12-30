@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
  * Repeatable `blood test --seeds 0:64 -k property:` shrinking property-fuzz runner
- * across all four Blood roots in three.rt:
+ * across all five Blood roots in three.rt:
  *   - tools/blood-wasm-poc
  *   - tools/blood-physics-wasm
  *   - tools/blood-mesh-wasm
+ *   - tools/blood-audio-wasm
  *   - native
  *
  * Flags:
@@ -12,6 +13,7 @@
  *   --wasm-only           Run only tools/blood-wasm-poc
  *   --physics-only        Run only tools/blood-physics-wasm
  *   --mesh-only           Run only tools/blood-mesh-wasm
+ *   --audio-only          Run only tools/blood-audio-wasm
  *   --native-only         Run only native workspace
  *   --guard               Also run `blood test --guard` (pure + physics suites)
  *   --asan                Also run `blood test --asan` (auto-adds LLVM Windows ASan DLL dir)
@@ -29,6 +31,7 @@ let seeds = '0:64';
 let wasmOnly = false;
 let physicsOnly = false;
 let meshOnly = false;
+let audioOnly = false;
 let nativeOnly = false;
 let runGuard = false;
 let runAsan = false;
@@ -39,6 +42,7 @@ for (let i = 0; i < argv.length; i++) {
   if (a === '--wasm-only') wasmOnly = true;
   else if (a === '--physics-only') physicsOnly = true;
   else if (a === '--mesh-only') meshOnly = true;
+  else if (a === '--audio-only') audioOnly = true;
   else if (a === '--native-only') nativeOnly = true;
   else if (a === '--guard') runGuard = true;
   else if (a === '--asan') runAsan = true;
@@ -47,7 +51,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a.startsWith('--seeds=')) seeds = a.slice('--seeds='.length);
 }
 
-const filterSelected = wasmOnly || physicsOnly || meshOnly || nativeOnly;
+const filterSelected = wasmOnly || physicsOnly || meshOnly || audioOnly || nativeOnly;
 
 function findBloodBinary() {
   if (process.env.BLOOD_BIN && existsSync(process.env.BLOOD_BIN)) {
@@ -168,6 +172,9 @@ if (!filterSelected || physicsOnly) {
 if (!filterSelected || meshOnly) {
   suites.push({ name: 'mesh-wasm32', cwd: join(ROOT, 'tools', 'blood-mesh-wasm'), native: false });
 }
+if (!filterSelected || audioOnly) {
+  suites.push({ name: 'audio-wasm32', cwd: join(ROOT, 'tools', 'blood-audio-wasm'), native: false });
+}
 if (!filterSelected || nativeOnly) {
   suites.push({ name: 'native', cwd: join(ROOT, 'native'), native: true });
 }
@@ -192,7 +199,7 @@ for (const suite of suites) {
     const guardArgs = ['test', '--guard'];
     if (suite.name === 'wasm32') guardArgs.push('--skip-tag', 'tape');
     if (suite.name === 'native') {
-      guardArgs.push('--skip-tag', 'property', '-k', 'threert_cull', '-k', 'threert_math', '-k', 'threert_rig', '-k', 'threert_scene', '-k', 'threert_nav', '-k', 'threert_assets', '-k', 'threert_atmosphere', '-k', 'abi:');
+      guardArgs.push('--skip-tag', 'property', '-k', 'threert_cull', '-k', 'threert_math', '-k', 'threert_rig', '-k', 'threert_scene', '-k', 'threert_nav', '-k', 'threert_assets', '-k', 'threert_atmosphere', '-k', 'threert_audio', '-k', 'abi:');
     }
     console.log(`[guard:${suite.name}] blood ${guardArgs.join(' ')}`);
     const g = spawnSync(blood, guardArgs, { cwd: suite.cwd, env, stdio: 'inherit' });

@@ -1,0 +1,220 @@
+namespace threert_audio_wasm
+
+priv fn as_bus(bus: u32) -> fletch_audio.AudioBus {
+    match bus { 0u32 => .Sfx, 1u32 => .Music, _ => .Ambience }
+}
+
+@export("audio_set_master_volume")
+pub fn audio_set_master_volume(mixer: u64, volume: f32) -> u32 {
+    if !std.f32.is_finite(volume) { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.set_master_volume(volume); 1u32 } ?? 0u32
+}
+
+@export("audio_set_bus_volume")
+pub fn audio_set_bus_volume(mixer: u64, bus: u32, volume: f32) -> u32 {
+    if bus > 2u32 || !std.f32.is_finite(volume) { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.set_bus_volume(as_bus(bus), volume); 1u32 } ?? 0u32
+}
+
+@export("audio_get_bus_volume")
+pub fn audio_get_bus_volume(mixer: u64, bus: u32) -> f32 {
+    if bus > 2u32 { return 0.0f32 }
+    std.hot.try_with_box<MixerBox, f32>(mixer) { b => b.engine.get_bus_volume(as_bus(bus)) } ?? 0.0f32
+}
+
+@export("audio_set_bus_ducking")
+pub fn audio_set_bus_ducking(mixer: u64, bus: u32, mode: u32, duck_volume: f32, attack_sec: f32, release_sec: f32) -> u32 {
+    if bus > 2u32 || !std.f32.is_finite(duck_volume) || !std.f32.is_finite(attack_sec) || !std.f32.is_finite(release_sec) { return 0u32 }
+    let duck: fletch_audio.AudioDuckMode = match mode {
+        0u32 => .Off, 1u32 => .Manual, 2u32 => .AutoOnSfx, _ => return 0u32,
+    }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        b.engine.set_bus_ducking(as_bus(bus), duck, duck_volume, attack_sec, release_sec)
+        1u32
+    } ?? 0u32
+}
+
+@export("audio_trigger_bus_duck")
+pub fn audio_trigger_bus_duck(mixer: u64, active: u32) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.trigger_bus_duck(active != 0u32); 1u32 } ?? 0u32
+}
+
+@export("audio_get_bus_duck_gain")
+pub fn audio_get_bus_duck_gain(mixer: u64) -> f32 {
+    std.hot.try_with_box<MixerBox, f32>(mixer) { b => b.engine.get_bus_duck_gain() } ?? 0.0f32
+}
+
+@export("audio_set_voice_stealing")
+pub fn audio_set_voice_stealing(mixer: u64, enabled: u32) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.set_voice_stealing(enabled != 0u32); 1u32 } ?? 0u32
+}
+
+priv fn live_voice(b: MixerBox, idx: i32) -> bool {
+    idx >= 0 && idx.to_u64() < b.engine.voices.len() && b.engine.voices[idx.to_u64()].active
+}
+
+@inline
+priv fn with_voice(mixer: u64, idx: i32, action: (mut fletch_audio.Mixer) -> ()) -> u32 {
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let live = live_voice(b, idx)
+    if live { action(mut b.engine) }
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    status(live)
+}
+
+@export("audio_set_voice_priority")
+pub fn audio_set_voice_priority(mixer: u64, voice_idx: i32, priority: i32) -> u32 {
+    with_voice(mixer, voice_idx) { mut m => m.set_voice_priority(voice_idx, priority) }
+}
+
+@export("audio_play_sound")
+pub fn audio_play_sound(mixer: u64, sound: u32, bus: u32, volume: f32, pan: f32, pitch: f32, looping: u32, priority: i32) -> i32 {
+    if bus > 2u32 || !std.f32.is_finite(volume) || !std.f32.is_finite(pan) || !std.f32.is_finite(pitch) { return -1 }
+    std.hot.try_with_box_mut<MixerBox, i32>(mixer) { mut b =>
+        let .Some(id) = b.sounds.get_cloned(sound) else { return -1 }
+        b.engine.play_on_bus_priority(id, as_bus(bus), volume, pan, pitch, looping != 0u32, priority)
+    } ?? -1
+}
+
+@export("audio_stop_voice")
+pub fn audio_stop_voice(mixer: u64, voice_idx: i32) -> u32 {
+    with_voice(mixer, voice_idx) { mut m => m.stop_voice(voice_idx) }
+}
+
+@export("audio_stop_sound")
+pub fn audio_stop_sound(mixer: u64, sound: u32) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let .Some(id) = b.sounds.get_cloned(sound) else { return 0u32 }
+        b.engine.stop_sound(id)
+        1u32
+    } ?? 0u32
+}
+
+@export("audio_stop_all")
+pub fn audio_stop_all(mixer: u64) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.stop_all(); 1u32 } ?? 0u32
+}
+
+@export("audio_pause_voice")
+pub fn audio_pause_voice(mixer: u64, voice_idx: i32) -> u32 {
+    with_voice(mixer, voice_idx) { mut m => m.pause_voice(voice_idx) }
+}
+
+@export("audio_resume_voice")
+pub fn audio_resume_voice(mixer: u64, voice_idx: i32) -> u32 {
+    with_voice(mixer, voice_idx) { mut m => m.resume_voice(voice_idx) }
+}
+
+@export("audio_is_voice_playing")
+pub fn audio_is_voice_playing(mixer: u64, voice_idx: i32) -> u32 {
+    std.hot.try_with_box<MixerBox, u32>(mixer) { b => status(b.engine.is_voice_playing(voice_idx)) } ?? 0u32
+}
+
+@export("audio_is_sound_playing")
+pub fn audio_is_sound_playing(mixer: u64, sound: u32) -> u32 {
+    std.hot.try_with_box<MixerBox, u32>(mixer) { b =>
+        let .Some(id) = b.sounds.get_cloned(sound) else { return 0u32 }
+        status(b.engine.is_sound_playing(id))
+    } ?? 0u32
+}
+
+@export("audio_set_voice_volume")
+pub fn audio_set_voice_volume(mixer: u64, voice_idx: i32, volume: f32) -> u32 {
+    if !std.f32.is_finite(volume) { return 0u32 }
+    with_voice(mixer, voice_idx) { mut m => m.set_voice_volume(voice_idx, volume) }
+}
+
+@export("audio_set_voice_pan")
+pub fn audio_set_voice_pan(mixer: u64, voice_idx: i32, pan: f32) -> u32 {
+    if !std.f32.is_finite(pan) { return 0u32 }
+    with_voice(mixer, voice_idx) { mut m => m.set_voice_pan(voice_idx, pan) }
+}
+
+priv fn set_pitch(mut b: MixerBox, idx: i32, pitch: f32) -> u32 {
+    if !live_voice(b, idx) { return 0u32 }
+    let i = idx.to_u64()
+    if i >= 32u64 { return 0u32 }
+    b.base_pitch[i] = std.f32.clamp(pitch, 0.05f32, 8.0f32)
+    let scale = if b.engine.voices[i].spatial { b.doppler_scale[i] } else { 1.0f32 }
+    let adjusted = b.base_pitch[i] * scale
+    b.engine.set_voice_pitch(idx, adjusted)
+    1u32
+}
+
+@export("audio_set_voice_pitch")
+pub fn audio_set_voice_pitch(mixer: u64, voice_idx: i32, pitch: f32) -> u32 {
+    if !std.f32.is_finite(pitch) { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => set_pitch(mut b, voice_idx, pitch) } ?? 0u32
+}
+
+@export("audio_set_listener_3d")
+pub fn audio_set_listener_3d(
+    mixer: u64, px: f32, py: f32, pz: f32, fx: f32, fy: f32, fz: f32,
+    ux: f32, uy: f32, uz: f32, vx: f32, vy: f32, vz: f32, speed_of_sound: f32,
+) -> u32 {
+    let listener = fletch_audio.AudioListener3D {
+        position: math.Vec3.new(px, py, pz), forward: math.Vec3.new(fx, fy, fz), up: math.Vec3.new(ux, uy, uz),
+        velocity: math.Vec3.new(vx, vy, vz), speed_of_sound,
+    }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => b.engine.set_listener_3d(listener); 1u32 } ?? 0u32
+}
+
+priv fn source_3d(
+    px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32, min_dist: f32, max_dist: f32,
+    rolloff: f32, doppler: f32, occlusion: f32, atten_model: u32,
+) -> fletch_audio.AudioSource3D {
+    let attenuation: fletch_audio.AttenuationModel = match atten_model {
+        0u32 => .None, 1u32 => .Linear, 2u32 => .Inverse, _ => .Exponential,
+    }
+    fletch_audio.AudioSource3D {
+        position: math.Vec3.new(px, py, pz), velocity: math.Vec3.new(vx, vy, vz), min_distance: min_dist,
+        max_distance: max_dist, rolloff, doppler_factor: doppler, occlusion, attenuation,
+    }
+}
+
+priv fn spatial_pitch(mut b: MixerBox, idx: i32, base: f32) {
+    if idx < 0 { return }
+    let i = idx.to_u64()
+    if i >= 32u64 { return }
+    b.base_pitch[i] = std.f32.clamp(base, 0.05f32, 8.0f32)
+    b.doppler_scale[i] = b.engine.voices[i].pitch
+    let pitch = b.base_pitch[i] * b.doppler_scale[i]
+    b.engine.set_voice_pitch(idx, pitch)
+}
+
+@export("audio_play_sound_3d")
+pub fn audio_play_sound_3d(
+    mixer: u64, sound: u32, bus: u32, volume: f32, pitch: f32, looping: u32, priority: i32,
+    px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32, min_dist: f32, max_dist: f32,
+    rolloff: f32, doppler: f32, occlusion: f32, atten_model: u32,
+) -> i32 {
+    if bus > 2u32 || atten_model > 3u32 || !std.f32.is_finite(volume) || !std.f32.is_finite(pitch) { return -1 }
+    let src = source_3d(px, py, pz, vx, vy, vz, min_dist, max_dist, rolloff, doppler, occlusion, atten_model)
+    std.hot.try_with_box_mut<MixerBox, i32>(mixer) { mut b =>
+        let .Some(id) = b.sounds.get_cloned(sound) else { return -1 }
+        let idx = b.engine.play_3d_on_bus_priority(id, as_bus(bus), src, volume, looping != 0u32, priority)
+        spatial_pitch(mut b, idx, pitch)
+        idx
+    } ?? -1
+}
+
+priv fn update_spatial(mut b: MixerBox, idx: i32, src: fletch_audio.AudioSource3D) -> u32 {
+    if !live_voice(b, idx) { return 0u32 }
+    let i = idx.to_u64()
+    if i >= 32u64 { return 0u32 }
+    if !b.engine.voices[i].spatial { return 0u32 }
+    let base = b.base_pitch[i]
+    b.engine.update_voice_3d(idx, src)
+    spatial_pitch(mut b, idx, base)
+    1u32
+}
+
+@export("audio_update_voice_3d")
+pub fn audio_update_voice_3d(
+    mixer: u64, voice_idx: i32, px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32,
+    min_dist: f32, max_dist: f32, rolloff: f32, doppler: f32, occlusion: f32, atten_model: u32,
+) -> u32 {
+    if atten_model > 3u32 { return 0u32 }
+    let src = source_3d(px, py, pz, vx, vy, vz, min_dist, max_dist, rolloff, doppler, occlusion, atten_model)
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b => update_spatial(mut b, voice_idx, src) } ?? 0u32
+}

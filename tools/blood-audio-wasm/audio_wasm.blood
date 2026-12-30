@@ -1,0 +1,167 @@
+namespace threert_audio_wasm
+
+// The public IDs are monotonically issued, not Fletch slot numbers. Removing
+// a resource releases the table entry; reusing its slot never revives an ID.
+priv struct MixerBox {
+    engine: fletch_audio.Mixer
+    sounds: std.Map<u32, fletch_audio.SoundId>
+    music: std.Map<u32, fletch_audio.MusicId>
+    next_sound: u32 = 1u32
+    next_music: u32 = 1u32
+    // Fletch writes a Doppler multiplier to pitch on every spatial update.
+    base_pitch: [f32; 32] = [1.0f32; 32]
+    doppler_scale: [f32; 32] = [1.0f32; 32]
+}
+
+@inline
+priv fn status(value: bool) -> u32 { if value { 1u32 } else { 0u32 } }
+
+@export("audio_max_voices")
+pub fn audio_max_voices() -> u32 { fletch_audio.MAX_VOICES.to_u32() }
+
+@export("audio_max_music_streams")
+pub fn audio_max_music_streams() -> u32 { fletch_audio.MAX_MUSIC_STREAMS.to_u32() }
+
+@export("audio_max_effect_slots")
+pub fn audio_max_effect_slots() -> u32 { fletch_audio.MAX_EFFECT_SLOTS.to_u32() }
+
+@export("audio_mixer_create")
+pub fn audio_mixer_create(sample_rate: u32) -> u64 {
+    if sample_rate < 8000u32 || sample_rate > 192000u32 { return 0u64 }
+    let b = MixerBox {
+        engine: fletch_audio.Mixer.new(sample_rate),
+        sounds: std.Map.new<u32, fletch_audio.SoundId>(),
+        music: std.Map.new<u32, fletch_audio.MusicId>(),
+    }
+    std.hot.box_new(move b)
+}
+
+@export("audio_mixer_destroy")
+pub fn audio_mixer_destroy(mixer: u64) -> u32 { status(std.hot.try_box_drop<MixerBox>(mixer)) }
+
+@export("audio_mixer_sample_rate")
+pub fn audio_mixer_sample_rate(mixer: u64) -> u32 {
+    std.hot.try_with_box<MixerBox, u32>(mixer) { b => b.engine.sample_rate } ?? 0u32
+}
+
+@export("audio_mixer_active_voice_count")
+pub fn audio_mixer_active_voice_count(mixer: u64) -> u32 {
+    std.hot.try_with_box<MixerBox, u32>(mixer) { b => b.engine.active_voice_count() } ?? 0u32
+}
+
+priv fn store_sound(mut b: MixerBox, move clip: fletch_audio.SoundClip) -> u32 {
+    let handle = b.next_sound
+    if handle == 0u32 || clip.frames() == 0u64 || !valid_rate(clip.sample_rate) { return 0u32 }
+    let id = b.engine.load_sound(move clip)
+    b.sounds.insert(handle, id)
+    b.next_sound = handle.wrapping_add(1u32)
+    handle
+}
+
+priv fn write_info(mut out: [u32], sample_rate: u32, frames: u32) -> u32 {
+    if out.len() < 2u64 { return 0u32 }
+    out[0] = sample_rate
+    out[1] = frames
+    1u32
+}
+
+@export("audio_sound_is_valid")
+pub fn audio_sound_is_valid(mixer: u64, sound: u32) -> u32 {
+    std.hot.try_with_box<MixerBox, u32>(mixer) { b => status(b.sounds.get_cloned(sound) is .Some(_)) } ?? 0u32
+}
+
+@export("audio_sound_info")
+pub fn audio_sound_info(mixer: u64, sound: u32, mut out_u32: [u32]) -> u32 {
+    let found = std.hot.try_with_box<MixerBox, Option<fletch_audio.SoundId>>(mixer) { b => b.sounds.get_cloned(sound) } ?? .None
+    let .Some(id) = found else { return 0u32 }
+    write_info(mut out_u32, id.sample_rate, id.frames)
+}
+
+@export("audio_unload_sound")
+pub fn audio_unload_sound(mixer: u64, sound: u32) -> u32 {
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let .Some(id) = b.sounds.get_cloned(sound) else { return 0u32 }
+        if !b.engine.unload_sound(id) { return 0u32 }
+        let _ = b.sounds.remove(sound)
+        1u32
+    } ?? 0u32
+}
+
+priv fn valid_rate(rate: u32) -> bool { rate > 0u32 && rate <= 384000u32 }
+
+priv fn valid_pcm(samples: [f32]) -> bool {
+    if samples.len() == 0u64 { return false }
+    for i in 0..samples.len() {
+        if !std.f32.is_finite(samples[i]) { return false }
+    }
+    true
+}
+
+@export("audio_load_mono_f32")
+pub fn audio_load_mono_f32(mixer: u64, sample_rate: u32, mono: [f32]) -> u32 {
+    if !valid_rate(sample_rate) || mono.len() > fletch_audio.MAX_EAGER_QOA_FRAMES || !valid_pcm(mono) { return 0u32 }
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let clip = fletch_audio.SoundClip.from_mono_f32(sample_rate, mono)
+    let result = store_sound(mut b, move clip)
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    result
+}
+
+priv fn valid_stereo(stereo: [f32]) -> bool {
+    stereo.len() % 2u64 == 0u64 && stereo.len() / 2u64 <= fletch_audio.MAX_EAGER_QOA_FRAMES && valid_pcm(stereo)
+}
+
+@export("audio_load_stereo_f32")
+pub fn audio_load_stereo_f32(mixer: u64, sample_rate: u32, stereo: [f32]) -> u32 {
+    if !valid_rate(sample_rate) || !valid_stereo(stereo) { return 0u32 }
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let clip = fletch_audio.SoundClip.from_stereo_f32(sample_rate, stereo)
+    let result = store_sound(mut b, move clip)
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    result
+}
+
+@export("audio_load_sine")
+pub fn audio_load_sine(mixer: u64, sample_rate: u32, freq_hz: f32, duration_sec: f32, gain: f32) -> u32 {
+    if !valid_rate(sample_rate) || !std.f32.is_finite(freq_hz) || !std.f32.is_finite(gain) || freq_hz <= 0.0f32
+        || !(duration_sec > 0.0f32) || duration_sec * sample_rate.to_f32() > fletch_audio.MAX_EAGER_QOA_FRAMES.to_f32() { return 0u32 }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let clip = fletch_audio.SoundClip.sine(sample_rate, freq_hz, duration_sec, gain)
+        store_sound(mut b, move clip)
+    } ?? 0u32
+}
+
+@export("audio_load_sfx_preset")
+pub fn audio_load_sfx_preset(mixer: u64, sample_rate: u32, preset_id: u32) -> u32 {
+    if sample_rate < 8000u32 || sample_rate > 96000u32 { return 0u32 }
+    let preset: fletch_audio.SfxPreset = match preset_id {
+        0u32 => .Laser, 1u32 => .Jump, 2u32 => .Coin, 3u32 => .Explosion,
+        4u32 => .Powerup, 5u32 => .Hit, 6u32 => .Blip, 7u32 => .Alarm,
+        _ => return 0u32,
+    }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let clip = fletch_audio.SoundClip.sfx(sample_rate, preset)
+        store_sound(mut b, move clip)
+    } ?? 0u32
+}
+
+@export("audio_load_sfx_custom")
+pub fn audio_load_sfx_custom(
+    mixer: u64, sample_rate: u32, wave_id: u32, freq_start: f32, freq_end: f32, duration_sec: f32,
+    attack_sec: f32, decay_sec: f32, sustain_level: f32, release_sec: f32, duty: f32,
+    vibrato_hz: f32, vibrato_depth: f32, volume: f32, seed: u64,
+) -> u32 {
+    if sample_rate < 8000u32 || sample_rate > 96000u32 || !(duration_sec > 0.0f32) { return 0u32 }
+    let wave: fletch_audio.WaveKind = match wave_id {
+        0u32 => .Sine, 1u32 => .Square, 2u32 => .Triangle, 3u32 => .Sawtooth, 4u32 => .Noise,
+        _ => return 0u32,
+    }
+    let params = fletch_audio.SfxParams {
+        wave, freq_start, freq_end, duration_sec, attack_sec, decay_sec, sustain_level, release_sec,
+        duty, vibrato_hz, vibrato_depth, volume, seed,
+    }
+    std.hot.try_with_box_mut<MixerBox, u32>(mixer) { mut b =>
+        let clip = fletch_audio.gen_sfx_clip(sample_rate, params)
+        store_sound(mut b, move clip)
+    } ?? 0u32
+}

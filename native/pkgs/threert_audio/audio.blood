@@ -25,6 +25,31 @@ pub struct AcousticsStats {
     pub last_dsp_us: u64
 }
 
+@repr(C, nopad) @derive(abi.C, abi.Hlsl)
+pub struct RingStats {
+    pub ring_capacity_frames: u32
+    pub queued_frames: u32
+    pub device_active: u32
+    pub device_lost: u32
+    pub frames_pushed: u64
+    pub frames_popped: u64
+    pub underruns: u64
+    pub overruns: u64
+    pub hotplug_events: u64
+    pub device_recoveries: u64
+}
+
+@repr(C, nopad) @derive(abi.C, abi.Hlsl)
+pub struct Phase7Stats {
+    pub doppler_voices: u32
+    pub reflections_traced: u32
+    pub cockpit_filter_active: u32
+    pub cockpit_cutoff_hz: f32
+    pub last_doppler_pitch: f32
+    pub early_reflection_energy: f32
+    pub reserved: [u32; 2]
+}
+
 pub extern service AudioHost {
     fn create(sample_rate: u32, headless: u32) -> u64 = "tr_audio_create"
     fn set_listener(
@@ -63,6 +88,21 @@ pub extern service AudioHost {
     fn commit_acoustics(handle: u64) -> u32 = "tr_audio_commit_acoustics"
     fn query_occlusion(handle: u64, sx: f32, sy: f32, sz: f32) -> f32 = "tr_audio_query_occlusion"
     fn acoustics_stats(handle: u64, mut stats_out: AcousticsStats) -> u32 = "tr_audio_acoustics_stats"
+    fn ring_stats(handle: u64, mut stats_out: RingStats) -> u32 = "tr_audio_ring_stats"
+    fn push_ring_f32(handle: u64, stereo_pcm: [f32]) -> u32 = "tr_audio_push_ring_f32"
+    fn pop_ring_f32(handle: u64, mut stereo_out: [f32]) -> u32 = "tr_audio_pop_ring_f32"
+    fn pump_ring(handle: u64, max_frames: u32) -> u32 = "tr_audio_pump_ring"
+    fn poll_hotplug(handle: u64) -> u32 = "tr_audio_poll_hotplug"
+    fn simulate_hotplug(handle: u64) -> u32 = "tr_audio_simulate_hotplug"
+    fn set_listener_velocity(handle: u64, vx: f32, vy: f32, vz: f32) -> u32 = "tr_audio_set_listener_velocity"
+    fn set_cockpit_filter(handle: u64, enabled: u32, cutoff_hz: f32) -> u32 = "tr_audio_set_cockpit_filter"
+    fn play_3d_ex(
+        handle: u64, slot: u32,
+        x: f32, y: f32, z: f32,
+        vx: f32, vy: f32, vz: f32,
+        volume: f32, pitch: f32, min_dist: f32, max_dist: f32, looping: u32,
+    ) -> u32 = "tr_audio_play_3d_ex"
+    fn phase7_stats(handle: u64, mut stats_out: Phase7Stats) -> u32 = "tr_audio_phase7_stats"
     fn destroy(handle: u64) = "tr_audio_destroy"
 }
 
@@ -194,6 +234,76 @@ pub fn AudioEngine.acoustics_stats(a: AudioEngine) -> AcousticsStats needs { Aud
     if a.handle != 0u64 {
         let _ = AudioHost.acoustics_stats(a.handle, mut st)
     }
+    st
+}
+
+/// Advisory playback snapshot. Counts are in stereo frames, not individual samples.
+pub fn AudioEngine.ring_stats(a: AudioEngine) -> RingStats needs { AudioHost } {
+    let st = RingStats {
+        ring_capacity_frames: 0u32, queued_frames: 0u32, device_active: 0u32, device_lost: 0u32,
+        frames_pushed: 0u64, frames_popped: 0u64, underruns: 0u64, overruns: 0u64,
+        hotplug_events: 0u64, device_recoveries: 0u64,
+    }
+    if a.handle != 0u64 { let _ = AudioHost.ring_stats(a.handle, mut st) }
+    st
+}
+
+/// Enqueue interleaved stereo data, returning the number of frames that fit.
+pub fn AudioEngine.push_ring_f32(a: AudioEngine, stereo_pcm: [f32]) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.push_ring_f32(a.handle, stereo_pcm)
+}
+
+/// Manual pull with silence on short reads. A live device owns its consumer.
+pub fn AudioEngine.pop_ring_f32(a: AudioEngine, mut stereo_out: [f32]) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.pop_ring_f32(a.handle, mut stereo_out)
+}
+
+pub fn AudioEngine.pump_ring(a: AudioEngine, max_frames: u32) -> u32 needs { AudioHost } {
+    if a.handle == 0u64 { return 0u32 }
+    AudioHost.pump_ring(a.handle, max_frames)
+}
+
+pub fn AudioEngine.poll_hotplug(a: AudioEngine) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.poll_hotplug(a.handle) == 1u32
+}
+
+pub fn AudioEngine.simulate_hotplug(a: AudioEngine) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.simulate_hotplug(a.handle) == 1u32
+}
+
+pub fn AudioEngine.set_listener_velocity(a: AudioEngine, velocity: threert_math.Vec3) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.set_listener_velocity(a.handle, velocity.x, velocity.y, velocity.z) == 1u32
+}
+
+pub fn AudioEngine.set_cockpit_filter(a: AudioEngine, enabled: bool, cutoff_hz: f32) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.set_cockpit_filter(a.handle, if enabled { 1u32 } else { 0u32 }, cutoff_hz) == 1u32
+}
+
+pub fn AudioEngine.play_3d_ex(
+    a: AudioEngine, slot: u32,
+    pos: threert_math.Vec3, velocity: threert_math.Vec3,
+    volume: f32, pitch: f32, min_dist: f32, max_dist: f32, looping: bool,
+) -> bool needs { AudioHost } {
+    if a.handle == 0u64 { return false }
+    AudioHost.play_3d_ex(
+        a.handle, slot, pos.x, pos.y, pos.z, velocity.x, velocity.y, velocity.z,
+        volume, pitch, min_dist, max_dist, if looping { 1u32 } else { 0u32 },
+    ) == 1u32
+}
+
+pub fn AudioEngine.phase7_stats(a: AudioEngine) -> Phase7Stats needs { AudioHost } {
+    let st = Phase7Stats {
+        doppler_voices: 0u32, reflections_traced: 0u32, cockpit_filter_active: 0u32,
+        cockpit_cutoff_hz: 0.0f32, last_doppler_pitch: 1.0f32, early_reflection_energy: 0.0f32,
+        reserved: [0u32; 2],
+    }
+    if a.handle != 0u64 { let _ = AudioHost.phase7_stats(a.handle, mut st) }
     st
 }
 

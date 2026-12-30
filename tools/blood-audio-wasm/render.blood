@@ -1,0 +1,76 @@
+namespace threert_audio_wasm
+
+// Mutable caller slices cannot cross a box callback in Blood 0.0.22. Lease
+// the mixer for the render and put it back before returning, without cloning.
+priv fn render(mixer: u64, mut stereo: [f32]) -> u32 {
+    if stereo.len() == 0u64 || stereo.len() % 2u64 != 0u64 { return 0u32 }
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let frames = b.engine.render_interleaved(mut stereo)
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    frames.to_u32()
+}
+
+@export("audio_render_interleaved")
+pub fn audio_render_interleaved(mixer: u64, mut out_stereo: [f32]) -> u32 { render(mixer, mut out_stereo) }
+
+@export("audio_render_planar")
+pub fn audio_render_planar(mixer: u64, mut out_left: [f32], mut out_right: [f32], mut scratch_interleaved: [f32]) -> u32 {
+    let n = out_left.len()
+    let count = n * 2u64
+    if n != out_right.len() || count > scratch_interleaved.len() { return 0u32 }
+    let frames = render(mixer, mut scratch_interleaved[0..count])
+    split_stereo(scratch_interleaved, mut out_left, mut out_right, frames)
+}
+
+priv fn split_stereo(stereo: [f32], mut left: [f32], mut right: [f32], frames: u32) -> u32 {
+    let n = frames.to_u64()
+    if n > left.len() || n > right.len() || n * 2u64 > stereo.len() { return 0u32 }
+    for i in 0..n {
+        let j = i * 2u64
+        if j + 1u64 >= stereo.len() { return 0u32 }
+        left[i] = stereo[j]
+        right[i] = stereo[j + 1u64]
+    }
+    frames
+}
+
+@export("audio_deinterleave_stereo")
+pub fn audio_deinterleave_stereo(interleaved: [f32], mut out_left: [f32], mut out_right: [f32], frames: u32) -> u32 {
+    split_stereo(interleaved, mut out_left, mut out_right, frames)
+}
+
+@inline
+priv fn sample(v: f32) -> f32 {
+    if std.f32.is_finite(v) { std.f32.clamp(v, -1.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+@export("audio_measure_peak_rms")
+pub fn audio_measure_peak_rms(stereo: [f32], mut out_stats: [f32]) -> u32 {
+    if out_stats.len() < 4u64 || stereo.len() % 2u64 != 0u64 || stereo.len() == 0u64 { return 0u32 }
+    let frames = stereo.len() / 2u64
+    let peak_l = 0.0f32; let peak_r = 0.0f32
+    let sum_l = 0.0f64; let sum_r = 0.0f64
+    for i in 0..frames {
+        let j = i * 2u64
+        if j + 1u64 >= stereo.len() { return 0u32 }
+        let l = std.f32.abs(sample(stereo[j]))
+        let r = std.f32.abs(sample(stereo[j + 1u64]))
+        peak_l = std.f32.max(peak_l, l)
+        peak_r = std.f32.max(peak_r, r)
+        sum_l += l.to_f64() * l.to_f64()
+        sum_r += r.to_f64() * r.to_f64()
+    }
+    out_stats[0] = peak_l
+    out_stats[1] = peak_r
+    out_stats[2] = std.f64.sqrt(sum_l / frames.to_f64()).to_f32()
+    out_stats[3] = std.f64.sqrt(sum_r / frames.to_f64()).to_f32()
+    1u32
+}
+
+@export("audio_mix_gain_accumulate")
+pub fn audio_mix_gain_accumulate(mut dst: [f32], src: [f32], gain: f32, frames: u32) -> u32 {
+    let n = frames.to_u64() * 2u64
+    if dst.len() < n || src.len() < n || !std.f32.is_finite(gain) { return 0u32 }
+    for i in 0..n { dst[i] = sample(dst[i] + src[i] * gain) }
+    frames
+}

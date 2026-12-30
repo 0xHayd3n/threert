@@ -1,0 +1,42 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "flac"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:5a656833932e08b0574dc443b070535ee0d69800941b37805eaa5192aa305d3d"
+      path: "pkg/flac"
+    }
+    LockedDep {
+      name: "fletch_audio"
+      url: "https://github.com/jonathanperis/fletch.git"
+      version: "0.1.0-beta.18"
+      ref: "refs/tags/v0.1.0-beta.18"
+      commit: "a9c2123854b850b80b00e73265e8d0e8bb8b5610"
+      hash: "blake3:faf7118830d8c0e94cf0818bcb18b709ecb32ce6ca1e23abe524f068ed9922dc"
+      path: "pkg/fletch_audio"
+      deps: ["flac", "math"]
+    }
+    LockedDep {
+      name: "math"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:ed33d581885eda5b049506c1cff471befee739d664fd3d3f40aa65a416eff604"
+      path: "pkg/math"
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
+      path: "pkg/verify"
+      test_only: true
+    }
+  ]
+}

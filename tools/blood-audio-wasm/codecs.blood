@@ -1,0 +1,189 @@
+namespace threert_audio_wasm
+
+@derive(Copy, Eq)
+priv enum Codec { Wav, Flac, Qoa, Ogg, Mp3 }
+
+// The streaming decoders can recover a playable prefix. Our file API instead
+// requires complete frames, including the last one, before returning a handle.
+priv fn complete_qoa(bytes: [u8]) -> bool {
+    if bytes.len() < 16u64 { return false }
+    let total = (bytes[4].to_u64() << 24u64) | (bytes[5].to_u64() << 16u64) | (bytes[6].to_u64() << 8u64) | bytes[7].to_u64()
+    let ch = bytes[8].to_u64()
+    if ch == 0u64 || ch > 8u64 { return false }
+    let pos = 8u64
+    let frames = 0u64
+    while pos < bytes.len() {
+        if pos + 7u64 >= bytes.len() { return false }
+        if bytes[pos] != bytes[8] || bytes[pos + 1u64] != bytes[9]
+            || bytes[pos + 2u64] != bytes[10] || bytes[pos + 3u64] != bytes[11] { return false }
+        let n = (bytes[pos + 4u64].to_u64() << 8u64) | bytes[pos + 5u64].to_u64()
+        let size = (bytes[pos + 6u64].to_u64() << 8u64) | bytes[pos + 7u64].to_u64()
+        if n == 0u64 || n > 5120u64 || size != 8u64 + ch * (16u64 + 8u64 * ((n + 19u64) / 20u64)) { return false }
+        if frames > 0xffffffffu64 { return false }
+        frames += n
+        pos += size
+    }
+    pos == bytes.len() && (total == frames || total == 0u64)
+}
+
+priv fn complete_ogg(bytes: [u8]) -> bool {
+    let pos = 0u64
+    while pos < bytes.len() {
+        if pos + 26u64 >= bytes.len() { return false }
+        let eos = (bytes[pos + 5u64] & 4u8) != 0u8
+        let n = bytes[pos + 26u64].to_u64()
+        pos += 27u64
+        let body = 0u64
+        for i in 0..n {
+            if pos + i >= bytes.len() { return false }
+            body += bytes[pos + i].to_u64()
+        }
+        pos += n + body
+        if eos { return pos == bytes.len() }
+    }
+    false
+}
+
+// ISO Layer III frame sizes, including VBR, ID3v2 header/footer and ID3v1 tag.
+priv fn complete_mp3(bytes: [u8]) -> bool {
+    if bytes.len() < 10u64 { return false }
+    let pos = 0u64
+    if bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3' {
+        if (bytes[6] | bytes[7] | bytes[8] | bytes[9]) >= 128u8 { return false }
+        let size = (bytes[6].to_u64() << 21u64) | (bytes[7].to_u64() << 14u64) | (bytes[8].to_u64() << 7u64) | bytes[9].to_u64()
+        pos = size + if (bytes[5] & 16u8) != 0u8 { 20u64 } else { 10u64 }
+    }
+    let m1 = [0u32,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0]
+    let m2 = [0u32,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0]
+    let rates = [44100u32,48000,32000,0]
+    let rate = 0u32
+    while pos < bytes.len() {
+        if pos + 3u64 >= bytes.len() { return false }
+        if pos + 128u64 == bytes.len() && bytes[pos] == 'T' && bytes[pos + 1u64] == 'A' && bytes[pos + 2u64] == 'G' { return rate != 0u32 }
+        let h1 = bytes[pos + 1u64]
+        let h2 = bytes[pos + 2u64]
+        let version = (h1 >> 3u8) & 3u8
+        if bytes[pos] != 255u8 || (h1 & 230u8) != 226u8 || version == 1u8 { return false }
+        let idx = (h2 >> 4u8).to_u64()
+        let si = ((h2 >> 2u8) & 3u8).to_u64()
+        if idx >= m1.len() || si >= rates.len() { return false }
+        let br = if version == 3u8 { m1[idx] } else { m2[idx] }
+        let base = rates[si]
+        let sr = if version == 3u8 { base } else if version == 2u8 { base / 2u32 } else { base / 4u32 }
+        if br == 0u32 || sr == 0u32 || (rate != 0u32 && sr != rate) { return false }
+        rate = sr
+        let scale = if version == 3u8 { 144000u64 } else { 72000u64 }
+        pos += scale * br.to_u64() / sr.to_u64() + ((h2 >> 1u8) & 1u8).to_u64()
+    }
+    rate != 0u32 && pos == bytes.len()
+}
+
+priv fn decode_clip(codec: Codec, bytes: [u8]) -> fletch_audio.SoundClip fails { fletch_audio.AudioError } {
+    match codec {
+        .Wav => fletch_audio.SoundClip.from_wav_bytes(bytes)?,
+        .Flac => fletch_audio.SoundClip.from_flac_bytes(bytes)?,
+        .Qoa => fletch_audio.SoundClip.from_qoa_bytes(bytes)?,
+        .Ogg => fletch_audio.SoundClip.from_ogg_bytes(bytes)?,
+        .Mp3 => fletch_audio.SoundClip.from_mp3_bytes(bytes)?,
+    }
+}
+
+priv fn insert_stream(mut m: fletch_audio.Mixer, codec: Codec, bytes: [u8]) -> fletch_audio.MusicId fails { fletch_audio.AudioError } {
+    match codec {
+        .Qoa => m.load_music_qoa(bytes)?,
+        .Ogg => m.load_music_ogg(bytes)?,
+        .Mp3 => m.load_music_mp3(bytes)?,
+        .Wav | .Flac => {
+            let clip = decode_clip(codec, bytes)?
+            m.insert_music_wav(move clip)?
+        }
+    }
+}
+
+priv fn load_asset(mut b: MixerBox, codec: Codec, bytes: [u8], music: bool) -> u32 {
+    if (codec == .Mp3 && !complete_mp3(bytes)) || (codec == .Qoa && !complete_qoa(bytes))
+        || (codec == .Ogg && !complete_ogg(bytes)) { return 0u32 }
+    if !music {
+        let clip = try { decode_clip(codec, bytes)? } catch { _ => return 0u32 }
+        return store_sound(mut b, move clip)
+    }
+    let handle = b.next_music
+    if handle == 0u32 { return 0u32 }
+    let id = try { insert_stream(mut b.engine, codec, bytes)? } catch { _ => return 0u32 }
+    if id.total_frames == 0u32 || !valid_rate(id.sample_rate) {
+        let _ = b.engine.unload_music(id)
+        return 0u32
+    }
+    b.music.insert(handle, id)
+    b.next_music = handle.wrapping_add(1u32)
+    handle
+}
+
+priv fn load_file(mixer: u64, codec: Codec, bytes: [u8], music: bool) -> u32 {
+    if bytes.len() == 0u64 || bytes.len() > 134217728u64 { return 0u32 }
+    let .Some(b) = std.hot.try_box_take<MixerBox>(mixer) else { return 0u32 }
+    let result = load_asset(mut b, codec, bytes, music)
+    let _ = std.hot.try_box_put<MixerBox>(mixer, move b)
+    result
+}
+
+@export("audio_load_wav")
+pub fn audio_load_wav(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Wav, bytes, false) }
+
+@export("audio_load_flac")
+pub fn audio_load_flac(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Flac, bytes, false) }
+
+@export("audio_load_qoa")
+pub fn audio_load_qoa(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Qoa, bytes, false) }
+
+@export("audio_load_ogg")
+pub fn audio_load_ogg(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Ogg, bytes, false) }
+
+@export("audio_load_mp3")
+pub fn audio_load_mp3(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Mp3, bytes, false) }
+
+@export("audio_load_music_wav")
+pub fn audio_load_music_wav(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Wav, bytes, true) }
+
+@export("audio_load_music_flac")
+pub fn audio_load_music_flac(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Flac, bytes, true) }
+
+@export("audio_load_music_qoa")
+pub fn audio_load_music_qoa(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Qoa, bytes, true) }
+
+@export("audio_load_music_ogg")
+pub fn audio_load_music_ogg(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Ogg, bytes, true) }
+
+@export("audio_load_music_mp3")
+pub fn audio_load_music_mp3(mixer: u64, bytes: [u8]) -> u32 { load_file(mixer, .Mp3, bytes, true) }
+
+priv struct EncodedBytes { data: Vec<u8> }
+
+@export("audio_qoa_encode_stereo_begin")
+pub fn audio_qoa_encode_stereo_begin(sample_rate: u32, stereo: [f32]) -> u64 {
+    if !valid_rate(sample_rate) || !valid_stereo(stereo) { return 0u64 }
+    let result = EncodedBytes { data: fletch_audio.qoa_encode_stereo_f32(sample_rate, stereo) }
+    std.hot.box_new(move result)
+}
+
+@export("audio_bytes_len")
+pub fn audio_bytes_len(handle: u64) -> u32 {
+    std.hot.try_with_box<EncodedBytes, u32>(handle) { b => b.data.len().to_u32() } ?? 0u32
+}
+
+priv fn copy_bytes(src: [u8], mut out: [u8]) -> u32 {
+    if out.len() < src.len() { return 0u32 }
+    for i in 0..src.len() { out[i] = src[i] }
+    1u32
+}
+
+@export("audio_bytes_read")
+pub fn audio_bytes_read(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<EncodedBytes>(handle) else { return 0u32 }
+    let result = copy_bytes(b.data, mut out)
+    let _ = std.hot.try_box_put<EncodedBytes>(handle, move b)
+    result
+}
+
+@export("audio_bytes_destroy")
+pub fn audio_bytes_destroy(handle: u64) -> u32 { status(std.hot.try_box_drop<EncodedBytes>(handle)) }

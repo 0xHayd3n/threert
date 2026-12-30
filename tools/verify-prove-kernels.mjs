@@ -6,6 +6,7 @@
  *   - tools/blood-wasm-poc/prove_kernels.txt     (--target wasm32-unknown-unknown)
  *   - tools/blood-physics-wasm/prove_kernels.txt (--target wasm32-unknown-unknown)
  *   - tools/blood-mesh-wasm/prove_kernels.txt    (--target wasm32-unknown-unknown)
+ *   - tools/blood-audio-wasm/prove_kernels.txt   (--target wasm32-unknown-unknown)
  *   - native/prove_kernels.txt                   (native host target)
  *
  * Fails if any listed kernel is missing, has `proved === 0`, has `checked > 0`,
@@ -21,8 +22,9 @@ const args = new Set(process.argv.slice(2));
 const wasmOnly = args.has('--wasm-only');
 const physicsOnly = args.has('--physics-only');
 const meshOnly = args.has('--mesh-only');
+const audioOnly = args.has('--audio-only');
 const nativeOnly = args.has('--native-only');
-const filterSelected = wasmOnly || physicsOnly || meshOnly || nativeOnly;
+const filterSelected = wasmOnly || physicsOnly || meshOnly || audioOnly || nativeOnly;
 const jsonOut = args.has('--json');
 const verbose = args.has('--verbose');
 
@@ -202,6 +204,14 @@ if (!filterSelected || meshOnly) {
     name: 'mesh-wasm32',
     cwd: join(ROOT, 'tools', 'blood-mesh-wasm'),
     manifestPath: join(ROOT, 'tools', 'blood-mesh-wasm', 'prove_kernels.txt'),
+    extraArgs: ['--target', 'wasm32-unknown-unknown'],
+  });
+}
+if (!filterSelected || audioOnly) {
+  suites.push({
+    name: 'audio-wasm32',
+    cwd: join(ROOT, 'tools', 'blood-audio-wasm'),
+    manifestPath: join(ROOT, 'tools', 'blood-audio-wasm', 'prove_kernels.txt'),
     extraArgs: ['--target', 'wasm32-unknown-unknown'],
   });
 }
