@@ -15,17 +15,6 @@ struct PoseSample {
     float  roughness;
 };
 
-struct CullMeshMeta {
-    uint  mesh_offset;
-    float bound_radius;
-    uint  base_vertex;
-    uint  first_index;
-    uint  index_count;
-    uint  first_meshlet;
-    uint  meshlet_count;
-    uint  mesh_kind;
-};
-
 struct IndirectArgs {
     uint index_count;
     uint instance_count;

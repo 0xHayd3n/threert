@@ -56,7 +56,6 @@ SamplerState                        lin_samp       : register(s0);
 SamplerState                        wrap_samp      : register(s1);
 
 RWStructuredBuffer<RestirGiReservoir> gi_res_out   : register(u0);
-RWTexture2D<float4>                   rt_gi_out    : register(u1);
 
 uint gi_pcg(inout uint state) {
     state = state * 747796405u + 2891336453u;
@@ -375,6 +374,9 @@ void cs_restir_gi_temporal(uint3 dtid : SV_DispatchThreadID) {
 // ============================================================================
 // Pass ReSTIR-GI-2: Spatial Reservoir Reuse with Solid-Angle Jacobian -> rt_gi_raw_tex
 // ============================================================================
+// Only spatial writes the radiance texture; temporal binds the reservoir UAV alone.
+RWTexture2D<float4> rt_gi_out : register(u1);
+
 [numthreads(8, 8, 1)]
 void cs_restir_gi_spatial(uint3 dtid : SV_DispatchThreadID) {
     uint tw = rtp.rt_flags.y;

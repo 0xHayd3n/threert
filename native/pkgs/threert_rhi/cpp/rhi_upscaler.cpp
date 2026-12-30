@@ -1076,14 +1076,15 @@ static void dispatch_builtin_taau_rcas(SceneState &sc, nvrhi::ICommandList *cmd)
     sc.taa_history_idx ^= 1u;
 }
 
-static void transition_inputs_for_vendor_sdk(SceneState &sc, nvrhi::ICommandList *cmd, bool include_gbuf_nrm = false) {
-    cmd->setTextureState(sc.hdr_tex,          nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
-    cmd->setTextureState(sc.depth_tex,        nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
-    cmd->setTextureState(sc.motion_tex,       nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
-    cmd->setTextureState(sc.reactive_tex,     nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
-    cmd->setTextureState(sc.linear_depth_tex, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+static void transition_inputs_for_vendor_sdk(SceneState &sc, nvrhi::ICommandList *cmd,
+    nvrhi::ResourceStates input_state = nvrhi::ResourceStates::ShaderResource, bool include_gbuf_nrm = false) {
+    // All vendor integrations receive hardware depth, not the linear-depth intermediate.
+    cmd->setTextureState(sc.hdr_tex,      nvrhi::AllSubresources, input_state);
+    cmd->setTextureState(sc.depth_tex,    nvrhi::AllSubresources, input_state);
+    cmd->setTextureState(sc.motion_tex,   nvrhi::AllSubresources, input_state);
+    cmd->setTextureState(sc.reactive_tex, nvrhi::AllSubresources, input_state);
     if (include_gbuf_nrm && sc.gbuf_nrm_tex) {
-        cmd->setTextureState(sc.gbuf_nrm_tex, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        cmd->setTextureState(sc.gbuf_nrm_tex, nvrhi::AllSubresources, input_state);
     }
     cmd->setTextureState(sc.upscaled_hdr_tex, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     cmd->commitBarriers();
@@ -1155,7 +1156,7 @@ bool dispatch_upscaler_pass(
         auto &slh = sl_host();
         const bool any_rt_on = (sc.rt_stats.rt_reflections_active || sc.rt_stats.rt_shadows_active || sc.rt_stats.rt_gi_active);
         const bool try_rr = (sc.nextgen_cfg.ray_reconstruction_mode != 0u) && any_rt_on && u.sl_dlss_rr_supported && u.sl_dlssd_set_options != nullptr;
-        transition_inputs_for_vendor_sdk(sc, cmd, try_rr);
+        transition_inputs_for_vendor_sdk(sc, cmd, nvrhi::ResourceStates::ShaderResource, try_rr);
 
         sl::FrameToken *token = nullptr;
         if (u.sl_cached_token_fidx == sc.frame_index && u.sl_cached_token) {
@@ -1350,19 +1351,9 @@ bool dispatch_upscaler_pass(
     if (desired == TR_RHI_UPSCALER_XESS && d3d_cmd &&
         ensure_xess_context(ctx, sc.temporal_cfg.quality_mode, sc.render_w, sc.render_h, sc.display_w, sc.display_h))
     {
-        transition_inputs_for_vendor_sdk(sc, cmd);
-
-        // XeSS expects strictly NON_PIXEL_SHADER_RESOURCE on input textures
-        D3D12_RESOURCE_BARRIER to_np[4] = {};
-        ID3D12Resource *x_in[4] = { hdr_res, depth_res, mv_res, react_res };
-        for (int i = 0; i < 4; ++i) {
-            to_np[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            to_np[i].Transition.pResource = x_in[i];
-            to_np[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            to_np[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            to_np[i].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        }
-        d3d_cmd->ResourceBarrier(4u, to_np);
+        // XeSS requires NON_PIXEL_SHADER_RESOURCE. Track that exact state in NVRHI;
+        // post, frame generation or the fallback will request their own states when needed.
+        transition_inputs_for_vendor_sdk(sc, cmd, nvrhi::ResourceStates::NonPixelShaderResource);
 
         xess_d3d12_execute_params_t ep = {};
         ep.pColorTexture               = hdr_res;
@@ -1378,13 +1369,6 @@ bool dispatch_upscaler_pass(
         ep.inputHeight                 = sc.render_h;
 
         xess_result_t xr = u.xess_execute(u.xess_ctx, d3d_cmd, &ep);
-
-        D3D12_RESOURCE_BARRIER from_np[4] = {};
-        for (int i = 0; i < 4; ++i) {
-            from_np[i] = to_np[i];
-            std::swap(from_np[i].Transition.StateBefore, from_np[i].Transition.StateAfter);
-        }
-        d3d_cmd->ResourceBarrier(4u, from_np);
         cmd->clearState();
 
         if (xr == XESS_RESULT_SUCCESS) {

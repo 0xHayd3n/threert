@@ -43,19 +43,8 @@ void cs_gi_clear(uint3 dtid : SV_DispatchThreadID) {
 }
 
 // Pass GI-1: Scatter-Splat Dynamic Scene Instances
-struct CullMeshMetaGi {
-    uint  mesh_offset;
-    float bound_radius;
-    uint  base_vertex;
-    uint  first_index;
-    uint  index_count;
-    uint  first_meshlet;
-    uint  meshlet_count;
-    uint  mesh_kind;
-};
-
 StructuredBuffer<InstanceData>   gi_instances  : register(t0);
-StructuredBuffer<CullMeshMetaGi> gi_cull_metas : register(t1);
+StructuredBuffer<CullMeshMeta> gi_cull_metas : register(t1);
 StructuredBuffer<DrawMeta>       gi_draw_metas : register(t2);
 StructuredBuffer<PointLight>     gi_lights_in  : register(t3);
 StructuredBuffer<uint4>          gi_accum_in   : register(t4);
@@ -74,7 +63,7 @@ void cs_gi_splat_instances(uint3 dtid : SV_DispatchThreadID) {
     DrawMeta dm = gi_draw_metas[mid];
     if ((dm.pbr_flags & 1024u) != 0u) return;
 
-    CullMeshMetaGi cm = gi_cull_metas[mid];
+    CullMeshMeta cm = gi_cull_metas[mid];
     float3 wp = inst.m3.xyz;
     float sx = length(inst.m0.xyz);
     float sy = length(inst.m1.xyz);

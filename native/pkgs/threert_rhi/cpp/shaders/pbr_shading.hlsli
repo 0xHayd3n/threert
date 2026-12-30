@@ -652,20 +652,16 @@ float3 eval_space_planetshine(float3 N, float3 V, float3 L, float3 albedo, float
 }
 
 // Phase 23: Sample 2-level GPU Virtual Terrain Clipmap (Slice 0 = near 512u, Slice 1 = far 2560u)
-bool sample_terrain_vt_clipmap(
+bool select_terrain_vt_slice(
     float2 wxz,
     float2 dpx_xz,
     float2 dpy_xz,
-    out float4 out_ah,
-    out float4 out_nr,
     out float4 out_geom,
     out float  out_slice,
     out float2 out_uv,
     out float2 out_duvx,
     out float2 out_duvy)
 {
-    out_ah = float4(0.0, 0.0, 0.0, 0.5);
-    out_nr = float4(0.5, 0.5, 1.0, 0.8);
     out_geom = float4(0.0, 0.0, 0.0, 0.0);
     out_slice = 0.0;
     out_uv = float2(0.0, 0.0);
@@ -679,8 +675,6 @@ bool sample_terrain_vt_clipmap(
             if (g0.a > 0.85) {
                 float2 gx0 = dpx_xz * scene.phase23_vt_near.z;
                 float2 gy0 = dpy_xz * scene.phase23_vt_near.z;
-                out_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(uv0, 0.0), gx0, gy0);
-                out_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(uv0, 0.0), gx0, gy0);
                 out_geom = g0;
                 out_slice = 0.0;
                 out_uv = uv0;
@@ -697,8 +691,6 @@ bool sample_terrain_vt_clipmap(
             if (g1.a > 0.85) {
                 float2 gx1 = dpx_xz * scene.phase23_vt_far.z;
                 float2 gy1 = dpy_xz * scene.phase23_vt_far.z;
-                out_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(uv1, 1.0), gx1, gy1);
-                out_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(uv1, 1.0), gx1, gy1);
                 out_geom = g1;
                 out_slice = 1.0;
                 out_uv = uv1;
@@ -1221,6 +1213,15 @@ PbrShadeResult eval_pbr_std_core(
 
 // --- Shared Extended PBR Surface Evaluator (Terrain Splat + Foliage + Units + Architecture + Lightmaps) ---
 // Water (`TR_RHI_PBR_FLAG_WATER`) and Orbital Planets (`TR_RHI_PBR_FLAG_PLANET_ORBITAL`) stay on forward `fs_pbr_ext`.
+float4 sample_ext_albedo(bool bindless, uint slot, float2 uv, float2 gx, float2 gy) {
+    if (bindless) {
+        return (slot > 0u) ? bindless_textures[NonUniformResourceIndex(slot)].SampleGrad(pbr_sampler, uv, gx, gy)
+                           : float4(1.0, 1.0, 1.0, 1.0);
+    }
+    return pbr_albedo_array.SampleGrad(pbr_sampler, float3(uv, float(slot)), gx, gy);
+}
+
+// All entry points pass literal specialization flags. Keep one lighting implementation.
 PbrShadeResult eval_pbr_ext_opaque_core(
     uint mid,
     float4 clip_pos,
@@ -1242,7 +1243,10 @@ PbrShadeResult eval_pbr_ext_opaque_core(
     float4 curr_clip,
     float4 prev_clip,
     float  foot_h,
-    bool   flip_foliage_to_view)
+    bool   flip_foliage_to_view,
+    bool   terrain_only,
+    bool   foliage_only,
+    float4 foliage_albedo)
 {
     float2 mv = compute_uv_motion(curr_clip, prev_clip);
     DrawMeta dm = draw_metas[mid];
@@ -1252,8 +1256,8 @@ PbrShadeResult eval_pbr_ext_opaque_core(
     float2 duvy = duvy_raw * uv_scale;
 
     uint pf = dm.pbr_flags;
-    bool is_terrain  = (pf & 128u)  != 0u;
-    bool is_foliage  = (pf & 512u)  != 0u;
+    bool is_terrain  = terrain_only || (!foliage_only && (pf & 128u) != 0u);
+    bool is_foliage  = foliage_only || (!terrain_only && (pf & 512u) != 0u);
     bool is_glass    = (pf & 8u)    != 0u;
     bool is_thruster = (pf & 16u)   != 0u;
     bool is_metal_fl = (pf & 32u)   != 0u;
@@ -1289,10 +1293,10 @@ PbrShadeResult eval_pbr_ext_opaque_core(
         // Phase 23 Fast Path: 2 coherent clipmap fetches replace ~27 divergent 4-layer splat+hex+POM fetches!
         // Steep canyon/cliff walls (N_geom.y <= 0.54) stay on direct triplanar cliff strata so vertical walls never stretch.
         if (scene.phase23_vt_near.w > 0.5 && N_geom.y > 0.54) {
-            float4 vt_ah, vt_nr, vt_g;
+            float4 vt_g;
             float vt_sl;
             float2 vt_uv, vt_gx, vt_gy;
-            if (sample_terrain_vt_clipmap(world_pos.xz, dpx.xz, dpy.xz, vt_ah, vt_nr, vt_g, vt_sl, vt_uv, vt_gx, vt_gy) &&
+            if (select_terrain_vt_slice(world_pos.xz, dpx.xz, dpy.xz, vt_g, vt_sl, vt_uv, vt_gx, vt_gy) &&
                 abs(vt_g.r - world_pos.y) < 10.0) {
                 float pom_sh_vt = 1.0;
                 // Distance-adaptive 4-step micro-POM on high-res Slice 0 ONLY when close to camera (< 175u)
@@ -1305,7 +1309,7 @@ PbrShadeResult eval_pbr_ext_opaque_core(
                     float cur_layer = 1.0;
                     float prev_diff = 0.0;
                     float2 prev_uv = cur_uv;
-                    float hit_h = vt_ah.a;
+                    float hit_h = 0.0; // Every march iteration writes this, including the first-step hit.
                     [unroll]
                     for (uint ps = 0u; ps < 4u; ++ps) {
                         float sh_h = terrain_vt_albedo_h.SampleLevel(pbr_clamp_sampler, float3(saturate(cur_uv), 0.0), 0.0).a;
@@ -1323,14 +1327,15 @@ PbrShadeResult eval_pbr_ext_opaque_core(
                         hit_h = sh_h;
                     }
                     vt_uv = saturate(cur_uv);
-                    vt_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(vt_uv, 0.0), vt_gx, vt_gy);
-                    vt_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(vt_uv, 0.0), vt_gx, vt_gy);
                     if (L.y > 0.10) {
                         float2 l_off = clamp(L.xz / max(L.y + 0.38, 0.42), float2(-1.4, -1.4), float2(1.4, 1.4)) * (scene.phase23_vt_near.z * 1.15 * pom_fade_vt);
                         float h_l = terrain_vt_albedo_h.SampleLevel(pbr_clamp_sampler, float3(saturate(vt_uv + l_off), 0.0), 0.0).a;
                         pom_sh_vt = lerp(1.0, 1.0 - saturate((h_l - (hit_h + 0.14)) * 1.6) * 0.34, pom_fade_vt);
                     }
                 }
+                // Fetch the material once at the final UV, retaining the undisplaced gradients.
+                float4 vt_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(vt_uv, vt_sl), vt_gx, vt_gy);
+                float4 vt_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(vt_uv, vt_sl), vt_gx, vt_gy);
                 albedo = vt_ah.rgb * pom_sh_vt;
                 float2 nxy_vt = vt_nr.rg * 2.0 - 1.0;
                 float nz_vt = sqrt(max(1.0 - dot(nxy_vt, nxy_vt), 0.04));
@@ -1697,14 +1702,12 @@ PbrShadeResult eval_pbr_ext_opaque_core(
     uint n_slot = use_bindless ? dm.pbr_normal_slot : min(dm.pbr_normal_slot, 79u);
     uint o_slot = use_bindless ? dm.pbr_orm_slot    : min(dm.pbr_orm_slot,    79u);
     uint w_slot = use_bindless ? dm.pbr_wear_slot   : min(dm.pbr_wear_slot,   79u);
-    float4 tex_albedo;
+    float4 tex_albedo = foliage_albedo;
+    if (!foliage_only) tex_albedo = sample_ext_albedo(use_bindless, a_slot, uv_tiled, duvx, duvy);
     float4 tex_normal;
     float4 tex_orm;
     float4 tex_wear;
     if (use_bindless) {
-        tex_albedo = (a_slot > 0u)
-            ? bindless_textures[NonUniformResourceIndex(a_slot)].SampleGrad(pbr_sampler, uv_tiled, duvx, duvy)
-            : float4(1.0, 1.0, 1.0, 1.0);
         tex_normal = (n_slot > 0u)
             ? bindless_textures[NonUniformResourceIndex(n_slot)].SampleGrad(pbr_sampler, uv_tiled, duvx, duvy)
             : float4(0.5, 0.5, 1.0, 0.5);
@@ -1715,7 +1718,6 @@ PbrShadeResult eval_pbr_ext_opaque_core(
             ? bindless_textures[NonUniformResourceIndex(w_slot)].SampleGrad(pbr_clamp_sampler, uv2, duv2x, duv2y)
             : float4(1.0, 0.5, 0.0, 1.0);
     } else {
-        tex_albedo = pbr_albedo_array.SampleGrad(pbr_sampler, float3(uv_tiled, float(a_slot)), duvx, duvy);
         tex_normal = pbr_normal_array.SampleGrad(pbr_sampler, float3(uv_tiled, float(n_slot)), duvx, duvy);
         tex_orm    = pbr_aux_array.SampleGrad(pbr_sampler, float3(uv_tiled, float(o_slot)), duvx, duvy);
         tex_wear   = pbr_aux_array.SampleGrad(pbr_clamp_sampler, float3(uv2, float(w_slot)), duv2x, duv2y);
@@ -1727,7 +1729,7 @@ PbrShadeResult eval_pbr_ext_opaque_core(
         return make_pbr_result(clamp(em_hdr, float3(0.0, 0.0, 0.0), float3(24.0, 24.0, 24.0)), mv, 0.70, N_geom, 0.90, 0.0);
     }
 
-    if (is_foliage && a_slot > 0u && tex_albedo.a < 0.34) {
+    if (!foliage_only && is_foliage && a_slot > 0u && tex_albedo.a < 0.34) {
         return make_pbr_discard();
     }
 

@@ -169,7 +169,7 @@ uint32_t upload_compressed_internal(
     const uint8_t *data,
     size_t data_len)
 {
-    if (!ctx.scene || !data || width == 0u || height == 0u) return 0u;
+    if (!ctx.scene || !data || width == 0u || height == 0u || width > 16384u || height > 16384u) return 0u;
     const FormatMeta fm = format_meta_for_id(format_id);
     if (!fm.valid) return 0u;
 
@@ -363,6 +363,28 @@ bool bind_streamed_bindless_texture(
     auto &sc = *ctx.scene;
     auto &e = sc.bindless_entries[slot];
     if (!e.alive || e.generation != expected_generation) return false;
+    // Unlike a released slot, a streaming placeholder is still addressable every frame.
+    // Rename the table once per commit batch instead of racing readers of the white SRV.
+    if (sc.bindless_stream_write_frame != sc.frame_index) {
+        if (!ctx.frame_fence) {
+            if (!ctx.device->waitForIdle()) return false;
+        } else if (ctx.frame_fence->GetCompletedValue() < ctx.frame_fence_value) {
+            auto next = ctx.device->createDescriptorTable(sc.bl_bindless);
+            if (!next) return false;
+            ctx.device->resizeDescriptorTable(next, sc.bindless_capacity, false);
+            for (uint32_t i = 0; i < sc.bindless_capacity; ++i) {
+                const auto &src = sc.bindless_entries[i < sc.bindless_entries.size() && sc.bindless_entries[i].alive
+                    ? i : TR_RHI_BINDLESS_WHITE];
+                if (!ctx.device->writeDescriptorTable(next, nvrhi::BindingSetItem::Texture_SRV(i, src.texture))) return false;
+            }
+            DeferredReleaseEntry old;
+            old.fence_value = next_retire_fence(ctx);
+            old.bset = sc.bindless_table;
+            sc.deferred_release.enqueue(std::move(old));
+            sc.bindless_table = std::move(next);
+        }
+        sc.bindless_stream_write_frame = sc.frame_index;
+    }
     ++sc.bindless_stream_commit_seq;
     // If slot previously held a non-fallback placed/streamed texture, retire it cleanly via graveyard
     if (e.placed_alloc.valid()) {
@@ -484,9 +506,6 @@ uint32_t evict_unused_bindless_internal(RhiContext &ctx, uint64_t target_vram_by
     for (const auto &c : cands) {
         if (target_vram_bytes > 0ull && total_vram <= target_vram_bytes) break;
         cancel_pending_stream_slot(ctx, c.id);
-        ctx.device->writeDescriptorTable(
-            sc.bindless_table,
-            nvrhi::BindingSetItem::Texture_SRV(c.id, sc.bindless_entries[TR_RHI_BINDLESS_WHITE].texture));
         auto &entry = sc.bindless_entries[c.id];
         const uint32_t next_gen = entry.generation + 1u;
         total_vram = (total_vram >= c.bytes) ? (total_vram - c.bytes) : 0ull;
@@ -511,7 +530,7 @@ uint32_t evict_unused_bindless_internal(RhiContext &ctx, uint64_t target_vram_by
 #else
             (void)pa;
 #endif
-            sc.bindless_free_list.push_back(c.id);
+            recycle_bindless_slot(ctx, c.id);
         }
         ++evicted;
     }
@@ -633,7 +652,7 @@ uint32_t tr_rhi_upload_rgba_bindless(
     const uint8_t *rgba,
     size_t rgba_len)
 {
-    if (!handle || !rgba || width == 0u || height == 0u) return 0u;
+    if (!handle || !rgba || width == 0u || height == 0u || width > 16384u || height > 16384u) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->scene) return 0u;
     const size_t base_bytes = static_cast<size_t>(width) * height * 4u;
@@ -784,14 +803,14 @@ uint32_t tr_rhi_update_bindless_subrect_rgba(
     size_t rgba_len)
 {
     if (!handle || tex_id < 3u || width == 0u || height == 0u || !rgba) return 0u;
-    const size_t need = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-    if (rgba_len < need) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->scene) return 0u;
     auto &sc = *ctx->scene;
     if (tex_id >= sc.bindless_entries.size() || !sc.bindless_entries[tex_id].alive) return 0u;
     auto &entry = sc.bindless_entries[tex_id];
-    if (!entry.texture || x + width > entry.width || y + height > entry.height) return 0u;
+    if (!entry.texture || x >= entry.width || y >= entry.height ||
+        width > entry.width - x || height > entry.height - y) return 0u;
+    if (rgba_len < static_cast<size_t>(width) * height * 4u) return 0u;
     if (entry.format_id != TR_RHI_FMT_RGBA8_UNORM && entry.format_id != TR_RHI_FMT_SRGBA8_UNORM) return 0u;
 
     nvrhi::TextureDesc td;
@@ -840,9 +859,6 @@ uint32_t tr_rhi_release_bindless_texture(uint64_t handle, uint32_t tex_id) {
     } else {
         ++sc.deferred_release.wait_for_idle_avoided;
     }
-    ctx->device->writeDescriptorTable(
-        sc.bindless_table,
-        nvrhi::BindingSetItem::Texture_SRV(tex_id, sc.bindless_entries[TR_RHI_BINDLESS_WHITE].texture));
     auto &entry = sc.bindless_entries[tex_id];
     const uint32_t next_gen = entry.generation + 1u;
     if (use_deferred) {
@@ -866,7 +882,7 @@ uint32_t tr_rhi_release_bindless_texture(uint64_t handle, uint32_t tex_id) {
 #else
         (void)pa;
 #endif
-        sc.bindless_free_list.push_back(tex_id);
+        threert_rhi::recycle_bindless_slot(*ctx, tex_id);
     }
     return 1u;
 }

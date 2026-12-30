@@ -68,7 +68,7 @@ struct DrawIndexedIndirectArgsCpu {
 };
 static_assert(sizeof(DrawIndexedIndirectArgsCpu) == 20u, "DrawIndexedIndirectArgsCpu size mismatch");
 
-inline void extract_frustum_planes_col(const float vp[16], float planes[6][4]) {
+inline void extract_frustum_planes_col(const float vp[16], uint32_t width, uint32_t height, float planes[6][4]) {
     auto row = [&](int r, float out[4]) {
         out[0] = vp[0 + r];
         out[1] = vp[4 + r];
@@ -77,6 +77,10 @@ inline void extract_frustum_planes_col(const float vp[16], float planes[6][4]) {
     };
     float r0[4], r1[4], r2[4], r3[4];
     row(0, r0); row(1, r1); row(2, r2); row(3, r3);
+    // Expand the four sides by one render pixel, enclosing every subpixel jitter.
+    const float sx = float(width) / (float(width) + 2.0f);
+    const float sy = float(height) / (float(height) + 2.0f);
+    for (int i = 0; i < 4; ++i) { r0[i] *= sx; r1[i] *= sy; }
     auto set_p = [&](int idx, float a, float b, float c, float d) {
         const float l = std::sqrt(a * a + b * b + c * c);
         const float inv = (l > 1e-6f) ? (1.0f / l) : 1.0f;
@@ -107,6 +111,9 @@ struct GpuFloraState {
     bool                dirty_scatter = true;
     uint32_t            last_vt_bakes = 0u;
     float               last_vp[16] = {};
+    float               last_focus_x = 0.0f, last_focus_z = 0.0f;
+    uint32_t            last_width = 0u, last_height = 0u;
+    uint64_t            last_mesh_epoch = 0u;
     uint32_t            last_instances_readback = 0u;
 
     nvrhi::BufferHandle  flora_cb;
@@ -272,8 +279,7 @@ nvrhi::IBuffer *get_gpu_flora_prev_mats_buf(const SceneState &sc) {
 void encode_phase23_gpu_flora_scatter(
     RhiContext &ctx,
     nvrhi::ICommandList *cmd,
-    const GpuSceneParamsV2 &sp,
-    bool is_free_frame)
+    const GpuSceneParamsV2 &sp)
 {
     if (!ctx.scene || !cmd) return;
     auto &sc = *ctx.scene;
@@ -295,13 +301,6 @@ void encode_phase23_gpu_flora_scatter(
         sc.phase23_stats.gpu_flora_instances = 0u;
         return;
     }
-    if (is_free_frame && fl.has_scattered_valid) {
-        sc.phase23_stats.gpu_flora_active = 1u;
-        sc.phase23_stats.gpu_flora_layers = fl.active_layer_count;
-        sc.phase23_stats.gpu_flora_instances = fl.last_instances_readback;
-        return;
-    }
-
     if (fl.bs_scatter_dirty) {
         if (!rebuild_flora_scatter_bs(ctx, fl)) return;
     }
@@ -326,15 +325,13 @@ void encode_phase23_gpu_flora_scatter(
 
     // Zero-cost steady-state cache: if camera view-proj, VT clipmap & flora config/mask haven't changed,
     // reuse GPU instance_buf + indirect_buf with 0.000 ms compute & 0 buffer writes!
-    bool cam_unchanged = fl.has_scattered_valid && !fl.dirty_scatter && (sc.phase23_stats.vt_bakes_total == fl.last_vt_bakes);
-    if (cam_unchanged) {
-        for (int k = 0; k < 16; ++k) {
-            if (std::fabs(sp.base.view_proj[k] - fl.last_vp[k]) > 1e-5f) {
-                cam_unchanged = false;
-                break;
-            }
-        }
-    }
+    float fx = 0.0f, fz = 0.0f;
+    get_terrain_vt_focus(sc, fx, fz);
+    const bool cam_unchanged = fl.has_scattered_valid && !fl.dirty_scatter &&
+        sc.phase23_stats.vt_bakes_total == fl.last_vt_bakes && sc.mesh_meta_epoch == fl.last_mesh_epoch &&
+        sc.render_w == fl.last_width && sc.render_h == fl.last_height &&
+        fx == fl.last_focus_x && fz == fl.last_focus_z &&
+        std::memcmp(sp.unjittered_vp, fl.last_vp, sizeof(fl.last_vp)) == 0;
     if (cam_unchanged) {
         sc.phase23_stats.gpu_flora_active = 1u;
         sc.phase23_stats.gpu_flora_layers = fl.active_layer_count;
@@ -367,9 +364,7 @@ void encode_phase23_gpu_flora_scatter(
     }
 
     GpuFloraCBCpu cb = {};
-    extract_frustum_planes_col(sp.base.view_proj, cb.frustum);
-    float fx = 0.0f, fz = 0.0f;
-    get_terrain_vt_focus(sc, fx, fz);
+    extract_frustum_planes_col(sp.unjittered_vp, sc.render_w, sc.render_h, cb.frustum);
     cb.focus_params[0] = fx;
     cb.focus_params[1] = fz;
     cb.focus_params[2] = std::clamp(fl.cfg.global_density_scale > 0.01f ? fl.cfg.global_density_scale : 1.0f, 0.15f, 1.5f);
@@ -420,7 +415,12 @@ void encode_phase23_gpu_flora_scatter(
     fl.has_scattered_valid = true;
     fl.dirty_scatter = false;
     fl.last_vt_bakes = sc.phase23_stats.vt_bakes_total;
-    std::memcpy(fl.last_vp, sp.base.view_proj, sizeof(fl.last_vp));
+    fl.last_mesh_epoch = sc.mesh_meta_epoch;
+    fl.last_width = sc.render_w;
+    fl.last_height = sc.render_h;
+    fl.last_focus_x = fx;
+    fl.last_focus_z = fz;
+    std::memcpy(fl.last_vp, sp.unjittered_vp, sizeof(fl.last_vp));
     sc.phase23_stats.gpu_flora_active = 1u;
     sc.phase23_stats.gpu_flora_layers = runnable_layers;
     sc.phase23_stats.gpu_flora_pass_us = static_cast<uint32_t>(std::min<uint64_t>(now_us() - t0, 0xFFFFFFFFull));
@@ -462,7 +462,8 @@ void encode_phase23_gpu_flora_draw(
         const auto &ms = sc.meshes[L.mesh_slot];
         if (!ms.loaded || ms.index_count == 0u || ms.mesh_kind == 1u) continue;
 
-        nvrhi::IGraphicsPipeline *pipe = (ms.mesh_kind == 2u) ? sc.pso_pbr_ext.Get() : sc.pso_pbr.Get();
+        nvrhi::IGraphicsPipeline *pipe = (use_foliage_shader(ms) && sc.pso_pbr_foliage) ? sc.pso_pbr_foliage.Get()
+                                      : (ms.mesh_kind == 2u) ? sc.pso_pbr_ext.Get() : sc.pso_pbr.Get();
         nvrhi::IBuffer *vb = (ms.mesh_kind == 2u) ? sc.mega_vb_pbr.buf.Get() : sc.mega_vb_rigid.buf.Get();
         if (!pipe || !vb) continue;
 

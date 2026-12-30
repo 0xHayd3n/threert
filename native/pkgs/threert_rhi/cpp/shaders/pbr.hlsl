@@ -347,7 +347,17 @@ float3 water_wave_normal(float2 xz, float t) {
     return normalize(float3(-grad.x, 1.0, -grad.y));
 }
 
+ScenePsOut shade_pbr_ext(PbrExtOut inp, bool is_front, bool foliage_only);
+
 ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
+    return shade_pbr_ext(inp, is_front, false);
+}
+
+ScenePsOut fs_pbr_foliage(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
+    return shade_pbr_ext(inp, is_front, true);
+}
+
+ScenePsOut shade_pbr_ext(PbrExtOut inp, bool is_front, bool foliage_only) {
     uint mid_ext = draw_push.draw_mesh_id & 0xFFFFu;
     DrawMeta dm = draw_metas[mid_ext];
     float3 dpx = ddx(inp.world_pos);
@@ -359,22 +369,34 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
 
     uint pf = dm.pbr_flags;
     bool is_water   = (pf & 256u)  != 0u;
-    bool is_foliage = (pf & 512u)  != 0u;
+    bool is_foliage = foliage_only || (pf & 512u) != 0u;
     bool is_orbital = (pf & 1024u) != 0u;
 
     // Shared Terrain Splat (Path A) and PBR Units/Architecture/Foliage/Lightmaps (Path C)
-    if (!is_water && !is_orbital) {
+    if (foliage_only || (!is_water && !is_orbital)) {
         float3 wn = inp.world_n;
         if (is_foliage && !is_front) wn = -wn;
         float n_l2 = dot(wn, wn);
         float3 N_g = (n_l2 > 1e-8) ? (wn * rsqrt(n_l2)) : float3(0.0, 1.0, 0.0);
         float3 dnx = ddx(N_g);
         float3 dny = ddy(N_g);
+        // All derivatives above the cutout: surviving lanes only use explicit gradients/LOD.
+        float4 leaf = 0.0;
+        if (foliage_only) {
+            bool bindless = (pf & 16384u) != 0u;
+            uint slot = bindless ? dm.pbr_albedo_slot : min(dm.pbr_albedo_slot, 79u);
+            float scale = (dm.uv_scale > 0.001) ? dm.uv_scale : 1.0;
+            leaf = sample_ext_albedo(bindless, slot, inp.uv * scale, duvx_raw * scale, duvy_raw * scale);
+            [branch] if ((pf & 8192u) == 0u && slot > 0u && leaf.a < 0.34) {
+                discard;
+                return (ScenePsOut)0;
+            }
+        }
         PbrShadeResult r = eval_pbr_ext_opaque_core(
             mid_ext, inp.clip_pos, inp.world_pos, dpx, dpy,
             wn, dnx, dny, inp.uv, duvx_raw, duvy_raw, inp.uv2, duv2x, duv2y,
             inp.vcolor, inp.inst_color, inp.mat_info, inp.curr_clip, inp.prev_clip,
-            inp.foot_h, false);
+            inp.foot_h, false, false, foliage_only, leaf);
         return shade_result_to_ps(r);
     }
 

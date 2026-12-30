@@ -13,6 +13,20 @@ struct RestirDiReservoir {
     float  vis_conf;     // Visibility & temporal confidence [0..1]
 };
 
+// Same-frame candidates share the current light table. Only persistent history
+// needs a cached light position for slot-reuse rejection and visibility confidence.
+struct RestirDiTmpReservoir {
+    uint  light_idx;
+    float weight_sum;
+    float W;
+    float M;
+};
+
+RestirDiTmpReservoir pack_di_tmp(RestirDiReservoir r) {
+    RestirDiTmpReservoir tmp = { r.light_idx, r.weight_sum, r.W, r.M };
+    return tmp;
+}
+
 cbuffer SceneCB : register(b0) {
     SceneParams scene;
 };
@@ -33,12 +47,11 @@ Texture2D<float>                    prev_depth_tex  : register(t4);
 StructuredBuffer<PointLight>        rt_lights       : register(t5);
 StructuredBuffer<uint2>             rt_cl_grid      : register(t6);
 StructuredBuffer<uint>              rt_cl_indices   : register(t7);
-StructuredBuffer<RestirDiReservoir> restir_in       : register(t8);
-
 SamplerState                        lin_samp        : register(s0);
 
-RWStructuredBuffer<RestirDiReservoir> restir_out    : register(u0);
-RWTexture2D<float4>                   restir_di_tex : register(u1);
+// Temporal reads 32B history and writes a 16B transient. Spatial reverses the strides.
+StructuredBuffer<RestirDiReservoir>      restir_in      : register(t8);
+RWStructuredBuffer<RestirDiTmpReservoir> restir_tmp_out : register(u0);
 
 uint pcg_hash(inout uint state) {
     state = state * 747796405u + 2891336453u;
@@ -165,7 +178,7 @@ void cs_restir_di_temporal(uint3 dtid : SV_DispatchThreadID) {
     float z_far  = asfloat(rtp.rt_aux2.z);
     float lin_z  = lin_depth_tex.Load(int3(int2(full_px), 0));
     if (lin_z <= z_near * 0.9 || lin_z >= z_far * 0.96 || scene.light_count == 0u || rtp.rt_aux.z == 0u) {
-        restir_out[flat_idx] = empty_di_reservoir();
+        restir_tmp_out[flat_idx] = pack_di_tmp(empty_di_reservoir());
         return;
     }
 
@@ -205,9 +218,6 @@ void cs_restir_di_temporal(uint3 dtid : SV_DispatchThreadID) {
             if (res.W > 0.0 && !trace_di_visibility(wp, N, win.pos_radius.xyz)) {
                 res.weight_sum = 0.0;
                 res.W = 0.0;
-                res.vis_conf = 0.0;
-            } else {
-                res.vis_conf = (res.W > 0.0) ? 1.0 : 0.0;
             }
         }
     }
@@ -243,7 +253,6 @@ void cs_restir_di_temporal(uint3 dtid : SV_DispatchThreadID) {
                         if (comb.light_idx < scene.light_count && comb.M > 0.0) {
                             float p_fin = eval_di_target_pdf(rt_lights[comb.light_idx], wp, N, V, rough, metallic);
                             comb.W = (p_fin > 1e-5) ? min(comb.weight_sum / (p_fin * comb.M), 16.0) : 0.0;
-                            comb.vis_conf = saturate(max(res.vis_conf, prev_r.vis_conf * 0.92));
                         }
                         res = comb;
                     }
@@ -252,12 +261,16 @@ void cs_restir_di_temporal(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    restir_out[flat_idx] = res;
+    restir_tmp_out[flat_idx] = pack_di_tmp(res);
 }
 
 // ============================================================================
 // Pass ReSTIR-DI-2: Edge-Aware Spatial Reservoir Reuse + Final Visibility & Shading
 // ============================================================================
+StructuredBuffer<RestirDiTmpReservoir> restir_tmp_in : register(t8);
+RWStructuredBuffer<RestirDiReservoir>   restir_out    : register(u0);
+RWTexture2D<float4>                     restir_di_tex : register(u1);
+
 [numthreads(8, 8, 1)]
 void cs_restir_di_spatial(uint3 dtid : SV_DispatchThreadID) {
     uint tw = rtp.rt_flags.y;
@@ -290,13 +303,14 @@ void cs_restir_di_spatial(uint3 dtid : SV_DispatchThreadID) {
     uint rng = (dtid.x * 48611u + dtid.y * 15485863u + (rtp.rt_flags.w + 17u) * 2038074743u) | 1u;
     pcg_hash(rng);
 
-    RestirDiReservoir center = restir_in[flat_idx];
+    RestirDiTmpReservoir center = restir_tmp_in[flat_idx];
     RestirDiReservoir comb = empty_di_reservoir();
     uint orig_light = center.light_idx;
 
     if (center.light_idx < scene.light_count && center.M > 0.0 && center.W > 0.0) {
-        float p_c = eval_di_target_pdf(rt_lights[center.light_idx], wp, N, V, rough, metallic);
-        update_di_reservoir(comb, center.light_idx, center.light_pos, p_c * center.W * center.M, center.M, rng);
+        PointLight cpt = rt_lights[center.light_idx];
+        float p_c = eval_di_target_pdf(cpt, wp, N, V, rough, metallic);
+        update_di_reservoir(comb, center.light_idx, cpt.pos_radius.xyz, p_c * center.W * center.M, center.M, rng);
     } else {
         comb.M += center.M;
     }
@@ -314,7 +328,7 @@ void cs_restir_di_spatial(uint3 dtid : SV_DispatchThreadID) {
         float3 n_q = oct_decode(gbuf_nrm_tex.Load(int3(int2(fq), 0)).xy);
         if (dot(N, n_q) < 0.85) continue;
 
-        RestirDiReservoir nr = restir_in[uint(q.y) * tw + uint(q.x)];
+        RestirDiTmpReservoir nr = restir_tmp_in[uint(q.y) * tw + uint(q.x)];
         if (nr.light_idx >= scene.light_count || nr.M <= 0.0 || nr.W <= 0.0) continue;
         PointLight npt = rt_lights[nr.light_idx];
         float p_n = eval_di_target_pdf(npt, wp, N, V, rough, metallic);

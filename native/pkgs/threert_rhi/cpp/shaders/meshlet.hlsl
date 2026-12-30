@@ -63,17 +63,6 @@ struct MeshletDesc {
     uint   lod_tri_equiv;
 };
 
-struct CullMeshMeta {
-    uint  mesh_offset;
-    float bound_radius;
-    uint  base_vertex;
-    uint  first_index;
-    uint  index_count;
-    uint  first_meshlet;
-    uint  meshlet_count;
-    uint  mesh_kind;
-};
-
 StructuredBuffer<RigidVertex>  mega_vb_rigid : register(t0, space2);
 StructuredBuffer<PbrVertex>    mega_vb_pbr   : register(t1, space2);
 StructuredBuffer<MeshletDesc>  mega_meshlets : register(t2, space2);

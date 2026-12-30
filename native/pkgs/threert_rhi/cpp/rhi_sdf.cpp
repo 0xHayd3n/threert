@@ -40,6 +40,41 @@ static_assert(sizeof(GpuSdfGenCB) == 64u, "GpuSdfGenCB ABI size mismatch");
 constexpr uint32_t kSdfMaxVerts   = 131072u;
 constexpr uint32_t kSdfMaxIndices = 786432u;
 
+// At most kSdfMaxIndices directed edges (6 MiB). Sorting gives a deterministic
+// bound even for malformed meshes. An open mesh may be usable, but isn't watertight.
+template<class Vertex>
+bool validate_surface(const std::vector<Vertex> &verts, const std::vector<uint32_t> &indices,
+                      float &radius, uint32_t &watertight) {
+    std::vector<uint64_t> edges;
+    edges.reserve(indices.size());
+    auto add_edge = [&](uint32_t a, uint32_t b) {
+        const uint64_t key = (uint64_t(std::min(a, b)) << 32) | std::max(a, b);
+        edges.push_back((key << 1) | (a > b));
+    };
+    for (const auto &v : verts) {
+        const auto &p = v.pos;
+        const float r2 = p[0]*p[0] + p[1]*p[1] + p[2]*p[2];
+        if (!std::isfinite(r2)) return false;
+        radius = std::max(radius, std::sqrt(r2));
+    }
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        const uint32_t a = indices[i], b = indices[i + 1], c = indices[i + 2];
+        if (a >= verts.size() || b >= verts.size() || c >= verts.size() || a == b || b == c || c == a) return false;
+        const auto &p = verts[a].pos, &q = verts[b].pos, &r = verts[c].pos;
+        const double ux = q[0]-p[0], uy = q[1]-p[1], uz = q[2]-p[2];
+        const double vx = r[0]-p[0], vy = r[1]-p[1], vz = r[2]-p[2];
+        if (uy*vz == uz*vy && uz*vx == ux*vz && ux*vy == uy*vx) return false;
+        add_edge(a, b); add_edge(b, c); add_edge(c, a);
+    }
+    std::sort(edges.begin(), edges.end());
+    for (size_t i = 0; i < edges.size(); i += 2) {
+        // Exactly two incident triangles with opposite winding, never four or more.
+        if ((edges[i] ^ edges[i + 1]) != 1u || (i && (edges[i] >> 1) == (edges[i - 1] >> 1))) return true;
+    }
+    watertight = 1u;
+    return true;
+}
+
 uint32_t clamp_sdf_grid_dim(uint32_t d) {
     if (d <= 32u) return 32u;
     if (d <= 48u) return 48u;
@@ -265,7 +300,10 @@ uint32_t tr_rhi_generate_sdf_mesh(
     const TrRhiSdfBoneCapsule *bones,
     TrRhiSdfGenResult *result_out)
 {
+    if (result_out) *result_out = {};
     if (!handle || !req || !prims || req->prim_count == 0u) return 0u;
+    const bool want_upload = (req->flags & TR_RHI_SDF_FLAG_UPLOAD_MESH) != 0u;
+    if (want_upload && (!req->dst_mesh_slot || req->dst_mesh_slot >= TR_RHI_MAX_MESHES)) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->device || !ctx->scene) return 0u;
     auto &sc = *ctx->scene;
@@ -280,8 +318,7 @@ uint32_t tr_rhi_generate_sdf_mesh(
     const uint32_t bone_cnt = (bones && req->bone_count > 0u) ? std::min<uint32_t>(req->bone_count, TR_RHI_SDF_MAX_BONES) : 0u;
     const bool want_skinned = ((req->flags & TR_RHI_SDF_FLAG_SKINNED) != 0u) && (bone_cnt > 0u);
     const bool want_triplanar = ((req->flags & TR_RHI_SDF_FLAG_TRIPLANAR) != 0u) && (sc.phase21_cfg.triplanar_organic_enabled != 0u);
-    const bool want_upload = ((req->flags & TR_RHI_SDF_FLAG_UPLOAD_MESH) != 0u) &&
-        (req->dst_mesh_slot > 0u && req->dst_mesh_slot < TR_RHI_MAX_MESHES);
+    if ((req->flags & TR_RHI_SDF_FLAG_SKINNED) && (!bone_cnt || (want_upload && req->skin_slot >= TR_RHI_MAX_SKIN_SLOTS))) return 0u;
 
     threert_rhi::GpuSdfGenCB cb = {};
     cb.grid_dim    = dim;
@@ -303,7 +340,7 @@ uint32_t tr_rhi_generate_sdf_mesh(
     const uint32_t zero_counters[4] = { 0u, 0u, 0u, 0u };
     const uint32_t groups = (dim + 3u) / 4u;
 
-    const auto t_gpu0 = std::chrono::steady_clock::now();
+    auto timer = ctx->device->createTimerQuery();
     sg.cmd->open();
     sg.cmd->writeBuffer(sg.cb_params, &cb, sizeof(cb));
     sg.cmd->writeBuffer(sg.prims_buf, prims, static_cast<size_t>(prim_cnt) * sizeof(TrRhiSdfPrim));
@@ -315,6 +352,7 @@ uint32_t tr_rhi_generate_sdf_mesh(
     nvrhi::ComputeState cs;
     cs.bindings = { sg.bs_sdf };
 
+    if (timer) sg.cmd->beginTimerQuery(timer);
     // Pass 1: Evaluate SDF grid
     sg.cmd->setEnableUavBarriersForBuffer(sg.sdf_grid_buf, true);
     sg.cmd->setEnableUavBarriersForBuffer(sg.cell_to_vert_buf, true);
@@ -345,13 +383,16 @@ uint32_t tr_rhi_generate_sdf_mesh(
     sg.cmd->setComputeState(cs);
     sg.cmd->dispatch(groups, groups, groups);
 
+    if (timer) sg.cmd->endTimerQuery(timer);
     // Copy counters back to readback buffer
     sg.cmd->copyBuffer(sg.counters_readback, 0u, sg.counters_buf, 0u, 16u);
     sg.cmd->close();
 
-    const uint64_t fid1 = ctx->device->executeCommandList(sg.cmd);
-    ctx->device->waitForIdle();
-    (void)fid1;
+    ctx->device->executeCommandList(sg.cmd);
+    if (!ctx->device->waitForIdle()) return 0u;
+    // Never substitute host wait/record time for a hardware timestamp.
+    const uint32_t gpu_us = timer && ctx->device->pollTimerQuery(timer)
+        ? static_cast<uint32_t>(ctx->device->getTimerQueryTime(timer) * 1e6f) : 0u;
 
     uint32_t raw_counts[4] = {};
     if (void *mapped = ctx->device->mapBuffer(sg.counters_readback, nvrhi::CpuAccessMode::Read)) {
@@ -359,18 +400,16 @@ uint32_t tr_rhi_generate_sdf_mesh(
         ctx->device->unmapBuffer(sg.counters_readback);
     }
 
-    const uint32_t vcount = std::min<uint32_t>(raw_counts[0], threert_rhi::kSdfMaxVerts);
-    const uint32_t icount = std::min<uint32_t>(raw_counts[1], threert_rhi::kSdfMaxIndices);
+    const uint32_t vcount = raw_counts[0], icount = raw_counts[1];
+    if (vcount < 3u || vcount > threert_rhi::kSdfMaxVerts || icount < 6u ||
+        icount > threert_rhi::kSdfMaxIndices || icount % 6u != 0u) return 0u;
     const uint32_t tcount = icount / 3u;
-
-    const auto t_gpu1 = std::chrono::steady_clock::now();
-    const uint32_t gpu_us = static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(t_gpu1 - t_gpu0).count());
 
     float bound_r = 0.0f;
     uint32_t watertight_ok = 0u;
 
-    if (vcount >= 3u && icount >= 3u && want_upload) {
+    // Validate the actual readback even for generate-only callers.
+    {
         const size_t vbytes = want_skinned
             ? (static_cast<size_t>(vcount) * sizeof(TrRhiSkinnedVertex))
             : (static_cast<size_t>(vcount) * sizeof(TrRhiPbrVertex));
@@ -386,50 +425,30 @@ uint32_t tr_rhi_generate_sdf_mesh(
         sg.cmd->copyBuffer(sg.indices_readback, 0u, sg.indices_buf, 0u, ibytes);
         sg.cmd->close();
         ctx->device->executeCommandList(sg.cmd);
-        ctx->device->waitForIdle();
-
+        if (!ctx->device->waitForIdle()) return 0u;
+        auto read = [&](nvrhi::IBuffer *buffer, void *dst, size_t bytes) {
+            void *data = ctx->device->mapBuffer(buffer, nvrhi::CpuAccessMode::Read);
+            if (!data) return false;
+            std::memcpy(dst, data, bytes);
+            ctx->device->unmapBuffer(buffer);
+            return true;
+        };
         std::vector<uint32_t> idxs(icount);
-        if (void *im = ctx->device->mapBuffer(sg.indices_readback, nvrhi::CpuAccessMode::Read)) {
-            std::memcpy(idxs.data(), im, ibytes);
-            ctx->device->unmapBuffer(sg.indices_readback);
+        if (!read(sg.indices_readback, idxs.data(), ibytes)) return 0u;
+        if (want_skinned) {
+            std::vector<TrRhiSkinnedVertex> verts(vcount);
+            if (!read(sg.skin_verts_readback, verts.data(), vbytes) ||
+                !threert_rhi::validate_surface(verts, idxs, bound_r, watertight_ok)) return 0u;
+            if (want_upload && !tr_rhi_upload_skinned_mesh(handle, req->dst_mesh_slot, req->skin_slot,
+                std::max(bound_r, 0.5f), verts.data(), verts.size(), idxs.data(), idxs.size())) return 0u;
+        } else {
+            std::vector<TrRhiPbrVertex> verts(vcount);
+            if (!read(sg.pbr_verts_readback, verts.data(), vbytes) ||
+                !threert_rhi::validate_surface(verts, idxs, bound_r, watertight_ok)) return 0u;
+            if (want_upload && !tr_rhi_upload_pbr_mesh(handle, req->dst_mesh_slot,
+                verts.data(), verts.size(), idxs.data(), idxs.size())) return 0u;
         }
-
-        // Validate index range & non-degenerate winding
-        bool all_valid = true;
-        for (uint32_t i = 0u; i < icount; ++i) {
-            if (idxs[i] >= vcount) { all_valid = false; break; }
-        }
-        watertight_ok = (all_valid && (icount % 6u == 0u)) ? 1u : 0u;
-
-        if (all_valid) {
-            if (want_skinned) {
-                std::vector<TrRhiSkinnedVertex> sverts(vcount);
-                if (void *vm = ctx->device->mapBuffer(sg.skin_verts_readback, nvrhi::CpuAccessMode::Read)) {
-                    std::memcpy(sverts.data(), vm, vbytes);
-                    ctx->device->unmapBuffer(sg.skin_verts_readback);
-                }
-                for (const auto &v : sverts) {
-                    const float r = std::sqrt(v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2]);
-                    if (r > bound_r) bound_r = r;
-                }
-                tr_rhi_upload_skinned_mesh(
-                    handle, req->dst_mesh_slot, req->skin_slot, std::max(bound_r, 0.5f),
-                    sverts.data(), sverts.size(), idxs.data(), idxs.size());
-            } else {
-                std::vector<TrRhiPbrVertex> pverts(vcount);
-                if (void *vm = ctx->device->mapBuffer(sg.pbr_verts_readback, nvrhi::CpuAccessMode::Read)) {
-                    std::memcpy(pverts.data(), vm, vbytes);
-                    ctx->device->unmapBuffer(sg.pbr_verts_readback);
-                }
-                for (const auto &v : pverts) {
-                    const float r = std::sqrt(v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2]);
-                    if (r > bound_r) bound_r = r;
-                }
-                tr_rhi_upload_pbr_mesh(
-                    handle, req->dst_mesh_slot,
-                    pverts.data(), pverts.size(), idxs.data(), idxs.size());
-            }
-
+        if (want_upload) {
             TrRhiMeshMaterial mat = {};
             mat.pbr_flags = TR_RHI_PBR_FLAG_BINDLESS | TR_RHI_PBR_FLAG_VCOLOR |
                 (want_triplanar ? TR_RHI_PBR_FLAG_TRIPLANAR_ORGANIC : 0u);
@@ -437,14 +456,8 @@ uint32_t tr_rhi_generate_sdf_mesh(
             mat.metallic_override = std::clamp(req->metallic, 0.0f, 1.0f);
             mat.roughness_override = 0.68f;
             mat.base_color[0] = 1.0f; mat.base_color[1] = 1.0f; mat.base_color[2] = 1.0f; mat.base_color[3] = 1.0f;
-            tr_rhi_set_mesh_material(handle, req->dst_mesh_slot, &mat);
+            if (!tr_rhi_set_mesh_material(handle, req->dst_mesh_slot, &mat)) return 0u;
         }
-    } else if (vcount >= 3u && icount >= 3u) {
-        const float dx = req->bounds_max[0] - req->bounds_min[0];
-        const float dy = req->bounds_max[1] - req->bounds_min[1];
-        const float dz = req->bounds_max[2] - req->bounds_min[2];
-        bound_r = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
-        watertight_ok = ((icount % 6u) == 0u) ? 1u : 0u;
     }
 
     const auto t_total1 = std::chrono::steady_clock::now();
@@ -469,9 +482,9 @@ uint32_t tr_rhi_generate_sdf_mesh(
         result_out->skinned = want_skinned ? 1u : 0u;
         result_out->watertight_ok = watertight_ok;
         result_out->bound_radius = bound_r;
-        result_out->status = (vcount >= 3u && icount >= 3u) ? 1u : 0u;
+        result_out->status = 1u;
     }
-    return (vcount >= 3u && icount >= 3u) ? 1u : 0u;
+    return 1u;
 }
 
 } // extern "C"

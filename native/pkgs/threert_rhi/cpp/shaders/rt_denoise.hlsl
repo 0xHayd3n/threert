@@ -28,20 +28,38 @@ RWTexture2D<float4> rt_temp_out    : register(u0); // rgb = refl, a = soft shado
 RWTexture2D<float>  rt_depth_out   : register(u1); // trace-res linear depth history
 RWTexture2D<float4> rt_gi_temp_out : register(u2); // rgb = denoised RTGI, a = hist weight
 
+// Clamp in trace space first: an odd full-resolution extent need not be twice the trace extent.
+uint2 rt_full_pixel(int2 q) {
+    uint2 hi = max(uint2(rtp.rt_aux.w, rtp.rt_aux2.x), 1u) - 1u;
+    return (rtp.rt_flags.x & 8u) != 0u ? min(uint2(q) * 2u, hi) : min(uint2(q), hi);
+}
+
+groupshared float4 temp_raw[100];
+groupshared float4 temp_gi[100];
+groupshared float  temp_depth[100];
+groupshared float2 temp_nrm[100];
+
 [numthreads(8, 8, 1)]
-void cs_rt_temporal(uint3 dtid : SV_DispatchThreadID) {
+void cs_rt_temporal(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
+                    uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     uint tw = rtp.rt_flags.y;
     uint th = rtp.rt_flags.z;
+    int2 origin = int2(gid.xy) * 8 - 1;
+    for (uint i = lane; i < 100u; i += 64u) {
+        int2 p = clamp(origin + int2(i % 10u, i / 10u), 0, int2(tw, th) - 1);
+        uint2 fp = rt_full_pixel(p);
+        temp_raw[i] = rt_raw_in.Load(int3(p, 0));
+        temp_gi[i] = rt_gi_raw_in.Load(int3(p, 0));
+        temp_depth[i] = lin_depth_tex.Load(int3(fp, 0));
+        temp_nrm[i] = gbuf_nrm_tex.Load(int3(fp, 0)).xy;
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (dtid.x >= tw || dtid.y >= th) return;
 
-    uint rw = max(rtp.rt_aux.w, 1u);
-    uint rh = max(rtp.rt_aux2.x, 1u);
-    bool half_res = (rtp.rt_flags.x & 8u) != 0u;
-    uint2 full_px = half_res ? min(dtid.xy * 2u, uint2(rw - 1u, rh - 1u)) : min(dtid.xy, uint2(rw - 1u, rh - 1u));
-
-    float curr_z = lin_depth_tex.Load(int3(int2(full_px), 0));
-    float4 curr_raw = rt_raw_in.Load(int3(int2(dtid.xy), 0));
-    float4 curr_gi  = rt_gi_raw_in.Load(int3(int2(dtid.xy), 0));
+    int center = int(gtid.y) * 10 + int(gtid.x) + 11;
+    float curr_z = temp_depth[center];
+    float4 curr_raw = temp_raw[center];
+    float4 curr_gi  = temp_gi[center];
     rt_depth_out[dtid.xy] = curr_z;
 
     bool cb_skipped      = (curr_raw.r < -0.5);
@@ -62,20 +80,19 @@ void cs_rt_temporal(uint3 dtid : SV_DispatchThreadID) {
     float  cb_shad_sum = 0.0;
     float  cb_shad_w   = 0.0;
     bool   need_cb_nrm = cb_skipped || cb_shad_skipped;
-    float3 n_c = need_cb_nrm ? oct_decode(gbuf_nrm_tex.Load(int3(int2(full_px), 0)).xy) : float3(0.0, 1.0, 0.0);
+    float3 n_c = need_cb_nrm ? oct_decode(temp_nrm[center]) : float3(0.0, 1.0, 0.0);
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 p = clamp(int2(dtid.xy) + int2(dx, dy), int2(0, 0), int2(int(tw) - 1, int(th) - 1));
-            float4 s = rt_raw_in.Load(int3(p, 0));
+            int tap = center + dy * 10 + dx;
+            float4 s = temp_raw[tap];
             bool is_orth = (abs(dx) + abs(dy) == 1);
             float w4 = 0.0;
             if (need_cb_nrm && is_orth && (s.r >= -0.5 || s.a >= -0.5)) {
-                uint2 fp = half_res ? min(uint2(p) * 2u, uint2(rw - 1u, rh - 1u)) : min(uint2(p), uint2(rw - 1u, rh - 1u));
-                float pz = lin_depth_tex.Load(int3(int2(fp), 0));
-                float3 pn = oct_decode(gbuf_nrm_tex.Load(int3(int2(fp), 0)).xy);
+                float pz = temp_depth[tap];
+                float3 pn = oct_decode(temp_nrm[tap]);
                 float wz = exp(-abs(curr_z - pz) / max(curr_z * 0.05, 0.12));
                 float wn = pow(max(dot(n_c, pn), 0.0), 16.0);
                 w4 = max(wz * wn, 1e-4);
@@ -98,7 +115,7 @@ void cs_rt_temporal(uint3 dtid : SV_DispatchThreadID) {
                     cb_shad_w += w4;
                 }
             }
-            float4 sg = rt_gi_raw_in.Load(int3(p, 0));
+            float4 sg = temp_gi[tap];
             g1 += sg;
             g2 += sg * sg;
         }
@@ -173,24 +190,32 @@ Texture2D<float>    at_depth_tex  : register(t1);
 Texture2D<float4>   at_nrm_tex    : register(t2);
 RWTexture2D<float4> at_out        : register(u0);
 
-[numthreads(8, 8, 1)]
-void cs_rt_atrous(uint3 dtid : SV_DispatchThreadID) {
-    uint tw = rtp.rt_flags.y;
-    uint th = rtp.rt_flags.z;
-    if (dtid.x >= tw || dtid.y >= th) return;
+groupshared float4 at_color[16][16];
+groupshared float  at_depth[16][16];
+groupshared float4 at_nrm[16][16];
 
-    uint rw = max(rtp.rt_aux.w, 1u);
-    uint rh = max(rtp.rt_aux2.x, 1u);
-    bool half_res = (rtp.rt_flags.x & 8u) != 0u;
-    uint2 full_c = half_res ? min(dtid.xy * 2u, uint2(rw - 1u, rh - 1u)) : min(dtid.xy, uint2(rw - 1u, rh - 1u));
+// DXC specializes the tiled/direct paths at the call sites, not per tap.
+void atrous_tap(int2 p, bool tiled, out float4 color, out float depth, out float4 nrm) {
+    if (tiled) {
+        color = at_color[p.y][p.x];
+        depth = at_depth[p.y][p.x];
+        nrm = at_nrm[p.y][p.x];
+    } else {
+        int2 q = clamp(p, 0, int2(rtp.rt_flags.yz) - 1);
+        uint2 fq = rt_full_pixel(q);
+        color = at_in.Load(int3(q, 0));
+        depth = at_depth_tex.Load(int3(fq, 0));
+        nrm = at_nrm_tex.Load(int3(fq, 0));
+    }
+}
 
-    float4 center = at_in.Load(int3(int2(dtid.xy), 0));
-    float  z_c    = at_depth_tex.Load(int3(int2(full_c), 0));
-    float4 gn_c   = at_nrm_tex.Load(int3(int2(full_c), 0));
-    float3 n_c    = oct_decode(gn_c.xy);
-    float  r_c    = saturate(gn_c.z);
+float4 filter_atrous(int2 c, int step_sz, bool tiled) {
+    float4 center, gn_c;
+    float z_c;
+    atrous_tap(c, tiled, center, z_c, gn_c);
+    float3 n_c = oct_decode(gn_c.xy);
+    float  r_c = saturate(gn_c.z);
 
-    int step_sz = int(max(rtp.rt_aux.x, 1u));
     // Preserve mirror-sharp reflections on ultra-smooth obsidian/water/chrome while smoothing rough armor & shadows!
     float refl_kern_scale = smoothstep(0.06, 0.28, r_c);
 
@@ -206,11 +231,9 @@ void cs_rt_atrous(uint3 dtid : SV_DispatchThreadID) {
         [unroll]
         for (int dx = -2; dx <= 2; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            int2 q = clamp(int2(dtid.xy) + int2(dx, dy) * step_sz, int2(0, 0), int2(int(tw) - 1, int(th) - 1));
-            uint2 fq = half_res ? min(uint2(q) * 2u, uint2(rw - 1u, rh - 1u)) : min(uint2(q), uint2(rw - 1u, rh - 1u));
-            float4 s = at_in.Load(int3(q, 0));
-            float z_q = at_depth_tex.Load(int3(int2(fq), 0));
-            float4 gn_q = at_nrm_tex.Load(int3(int2(fq), 0));
+            float4 s, gn_q;
+            float z_q;
+            atrous_tap(c + int2(dx, dy) * step_sz, tiled, s, z_q, gn_q);
             float3 n_q = oct_decode(gn_q.xy);
 
             float kw = kW[abs(dx)] * kW[abs(dy)];
@@ -228,7 +251,37 @@ void cs_rt_atrous(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    at_out[dtid.xy] = float4(safe_hdr3(sum_refl / max(w_refl, 1e-4), 24.0), saturate(sum_sh / max(w_sh, 1e-4)));
+    return float4(safe_hdr3(sum_refl / max(w_refl, 1e-4), 24.0), saturate(sum_sh / max(w_sh, 1e-4)));
+}
+
+[numthreads(8, 8, 1)]
+void cs_rt_atrous(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
+                  uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    uint tw = rtp.rt_flags.y;
+    uint th = rtp.rt_flags.z;
+    int step_sz = int(max(rtp.rt_aux.x, 1u));
+    if (step_sz <= 2) {
+        // A two-tap halo on each side needs 12x12 at step 1 or 16x16 at step 2.
+        int halo = 2 * step_sz;
+        uint tile_count = step_sz == 1 ? 12u * 12u : 16u * 16u;
+        int2 origin = int2(gid.xy) * 8 - halo;
+        for (uint i = lane; i < tile_count; i += 64u) {
+            // Constant divisors avoid a dynamic integer divide in every lane.
+            int2 p = step_sz == 1 ? int2(i % 12u, i / 12u) : int2(i % 16u, i / 16u);
+            float4 color, nrm;
+            float depth;
+            atrous_tap(origin + p, false, color, depth, nrm);
+            at_color[p.y][p.x] = color;
+            at_depth[p.y][p.x] = depth;
+            at_nrm[p.y][p.x] = nrm;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (dtid.x >= tw || dtid.y >= th) return;
+        at_out[dtid.xy] = filter_atrous(int2(gtid.xy) + halo, step_sz, true);
+    } else {
+        if (dtid.x >= tw || dtid.y >= th) return;
+        at_out[dtid.xy] = filter_atrous(int2(dtid.xy), step_sz, false);
+    }
 }
 
 // ============================================================================

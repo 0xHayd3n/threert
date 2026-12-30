@@ -54,6 +54,7 @@ extern "C" {
 #define TR_RHI_MAX_LIGHTS            4096u
 #define TR_RHI_MAX_VFX               16384u
 #define TR_RHI_MAX_ALPHA_VERTS       131072u
+#define TR_RHI_MAX_ALPHA_QUADS       21845u // TR_RHI_MAX_ALPHA_VERTS / 6
 #define TR_RHI_MAX_STATIC_ALPHA_VERTS 262144u
 #define TR_RHI_MAX_LINE_VERTS        65536u
 #define TR_RHI_MAX_OVERLAY_VERTS     65536u
@@ -199,8 +200,10 @@ extern "C" {
 
 #ifdef __cplusplus
 #define TR_RHI_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#define TR_RHI_ALIGNAS(n) alignas(n)
 #else
 #define TR_RHI_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#define TR_RHI_ALIGNAS(n) _Alignas(n)
 #endif
 
 // ============================================================================
@@ -910,6 +913,28 @@ typedef struct TrRhiAlphaVertex {
 } TrRhiAlphaVertex;
 TR_RHI_STATIC_ASSERT(sizeof(TrRhiAlphaVertex) == 32u, "TrRhiAlphaVertex ABI size mismatch");
 
+// GPU-expanded world-space quad. Axes are half-extents; color, tex_id and flags match TrRhiAlphaVertex.
+typedef struct TrRhiAlphaQuad {
+    TR_RHI_ALIGNAS(16) float center[3];
+    uint32_t color;
+    float    axis_u[3];
+    uint32_t tex_id;
+    float    axis_v[3];
+    uint32_t flags;
+    float    uv_rect[4]; // u0, v0, u1, v1
+} TrRhiAlphaQuad;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiAlphaQuad) == 64u, "TrRhiAlphaQuad ABI size mismatch");
+#ifdef __cplusplus
+static_assert(alignof(TrRhiAlphaQuad) == 16u, "TrRhiAlphaQuad ABI alignment mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, center)  ==  0u, "TrRhiAlphaQuad.center offset mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, color)   == 12u, "TrRhiAlphaQuad.color offset mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, axis_u)  == 16u, "TrRhiAlphaQuad.axis_u offset mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, tex_id)  == 28u, "TrRhiAlphaQuad.tex_id offset mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, axis_v)  == 32u, "TrRhiAlphaQuad.axis_v offset mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, flags)   == 44u, "TrRhiAlphaQuad.flags offset mismatch");
+static_assert(offsetof(TrRhiAlphaQuad, uv_rect) == 48u, "TrRhiAlphaQuad.uv_rect offset mismatch");
+#endif
+
 // Exact 16-byte world-space line segment vertex (`@repr(C, nopad)`).
 typedef struct TrRhiLineVertex {
     float    pos[3];
@@ -932,6 +957,14 @@ uint32_t tr_rhi_set_alpha_verts(
     const TrRhiAlphaVertex *verts,
     size_t alpha_vert_count,
     size_t additive_vert_count
+);
+
+// Blend descriptors first, then additive. NULL or two zero counts clears only the quad stream.
+uint32_t tr_rhi_set_alpha_quads(
+    uint64_t handle,
+    const TrRhiAlphaQuad *quads,
+    size_t blend_count,
+    size_t additive_count
 );
 
 uint32_t tr_rhi_set_line_verts(
@@ -1047,12 +1080,18 @@ uint32_t tr_rhi_query_pass_timings(uint64_t handle, TrRhiPassTimings *timings_ou
 uint32_t tr_rhi_begin_upload_batch(uint64_t handle);
 uint32_t tr_rhi_end_upload_batch(uint64_t handle);
 
-// Zero-copy transient vertex views (caller must keep pointer valid until next tr_rhi_render_scene_* returns).
+// Zero-copy transient views (caller must keep pointer valid until next tr_rhi_render_scene_* returns).
 uint32_t tr_rhi_set_alpha_verts_ref(
     uint64_t handle,
     const TrRhiAlphaVertex *verts,
     size_t alpha_vert_count,
     size_t additive_vert_count
+);
+uint32_t tr_rhi_set_alpha_quads_ref(
+    uint64_t handle,
+    const TrRhiAlphaQuad *quads,
+    size_t blend_count,
+    size_t additive_count
 );
 uint32_t tr_rhi_set_overlay_verts_ref(
     uint64_t handle,

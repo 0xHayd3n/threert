@@ -431,10 +431,21 @@ public:
     struct Job {
         std::filesystem::path path;
         std::vector<uint8_t> bytes;
-        std::atomic<uint32_t> *write_counter = nullptr;
+        std::shared_ptr<std::atomic<uint32_t>> write_counter;
     };
 
-    void enqueue(std::filesystem::path p, std::vector<uint8_t> data, std::atomic<uint32_t> *counter) {
+    void acquire() {
+        std::lock_guard<std::mutex> lock(lifetime_mu_);
+        ++contexts_;
+    }
+
+    void release() {
+        // Serialize the last join against a concurrent create. The worker only needs mu_.
+        std::lock_guard<std::mutex> lock(lifetime_mu_);
+        if (--contexts_ == 0u) stop();
+    }
+
+    void enqueue(std::filesystem::path p, std::vector<uint8_t> data, const std::shared_ptr<std::atomic<uint32_t>> &counter) {
         std::lock_guard<std::mutex> lk(mu_);
         if (stopped_ || queue_.size() >= 2048u) return;
         if (!started_) {
@@ -502,6 +513,8 @@ private:
         }
     }
 
+    std::mutex lifetime_mu_;
+    size_t contexts_ = 0u;
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<Job> queue_;
@@ -864,7 +877,7 @@ uint32_t upload_mesh_mega_impl(
                         append_raw(ml_verts_dag.data(), used_mverts * sizeof(uint32_t));
                         append_raw(mtris_words_dag.data(), used_mtris_words * sizeof(uint32_t));
                         append_raw(disk_ml.data(), disk_ml.size() * sizeof(GpuMeshletDesc));
-                        meshlet_disk_writer().enqueue(meshlet_cache_path(sc.meshlet_cache_dir, content_hash), std::move(blob), &sc.meshlet_cache_writes);
+                        meshlet_disk_writer().enqueue(meshlet_cache_path(sc.meshlet_cache_dir, content_hash), std::move(blob), sc.meshlet_cache_writes);
                     }
                 }
             }
@@ -1148,9 +1161,8 @@ void reset_mega_meshes(RhiContext &ctx) {
     reset_phase5_rt_meshes(ctx);
 }
 
-void shutdown_meshlet_cache_writer() {
-    meshlet_disk_writer().stop();
-}
+MeshletWriterLease::MeshletWriterLease() { meshlet_disk_writer().acquire(); }
+MeshletWriterLease::~MeshletWriterLease() { meshlet_disk_writer().release(); }
 
 } // namespace threert_rhi
 

@@ -24,6 +24,16 @@ struct AlphaVertex {
     uint   flags; // bit0=additive, bit1=hdr_emissive_boost, bit2=mask_from_luma
 };
 
+struct AlphaQuad {
+    float3 center;
+    uint   color;
+    float3 axis_u;
+    uint   tex_id;
+    float3 axis_v;
+    uint   flags;
+    float4 uv_rect;
+};
+
 struct LineVertex {
     float3 pos;
     uint   color;
@@ -31,6 +41,7 @@ struct LineVertex {
 
 StructuredBuffer<AlphaVertex> alpha_verts : register(t0);
 StructuredBuffer<LineVertex>  line_verts  : register(t1);
+StructuredBuffer<AlphaQuad>   alpha_quads : register(t2);
 Texture2D<float4> bindless_textures[]     : register(t0, space1);
 SamplerState      alpha_sampler           : register(s0);
 
@@ -76,8 +87,23 @@ float alpha_fbm3(float3 p) {
     return s;
 }
 
-AlphaOut vs_alpha(uint vid : SV_VertexID) {
-    AlphaVertex v = alpha_verts[alpha_push.base_vert + vid];
+AlphaOut vs_alpha(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    AlphaVertex v;
+    if ((alpha_push.base_vert & 0x80000000u) != 0u) {
+        static const float2 kCorners[6] = {
+            float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
+            float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
+        };
+        AlphaQuad q = alpha_quads[(alpha_push.base_vert & 0x7fffffffu) + iid];
+        float2 c = kCorners[vid];
+        v.pos    = q.center + c.x * q.axis_u + c.y * q.axis_v;
+        v.uv     = lerp(q.uv_rect.xy, q.uv_rect.zw, c * 0.5 + 0.5);
+        v.color  = q.color;
+        v.tex_id = q.tex_id;
+        v.flags  = q.flags;
+    } else {
+        v = alpha_verts[alpha_push.base_vert + vid];
+    }
     AlphaOut o;
     float4 cp = mul_col(scene.view_proj, float4(v.pos, 1.0));
     if ((v.flags & 32u) != 0u) {

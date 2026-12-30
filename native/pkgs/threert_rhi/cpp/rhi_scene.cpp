@@ -22,6 +22,7 @@
 #include "g_pbr_fs_dxil.h"
 #include "g_pbr_ext_vs_dxil.h"
 #include "g_pbr_ext_fs_dxil.h"
+#include "g_pbr_foliage_fs_dxil.h"
 #include "g_meshlet_as_dxil.h"
 #include "g_meshlet_pbr_ms_dxil.h"
 #include "g_meshlet_pbr_ext_ms_dxil.h"
@@ -51,6 +52,9 @@
 #include "g_vbuf_opaque_ps_dxil.h"
 #include "g_vbuf_alpha_ps_dxil.h"
 #include "g_vbuf_shade_cs_dxil.h"
+#include "g_vbuf_classify_cs_dxil.h"
+#include "g_vbuf_shade_terrain_cs_dxil.h"
+#include "g_vbuf_shade_tiled_cs_dxil.h"
 #include "g_crater_stamp_cs_dxil.h"
 #include "g_ui_vector_vs_dxil.h"
 #include "g_ui_vector_fs_dxil.h"
@@ -80,6 +84,7 @@
 #include "g_pbr_fs_spv.h"
 #include "g_pbr_ext_vs_spv.h"
 #include "g_pbr_ext_fs_spv.h"
+#include "g_pbr_foliage_fs_spv.h"
 #include "g_meshlet_as_spv.h"
 #include "g_meshlet_pbr_ms_spv.h"
 #include "g_meshlet_pbr_ext_ms_spv.h"
@@ -109,6 +114,9 @@
 #include "g_vbuf_opaque_ps_spv.h"
 #include "g_vbuf_alpha_ps_spv.h"
 #include "g_vbuf_shade_cs_spv.h"
+#include "g_vbuf_classify_cs_spv.h"
+#include "g_vbuf_shade_terrain_cs_spv.h"
+#include "g_vbuf_shade_tiled_cs_spv.h"
 #include "g_crater_stamp_cs_spv.h"
 #include "g_ui_vector_vs_spv.h"
 #include "g_ui_vector_fs_spv.h"
@@ -362,6 +370,46 @@ inline void apply_vrs_graphics_state(const SceneState &sc, bool use_vrs, nvrhi::
     }
 }
 
+void encode_vbuffer_shading(SceneState &sc, nvrhi::ICommandList *cmd) {
+    const uint32_t cols = (sc.render_w + 7u) / 8u;
+    const uint32_t rows = (sc.render_h + 7u) / 8u;
+    nvrhi::ComputeState shade;
+    shade.bindings = { sc.bs_vbuf_shade, sc.bindless_table, sc.bs_meshlet_geom };
+    if (!sc.pso_vbuf_classify || !sc.pso_vbuf_shade_terrain || !sc.pso_vbuf_shade_tiled ||
+        !sc.bs_vbuf_classify || !sc.bs_vbuf_terrain_tiles || !sc.bs_vbuf_generic_tiles ||
+        !sc.vbuf_terrain_tiles_buf || !sc.vbuf_generic_tiles_buf || !sc.vbuf_indirect_args) {
+        shade.pipeline = sc.pso_vbuf_shade;
+        cmd->setComputeState(shade);
+        cmd->dispatch(cols, rows, 1u);
+        return;
+    }
+
+    // DispatchIndirect X is limited to 65535 on both backends. Each strip can
+    // safely be entirely terrain or entirely generic, even at native 4K/8K.
+    const uint32_t strip_rows = std::max(1u, 65535u / cols);
+    nvrhi::ComputeState classify;
+    classify.pipeline = sc.pso_vbuf_classify;
+    classify.bindings = { sc.bs_vbuf_classify };
+    shade.indirectParams = sc.vbuf_indirect_args;
+    shade.bindings.push_back(sc.bs_vbuf_terrain_tiles);
+    for (uint32_t row = 0u; row < rows; row += strip_rows) {
+        const uint32_t args[] = { 0u, 1u, 1u, 0u, 1u, 1u };
+        cmd->writeBuffer(sc.vbuf_indirect_args, args, sizeof(args));
+        cmd->setComputeState(classify);
+        cmd->setPushConstants(&row, sizeof(row));
+        cmd->dispatch(cols, std::min(rows - row, strip_rows), 1u);
+
+        shade.pipeline = sc.pso_vbuf_shade_terrain;
+        shade.bindings[3] = sc.bs_vbuf_terrain_tiles;
+        cmd->setComputeState(shade);
+        cmd->dispatchIndirect(0u);
+        shade.pipeline = sc.pso_vbuf_shade_tiled;
+        shade.bindings[3] = sc.bs_vbuf_generic_tiles;
+        cmd->setComputeState(shade);
+        cmd->dispatchIndirect(12u);
+    }
+}
+
 uint32_t encode_vbuffer_geometry_pass(
     RhiContext &ctx,
     nvrhi::ICommandList *cmd,
@@ -575,7 +623,8 @@ uint32_t encode_opaque_geometry_pass(
             sc.pso_meshlet_pbr.Get(),
             sc.pso_meshlet_pbr_ext.Get(),
             sc.pso_meshlet_pbr_earlyz.Get(),
-            sc.pso_meshlet_pbr_ext_earlyz.Get()
+            sc.pso_meshlet_pbr_ext_earlyz.Get(),
+            sc.pso_meshlet_pbr_foliage.Get()
         };
         uint32_t bucket_caps[SceneState::kMdiMaxBuckets] = {};
         uint64_t mdi_hash = 0xcbf29ce484222325ull;
@@ -593,7 +642,8 @@ uint32_t encode_opaque_geometry_pass(
             const bool slot_earlyz = use_earlyz &&
                                      ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_WATER)) == 0u) &&
                                      bucket_psos[2] && bucket_psos[3];
-            uint32_t bkt = (ms.mesh_kind == 2u) ? (slot_earlyz ? 3u : 1u) : (slot_earlyz ? 2u : 0u);
+            uint32_t bkt = (use_foliage_shader(ms) && bucket_psos[4]) ? 4u
+                         : (ms.mesh_kind == 2u) ? (slot_earlyz ? 3u : 1u) : (slot_earlyz ? 2u : 0u);
             if (!bucket_psos[bkt]) return;
             sc.mdi_entries_scratch.push_back(static_cast<uint32_t>(m));
             sc.mdi_entries_scratch.push_back(bkt);
@@ -682,8 +732,9 @@ uint32_t encode_opaque_geometry_pass(
             const bool slot_earlyz = use_earlyz &&
                                      ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_WATER)) == 0u) &&
                                      sc.pso_meshlet_pbr_earlyz && sc.pso_meshlet_pbr_ext_earlyz;
-            nvrhi::IMeshletPipeline *ml_pipe = slot_earlyz
-                ? ((ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext_earlyz.Get() : sc.pso_meshlet_pbr_earlyz.Get())
+            nvrhi::IMeshletPipeline *ml_pipe = (use_foliage_shader(ms) && sc.pso_meshlet_pbr_foliage)
+                ? sc.pso_meshlet_pbr_foliage.Get()
+                : slot_earlyz ? ((ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext_earlyz.Get() : sc.pso_meshlet_pbr_earlyz.Get())
                 : ((ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext.Get() : sc.pso_meshlet_pbr.Get());
             if (ml_pipe != last_ml_pipe) {
                 nvrhi::MeshletState mls;
@@ -715,6 +766,7 @@ uint32_t encode_opaque_geometry_pass(
                            : (ms.mesh_kind == 2u) ? sc.mega_vb_pbr.buf.Get()
                                                   : sc.mega_vb_rigid.buf.Get();
         nvrhi::IGraphicsPipeline *pipe = (ms.mesh_kind == 1u) ? sc.pso_pbr_skinned.Get()
+                                       : (use_foliage_shader(ms) && sc.pso_pbr_foliage) ? sc.pso_pbr_foliage.Get()
                                        : (ms.mesh_kind == 2u) ? sc.pso_pbr_ext.Get()
                                                               : sc.pso_pbr.Get();
         if (pipe != last_gfx_pipe || vb != last_gfx_vb) {
@@ -922,8 +974,8 @@ uint32_t encode_scene_frame(
                     if (std::fabs(next_scale - sc.drs_scale_curr) > 0.005f) {
                         uint32_t nrw = static_cast<uint32_t>(std::round(static_cast<float>(sc.drs_base_render_w) * next_scale));
                         uint32_t nrh = static_cast<uint32_t>(std::round(static_cast<float>(sc.drs_base_render_h) * next_scale));
-                        nrw = std::clamp((nrw + 1u) & ~1u, 320u, sc.display_w);
-                        nrh = std::clamp((nrh + 1u) & ~1u, 180u, sc.display_h);
+                        nrw = std::clamp((nrw + 1u) & ~1u, std::min(320u, sc.display_w), sc.display_w);
+                        nrh = std::clamp((nrh + 1u) & ~1u, std::min(180u, sc.display_h), sc.display_h);
                         sc.drs_scale_curr = next_scale;
                         sc.drs_cooldown_frames = 24u;
                         if (nrw != sc.render_w || nrh != sc.render_h) {
@@ -1056,7 +1108,8 @@ uint32_t encode_scene_frame(
     // and GPU pose-interpolated [n_static+n_reg_dyn..n_inst) mesh bucket ranges!
     const uint32_t *eff_offsets = dyn_offsets_ptr;
     const uint32_t *eff_counts = dyn_counts_ptr;
-    if (is_free_frame && sc.cached_merged_valid && sc.cached_merged_n_meshes == n_meshes && (n_poses > 0u || n_static > 0u)) {
+    const bool reuse_buckets = is_free_frame && sc.cached_merged_valid && sc.cached_merged_n_meshes == n_meshes && (n_poses > 0u || n_static > 0u);
+    if (reuse_buckets) {
         eff_offsets = sc.merged_mesh_offsets_scratch.data();
         eff_counts  = sc.merged_mesh_counts_scratch.data();
     } else if (n_poses > 0u) {
@@ -1110,6 +1163,8 @@ uint32_t encode_scene_frame(
     sp.base.total_instances = static_cast<uint32_t>(n_inst);
     sp.base.light_count = static_cast<uint32_t>(n_lights);
     std::memcpy(sp.unjittered_vp, params->view_proj, 16u * sizeof(float));
+    // Resolve VT and scatter ground focus from the original inverse VP before Halton offsets.
+    prepare_phase23_terrain_vt_params(ctx, sp, n_meshes, eff_counts);
 
     float jx = 0.0f, jy = 0.0f;
     if (use_temporal) {
@@ -1329,25 +1384,29 @@ uint32_t encode_scene_frame(
     // Phase 5.1: Parallel CPU prep overlap — persistent worker computes VSM clipmaps/moving spheres/GI origins
     // concurrently while main thread checks dirty-epoch metadata cache!
     GpuLightingParams lp = {};
+    const bool continuous_free = !is_free_frame && sc.phase14_cfg.free_run_enabled != 0u &&
+                                 sc.phase14_stats.free_run_active != 0u && !copy_to_staging;
+    const float pose_alpha = std::clamp(is_free_frame ? free_alpha : (continuous_free ? 0.0f : 1.0f), 0.0f, 1.0f);
+    const VsmCasterInputs casters = { is_free_frame ? nullptr : dyn_inst_ptr, n_reg_dyn, dyn_offsets_ptr, dyn_counts_ptr,
+        dyn_n_meshes, n_poses, n_poses > 0u && (sc.pose_snap_dirty || pose_alpha != sc.pose_snap_prev_alpha), reuse_buckets };
+    const bool reuse_lighting = is_free_frame && cam_static && sc.cached_lp_valid;
+    auto prep_lighting = [&]() {
+        // Only the persistent clipmap survives a consumed update. Moving casters
+        // and queued crater stamps are evaluated even on a cached camera.
+        if (reuse_lighting) lp = sc.cached_lp;
+        else prepare_phase4_frame_params(ctx, sp, params->inv_view_proj, reset_history, lp);
+        if (use_vsm && n_inst > 0u) prepare_vsm_invalidations(ctx, sp.base.feature_flags, sp.base.cam_pos, casters, is_free_frame, lp);
+    };
     const bool use_parallel_prep = (sc.phase5_cfg.parallel_encode != 0u) && use_vsm && any_phase4 && (sc.p4 != nullptr) && (n_meshes >= 16u) && !is_free_frame;
-    if (use_parallel_prep) {
-        sc.phase5_worker.run_async([&]() {
-            prepare_phase4_frame_params(ctx, sp, dyn_inst_ptr, n_reg_dyn, reset_history, lp);
-        });
-    } else if (any_phase4 && sc.p4) {
-        if (is_free_frame && cam_static && sc.cached_lp_valid) {
-            lp = sc.cached_lp;
-        } else {
-            prepare_phase4_frame_params(ctx, sp, is_free_frame ? nullptr : dyn_inst_ptr, is_free_frame ? 0u : n_reg_dyn, reset_history, lp);
-        }
-    }
+    if (use_parallel_prep) sc.phase5_worker.run_async(prep_lighting);
+    else if (any_phase4 && sc.p4) prep_lighting();
 
     // Phase 14.2: Dirty-epoch cached DrawMeta + CullMeshMeta + GPU Indirect Reset (eliminates 6x writeBuffer + memset/frame!)
     const size_t upload_slots = std::max<size_t>(n_meshes, 1u);
     const bool use_gpu_indirect_reset = use_gpu_cull && (sc.pso_reset_indirect != nullptr) && (sc.bs_reset_indirect != nullptr);
     uint64_t off_hash = sc.cached_meta_offsets_hash;
     bool meta_cache_hit = false;
-    if (is_free_frame && sc.cached_meta_epoch == sc.mesh_meta_epoch && sc.cached_meta_upload_slots == upload_slots) {
+    if (reuse_buckets && sc.cached_meta_epoch == sc.mesh_meta_epoch && sc.cached_meta_upload_slots == upload_slots) {
         meta_cache_hit = true;
     } else {
         off_hash = 0xcbf29ce484222325ull;
@@ -1357,6 +1416,8 @@ uint32_t encode_scene_frame(
                 dm_off = static_cast<uint32_t>(n_static) + dyn_offsets_ptr[m];
             }
             off_hash ^= (static_cast<uint64_t>(dm_off) << 32) ^ static_cast<uint64_t>(eff_offsets ? eff_offsets[m] : 0u);
+            off_hash *= 0x100000001b3ull;
+            off_hash ^= eff_counts ? eff_counts[m] : 0u;
             off_hash *= 0x100000001b3ull;
         }
         meta_cache_hit =
@@ -1403,6 +1464,7 @@ uint32_t encode_scene_frame(
             cm.first_meshlet = ms.first_meshlet;
             cm.meshlet_count = ms.meshlet_count;
             cm.mesh_kind = ms.mesh_kind;
+            cm.bucket_capacity = eff_counts ? eff_counts[m] : 0u;
 
             if (use_gpu_cull && !use_gpu_indirect_reset) {
                 sc.indirect_scratch[m].index_count = ms.index_count;
@@ -1445,7 +1507,7 @@ uint32_t encode_scene_frame(
     if (use_parallel_prep) {
         sc.phase5_worker.wait();
     }
-    if (any_phase4 && sc.p4 && (!is_free_frame || !cam_static || !sc.cached_lp_valid)) {
+    if (any_phase4 && sc.p4 && !reuse_lighting) {
         sc.cached_lp = lp;
         sc.cached_lp_valid = true;
     }
@@ -1482,8 +1544,7 @@ uint32_t encode_scene_frame(
         cmd->beginTimerQuery(tslot->queries[kPassTimerTotal]);
     }
 
-    // Phase 23: Prepare GPU 2-Level Virtual Terrain Clipmap & Refractive Water parameters before SceneCB upload
-    prepare_phase23_terrain_vt_params(ctx, sp, n_meshes, eff_counts);
+    // Phase 23: Prepare refractive water parameters before SceneCB upload.
     bool has_water_meshes = false;
     if (n_inst > 0u && eff_counts) {
         for (size_t m = 0u; m < n_meshes && m < sc.meshes.size(); ++m) {
@@ -1645,11 +1706,9 @@ uint32_t encode_scene_frame(
             cmd->writeBuffer(sc.pose_curr_buf, sc.pose_curr_cpu.data(), n_poses * sizeof(TrRhiPoseSample));
             sc.pose_snap_dirty = false;
         }
-        const bool continuous_free = (!is_free_frame && sc.phase14_cfg.free_run_enabled != 0u &&
-                                      sc.phase14_stats.free_run_active != 0u && !copy_to_staging);
-        const float ac = std::clamp(is_free_frame ? free_alpha : (continuous_free ? 0.0f : 1.0f), 0.0f, 1.0f);
+        const float ac = pose_alpha;
         const float ap = (reset_history || sc.pose_snap_reset_prev) ? ac
-            : std::clamp(is_free_frame ? sc.pose_snap_prev_alpha : (continuous_free ? 0.0f : 0.0f), 0.0f, 1.0f);
+            : std::clamp(is_free_frame ? sc.pose_snap_prev_alpha : 0.0f, 0.0f, 1.0f);
         Phase14PushCpu pp = {};
         pp.count       = static_cast<uint32_t>(n_poses);
         pp.dst_offset  = static_cast<uint32_t>(n_static + n_reg_dyn);
@@ -1689,6 +1748,13 @@ uint32_t encode_scene_frame(
         }
         sc.staged_alpha_ref = nullptr;
         sc.staged_alpha_dirty = false;
+    }
+    if (sc.staged_alpha_quads_dirty) {
+        const size_t total = sc.alpha_quad_blend_count + sc.alpha_quad_add_count;
+        const TrRhiAlphaQuad *src = sc.staged_alpha_quads_ref ? sc.staged_alpha_quads_ref : sc.staged_alpha_quads.data();
+        cmd->writeBuffer(sc.alpha_quads_buf, src, total * sizeof(TrRhiAlphaQuad));
+        sc.staged_alpha_quads_ref = nullptr;
+        sc.staged_alpha_quads_dirty = false;
     }
     if (sc.staged_static_alpha_dirty) {
         const size_t total_sa = static_cast<size_t>(sc.static_alpha_blend_verts) + static_cast<size_t>(sc.static_alpha_add_verts);
@@ -1953,7 +2019,7 @@ uint32_t encode_scene_frame(
     if (any_phase4 && sc.p4) {
         uint32_t vsm_draws = 0u;
         encode_phase4_pre_scene_passes(
-            ctx, cmd, sp, lp, n_meshes, eff_counts,
+            ctx, cmd, sp, lp, casters, n_meshes, eff_counts,
             use_gpu_cull, use_meshlets, use_vsm, use_clustered, use_gi,
             use_vbuffer, vsm_draws, did_zprepass, is_free_frame, cam_static);
         draw_calls += vsm_draws;
@@ -1961,7 +2027,7 @@ uint32_t encode_scene_frame(
 
     // Phase 23: Bake dirty GPU Terrain Clipmap slice(s) (0.00 ms when cached!) & run GPU Compute Procedural Flora Scatter
     encode_phase23_terrain_vt_pass(ctx, cmd, eff_offsets, eff_counts, is_free_frame);
-    encode_phase23_gpu_flora_scatter(ctx, cmd, sp, is_free_frame);
+    encode_phase23_gpu_flora_scatter(ctx, cmd, sp);
 
     // ------------------------------------------------------------------------
     // Pass 2: 3-Cascade 2048x2048x3 Directional CSM Shadow Maps (Mega-Buffers, skipped when VSM active)
@@ -2066,11 +2132,7 @@ uint32_t encode_scene_frame(
         if (n_inst > 0u) {
             ScopedPassTimer pt_op1(cmd, tslot, kPassTimerOpaquePass1);
             if (use_vbuffer && vbuf_draws > 0u) {
-                nvrhi::ComputeState cs_vb;
-                cs_vb.pipeline = sc.pso_vbuf_shade;
-                cs_vb.bindings = { sc.bs_vbuf_shade, sc.bindless_table, sc.bs_meshlet_geom };
-                cmd->setComputeState(cs_vb);
-                cmd->dispatch((sc.render_w + 7u) / 8u, (sc.render_h + 7u) / 8u, 1u);
+                encode_vbuffer_shading(sc, cmd);
             }
             opq_fwd_draws = encode_opaque_geometry_pass(
                 ctx, cmd, vp, n_meshes, eff_counts,
@@ -2165,7 +2227,7 @@ uint32_t encode_scene_frame(
             }
             if (sc.p4 && use_volumetrics) {
                 async_vol_submitted = encode_phase4_async_volumetrics(
-                    ctx, acmd, sp, lights, n_lights, use_volumetrics, async_vol_handoff);
+                    ctx, acmd, sp, lights, n_lights, use_volumetrics, is_free_frame, cam_static, async_vol_handoff);
             }
             if (use_vol_clouds) {
                 async_clouds_submitted = encode_phase6_clouds_async(ctx, acmd, sp);
@@ -2205,7 +2267,7 @@ uint32_t encode_scene_frame(
                     encode_phase5_rt_passes(
                         ctx, cmd, sp,
                         sc.static_instances_cpu.data(), n_static,
-                        (is_free_frame || n_poses > 0u) ? nullptr : dyn_inst_ptr, n_dyn_total,
+                        is_free_frame ? nullptr : dyn_inst_ptr, n_dyn_total,
                         use_rt_refl, use_rt_shadows, use_rt_gi, reset_history,
                         eff_offsets, eff_counts, n_meshes, (n_poses > 0u || is_free_frame), is_free_frame);
                 }
@@ -2233,7 +2295,8 @@ uint32_t encode_scene_frame(
             const bool any_trans = (sc.vfx_count > 0u) || use_gpu_vfx ||
                 any_inst_alpha_blend || any_inst_alpha_add ||
                 (sc.static_alpha_blend_verts >= 3u) || (sc.static_alpha_add_verts >= 3u) ||
-                (sc.alpha_blend_verts >= 3u) || (sc.alpha_add_verts >= 3u) || (sc.line_verts >= 2u);
+                (sc.alpha_blend_verts >= 3u) || (sc.alpha_add_verts >= 3u) ||
+                (sc.alpha_quad_blend_count + sc.alpha_quad_add_count > 0u) || (sc.line_verts >= 2u);
             ScopedPassTimer pt_trans(cmd, tslot, kPassTimerTransparentVfx, any_trans);
             if (use_gpu_vfx) {
                 if (!is_free_frame) {
@@ -2284,7 +2347,37 @@ uint32_t encode_scene_frame(
             sc.phase16_stats.ground_ao_draw_calls = 1u;
         }
 
-        // 3b-alpha. World-Space Alpha-Blended & Additive Textured Triangles (retained static first, then dynamic)
+        // 3b-alpha. Per blend mode: static triangles, dynamic triangles, expanded quads, then rigid instances.
+        auto draw_dynamic_alpha = [&](const nvrhi::GraphicsPipelineHandle &pipeline,
+                                      uint32_t base_vert, uint32_t vert_count,
+                                      uint32_t base_quad, uint32_t quad_count) {
+            if (vert_count < 3u && quad_count == 0u) return;
+            nvrhi::GraphicsState gs;
+            gs.pipeline = pipeline;
+            apply_vrs_graphics_state(sc, use_vrs, gs);
+            gs.viewport.addViewportAndScissorRect(vp);
+            gs.bindings = { sc.bs_alpha, sc.bindless_table };
+            cmd->setGraphicsState(gs);
+            if (vert_count >= 3u) {
+                cmd->setPushConstants(&base_vert, sizeof(base_vert));
+                nvrhi::DrawArguments da;
+                da.vertexCount = vert_count;
+                cmd->draw(da);
+                ++draw_calls;
+            }
+            if (quad_count > 0u) {
+                // The high bit selects descriptor expansion in vs_alpha; both draw IDs start at zero.
+                const uint32_t quad_push = 0x80000000u | base_quad;
+                cmd->setPushConstants(&quad_push, sizeof(quad_push));
+                nvrhi::DrawArguments da;
+                da.vertexCount = 6u;
+                da.instanceCount = quad_count;
+                da.startVertexLocation = 0u;
+                da.startInstanceLocation = 0u;
+                cmd->draw(da);
+                ++draw_calls;
+            }
+        };
         if (sc.static_alpha_blend_verts >= 3u && sc.bs_static_alpha) {
             nvrhi::GraphicsState gs;
             gs.pipeline = sc.pso_alpha_blend;
@@ -2299,20 +2392,7 @@ uint32_t encode_scene_frame(
             cmd->draw(da);
             ++draw_calls;
         }
-        if (sc.alpha_blend_verts >= 3u) {
-            nvrhi::GraphicsState gs;
-            gs.pipeline = sc.pso_alpha_blend;
-            apply_vrs_graphics_state(sc, use_vrs, gs);
-            gs.viewport.addViewportAndScissorRect(vp);
-            gs.bindings = { sc.bs_alpha, sc.bindless_table };
-            cmd->setGraphicsState(gs);
-            uint32_t base_v = 0u;
-            cmd->setPushConstants(&base_v, sizeof(base_v));
-            nvrhi::DrawArguments da;
-            da.vertexCount = sc.alpha_blend_verts;
-            cmd->draw(da);
-            ++draw_calls;
-        }
+        draw_dynamic_alpha(sc.pso_alpha_blend, 0u, sc.alpha_blend_verts, 0u, sc.alpha_quad_blend_count);
         if (any_inst_alpha_blend) {
             nvrhi::GraphicsState gs;
             gs.pipeline = sc.pso_alpha_inst_blend;
@@ -2349,20 +2429,8 @@ uint32_t encode_scene_frame(
             cmd->draw(da);
             ++draw_calls;
         }
-        if (sc.alpha_add_verts >= 3u) {
-            nvrhi::GraphicsState gs;
-            gs.pipeline = sc.pso_alpha_add;
-            apply_vrs_graphics_state(sc, use_vrs, gs);
-            gs.viewport.addViewportAndScissorRect(vp);
-            gs.bindings = { sc.bs_alpha, sc.bindless_table };
-            cmd->setGraphicsState(gs);
-            uint32_t base_v = sc.alpha_blend_verts;
-            cmd->setPushConstants(&base_v, sizeof(base_v));
-            nvrhi::DrawArguments da;
-            da.vertexCount = sc.alpha_add_verts;
-            cmd->draw(da);
-            ++draw_calls;
-        }
+        draw_dynamic_alpha(sc.pso_alpha_add, sc.alpha_blend_verts, sc.alpha_add_verts,
+                           sc.alpha_quad_blend_count, sc.alpha_quad_add_count);
         if (any_inst_alpha_add) {
             nvrhi::GraphicsState gs;
             gs.pipeline = sc.pso_alpha_inst_add;
@@ -2432,7 +2500,7 @@ uint32_t encode_scene_frame(
             ctx.device->executeCommandList(cmd, nvrhi::CommandQueue::Graphics);
             cmd = sc.frame_cmd_s3.Get();
             cmd->open();
-            if (sc.p4 && async_vol_submitted) {
+            if (sc.p4 && async_vol_handoff.run_vol_apply) {
                 encode_phase4_composite_volumetrics(ctx, cmd, async_vol_handoff);
             }
             if (use_vol_clouds && !pathtrace_ran) {
@@ -2887,7 +2955,7 @@ uint32_t encode_scene_frame(
     sc.phase5_stats.retained_delta_updates   = sc.retained_delta_updates_acc;
     sc.phase5_stats.meshlet_cache_hits       = sc.meshlet_cache_hits.load(std::memory_order_relaxed);
     sc.phase5_stats.meshlet_cache_misses     = sc.meshlet_cache_misses.load(std::memory_order_relaxed);
-    sc.phase5_stats.meshlet_cache_writes     = sc.meshlet_cache_writes.load(std::memory_order_relaxed);
+    sc.phase5_stats.meshlet_cache_writes     = sc.meshlet_cache_writes->load(std::memory_order_relaxed);
     sc.phase5_stats.bindless_evictions       = sc.bindless_evictions_total;
 
     // Update Phase 6 non-readback telemetry fields
@@ -3770,6 +3838,41 @@ bool rebuild_scene_resolution_targets(
         sc.bs_flora_draw  = build_scene_bs_res(get_gpu_flora_instance_buf(sc), sc.visible_idx_buf, get_gpu_flora_prev_mats_buf(sc));
         if (!sc.bs_scene || !sc.bs_scene_pass2 || !sc.bs_flora_draw) return false;
     }
+    // Invalidate the entire tiled route on resize before making replacement sets.
+    sc.bs_vbuf_classify = nullptr;
+    sc.bs_vbuf_terrain_tiles = nullptr;
+    sc.bs_vbuf_generic_tiles = nullptr;
+    if (sc.bl_vbuf_classify && sc.bl_vbuf_tiles && sc.vbuf_tex) {
+        const uint64_t tile_count = uint64_t((render_w + 7u) / 8u) * ((render_h + 7u) / 8u);
+        auto make_tiles = [&](const char *name, uint64_t count, bool indirect) {
+            nvrhi::BufferDesc desc;
+            desc.debugName = name;
+            desc.byteSize = count * sizeof(uint32_t);
+            desc.structStride = sizeof(uint32_t);
+            desc.canHaveUAVs = true;
+            desc.isDrawIndirectArgs = indirect;
+            desc.enableAutomaticStateTracking(indirect ? nvrhi::ResourceStates::IndirectArgument : nvrhi::ResourceStates::ShaderResource);
+            return ctx.device->createBuffer(desc);
+        };
+        sc.vbuf_terrain_tiles_buf = make_tiles("VBufferTerrainTiles", tile_count, false);
+        sc.vbuf_generic_tiles_buf = make_tiles("VBufferGenericTiles", tile_count, false);
+        sc.vbuf_indirect_args = make_tiles("VBufferShadeArgs", 6u, true);
+        if (sc.vbuf_terrain_tiles_buf && sc.vbuf_generic_tiles_buf && sc.vbuf_indirect_args) {
+            sc.bs_vbuf_classify = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
+                .addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, sc.draw_meta_buf))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(21, sc.vbuf_tex))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(32, sc.cull_mesh_meta_buf))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, sc.vbuf_terrain_tiles_buf))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, sc.vbuf_generic_tiles_buf))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(6, sc.vbuf_indirect_args)), sc.bl_vbuf_classify);
+            sc.bs_vbuf_terrain_tiles = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.vbuf_terrain_tiles_buf)), sc.bl_vbuf_tiles);
+            sc.bs_vbuf_generic_tiles = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.vbuf_generic_tiles_buf)), sc.bl_vbuf_tiles);
+        }
+    }
     if (sc.bl_vbuf_shade && sc.p4 && sc.vbuf_tex && sc.foliage_stamp_tex[0]) {
         nvrhi::BindingSetDesc bd;
         bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
@@ -4053,6 +4156,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.prev_skin_mats_buf         = make_sb(static_cast<size_t>(TR_RHI_MAX_SKIN_SLOTS) * TR_RHI_MAX_BONES, 64u, true, false, nvrhi::ResourceStates::ShaderResource, "PrevSkinMatsSB");
     sc.vfx_buf                    = make_sb(TR_RHI_MAX_VFX, sizeof(TrRhiVfxInstance), false, false, nvrhi::ResourceStates::ShaderResource, "VfxSB");
     sc.alpha_verts_buf            = make_sb(TR_RHI_MAX_ALPHA_VERTS, sizeof(TrRhiAlphaVertex), false, false, nvrhi::ResourceStates::ShaderResource, "AlphaVertsSB");
+    sc.alpha_quads_buf            = make_sb(TR_RHI_MAX_ALPHA_QUADS, sizeof(TrRhiAlphaQuad), false, false, nvrhi::ResourceStates::ShaderResource, "AlphaQuadsSB");
     sc.static_alpha_verts_buf     = make_sb(TR_RHI_MAX_STATIC_ALPHA_VERTS, sizeof(TrRhiAlphaVertex), false, false, nvrhi::ResourceStates::ShaderResource, "StaticAlphaVertsSB");
     sc.line_verts_buf             = make_sb(TR_RHI_MAX_LINE_VERTS, sizeof(TrRhiLineVertex), false, false, nvrhi::ResourceStates::ShaderResource, "LineVertsSB");
     sc.overlay_verts_buf          = make_sb(TR_RHI_MAX_OVERLAY_VERTS, sizeof(TrRhiOverlayVertex), false, false, nvrhi::ResourceStates::ShaderResource, "OverlayVertsSB");
@@ -4080,7 +4184,8 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         !sc.occluded_idx_buf || !sc.occluded_count_buf || !sc.cull_mesh_meta_buf ||
         !sc.indirect_buf || !sc.indirect_pass2_buf || !sc.meshlet_indirect_buf || !sc.meshlet_indirect_pass2_buf ||
         !sc.lights_buf || !sc.skin_mats_buf || !sc.prev_skin_mats_buf || !sc.vfx_buf ||
-        !sc.alpha_verts_buf || !sc.static_alpha_verts_buf || !sc.line_verts_buf || !sc.overlay_verts_buf || !sc.ui_prims_buf || !sc.host_ui_prims_buf || !sc.draw_meta_buf || !sc.auto_exp_hist_buf || !sc.auto_exp_buf ||
+        !sc.alpha_verts_buf || !sc.alpha_quads_buf || !sc.static_alpha_verts_buf || !sc.line_verts_buf || !sc.overlay_verts_buf ||
+        !sc.ui_prims_buf || !sc.host_ui_prims_buf || !sc.draw_meta_buf || !sc.auto_exp_hist_buf || !sc.auto_exp_buf ||
         !sc.mdi_bucket_entries_buf || !sc.mdi_vbuf_entries_buf || !sc.mdi_meshlet_args_buf || !sc.mdi_meshlet_counts_buf || !sc.mdi_pass2_args_buf || !sc.mdi_pass2_counts_buf) {
         return false;
     }
@@ -4134,6 +4239,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.fs_pbr            = mk_sh(nvrhi::ShaderType::Pixel,   "fs_pbr",            g_pbr_fs,            sizeof(g_pbr_fs),            g_pbr_fs_spv,            sizeof(g_pbr_fs_spv));
     sc.vs_pbr_ext        = mk_sh(nvrhi::ShaderType::Vertex,  "vs_pbr_ext",        g_pbr_ext_vs,        sizeof(g_pbr_ext_vs),        g_pbr_ext_vs_spv,        sizeof(g_pbr_ext_vs_spv));
     sc.fs_pbr_ext        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_pbr_ext",        g_pbr_ext_fs,        sizeof(g_pbr_ext_fs),        g_pbr_ext_fs_spv,        sizeof(g_pbr_ext_fs_spv));
+    sc.fs_pbr_foliage    = mk_sh(nvrhi::ShaderType::Pixel,   "fs_pbr_foliage",    g_pbr_foliage_fs,    sizeof(g_pbr_foliage_fs),    g_pbr_foliage_fs_spv,    sizeof(g_pbr_foliage_fs_spv));
     sc.vs_vfx            = mk_sh(nvrhi::ShaderType::Vertex,  "vs_vfx",            g_vfx_vs,            sizeof(g_vfx_vs),            g_vfx_vs_spv,            sizeof(g_vfx_vs_spv));
     sc.fs_vfx            = mk_sh(nvrhi::ShaderType::Pixel,   "fs_vfx",            g_vfx_fs,            sizeof(g_vfx_fs),            g_vfx_fs_spv,            sizeof(g_vfx_fs_spv));
     sc.vs_alpha          = mk_sh(nvrhi::ShaderType::Vertex,  "vs_alpha",          g_alpha_vs,          sizeof(g_alpha_vs),          g_alpha_vs_spv,          sizeof(g_alpha_vs_spv));
@@ -4187,6 +4293,9 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         sc.ps_vbuf_opaque     = mk_sh(nvrhi::ShaderType::Pixel,         "ps_vbuf_opaque",     g_vbuf_opaque_ps,     sizeof(g_vbuf_opaque_ps),     g_vbuf_opaque_ps_spv,     sizeof(g_vbuf_opaque_ps_spv));
         sc.ps_vbuf_alpha      = mk_sh(nvrhi::ShaderType::Pixel,         "ps_vbuf_alpha",      g_vbuf_alpha_ps,      sizeof(g_vbuf_alpha_ps),      g_vbuf_alpha_ps_spv,      sizeof(g_vbuf_alpha_ps_spv));
         sc.cs_vbuf_shade      = mk_sh(nvrhi::ShaderType::Compute,       "cs_vbuffer_shade",   g_vbuf_shade_cs,      sizeof(g_vbuf_shade_cs),      g_vbuf_shade_cs_spv,      sizeof(g_vbuf_shade_cs_spv));
+        sc.cs_vbuf_classify = mk_sh(nvrhi::ShaderType::Compute, "cs_vbuffer_classify", g_vbuf_classify_cs, sizeof(g_vbuf_classify_cs), g_vbuf_classify_cs_spv, sizeof(g_vbuf_classify_cs_spv));
+        sc.cs_vbuf_shade_terrain = mk_sh(nvrhi::ShaderType::Compute, "cs_vbuffer_shade_terrain", g_vbuf_shade_terrain_cs, sizeof(g_vbuf_shade_terrain_cs), g_vbuf_shade_terrain_cs_spv, sizeof(g_vbuf_shade_terrain_cs_spv));
+        sc.cs_vbuf_shade_tiled = mk_sh(nvrhi::ShaderType::Compute, "cs_vbuffer_shade_tiled", g_vbuf_shade_tiled_cs, sizeof(g_vbuf_shade_tiled_cs), g_vbuf_shade_tiled_cs_spv, sizeof(g_vbuf_shade_tiled_cs_spv));
     }
 
     // 6. Input Layouts
@@ -4433,6 +4542,21 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(2));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(3));
         sc.bl_vbuf_shade = ctx.device->createBindingLayout(ld);
+        nvrhi::BindingLayoutDesc classify;
+        classify.setVisibility(nvrhi::ShaderType::Compute).setRegisterSpaceAndDescriptorSet(0u)
+            .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(1, sizeof(uint32_t)))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(11))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(21))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(32))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(6));
+        sc.bl_vbuf_classify = ctx.device->createBindingLayout(classify);
+        nvrhi::BindingLayoutDesc tiles;
+        tiles.setVisibility(nvrhi::ShaderType::Compute).setRegisterSpaceAndDescriptorSet(3u)
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+        sc.bl_vbuf_tiles = ctx.device->createBindingLayout(tiles);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -4454,6 +4578,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         ld.addItem(nvrhi::BindingLayoutItem::PushConstants(1, sizeof(uint32_t)));
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2));
         ld.addItem(nvrhi::BindingLayoutItem::Sampler(0));
         sc.bl_alpha = ctx.device->createBindingLayout(ld);
 
@@ -4462,6 +4587,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         bd.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)));
         bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.alpha_verts_buf));
         bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, sc.line_verts_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, sc.alpha_quads_buf));
         bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.pbr_sampler));
         sc.bs_alpha = ctx.device->createBindingSet(bd, sc.bl_alpha);
 
@@ -4470,6 +4596,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         bds.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)));
         bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.static_alpha_verts_buf));
         bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, sc.line_verts_buf));
+        bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, sc.alpha_quads_buf));
         bds.addItem(nvrhi::BindingSetItem::Sampler(0, sc.pbr_sampler));
         sc.bs_static_alpha = ctx.device->createBindingSet(bds, sc.bl_alpha);
     }
@@ -4779,6 +4906,11 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         if (sc.cs_luma_adapt && sc.bl_luma_adapt) add_cs(sc.pso_luma_adapt, sc.cs_luma_adapt, { sc.bl_luma_adapt });
         if (sc.cs_vbuf_shade && sc.bl_vbuf_shade && sc.bl_bindless && sc.bl_meshlet_geom) {
             add_cs(sc.pso_vbuf_shade, sc.cs_vbuf_shade, { sc.bl_vbuf_shade, sc.bl_bindless, sc.bl_meshlet_geom });
+            if (sc.bl_vbuf_classify && sc.bl_vbuf_tiles) {
+                add_cs(sc.pso_vbuf_classify, sc.cs_vbuf_classify, { sc.bl_vbuf_classify });
+                add_cs(sc.pso_vbuf_shade_terrain, sc.cs_vbuf_shade_terrain, { sc.bl_vbuf_shade, sc.bl_bindless, sc.bl_meshlet_geom, sc.bl_vbuf_tiles });
+                add_cs(sc.pso_vbuf_shade_tiled, sc.cs_vbuf_shade_tiled, { sc.bl_vbuf_shade, sc.bl_bindless, sc.bl_meshlet_geom, sc.bl_vbuf_tiles });
+            }
         }
         if (sc.cs_mdi_pack_meshlet && sc.bl_mdi_pack) add_cs(sc.pso_mdi_pack_meshlet, sc.cs_mdi_pack_meshlet, { sc.bl_mdi_pack });
         if (sc.cs_vrs_rate && sc.bl_vrs_rate) add_cs(sc.pso_vrs_rate, sc.cs_vrs_rate, { sc.bl_vrs_rate });
@@ -4830,6 +4962,11 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
             pbr_d.VS = sc.vs_pbr_skinned; pbr_d.PS = sc.fs_pbr;     pbr_d.inputLayout = sc.il_skinned; add_gfx(sc.pso_pbr_skinned, pbr_d, hdr_fbi);
             pbr_d.VS = sc.vs_pbr_ext;     pbr_d.PS = sc.fs_pbr_ext; pbr_d.inputLayout = sc.il_pbr_ext; add_gfx(sc.pso_pbr_ext,     pbr_d, hdr_fbi);
 
+            if (sc.fs_pbr_foliage) {
+                pbr_d.PS = sc.fs_pbr_foliage;
+                add_gfx(sc.pso_pbr_foliage, pbr_d, hdr_fbi);
+            }
+
             // Hardware SM 6.6 Meshlet Pipelines (AS + MS + PS)
             if (sc.as_meshlet && sc.ms_pbr_meshlet && sc.ms_pbr_ext_meshlet) {
                 nvrhi::MeshletPipelineDesc mpd;
@@ -4845,6 +4982,10 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
                 mpd.MS = sc.ms_pbr_meshlet;     mpd.PS = sc.fs_pbr;     add_ml(sc.pso_meshlet_pbr,     mpd, hdr_fbi);
                 mpd.MS = sc.ms_pbr_ext_meshlet; mpd.PS = sc.fs_pbr_ext; add_ml(sc.pso_meshlet_pbr_ext, mpd, hdr_fbi);
 
+                if (sc.fs_pbr_foliage) {
+                    mpd.PS = sc.fs_pbr_foliage;
+                    add_ml(sc.pso_meshlet_pbr_foliage, mpd, hdr_fbi);
+                }
                 mpd.renderState.depthStencilState.depthWriteEnable = false;
                 mpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Equal;
                 mpd.MS = sc.ms_pbr_meshlet;     mpd.PS = sc.fs_pbr;     add_ml(sc.pso_meshlet_pbr_earlyz,     mpd, hdr_fbi);
@@ -5224,6 +5365,49 @@ uint32_t tr_rhi_set_alpha_verts_ref(
     return 1u;
 }
 
+static uint32_t stage_alpha_quads(
+    uint64_t handle,
+    const TrRhiAlphaQuad *quads,
+    size_t blend_count,
+    size_t additive_count,
+    bool by_ref)
+{
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx || !ctx->scene || !ctx->scene->alpha_quads_buf) return 0u;
+    auto &sc = *ctx->scene;
+    const size_t n_blend = quads ? std::min<size_t>(blend_count, TR_RHI_MAX_ALPHA_QUADS) : 0u;
+    const size_t n_add = quads ? std::min<size_t>(additive_count, TR_RHI_MAX_ALPHA_QUADS - n_blend) : 0u;
+    const size_t total = n_blend + n_add;
+    if (!by_ref && total > 0u) {
+        sc.staged_alpha_quads.assign(quads, quads + total);
+    } else {
+        sc.staged_alpha_quads.clear();
+    }
+    sc.staged_alpha_quads_ref = (by_ref && total > 0u) ? quads : nullptr;
+    sc.staged_alpha_quads_dirty = total > 0u;
+    sc.alpha_quad_blend_count = static_cast<uint32_t>(n_blend);
+    sc.alpha_quad_add_count = static_cast<uint32_t>(n_add);
+    return 1u;
+}
+
+uint32_t tr_rhi_set_alpha_quads(
+    uint64_t handle,
+    const TrRhiAlphaQuad *quads,
+    size_t blend_count,
+    size_t additive_count)
+{
+    return stage_alpha_quads(handle, quads, blend_count, additive_count, false);
+}
+
+uint32_t tr_rhi_set_alpha_quads_ref(
+    uint64_t handle,
+    const TrRhiAlphaQuad *quads,
+    size_t blend_count,
+    size_t additive_count)
+{
+    return stage_alpha_quads(handle, quads, blend_count, additive_count, true);
+}
+
 uint32_t tr_rhi_set_static_alpha_verts(
     uint64_t handle,
     const TrRhiAlphaVertex *verts,
@@ -5484,6 +5668,38 @@ uint32_t tr_rhi_render_scene_present(
         return 0u;
     }
 
+    auto snapshot_free_frame_state = [&]() {
+        auto &sc = *ctx->scene;
+        sc.cached_params = *params;
+        if (frustum_planes && frustum_planes_len >= 24u) {
+            std::memcpy(sc.cached_frustum_planes, frustum_planes, 24u * sizeof(float));
+            sc.cached_has_frustum = true;
+        } else {
+            sc.cached_has_frustum = false;
+        }
+        const size_t n_l = (lights && light_count > 0u) ? std::min<size_t>(light_count, TR_RHI_MAX_LIGHTS) : 0u;
+        sc.cached_lights.assign(lights, lights + n_l);
+        const size_t n_m = std::min<size_t>({ mesh_offsets_len, mesh_counts_len, static_cast<size_t>(TR_RHI_MAX_MESHES) });
+        if (mesh_offsets && mesh_counts && n_m > 0u) {
+            sc.cached_mesh_offsets.assign(mesh_offsets, mesh_offsets + n_m);
+            sc.cached_mesh_counts.assign(mesh_counts, mesh_counts + n_m);
+        } else {
+            sc.cached_mesh_offsets.clear();
+            sc.cached_mesh_counts.clear();
+        }
+        const size_t n_st = std::min<size_t>(sc.static_instances_cpu.size(), sc.instance_cap);
+        const size_t reg_dyn = (!sc.retained_entities.empty() && sc.phase5_stats.retained_entities_active > 0u)
+            ? sc.merged_dyn_instances_scratch.size()
+            : std::min<size_t>(instance_count, sc.instance_cap - n_st);
+        if (!sc.retained_entities.empty() && sc.phase5_stats.retained_entities_active > 0u) {
+            sc.cached_mesh_offsets = sc.merged_dyn_offsets_scratch;
+            sc.cached_mesh_counts  = sc.merged_dyn_counts_scratch;
+        }
+        sc.cached_n_dyn = reg_dyn;
+        sc.cached_dyn_uses_poses = (sc.pose_snap_active && sc.pose_snap_count > 0u);
+        sc.free_frame_ready = true;
+    };
+
     if (ctx->caps.backend_id == TR_RHI_BACKEND_VULKAN) {
         const uint64_t t0 = threert_rhi::now_us();
         uint32_t idx = 0u;
@@ -5498,12 +5714,15 @@ uint32_t tr_rhi_render_scene_present(
             ctx->surface_w, ctx->surface_h, output_mode);
         if (!threert_rhi::vulkan_present_backbuffer(*ctx, idx)) return 0u;
         const uint64_t t1 = threert_rhi::now_us();
+        snapshot_free_frame_state();
         if (stats_out) {
             stats_out->compute_render_us = t1 - t0;
             stats_out->readback_us = 0u;
             stats_out->total_us = t1 - t0;
+            const size_t pose_n = (ctx->scene->pose_snap_active && ctx->scene->phase14_cfg.gpu_interp_enabled)
+                ? ctx->scene->pose_snap_count : 0u;
             stats_out->instance_count = static_cast<uint32_t>(std::min<size_t>(
-                ctx->scene->static_instances_cpu.size() + instance_count + ctx->scene->phase5_stats.retained_entities_active,
+                ctx->scene->static_instances_cpu.size() + instance_count + ctx->scene->phase5_stats.retained_entities_active + pose_n,
                 ctx->scene->instance_cap));
             stats_out->draw_calls = draws;
             stats_out->backend_id = ctx->caps.backend_id;
@@ -5591,37 +5810,7 @@ uint32_t tr_rhi_render_scene_present(
 
     // Phase 14.1: Snapshot last committed scene state so `tr_rhi_render_free_frame` can drive
     // 200-360+ FPS free-running GPU interpolation & RawInput camera updates between JS ticks!
-    {
-        auto &sc = *ctx->scene;
-        sc.cached_params = *params;
-        if (frustum_planes && frustum_planes_len >= 24u) {
-            std::memcpy(sc.cached_frustum_planes, frustum_planes, 24u * sizeof(float));
-            sc.cached_has_frustum = true;
-        } else {
-            sc.cached_has_frustum = false;
-        }
-        const size_t n_l = (lights && light_count > 0u) ? std::min<size_t>(light_count, TR_RHI_MAX_LIGHTS) : 0u;
-        sc.cached_lights.assign(lights, lights + n_l);
-        const size_t n_m = std::min<size_t>({ mesh_offsets_len, mesh_counts_len, static_cast<size_t>(TR_RHI_MAX_MESHES) });
-        if (mesh_offsets && mesh_counts && n_m > 0u) {
-            sc.cached_mesh_offsets.assign(mesh_offsets, mesh_offsets + n_m);
-            sc.cached_mesh_counts.assign(mesh_counts, mesh_counts + n_m);
-        } else {
-            sc.cached_mesh_offsets.clear();
-            sc.cached_mesh_counts.clear();
-        }
-        const size_t n_st = std::min<size_t>(sc.static_instances_cpu.size(), sc.instance_cap);
-        const size_t reg_dyn = (!sc.retained_entities.empty() && sc.phase5_stats.retained_entities_active > 0u)
-            ? sc.merged_dyn_instances_scratch.size()
-            : std::min<size_t>(instance_count, sc.instance_cap - n_st);
-        if (!sc.retained_entities.empty() && sc.phase5_stats.retained_entities_active > 0u) {
-            sc.cached_mesh_offsets = sc.merged_dyn_offsets_scratch;
-            sc.cached_mesh_counts  = sc.merged_dyn_counts_scratch;
-        }
-        sc.cached_n_dyn = reg_dyn;
-        sc.cached_dyn_uses_poses = (sc.pose_snap_active && sc.pose_snap_count > 0u);
-        sc.free_frame_ready = true;
-    }
+    snapshot_free_frame_state();
 
     if (stats_out) {
         stats_out->compute_render_us = t_enc - t0;
@@ -5665,7 +5854,8 @@ uint32_t tr_rhi_bench_scene_gpu(
         instances, instance_count, mesh_offsets, mesh_offsets_len,
         mesh_counts, mesh_counts_len, lights, light_count,
         false, true, nullptr, nullptr, ctx->width, ctx->height, 0u);
-    ctx->device->waitForIdle();
+    threert_rhi::signal_frame_latency_fence(*ctx);
+    if (!ctx->device->waitForIdle()) return 0u;
 
     const uint64_t t0 = threert_rhi::now_us();
     for (uint32_t f = 0u; f < frames; ++f) {
@@ -5674,8 +5864,9 @@ uint32_t tr_rhi_bench_scene_gpu(
             instances, instance_count, mesh_offsets, mesh_offsets_len,
             mesh_counts, mesh_counts_len, lights, light_count,
             false, false, nullptr, nullptr, ctx->width, ctx->height, 0u);
+        threert_rhi::signal_frame_latency_fence(*ctx);
     }
-    ctx->device->waitForIdle();
+    if (!ctx->device->waitForIdle()) return 0u;
     const uint64_t elapsed = threert_rhi::now_us() - t0;
     const uint64_t avg_us = std::max<uint64_t>(elapsed / frames, 1u);
 
@@ -5720,8 +5911,8 @@ uint32_t tr_rhi_configure_temporal(uint64_t handle, const TrRhiTemporalConfig *c
     sc.drs_base_render_h = rh;
     if (sc.phase11_cfg.drs_target_fps > 0u && active_up != TR_RHI_UPSCALER_OFF) {
         const float s = std::clamp(sc.drs_scale_curr, std::clamp(sc.phase11_cfg.drs_min_scale, 0.50f, 1.0f), 1.0f);
-        rw = std::clamp((static_cast<uint32_t>(std::round(static_cast<float>(rw) * s)) + 1u) & ~1u, 320u, next.display_width);
-        rh = std::clamp((static_cast<uint32_t>(std::round(static_cast<float>(rh) * s)) + 1u) & ~1u, 180u, next.display_height);
+        rw = std::clamp((static_cast<uint32_t>(std::round(static_cast<float>(rw) * s)) + 1u) & ~1u, std::min(320u, next.display_width), next.display_width);
+        rh = std::clamp((static_cast<uint32_t>(std::round(static_cast<float>(rh) * s)) + 1u) & ~1u, std::min(180u, next.display_height), next.display_height);
     } else {
         sc.drs_scale_curr = 1.0f;
     }
@@ -5953,7 +6144,7 @@ uint32_t tr_rhi_phase5_stats(uint64_t handle, TrRhiPhase5Stats *stats_out) {
     auto &sc = *ctx->scene;
     sc.phase5_stats.meshlet_cache_hits   = sc.meshlet_cache_hits.load(std::memory_order_relaxed);
     sc.phase5_stats.meshlet_cache_misses = sc.meshlet_cache_misses.load(std::memory_order_relaxed);
-    sc.phase5_stats.meshlet_cache_writes = sc.meshlet_cache_writes.load(std::memory_order_relaxed);
+    sc.phase5_stats.meshlet_cache_writes = sc.meshlet_cache_writes->load(std::memory_order_relaxed);
     sc.phase5_stats.bindless_evictions   = sc.bindless_evictions_total;
     uint64_t vram_bytes = 0ull;
     for (const auto &e : sc.bindless_entries) {
@@ -6325,6 +6516,9 @@ uint32_t tr_rhi_configure_phase11(uint64_t handle, const TrRhiPhase11Config *cfg
     const bool drs_changed = (next.drs_target_fps != sc.phase11_cfg.drs_target_fps) ||
                              (std::fabs(next.drs_min_scale - sc.phase11_cfg.drs_min_scale) > 0.005f);
     const bool tlas_prune_changed = (std::fabs(next.rt_tlas_prune_dist - sc.phase11_cfg.rt_tlas_prune_dist) > 0.5f);
+    if (next.vsm_static_split != sc.phase11_cfg.vsm_static_split) {
+        sc.cached_lp_valid = false;
+    }
     sc.phase11_cfg = next;
     if (drs_changed) {
         sc.drs_cooldown_frames = 0u;

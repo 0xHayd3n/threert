@@ -16,17 +16,6 @@ struct DispatchMeshArgs {
     uint groups_z;
 };
 
-struct CullMeshMeta {
-    uint  mesh_offset;
-    float bound_radius;
-    uint  base_vertex;
-    uint  first_index;
-    uint  index_count;
-    uint  first_meshlet;
-    uint  meshlet_count;
-    uint  mesh_kind;
-};
-
 cbuffer SceneCB : register(b0) {
     SceneParams scene;
 };
@@ -116,8 +105,15 @@ bool test_hiz_occluded(float3 center, float radius, bool use_prev_vp) {
 }
 
 void emit_visible(uint mid, uint idx, CullMeshMeta cm) {
+    if (cm.mesh_offset >= scene.total_instances) return;
+    uint capacity = min(cm.bucket_capacity, scene.total_instances - cm.mesh_offset);
     uint local_slot = 0u;
     InterlockedAdd(indirect[mid].instance_count, 1u, local_slot);
+    if (local_slot >= capacity) {
+        // Clamp indirect draws too: otherwise the draw would read into the next bucket.
+        InterlockedMin(indirect[mid].instance_count, capacity);
+        return;
+    }
     if (cm.meshlet_count > 0u) {
         uint dummy = 0u;
         InterlockedAdd(meshlet_indirect[mid].groups_x, 1u, dummy);

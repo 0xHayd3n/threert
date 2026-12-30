@@ -61,6 +61,14 @@ struct alignas(16) GpuRestirDiReservoir {
 };
 static_assert(sizeof(GpuRestirDiReservoir) == 32u, "GpuRestirDiReservoir size mismatch");
 
+struct alignas(16) GpuRestirDiTmpReservoir {
+    uint32_t light_idx;
+    float    weight_sum;
+    float    W;
+    float    M;
+};
+static_assert(sizeof(GpuRestirDiTmpReservoir) == 16u, "GpuRestirDiTmpReservoir size mismatch");
+
 struct alignas(16) GpuRestirGiReservoir {
     float sample_pos[3];
     float W;
@@ -243,14 +251,22 @@ struct Phase5RtState {
     nvrhi::BindingSetHandle bs_rt_atrous_tmp_to_den;
     nvrhi::BindingSetHandle bs_rt_atrous_den_to_tmp;
     nvrhi::BindingSetHandle bs_rt_composite[2];
+    nvrhi::BindingSetHandle bs_rt_composite_raw[2];
+    bool last_composite_raw = false;
+    struct PostBindings {
+        nvrhi::BindingSetHandle native;
+        nvrhi::BindingSetHandle upscaled;
+    } post_filtered, post_raw[2];
 
     // Phase 6.2 ReSTIR DI & ReSTIR GI Spatiotemporal Reservoir Resources
     nvrhi::ShaderHandle          cs_restir_di_temp;
     nvrhi::ShaderHandle          cs_restir_di_spat;
     nvrhi::ShaderHandle          cs_restir_gi_temp;
     nvrhi::ShaderHandle          cs_restir_gi_spat;
-    nvrhi::BindingLayoutHandle   bl_restir_di;
-    nvrhi::BindingLayoutHandle   bl_restir_gi;
+    nvrhi::BindingLayoutHandle   bl_restir_di_temp;
+    nvrhi::BindingLayoutHandle   bl_restir_di_spat;
+    nvrhi::BindingLayoutHandle   bl_restir_gi_temp;
+    nvrhi::BindingLayoutHandle   bl_restir_gi_spat;
     nvrhi::ComputePipelineHandle pso_restir_di_temp;
     nvrhi::ComputePipelineHandle pso_restir_di_spat;
     nvrhi::ComputePipelineHandle pso_restir_gi_temp;
@@ -300,6 +316,17 @@ struct Phase5RtState {
     size_t                       gpu_tlas_last_count = 0u;
     uint64_t                     gpu_tlas_last_topo_hash = 0ull;
     uint64_t                     gpu_tlas_last_blas_epoch = 0ull;
+    uint64_t                     gpu_tlas_last_mesh_epoch = 0ull;
+    size_t                       gpu_tlas_last_scan_m = 0u;
+    size_t                       gpu_tlas_last_n_static = 0u;
+    size_t                       gpu_tlas_last_n_dyn = 0u;
+    bool                         gpu_tlas_last_has_skinned = false;
+    size_t                       gpu_tlas_last_pose_count = 0u;
+    uint32_t                     gpu_tlas_last_pose_instances = 0u;
+    float                        gpu_tlas_last_pose_alpha = 0.0f;
+    bool                         gpu_tlas_last_do_prune = false;
+    float                        gpu_tlas_last_prune_dist = 0.0f;
+    float                        gpu_tlas_last_cam_pos[3] = {};
     uint32_t                     gpu_tlas_refit_streak = 0u;
     uint32_t                     blas_built_total_cache = 0u;
     uint32_t                     blas_compacted_total_cache = 0u;
@@ -393,7 +420,7 @@ bool rebuild_rt_trace_binding_set(RhiContext &ctx, Phase5RtState &rt) {
     if (!rt.bs_rt_trace) return false;
 
     // Rebuild ReSTIR DI & ReSTIR GI binding sets (depend on TLAS + cluster + mega-buffers)
-    if (rt.bl_restir_di && rt.restir_di_buf[0] && rt.restir_di_buf[1] && rt.restir_di_tmp_buf && rt.restir_di_tex) {
+    if (rt.bl_restir_di_temp && rt.bl_restir_di_spat && rt.restir_di_buf[0] && rt.restir_di_buf[1] && rt.restir_di_tmp_buf && rt.restir_di_tex) {
         for (uint32_t p = 0u; p < 2u; ++p) {
             uint32_t prev = p ^ 1u;
             nvrhi::BindingSetDesc bdt;
@@ -411,29 +438,23 @@ bool rebuild_rt_trace_binding_set(RhiContext &ctx, Phase5RtState &rt) {
             bdt.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, rt.restir_di_buf[prev]));
             bdt.addItem(nvrhi::BindingSetItem::Sampler(0, sc.lin_sampler));
             bdt.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, rt.restir_di_tmp_buf));
-            bdt.addItem(nvrhi::BindingSetItem::Texture_UAV(1, rt.restir_di_tex));
-            rt.bs_restir_di_temp[p] = ctx.device->createBindingSet(bdt, rt.bl_restir_di);
+            rt.bs_restir_di_temp[p] = ctx.device->createBindingSet(bdt, rt.bl_restir_di_temp);
 
             nvrhi::BindingSetDesc bds;
             bds.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
             bds.addItem(nvrhi::BindingSetItem::ConstantBuffer(1, rt.rt_cb));
-            bds.addItem(nvrhi::BindingSetItem::ConstantBuffer(2, lcb));
             bds.addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(0, rt.tlas));
             bds.addItem(nvrhi::BindingSetItem::Texture_SRV(1, sc.linear_depth_tex));
             bds.addItem(nvrhi::BindingSetItem::Texture_SRV(2, sc.gbuf_nrm_tex));
-            bds.addItem(nvrhi::BindingSetItem::Texture_SRV(3, sc.motion_tex));
-            bds.addItem(nvrhi::BindingSetItem::Texture_SRV(4, rt.rt_depth_hist_tex[prev]));
             bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, sc.lights_buf));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, cl_grid));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, cl_indices));
             bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, rt.restir_di_tmp_buf));
-            bds.addItem(nvrhi::BindingSetItem::Sampler(0, sc.lin_sampler));
             bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, rt.restir_di_buf[p]));
             bds.addItem(nvrhi::BindingSetItem::Texture_UAV(1, rt.restir_di_tex));
-            rt.bs_restir_di_spat[p] = ctx.device->createBindingSet(bds, rt.bl_restir_di);
+            rt.bs_restir_di_spat[p] = ctx.device->createBindingSet(bds, rt.bl_restir_di_spat);
+            if (!rt.bs_restir_di_temp[p] || !rt.bs_restir_di_spat[p]) return false;
         }
     }
-    if (rt.bl_restir_gi && rt.restir_gi_buf[0] && rt.restir_gi_buf[1] && rt.restir_gi_tmp_buf) {
+    if (rt.bl_restir_gi_temp && rt.bl_restir_gi_spat && rt.restir_gi_buf[0] && rt.restir_gi_buf[1] && rt.restir_gi_tmp_buf) {
         for (uint32_t p = 0u; p < 2u; ++p) {
             uint32_t prev = p ^ 1u;
             nvrhi::BindingSetDesc bdt;
@@ -455,8 +476,7 @@ bool rebuild_rt_trace_binding_set(RhiContext &ctx, Phase5RtState &rt) {
             bdt.addItem(nvrhi::BindingSetItem::Sampler(0, sc.lin_sampler));
             bdt.addItem(nvrhi::BindingSetItem::Sampler(1, sc.pbr_sampler));
             bdt.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, rt.restir_gi_tmp_buf));
-            bdt.addItem(nvrhi::BindingSetItem::Texture_UAV(1, rt.rt_gi_raw_tex));
-            rt.bs_restir_gi_temp[p] = ctx.device->createBindingSet(bdt, rt.bl_restir_gi);
+            rt.bs_restir_gi_temp[p] = ctx.device->createBindingSet(bdt, rt.bl_restir_gi_temp);
 
             nvrhi::BindingSetDesc bds;
             bds.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
@@ -464,21 +484,11 @@ bool rebuild_rt_trace_binding_set(RhiContext &ctx, Phase5RtState &rt) {
             bds.addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(0, rt.tlas));
             bds.addItem(nvrhi::BindingSetItem::Texture_SRV(1, sc.linear_depth_tex));
             bds.addItem(nvrhi::BindingSetItem::Texture_SRV(2, sc.gbuf_nrm_tex));
-            bds.addItem(nvrhi::BindingSetItem::Texture_SRV(3, sc.motion_tex));
-            bds.addItem(nvrhi::BindingSetItem::Texture_SRV(4, rt.rt_depth_hist_tex[prev]));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, sc.instance_buf));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, sc.draw_meta_buf));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, rt.rt_mesh_info_buf));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, sc.mega_vb_rigid.buf));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(9, sc.mega_vb_pbr.buf));
-            bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(10, sc.mega_ib.buf));
-            bds.addItem(nvrhi::BindingSetItem::Texture_SRV(11, sc.env_pmrem));
             bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(12, rt.restir_gi_tmp_buf));
-            bds.addItem(nvrhi::BindingSetItem::Sampler(0, sc.lin_sampler));
-            bds.addItem(nvrhi::BindingSetItem::Sampler(1, sc.pbr_sampler));
             bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, rt.restir_gi_buf[p]));
             bds.addItem(nvrhi::BindingSetItem::Texture_UAV(1, rt.rt_gi_raw_tex));
-            rt.bs_restir_gi_spat[p] = ctx.device->createBindingSet(bds, rt.bl_restir_gi);
+            rt.bs_restir_gi_spat[p] = ctx.device->createBindingSet(bds, rt.bl_restir_gi_spat);
+            if (!rt.bs_restir_gi_temp[p] || !rt.bs_restir_gi_spat[p]) return false;
         }
     }
     if (rt.bl_pathtrace && rt.pt_cb && rt.pt_accum_tex && sc.hdr_tex) {
@@ -549,7 +559,7 @@ bool rebuild_rt_resolution_targets(RhiContext &ctx, Phase5RtState &rt, uint32_t 
     };
     rt.restir_di_buf[0]  = make_res_sb(sizeof(GpuRestirDiReservoir), "Phase6_RestirDiBuf0");
     rt.restir_di_buf[1]  = make_res_sb(sizeof(GpuRestirDiReservoir), "Phase6_RestirDiBuf1");
-    rt.restir_di_tmp_buf = make_res_sb(sizeof(GpuRestirDiReservoir), "Phase6_RestirDiTmp");
+    rt.restir_di_tmp_buf = make_res_sb(sizeof(GpuRestirDiTmpReservoir), "Phase6_RestirDiTmp");
     rt.restir_gi_buf[0]  = make_res_sb(sizeof(GpuRestirGiReservoir), "Phase6_RestirGiBuf0");
     rt.restir_gi_buf[1]  = make_res_sb(sizeof(GpuRestirGiReservoir), "Phase6_RestirGiBuf1");
     rt.restir_gi_tmp_buf = make_res_sb(sizeof(GpuRestirGiReservoir), "Phase6_RestirGiTmp");
@@ -649,11 +659,11 @@ bool rebuild_rt_resolution_targets(RhiContext &ctx, Phase5RtState &rt, uint32_t 
     rt.bs_rt_atrous_tmp_to_den = make_atrous_bs(rt.rt_atrous_cb[1], rt.rt_atrous_tmp_tex, rt.rt_denoised_tex);
     rt.bs_rt_atrous_den_to_tmp = make_atrous_bs(rt.rt_atrous_cb[2], rt.rt_denoised_tex, rt.rt_atrous_tmp_tex);
 
-    for (uint32_t p = 0u; p < 2u; ++p) {
+    auto make_composite_bs = [&](uint32_t p, nvrhi::ITexture *reflection_shadow) {
         nvrhi::BindingSetDesc bd;
         bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
         bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(1, rt.rt_cb));
-        bd.addItem(nvrhi::BindingSetItem::Texture_SRV(0, rt.rt_denoised_tex));
+        bd.addItem(nvrhi::BindingSetItem::Texture_SRV(0, reflection_shadow));
         bd.addItem(nvrhi::BindingSetItem::Texture_SRV(1, sc.linear_depth_tex));
         bd.addItem(nvrhi::BindingSetItem::Texture_SRV(2, sc.gbuf_nrm_tex));
         bd.addItem(nvrhi::BindingSetItem::Texture_SRV(3, rt.rt_gi_hist_tex[p]));
@@ -661,8 +671,12 @@ bool rebuild_rt_resolution_targets(RhiContext &ctx, Phase5RtState &rt, uint32_t 
         bd.addItem(nvrhi::BindingSetItem::Texture_SRV(5, rt.restir_di_tex));
         bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.lin_sampler));
         bd.addItem(nvrhi::BindingSetItem::Texture_UAV(0, sc.hdr_tex));
-        rt.bs_rt_composite[p] = ctx.device->createBindingSet(bd, rt.bl_rt_composite);
-        if (!rt.bs_rt_composite[p]) return false;
+        return ctx.device->createBindingSet(bd, rt.bl_rt_composite);
+    };
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        rt.bs_rt_composite[p] = make_composite_bs(p, rt.rt_denoised_tex);
+        rt.bs_rt_composite_raw[p] = make_composite_bs(p, rt.rt_hist_tex[p]);
+        if (!rt.bs_rt_composite[p] || !rt.bs_rt_composite_raw[p]) return false;
     }
 
     if (!rt.bs_rt_atrous_h0_to_tmp || !rt.bs_rt_atrous_h1_to_tmp ||
@@ -671,10 +685,10 @@ bool rebuild_rt_resolution_targets(RhiContext &ctx, Phase5RtState &rt, uint32_t 
         return false;
     }
 
-    // Refresh post binding sets so rt_dbg_tex (t10) points at the newly allocated rt_denoised_tex!
+    // Post debug views 8/9 must sample the composite's t0 source at t10, even without A-Trous.
     if (sc.bl_post && sc.hdr_tex && sc.upscaled_hdr_tex && sc.bloom_up_tex[0] && sc.gtao_blur_tex &&
         sc.motion_tex && sc.linear_depth_tex && sc.reactive_tex) {
-        auto build_post_bs = [&](nvrhi::ITexture *src_hdr) {
+        auto build_post_bs = [&](nvrhi::ITexture *src_hdr, nvrhi::ITexture *rt_debug) {
             nvrhi::BindingSetDesc bd;
             bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
             bd.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)));
@@ -687,11 +701,19 @@ bool rebuild_rt_resolution_targets(RhiContext &ctx, Phase5RtState &rt, uint32_t 
             bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, sc.auto_exp_buf));
             bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.lin_sampler));
             if (sc.p4) populate_phase4_post_bindings(sc, bd);
-            populate_phase5_post_bindings(sc, bd);
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(10, rt_debug));
             return ctx.device->createBindingSet(bd, sc.bl_post);
         };
-        sc.bs_post          = build_post_bs(sc.hdr_tex);
-        sc.bs_post_upscaled = build_post_bs(sc.upscaled_hdr_tex);
+        auto build_post_pair = [&](Phase5RtState::PostBindings &pair, nvrhi::ITexture *rt_debug) {
+            pair.native = build_post_bs(sc.hdr_tex, rt_debug);
+            pair.upscaled = build_post_bs(sc.upscaled_hdr_tex, rt_debug);
+            return pair.native && pair.upscaled;
+        };
+        if (!build_post_pair(rt.post_filtered, rt.rt_denoised_tex) ||
+            !build_post_pair(rt.post_raw[0], rt.rt_hist_tex[0]) ||
+            !build_post_pair(rt.post_raw[1], rt.rt_hist_tex[1])) return false;
+        sc.bs_post = rt.post_filtered.native;
+        sc.bs_post_upscaled = rt.post_filtered.upscaled;
     }
 
     return rebuild_rt_trace_binding_set(ctx, rt);
@@ -956,10 +978,23 @@ bool init_phase5_rt(RhiContext &ctx) {
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8));
         ld.addItem(nvrhi::BindingLayoutItem::Sampler(0));
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
+        rt->bl_restir_di_temp = ctx.device->createBindingLayout(ld);
+        add_rt_cs(rt->pso_restir_di_temp, rt->cs_restir_di_temp, { rt->bl_restir_di_temp });
+    }
+    {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::Compute;
+        ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0));
+        ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(1));
+        ld.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(0));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
-        rt->bl_restir_di = ctx.device->createBindingLayout(ld);
-        add_rt_cs(rt->pso_restir_di_temp, rt->cs_restir_di_temp, { rt->bl_restir_di });
-        add_rt_cs(rt->pso_restir_di_spat, rt->cs_restir_di_spat, { rt->bl_restir_di });
+        rt->bl_restir_di_spat = ctx.device->createBindingLayout(ld);
+        add_rt_cs(rt->pso_restir_di_spat, rt->cs_restir_di_spat, { rt->bl_restir_di_spat });
     }
     // Phase 6.2 ReSTIR GI Binding Layout & Pipelines
     {
@@ -983,10 +1018,22 @@ bool init_phase5_rt(RhiContext &ctx) {
         ld.addItem(nvrhi::BindingLayoutItem::Sampler(0));
         ld.addItem(nvrhi::BindingLayoutItem::Sampler(1));
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
+        rt->bl_restir_gi_temp = ctx.device->createBindingLayout(ld);
+        add_rt_cs(rt->pso_restir_gi_temp, rt->cs_restir_gi_temp, { rt->bl_restir_gi_temp, sc.bl_bindless });
+    }
+    {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::Compute;
+        ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0));
+        ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(1));
+        ld.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(0));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(12));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
-        rt->bl_restir_gi = ctx.device->createBindingLayout(ld);
-        add_rt_cs(rt->pso_restir_gi_temp, rt->cs_restir_gi_temp, { rt->bl_restir_gi, sc.bl_bindless });
-        add_rt_cs(rt->pso_restir_gi_spat, rt->cs_restir_gi_spat, { rt->bl_restir_gi, sc.bl_bindless });
+        rt->bl_restir_gi_spat = ctx.device->createBindingLayout(ld);
+        add_rt_cs(rt->pso_restir_gi_spat, rt->cs_restir_gi_spat, { rt->bl_restir_gi_spat });
     }
     // Phase 6.5 Progressive Path Tracer Binding Layout & Pipeline
     {
@@ -1251,6 +1298,7 @@ bool build_rt_tlas_and_blases(
         }
         rt.trace_bs_dirty = true;
         rt.mesh_info_dirty = true;
+        rt.blas_meta_dirty = true;
         rt.static_tlas_valid = false;
         rt.static_tlas_complete = false;
         sc.rt_blas_all_dirty = false;
@@ -1304,8 +1352,13 @@ bool build_rt_tlas_and_blases(
         const bool fast_free_refit =
             is_free_frame &&
             rt.gpu_tlas_built_once &&
-            !rt.blas_meta_dirty &&
-            (rt.gpu_tlas_last_count == num_tlas);
+            !rt.blas_meta_dirty && !rt.gpu_tlas_last_has_skinned &&
+            rt.gpu_tlas_last_count == num_tlas &&
+            rt.gpu_tlas_last_n_static == n_static && rt.gpu_tlas_last_n_dyn == n_dyn &&
+            rt.gpu_tlas_last_scan_m == scan_m && rt.gpu_tlas_last_mesh_epoch == sc.mesh_meta_epoch &&
+            rt.gpu_tlas_last_blas_epoch == rt.blas_epoch &&
+            rt.gpu_tlas_last_pose_count == sc.pose_snap_count &&
+            rt.gpu_tlas_last_pose_instances == sc.phase14_stats.gpu_interp_instances;
         if (fast_free_refit) {
             topo_hash = rt.gpu_tlas_last_topo_hash;
             any_valid_blas = true;
@@ -1385,6 +1438,7 @@ bool build_rt_tlas_and_blases(
             }
         }
         } // end !fast_free_refit
+        rt.gpu_tlas_last_has_skinned = has_active_skinned;
         if (did_new_static_blas) {
             cmd->compactBottomLevelAccelStructs();
         }
@@ -1442,8 +1496,33 @@ bool build_rt_tlas_and_blases(
                         }
                     }
                 }
-                cmd->clearBufferUInt(rt.gpu_tlas_stats_buf, 0u);
             }
+
+            auto finish_gpu_tlas = [&]() {
+                rt.diag_frame = sc.frame_index;
+                rt.diag_tlas_n = rt.gpu_tlas_last_active ? rt.gpu_tlas_last_active : static_cast<uint32_t>(num_tlas);
+                rt.diag_built_static = rt.diag_built_skinned = rt.diag_refits = 0u;
+                out_pruned = rt.gpu_tlas_last_pruned;
+                rt.last_pruned_count = out_pruned;
+                sc.phase14_stats.gpu_tlas_active = 1u;
+                return (!rt.trace_bs_dirty && rt.bs_rt_trace) || rebuild_rt_trace_binding_set(ctx, rt);
+            };
+
+            // Free frames retain the committed instance data. Only interpolated poses and
+            // distance masks can change without a topology/metadata change. Compare against
+            // the last actual build, never against a previously skipped frame.
+            if (fast_free_refit && do_prune == rt.gpu_tlas_last_do_prune &&
+                (sc.pose_snap_count == 0u || std::fabs(sc.phase14_stats.gpu_interp_alpha - rt.gpu_tlas_last_pose_alpha) < 1e-6f)) {
+                const float dx = sp.base.cam_pos[0] - rt.gpu_tlas_last_cam_pos[0];
+                const float dy = sp.base.cam_pos[1] - rt.gpu_tlas_last_cam_pos[1];
+                const float dz = sp.base.cam_pos[2] - rt.gpu_tlas_last_cam_pos[2];
+                if (!do_prune || (std::fabs(eff_prune_d - rt.gpu_tlas_last_prune_dist) < 1e-4f &&
+                                  dx * dx + dy * dy + dz * dz < 1e-4f)) {
+                    return finish_gpu_tlas();
+                }
+            }
+
+            if (sample_tlas_stats) cmd->clearBufferUInt(rt.gpu_tlas_stats_buf, 0u);
             {
                 TlasBuildPushCpu pc = {};
                 pc.cam_pos_prune[0] = sp.base.cam_pos[0];
@@ -1452,7 +1531,7 @@ bool build_rt_tlas_and_blases(
                 pc.cam_pos_prune[3] = do_prune ? eff_prune_d : 0.0f;
                 pc.instance_count   = static_cast<uint32_t>(num_tlas);
                 pc.max_meshes       = static_cast<uint32_t>(std::max<size_t>(scan_m, 1u));
-                pc.flags            = do_prune ? 1u : 0u;
+                pc.flags            = (do_prune ? 1u : 0u) | (sample_tlas_stats ? 2u : 0u);
                 pc.pad0             = 0u;
 
                 nvrhi::ComputeState cs;
@@ -1478,12 +1557,11 @@ bool build_rt_tlas_and_blases(
             const uint32_t refit_interval = std::clamp<uint32_t>(
                 sc.phase14_cfg.tlas_refit_interval ? sc.phase14_cfg.tlas_refit_interval : 32u, 1u, 256u);
             const bool can_refit =
-                is_free_frame &&
-                rt.gpu_tlas_built_once &&
-                (rt.gpu_tlas_last_count == num_tlas) &&
-                (rt.gpu_tlas_last_topo_hash == topo_hash) &&
-                (rt.gpu_tlas_last_blas_epoch == rt.blas_epoch) &&
-                (rt.gpu_tlas_refit_streak < refit_interval);
+                is_free_frame && rt.gpu_tlas_built_once &&
+                rt.gpu_tlas_last_count == num_tlas && rt.gpu_tlas_last_scan_m == scan_m &&
+                rt.gpu_tlas_last_pose_instances == sc.phase14_stats.gpu_interp_instances &&
+                rt.gpu_tlas_last_topo_hash == topo_hash && rt.gpu_tlas_last_blas_epoch == rt.blas_epoch &&
+                rt.gpu_tlas_refit_streak < refit_interval;
 
             auto build_flags =
                 nvrhi::rt::AccelStructBuildFlags::AllowUpdate |
@@ -1504,20 +1582,17 @@ bool build_rt_tlas_and_blases(
             rt.gpu_tlas_last_count      = num_tlas;
             rt.gpu_tlas_last_topo_hash  = topo_hash;
             rt.gpu_tlas_last_blas_epoch = rt.blas_epoch;
-            rt.diag_frame               = sc.frame_index;
-            rt.diag_tlas_n              = rt.gpu_tlas_last_active ? rt.gpu_tlas_last_active : static_cast<uint32_t>(num_tlas);
-            rt.diag_built_static        = 0u;
-            rt.diag_built_skinned       = 0u;
-            rt.diag_refits              = 0u;
-            out_refits                  = 0u;
-            out_pruned                  = rt.gpu_tlas_last_pruned;
-            rt.last_pruned_count        = out_pruned;
-            sc.phase14_stats.gpu_tlas_active = 1u;
-
-            if (rt.trace_bs_dirty || !rt.bs_rt_trace) {
-                if (!rebuild_rt_trace_binding_set(ctx, rt)) return false;
-            }
-            return true;
+            rt.gpu_tlas_last_mesh_epoch = sc.mesh_meta_epoch;
+            rt.gpu_tlas_last_scan_m = scan_m;
+            rt.gpu_tlas_last_n_static = n_static;
+            rt.gpu_tlas_last_n_dyn = n_dyn;
+            rt.gpu_tlas_last_pose_count = sc.pose_snap_count;
+            rt.gpu_tlas_last_pose_instances = sc.phase14_stats.gpu_interp_instances;
+            rt.gpu_tlas_last_pose_alpha = sc.phase14_stats.gpu_interp_alpha;
+            rt.gpu_tlas_last_do_prune = do_prune;
+            rt.gpu_tlas_last_prune_dist = eff_prune_d;
+            std::memcpy(rt.gpu_tlas_last_cam_pos, sp.base.cam_pos, sizeof(rt.gpu_tlas_last_cam_pos));
+            return finish_gpu_tlas();
         }
         // On free-running frames with active skinned meshes (e.g. animated characters where dynamic CPU arrays are not re-sent),
         // reuse the live TLAS built on the latest commit frame (0 CPU build cost, continuous RT reflections/shadows/GI!).
@@ -1529,9 +1604,13 @@ bool build_rt_tlas_and_blases(
             }
             return true;
         }
-        // If GPU pose interpolation is active (so dyn_instances == nullptr) and we just built brand-new BLASes
-        // on this single load frame, skip RT for this single frame so frame+1 traces cleanly with valid BLASes!
-        if (gpu_interp_active && !dyn_instances && n_dyn > 0u) {
+        // If GPU pose interpolation is active on a free frame (no CPU dynamic array) and we couldn't run GPU TLAS
+        // (e.g. brand-new BLASes on a load frame), skip RT for this single frame so frame+1 traces cleanly.
+        const size_t n_poses_avail = std::min<size_t>(
+            static_cast<size_t>(sc.phase14_stats.gpu_interp_instances),
+            std::min(sc.pose_curr_cpu.size(), n_dyn));
+        const size_t n_reg_dyn_need = n_dyn - n_poses_avail;
+        if (gpu_interp_active && (is_free_frame || (!dyn_instances && n_reg_dyn_need > 0u))) {
             rt.gpu_tlas_built_once = false;
             rt.gpu_tlas_refit_streak = 0u;
             return false;
@@ -1820,9 +1899,49 @@ bool build_rt_tlas_and_blases(
 
     bool dummy_pending = false;
     uint32_t dyn_pruned = 0u;
-    if (n_dyn > 0u && dyn_instances) {
-        for (size_t i = 0u; i < n_dyn && rt.tlas_inst_scratch.size() < actual_cap; ++i) {
+    const size_t n_poses_rt = std::min<size_t>(
+        static_cast<size_t>(sc.phase14_stats.gpu_interp_instances),
+        std::min(sc.pose_curr_cpu.size(), n_dyn));
+    const size_t n_reg_dyn_rt = n_dyn - n_poses_rt;
+    if (n_reg_dyn_rt > 0u && dyn_instances) {
+        for (size_t i = 0u; i < n_reg_dyn_rt && rt.tlas_inst_scratch.size() < actual_cap; ++i) {
             process_instance(dyn_instances[i], n_static + i, dummy_pending, dyn_pruned);
+            if (!rt.hw_supported) return false;
+        }
+    }
+    if (n_poses_rt > 0u) {
+        const auto &pose_src = (sc.phase14_stats.gpu_interp_alpha < 0.5f && sc.pose_prev_cpu.size() >= n_poses_rt)
+            ? sc.pose_prev_cpu
+            : sc.pose_curr_cpu;
+        for (size_t pi = 0u; pi < n_poses_rt && rt.tlas_inst_scratch.size() < actual_cap; ++pi) {
+            const auto &ps = pose_src[pi];
+            const float qlen2 = ps.quat[0]*ps.quat[0] + ps.quat[1]*ps.quat[1] + ps.quat[2]*ps.quat[2] + ps.quat[3]*ps.quat[3];
+            const float inv_q = (qlen2 > 1e-8f) ? (1.0f / std::sqrt(qlen2)) : 0.0f;
+            const float qx = (inv_q > 0.0f) ? ps.quat[0] * inv_q : 0.0f;
+            const float qy = (inv_q > 0.0f) ? ps.quat[1] * inv_q : 0.0f;
+            const float qz = (inv_q > 0.0f) ? ps.quat[2] * inv_q : 0.0f;
+            const float qw = (inv_q > 0.0f) ? ps.quat[3] * inv_q : 1.0f;
+            const float x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+            const float xx = qx * x2, xy = qx * y2, xz = qx * z2;
+            const float yy = qy * y2, yz = qy * z2, zz = qz * z2;
+            const float wx = qw * x2, wy = qw * y2, wz = qw * z2;
+            TrRhiInstance inst = {};
+            inst.model[0]  = (1.0f - (yy + zz)) * ps.scale[0];
+            inst.model[1]  = (xy + wz) * ps.scale[0];
+            inst.model[2]  = (xz - wy) * ps.scale[0];
+            inst.model[4]  = (xy - wz) * ps.scale[1];
+            inst.model[5]  = (1.0f - (xx + zz)) * ps.scale[1];
+            inst.model[6]  = (yz + wx) * ps.scale[1];
+            inst.model[8]  = (xz + wy) * ps.scale[2];
+            inst.model[9]  = (yz - wx) * ps.scale[2];
+            inst.model[10] = (1.0f - (xx + yy)) * ps.scale[2];
+            inst.model[12] = ps.pos[0];
+            inst.model[13] = ps.pos[1];
+            inst.model[14] = ps.pos[2];
+            inst.model[15] = 1.0f;
+            inst.mat_meta[2] = static_cast<float>(ps.mesh_slot);
+            inst.mat_meta[3] = static_cast<float>(ps.flags_skin);
+            process_instance(inst, n_static + n_reg_dyn_rt + pi, dummy_pending, dyn_pruned);
             if (!rt.hw_supported) return false;
         }
     }
@@ -1974,9 +2093,16 @@ void encode_phase5_rt_passes(
     const bool use_restir_di = (sc.phase6_cfg.restir_di_enabled != 0u) && ((sp.base.feature_flags & TR_RHI_FEAT_RESTIR_DI) != 0u) && (sp.base.light_count > 0u);
     const bool use_restir_gi = use_rt_gi && (sc.phase6_cfg.restir_gi_enabled != 0u) && ((sp.base.feature_flags & TR_RHI_FEAT_RESTIR_GI) != 0u);
     const bool any_rt = use_rt_refl || use_rt_shadows || use_rt_gi || use_restir_di;
-    if (!any_rt || !sc.p5_rt) return;
+    if (!sc.p5_rt) return;
 
     auto &rt = *sc.p5_rt;
+    // A skipped commit may replace instance data. A newly staged pose pair can also
+    // have identical counts/alpha: set_sim_pose_snapshots invalidates the draw lists
+    // until the alpha pass (after RT), whereas pose_snap_dirty is consumed before RT.
+    if ((!is_free_frame && !any_rt) || (is_free_frame && sc.pose_snap_count && !sc.cached_alpha_lists_valid)) {
+        rt.gpu_tlas_built_once = false;
+    }
+    if (!any_rt) return;
     st.hw_supported = rt.hw_supported ? 1u : 0u;
     if (!rt.hw_supported) {
         st.fallback_active = 1u;
@@ -2004,7 +2130,7 @@ void encode_phase5_rt_passes(
         // at ~90-105 Hz (3x sim rate!) and composite the freshly denoised RT buffer at full display refresh rate!
         nvrhi::ComputeState cs;
         cs.pipeline = rt.pso_rt_composite;
-        cs.bindings = { rt.bs_rt_composite[prev_h] };
+        cs.bindings = { rt.last_composite_raw ? rt.bs_rt_composite_raw[prev_h] : rt.bs_rt_composite[prev_h] };
         cmd->setComputeState(cs);
         cmd->dispatch((sc.render_w + 7u) / 8u, (sc.render_h + 7u) / 8u, 1u);
 
@@ -2115,7 +2241,7 @@ void encode_phase5_rt_passes(
         cmd->dispatch(tg_x, tg_y, 1u);
 
         cs.pipeline = rt.pso_restir_gi_spat;
-        cs.bindings = { rt.bs_restir_gi_spat[cur_h], sc.bindless_table };
+        cs.bindings = { rt.bs_restir_gi_spat[cur_h] };
         cmd->setComputeState(cs);
         cmd->dispatch(tg_x, tg_y, 1u);
 
@@ -2141,9 +2267,7 @@ void encode_phase5_rt_passes(
     sc.nextgen_stats.rt_water_active              = use_rt_water ? 1u : 0u;
     sc.nextgen_stats.rt_clustered_lights_active   = ((sp.base.feature_flags & TR_RHI_FEAT_CLUSTERED_LIGHTS) != 0u) ? 1u : 0u;
     sc.nextgen_stats.rt_skinned_hit_shading_active = 1u;
-    if (dp == 0u) {
-        cmd->copyTexture(rt.rt_denoised_tex, nvrhi::TextureSlice(), rt.rt_hist_tex[cur_h], nvrhi::TextureSlice());
-    } else if (dp == 1u) {
+    if (dp == 1u) {
         GpuRtParams p0 = rtp; p0.rt_aux[0] = 1u;
         cmd->writeBuffer(rt.rt_atrous_cb[0], &p0, sizeof(p0));
         nvrhi::ComputeState cs;
@@ -2165,7 +2289,7 @@ void encode_phase5_rt_passes(
         cs.bindings = { rt.bs_rt_atrous_tmp_to_den };
         cmd->setComputeState(cs);
         cmd->dispatch(tg_x, tg_y, 1u);
-    } else {
+    } else if (dp == 3u) {
         GpuRtParams p0 = rtp; p0.rt_aux[0] = 1u;
         GpuRtParams p1 = rtp; p1.rt_aux[0] = 2u;
         GpuRtParams p2 = rtp; p2.rt_aux[0] = 4u;
@@ -2191,11 +2315,17 @@ void encode_phase5_rt_passes(
     {
         nvrhi::ComputeState cs;
         cs.pipeline = rt.pso_rt_composite;
-        cs.bindings = { rt.bs_rt_composite[cur_h] };
+        cs.bindings = { dp == 0u ? rt.bs_rt_composite_raw[cur_h] : rt.bs_rt_composite[cur_h] };
         cmd->setComputeState(cs);
         cmd->dispatch((sc.render_w + 7u) / 8u, (sc.render_h + 7u) / 8u, 1u);
     }
 
+    rt.last_composite_raw = dp == 0u;
+    const auto &post = rt.last_composite_raw ? rt.post_raw[cur_h] : rt.post_filtered;
+    if (post.native && sc.bs_post.Get() != post.native.Get()) {
+        sc.bs_post = post.native;
+        sc.bs_post_upscaled = post.upscaled;
+    }
     rt.hist_idx ^= 1u;
     rt.hist_reset_pending = false;
     sc.rt_cfg.reset_history = 0u;

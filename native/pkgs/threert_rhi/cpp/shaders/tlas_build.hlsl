@@ -25,7 +25,7 @@ struct TlasBuildPush {
     float4 cam_pos_prune; // xyz = camera world pos, w = effective prune distance (0 = disabled)
     uint   instance_count;
     uint   max_meshes;
-    uint   flags;         // bit0 = do_prune
+    uint   flags;         // bit0 = do_prune, bit1 = sample stats
     uint   pad0;
 };
 #ifdef __spirv__
@@ -39,7 +39,7 @@ StructuredBuffer<GpuBlasMeta>           blas_metas_in  : register(t1);
 RWStructuredBuffer<GpuTlasInstanceDesc> tlas_descs_out : register(u0);
 RWStructuredBuffer<uint>                tlas_stats_out : register(u1); // [0] = pruned_count, [1] = active_count
 
-static const uint kTerrainFlag = 4u;
+static const uint kTerrainFlag = 128u; // TR_RHI_PBR_FLAG_TERRAIN_SPLAT
 
 [numthreads(64, 1, 1)]
 void cs_tlas_build(uint3 dtid : SV_DispatchThreadID) {
@@ -108,14 +108,11 @@ void cs_tlas_build(uint3 dtid : SV_DispatchThreadID) {
             (wr < 4.20 && d2 > pd * pd) ||
             (wr < 9.00 && d2 > pd_far * pd_far)) {
             mask = 0x00u;
-            uint prev_p = 0u;
-            InterlockedAdd(tlas_stats_out[0], 1u, prev_p);
         }
     }
 
-    if (mask != 0u) {
-        uint prev_a = 0u;
-        InterlockedAdd(tlas_stats_out[1], 1u, prev_a);
+    if ((tlas_push.flags & 2u) != 0u) {
+        InterlockedAdd(tlas_stats_out[mask != 0u ? 1u : 0u], 1u);
     }
 
     // Keeping valid blas_va while toggling InstanceMask (0x00 <-> 0xFF) is 100% legal for DXR PerformUpdate refits!

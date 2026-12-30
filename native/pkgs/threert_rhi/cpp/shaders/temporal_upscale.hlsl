@@ -119,18 +119,20 @@ float3 sample_history_catmull_rom(float2 uv, float2 tex_size) {
     return max(res, float3(0.0, 0.0, 0.0));
 }
 
-[numthreads(8, 8, 1)]
-void cs_taau(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= display_w || tid.y >= display_h) return;
+groupshared float3 taau_color_tile[100];
+groupshared float  taau_depth_tile[100];
+groupshared float  taau_react_tile[100];
 
-    float2 disp_sz = float2(float(display_w), float(display_h));
-    float2 rend_sz = float2(float(render_w),  float(render_h));
-    float2 uv = (float2(tid.xy) + 0.5) / disp_sz;
+struct TaauNeighborhood {
+    float3 m1, m2, c_min, c_max;
+    float3 spatial_accum;
+    float spatial_wsum;
+    int2 best_coord;
+    float max_reactive;
+};
 
-    // Map display pixel to render pixel space (unjittered sample center)
-    float2 r_pos = uv * rend_sz - 0.5;
-    int2 r_center = clamp(int2(floor(r_pos + 0.5)), int2(0, 0), int2(int(render_w) - 1, int(render_h) - 1));
-
+TaauNeighborhood gather_taau(float2 r_pos, int2 r_center, int2 tile_center, bool use_tile) {
+    int2 hi = int2(render_w, render_h) - 1;
     // 1. 3x3 neighborhood stats in compressed YCoCg + closest-depth velocity dilation + Lanczos-like spatial reconstruction
     float3 m1 = float3(0.0, 0.0, 0.0);
     float3 m2 = float3(0.0, 0.0, 0.0);
@@ -147,9 +149,20 @@ void cs_taau(uint3 tid : SV_DispatchThreadID) {
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 p = clamp(r_center + int2(dx, dy), int2(0, 0), int2(int(render_w) - 1, int(render_h) - 1));
-            float3 raw_c = safe_hdr3(taau_curr_hdr.Load(int3(p, 0)).rgb, 64.0);
-            float3 comp  = hdr_compress(raw_c);
+            // Keep the clamped render coordinate for both Gaussian weights and MV dilation.
+            int2 p = clamp(r_center + int2(dx, dy), 0, hi);
+            float3 comp;
+            float d, react;
+            if (use_tile) {
+                int tap = (tile_center.y + dy) * 10 + tile_center.x + dx;
+                comp = taau_color_tile[tap];
+                d = taau_depth_tile[tap];
+                react = taau_react_tile[tap];
+            } else {
+                comp = hdr_compress(safe_hdr3(taau_curr_hdr.Load(int3(p, 0)).rgb, 64.0));
+                d = taau_depth.Load(int3(p, 0));
+                react = taau_reactive.Load(int3(p, 0));
+            }
             float3 ycc   = rgb_to_ycocg(comp);
             m1 += ycc;
             m2 += ycc * ycc;
@@ -165,18 +178,54 @@ void cs_taau(uint3 tid : SV_DispatchThreadID) {
             spatial_accum += comp * w;
             spatial_wsum  += w;
 
-            float d = taau_depth.Load(int3(p, 0));
             if (d < best_depth) {
                 best_depth = d;
                 best_coord = p;
             }
-            float react = taau_reactive.Load(int3(p, 0));
             max_reactive = max(max_reactive, react);
         }
     }
 
-    float3 curr_comp = (spatial_wsum > 1e-5)
-        ? (spatial_accum / spatial_wsum)
+    TaauNeighborhood result = { m1, m2, c_min, c_max, spatial_accum, spatial_wsum, best_coord, max_reactive };
+    return result;
+}
+
+[numthreads(8, 8, 1)]
+void cs_taau(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
+    float2 disp_sz = float2(float(display_w), float(display_h));
+    float2 rend_sz = float2(float(render_w),  float(render_h));
+    int2 hi = int2(render_w, render_h) - 1;
+    bool tiled = render_w <= display_w && render_h <= display_h;
+    int2 base_r = 0;
+    if (tiled) {
+        // The eight display samples span at most eight render texels per axis.
+        float2 first_uv = (float2(gid.xy * 8u) + 0.5) / disp_sz;
+        int2 r_min = clamp(int2(floor(first_uv * rend_sz)), 0, hi);
+        base_r = r_min - 1;
+        for (uint i = lane; i < 100u; i += 64u) {
+            int2 p = clamp(base_r + int2(i % 10u, i / 10u), 0, hi);
+            taau_color_tile[i] = hdr_compress(safe_hdr3(taau_curr_hdr.Load(int3(p, 0)).rgb, 64.0));
+            taau_depth_tile[i] = taau_depth.Load(int3(p, 0));
+            taau_react_tile[i] = taau_reactive.Load(int3(p, 0));
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid.x >= display_w || tid.y >= display_h) return;
+
+    // Map display pixel to render pixel space (unjittered sample center)
+    float2 uv = (float2(tid.xy) + 0.5) / disp_sz;
+    float2 r_pos = uv * rend_sz - 0.5;
+    int2 r_center = clamp(int2(floor(r_pos + 0.5)), 0, hi);
+    int2 tile_center = r_center - base_r;
+    // Specialize once per pixel, not once per tap. Downscaling and out-of-halo rounding use direct loads.
+    TaauNeighborhood n;
+    [branch] if (tiled && all(tile_center >= 1) && all(tile_center <= 8)) {
+        n = gather_taau(r_pos, r_center, tile_center, true);
+    } else {
+        n = gather_taau(r_pos, r_center, tile_center, false);
+    }
+    float3 curr_comp = (n.spatial_wsum > 1e-5)
+        ? (n.spatial_accum / n.spatial_wsum)
         : hdr_compress(safe_hdr3(taau_curr_hdr.SampleLevel(taau_lin_samp, uv, 0.0).rgb, 64.0));
 
     if (reset_flag != 0u) {
@@ -185,20 +234,20 @@ void cs_taau(uint3 tid : SV_DispatchThreadID) {
     }
 
     // 2. Reproject history via closest-depth dilated motion vector (prev_uv = curr_uv + mv)
-    float2 mv = taau_mv.Load(int3(best_coord, 0));
+    float2 mv = taau_mv.Load(int3(n.best_coord, 0));
     float2 prev_uv = uv + mv;
     bool offscreen = (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0);
 
     float3 prev_comp = offscreen ? curr_comp : sample_history_catmull_rom(prev_uv, disp_sz);
 
     // 3. YCoCg variance clipping (tightens automatically on reactive VFX/thrusters & fast motion -> zero ghosting!)
-    float3 mean = m1 * (1.0 / 9.0);
-    float3 var  = max(m2 * (1.0 / 9.0) - mean * mean, float3(0.0, 0.0, 0.0));
+    float3 mean = n.m1 * (1.0 / 9.0);
+    float3 var  = max(n.m2 * (1.0 / 9.0) - mean * mean, float3(0.0, 0.0, 0.0));
     float3 sigma = sqrt(var);
     float mv_px = length(mv * disp_sz);
-    float gamma = lerp(1.20, 0.72, saturate(max_reactive * 0.85 + saturate(mv_px * 0.03) * 0.35));
-    float3 box_min = max(c_min, mean - sigma * gamma);
-    float3 box_max = min(c_max, mean + sigma * gamma);
+    float gamma = lerp(1.20, 0.72, saturate(n.max_reactive * 0.85 + saturate(mv_px * 0.03) * 0.35));
+    float3 box_min = max(n.c_min, mean - sigma * gamma);
+    float3 box_max = min(n.c_max, mean + sigma * gamma);
 
     float3 prev_ycc = rgb_to_ycocg(prev_comp);
     float3 clipped_ycc = clip_aabb(box_min, box_max, prev_ycc);
@@ -209,7 +258,7 @@ void cs_taau(uint3 tid : SV_DispatchThreadID) {
     float base_alpha = clamp(0.11 / scale_ratio, 0.055, 0.14);
     float clip_dist = length(prev_ycc - clipped_ycc);
     float disocc = smoothstep(0.02, 0.18, clip_dist) * 0.25;
-    float alpha = offscreen ? 1.0 : saturate(max(base_alpha + disocc, max_reactive * 0.82));
+    float alpha = offscreen ? 1.0 : saturate(max(base_alpha + disocc, n.max_reactive * 0.82));
 
     float3 resolved_comp = lerp(clipped_comp, curr_comp, alpha);
     float3 resolved_hdr = safe_hdr3(hdr_decompress(resolved_comp), 64.0);

@@ -364,7 +364,7 @@ uint32_t tr_rhi_upload_rgba_as_bc7_bindless(
     const uint8_t *rgba,
     size_t rgba_len)
 {
-    if (!handle || !rgba || width == 0u || height == 0u) return 0u;
+    if (!handle || !rgba || width == 0u || height == 0u || width > 16384u || height > 16384u) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->scene) return 0u;
     auto &sc = *ctx->scene;

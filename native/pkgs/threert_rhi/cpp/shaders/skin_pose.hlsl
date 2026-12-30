@@ -104,7 +104,8 @@ RWStructuredBuffer<Mat4Cols> g_prev_skin_mats : register(u1);
 groupshared Mat4Cols gs_local[SKIN_MAX_BONES];
 groupshared Mat4Cols gs_world[SKIN_MAX_BONES];
 groupshared int      gs_parent[SKIN_MAX_BONES];
-groupshared uint     gs_hidden[SKIN_MAX_BONES];
+groupshared uint     gs_hidden_local[SKIN_MAX_BONES];
+groupshared uint     gs_hidden_world[SKIN_MAX_BONES];
 groupshared uint     gs_pelvis_bone;
 groupshared float3   gs_pelvis_shift;
 groupshared float3   gs_ankle_delta[16];
@@ -209,7 +210,7 @@ Mat4Cols identity_mat4_col() {
 bool bone_has_ancestor(uint b, uint anc, uint bone_count) {
     int cur = int(b);
     [loop]
-    for (uint depth = 0u; depth < 32u && cur >= 0 && uint(cur) < bone_count; ++depth) {
+    for (uint depth = 0u; depth < bone_count && cur >= 0 && uint(cur) < bone_count; ++depth) {
         if (uint(cur) == anc) return true;
         cur = gs_parent[cur];
     }
@@ -298,7 +299,7 @@ void cs_skin_pose(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         );
         gs_local[b]  = compose_trs_col(final_pos, final_quat, sc);
         gs_parent[b] = rb.parent_index;
-        gs_hidden[b] = (final_vis < 0.5) ? 1u : 0u;
+        gs_hidden_local[b] = (final_vis < 0.5) ? 1u : 0u;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -306,16 +307,16 @@ void cs_skin_pose(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     // 1.25. Concatenate model-space world matrices into groupshared memory
     for (uint bw = gtid.x; bw < bone_count; bw += 64u) {
         Mat4Cols wm = gs_local[bw];
-        uint hid = gs_hidden[bw];
+        uint hid = gs_hidden_local[bw];
         int p = gs_parent[bw];
         [loop]
-        for (uint depth = 0u; depth < 32u && p >= 0 && uint(p) < bone_count; ++depth) {
+        for (uint depth = 0u; depth < bone_count && p >= 0 && uint(p) < bone_count; ++depth) {
             wm = mul_mat4_col(gs_local[p], wm);
-            if (gs_hidden[p] != 0u) hid = 1u;
+            if (gs_hidden_local[p] != 0u) hid = 1u;
             p = gs_parent[p];
         }
         gs_world[bw] = wm;
-        gs_hidden[bw] = hid;
+        gs_hidden_world[bw] = hid;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -480,7 +481,7 @@ void cs_skin_pose(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         uint bi = use_map ? g_bone_maps[rh.map_offset + s] : s;
         Mat4Cols skin_m = identity_mat4_col();
         if (bi < bone_count) {
-            if (gs_hidden[bi] != 0u) {
+            if (gs_hidden_world[bi] != 0u) {
                 skin_m.c0 = float4(0.0, 0.0, 0.0, 0.0);
                 skin_m.c1 = float4(0.0, 0.0, 0.0, 0.0);
                 skin_m.c2 = float4(0.0, 0.0, 0.0, 0.0);

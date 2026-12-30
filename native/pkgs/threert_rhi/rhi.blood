@@ -2,37 +2,67 @@
 /// Full Phase 0 probe + Phase 1 7-pass HDR PBR/CSM/PMREM/GTAO/Bloom/VFX scene renderer parity.
 namespace threert_rhi
 
+// BEGIN generated RHI constants
+// Generated from cpp/rhi_api.h by native/tools/gen-rhi-bindings.mjs --write.
 pub const BACKEND_NONE: u32 = 0u32
 pub const BACKEND_D3D12: u32 = 4u32
 pub const BACKEND_VULKAN: u32 = 6u32
-
 pub const DLL_AGILITY_SDK: u32 = 1u32
 pub const DLL_STREAMLINE: u32 = 2u32
 pub const DLL_FIDELITYFX: u32 = 4u32
 pub const DLL_XESS: u32 = 8u32
 pub const DLL_DSTORAGE: u32 = 16u32
-
 pub const HDR_OFF: u32 = 0u32
 pub const HDR_HDR10: u32 = 1u32
 pub const HDR_SCRGB: u32 = 2u32
-
 pub const SURFACE_NONE: u32 = 0u32
 pub const SURFACE_HWND: u32 = 1u32
 pub const SURFACE_DCOMP: u32 = 2u32
-
-// Phase 1 + Phase 2 scene resource capacities & flags (uncapped SM 6.6 bindless + mega-buffers)
+pub const MAX_INSTANCES: u32 = 65536u32
 pub const MAX_MESHES: u32 = 16384u32
 pub const MAX_BINDLESS_TEXTURES: u32 = 16384u32
 pub const BINDLESS_WHITE: u32 = 0u32
 pub const BINDLESS_FLAT_NORMAL: u32 = 1u32
 pub const BINDLESS_NEUTRAL_ORM: u32 = 2u32
 pub const MAX_TEXTURES: u32 = 256u32
+pub const TEX_ARRAY_SIZE: u32 = 512u32
 pub const PBR_LAYERS: u32 = 80u32
+pub const PBR_TEX_SIZE: u32 = 1024u32
+pub const PBR_MIPS: u32 = 5u32
+pub const PBR_AUX_SIZE: u32 = 512u32
+pub const PBR_AUX_MIPS: u32 = 4u32
 pub const PBR_BANK_ALBEDO: u32 = 0u32
 pub const PBR_BANK_NORMAL: u32 = 1u32
 pub const PBR_BANK_AUX: u32 = 2u32
-
-// Native GPU texture formats for `upload_compressed_bindless`
+pub const MAX_LIGHTS: u32 = 4096u32
+pub const MAX_VFX: u32 = 16384u32
+pub const MAX_ALPHA_VERTS: u32 = 131072u32
+pub const MAX_ALPHA_QUADS: u32 = 21845u32
+pub const MAX_STATIC_ALPHA_VERTS: u32 = 262144u32
+pub const MAX_LINE_VERTS: u32 = 65536u32
+pub const MAX_OVERLAY_VERTS: u32 = 65536u32
+pub const MAX_BONES: u32 = 128u32
+pub const MAX_SKIN_SLOTS: u32 = 2048u32
+pub const MAX_SKIN_RIGS: u32 = 512u32
+pub const MAX_SKIN_CLIPS: u32 = 4096u32
+pub const CSM_CASCADES: u32 = 3u32
+pub const VSM_CLIPMAPS: u32 = 4u32
+pub const VSM_VIRTUAL_PAGES: u32 = 32u32
+pub const VSM_PAGE_SIZE: u32 = 128u32
+pub const VSM_PHYS_PAGES_X: u32 = 32u32
+pub const VSM_PHYS_PAGES_Y: u32 = 32u32
+pub const VSM_PHYS_TOTAL: u32 = 1024u32
+pub const CLUSTER_X: u32 = 16u32
+pub const CLUSTER_Y: u32 = 9u32
+pub const CLUSTER_Z: u32 = 24u32
+pub const CLUSTER_MAX_LIGHTS: u32 = 128u32
+pub const GI_DIM_XZ: u32 = 32u32
+pub const GI_DIM_Y: u32 = 16u32
+pub const FROXEL_X: u32 = 160u32
+pub const FROXEL_Y: u32 = 90u32
+pub const FROXEL_Z: u32 = 64u32
+pub const PMREM_SIZE: u32 = 64u32
+pub const PMREM_MIPS: u32 = 5u32
 pub const FMT_RGBA8_UNORM: u32 = 1u32
 pub const FMT_SRGBA8_UNORM: u32 = 2u32
 pub const FMT_BC1_UNORM: u32 = 3u32
@@ -47,7 +77,6 @@ pub const FMT_BC6H_UF16: u32 = 11u32
 pub const FMT_BC7_UNORM: u32 = 12u32
 pub const FMT_BC7_SRGB: u32 = 13u32
 pub const FMT_RGBA16_FLOAT: u32 = 14u32
-
 pub const PBR_FLAG_VCOLOR: u32 = 1u32
 pub const PBR_FLAG_WEAR: u32 = 2u32
 pub const PBR_FLAG_ORM: u32 = 4u32
@@ -64,11 +93,24 @@ pub const PBR_FLAG_OBSIDIAN_FLOOR: u32 = 4096u32
 pub const PBR_FLAG_UNLIT_EMISSIVE: u32 = 8192u32
 pub const PBR_FLAG_BINDLESS: u32 = 16384u32
 pub const PBR_FLAG_NORMAL_BC5: u32 = 32768u32
-pub const MAX_LIGHTS: u32 = 4096u32
-pub const MAX_VFX: u32 = 4096u32
-pub const MAX_BONES: u32 = 128u32
-pub const MAX_SKIN_SLOTS: u32 = 32u32
-
+pub const PBR_FLAG_SELF_ILLUM_ALPHA: u32 = 65536u32
+pub const PBR_FLAG_GLOSS_IN_NORM_A: u32 = 131072u32
+pub const PBR_FLAG_HULL_DETAIL: u32 = 262144u32
+pub const PBR_FLAG_SPECGLOW: u32 = 524288u32
+pub const PBR_FLAG_ALPHA_BLEND: u32 = 1048576u32
+pub const PBR_FLAG_ADDITIVE: u32 = 2097152u32
+pub const PBR_FLAG_TRIPLANAR_ORGANIC: u32 = 4194304u32
+pub const VFX_BEAM: f32 = 0.0f32
+pub const VFX_GLOW: f32 = 1.0f32
+pub const VFX_RING: f32 = 2.0f32
+pub const VFX_SHIELD_RIPPLE: f32 = 3.0f32
+pub const VFX_EXPLOSION: f32 = 4.0f32
+pub const VFX_SCORCH_DECAL: f32 = 5.0f32
+pub const VFX_ION_PLUME: f32 = 6.0f32
+pub const VFX_SHOCKWAVE: f32 = 7.0f32
+pub const VFX_HEAT_RING: f32 = 8.0f32
+pub const VFX_CRONAU_STREAK: f32 = 9.0f32
+pub const VFX_ESCAPE_POD: f32 = 10.0f32
 pub const FEAT_SHADOWS: u32 = 1u32
 pub const FEAT_BLOOM: u32 = 2u32
 pub const FEAT_GPU_CULL: u32 = 4u32
@@ -91,23 +133,25 @@ pub const FEAT_VOLUMETRICS: u32 = 262144u32
 pub const FEAT_RT_REFLECTIONS: u32 = 524288u32
 pub const FEAT_RT_SHADOWS: u32 = 1048576u32
 pub const FEAT_RT_GI: u32 = 2097152u32
-
-// Phase 3 Upscaler Backend IDs
+pub const FEAT_AUTO_EXPOSURE: u32 = 4194304u32
+pub const FEAT_CINEMA_DOF: u32 = 8388608u32
+pub const FEAT_CLUSTER_LOD: u32 = 16777216u32
+pub const FEAT_RESTIR_DI: u32 = 33554432u32
+pub const FEAT_RESTIR_GI: u32 = 67108864u32
+pub const FEAT_VOL_CLOUDS: u32 = 134217728u32
+pub const FEAT_PATHTRACE: u32 = 268435456u32
+pub const FEAT_GPU_BOLT_LIGHTS: u32 = 536870912u32
 pub const UPSCALER_OFF: u32 = 0u32
 pub const UPSCALER_AUTO: u32 = 1u32
 pub const UPSCALER_TAAU: u32 = 2u32
 pub const UPSCALER_FSR: u32 = 3u32
 pub const UPSCALER_DLSS: u32 = 4u32
 pub const UPSCALER_XESS: u32 = 5u32
-
-// Phase 3 Quality Modes
 pub const QUALITY_NATIVE: u32 = 0u32
 pub const QUALITY_QUALITY: u32 = 1u32
 pub const QUALITY_BALANCED: u32 = 2u32
 pub const QUALITY_PERFORMANCE: u32 = 3u32
 pub const QUALITY_ULTRA_PERF: u32 = 4u32
-
-// Phase 3 & Phase 4 Debug Views
 pub const DEBUG_NONE: u32 = 0u32
 pub const DEBUG_MOTION_VECTORS: u32 = 1u32
 pub const DEBUG_LINEAR_DEPTH: u32 = 2u32
@@ -118,17 +162,97 @@ pub const DEBUG_GI_RADIANCE: u32 = 6u32
 pub const DEBUG_VOLUMETRICS: u32 = 7u32
 pub const DEBUG_RT_REFLECTIONS: u32 = 8u32
 pub const DEBUG_RT_SHADOWS: u32 = 9u32
-
-// Phase 5 DirectStorage Compression Formats
 pub const COMPRESS_NONE: u32 = 0u32
 pub const COMPRESS_GDEFLATE: u32 = 1u32
-
-pub const VFX_BEAM: f32 = 0.0f32
-pub const VFX_GLOW: f32 = 1.0f32
-pub const VFX_RING: f32 = 2.0f32
-pub const VFX_SHIELD_RIPPLE: f32 = 3.0f32
-pub const VFX_EXPLOSION: f32 = 4.0f32
-pub const VFX_SCORCH_DECAL: f32 = 5.0f32
+pub const REFLEX_MARKER_SIM_START: u32 = 0u32
+pub const REFLEX_MARKER_SIM_END: u32 = 1u32
+pub const REFLEX_MARKER_SUBMIT_START: u32 = 2u32
+pub const REFLEX_MARKER_SUBMIT_END: u32 = 3u32
+pub const REFLEX_MARKER_PRESENT_START: u32 = 4u32
+pub const REFLEX_MARKER_PRESENT_END: u32 = 5u32
+pub const FG_OFF: u32 = 0u32
+pub const FG_AUTO: u32 = 1u32
+pub const FG_DLSS_G: u32 = 2u32
+pub const FG_FSR3: u32 = 3u32
+pub const FG_XESS_FG: u32 = 4u32
+pub const FG_PROXY_RAW: u32 = 0u32
+pub const FG_PROXY_STREAMLINE: u32 = 1u32
+pub const FG_PROXY_FSR3: u32 = 2u32
+pub const FG_PROXY_XESS_FG: u32 = 3u32
+pub const MAX_FOLIAGE_STAMPS: u32 = 256u32
+pub const MAX_SMOKE_DOMAINS: u32 = 4u32
+pub const STAMP_HOVER_WASH: u32 = 0u32
+pub const STAMP_FOOT_TREAD: u32 = 1u32
+pub const STAMP_BLAST_SHOCK: u32 = 2u32
+pub const STAMP_CRATER_CHAR: u32 = 3u32
+pub const MAX_GPU_VFX_EMITTERS: u32 = 1024u32
+pub const DEFAULT_GPU_PARTICLES: u32 = 262144u32
+pub const MAX_GPU_PARTICLES: u32 = 1048576u32
+pub const GPU_VFX_THRUSTER_WAKE: u32 = 0u32
+pub const GPU_VFX_IMPACT_SPARKS: u32 = 1u32
+pub const GPU_VFX_FLAK_EMBERS: u32 = 2u32
+pub const GPU_VFX_WEATHER_MOTE: u32 = 3u32
+pub const GPU_VFX_AMBIENT_DUST: u32 = 4u32
+pub const GPU_VFX_RIBBON_TRAIL: u32 = 5u32
+pub const TONEMAP_AGX: u32 = 0u32
+pub const TONEMAP_ACES2: u32 = 1u32
+pub const MAX_BATTLE_SCARS: u32 = 1024u32
+pub const MAX_CRATER_STAMP_BATCH: u32 = 64u32
+pub const CRATER_MAP_RES: u32 = 1024u32
+pub const MAX_UI_PRIMS: u32 = 16384u32
+pub const MAX_HOST_UI_PRIMS: u32 = 4096u32
+pub const UI_PRIM_ROUNDED_RECT: u32 = 0u32
+pub const UI_PRIM_BEVEL_RECT: u32 = 1u32
+pub const UI_PRIM_CAPSULE_LINE: u32 = 2u32
+pub const UI_PRIM_CIRCLE_RING: u32 = 3u32
+pub const UI_PRIM_GRADIENT_RECT: u32 = 4u32
+pub const UI_PRIM_SPARKLINE_COL: u32 = 5u32
+pub const UI_FLAG_TOP_HIGHLIGHT: u32 = 1u32
+pub const UI_FLAG_SOFT_GLOW: u32 = 2u32
+pub const UI_FLAG_GLYPH_STROKE: u32 = 4u32
+pub const MAX_POSE_INSTANCES: u32 = 65536u32
+pub const MAX_GPU_BOLT_LIGHTS: u32 = 512u32
+pub const MAX_ENTITY_HUD: u32 = 16384u32
+pub const ENTITY_HUD_ACTIVE: u32 = 1u32
+pub const ENTITY_HUD_SELECTED: u32 = 2u32
+pub const ENTITY_HUD_SHOW_BARS: u32 = 4u32
+pub const ENTITY_HUD_SHOW_RING: u32 = 8u32
+pub const ENTITY_HUD_SHOW_GROUND_AO: u32 = 16u32
+pub const ENTITY_HUD_ALLOW_ICON_CUTOFF: u32 = 32u32
+pub const ENTITY_HUD_DAMAGED: u32 = 64u32
+pub const ENTITY_ICON_CHEVRON: u32 = 0u32
+pub const ENTITY_ICON_DIAMOND: u32 = 1u32
+pub const ENTITY_ICON_SQUARE: u32 = 2u32
+pub const ENTITY_ICON_TRIANGLE: u32 = 3u32
+pub const ENTITY_ICON_HEX: u32 = 4u32
+pub const MAX_SKIN_IK_CHAINS: u32 = 2048u32
+pub const SKIN_IK_FLAG_ACTIVE: u32 = 1u32
+pub const SKIN_IK_FLAG_CRATER_TEX: u32 = 2u32
+pub const SKIN_IK_FLAG_ANKLE_SLOPE: u32 = 4u32
+pub const SKIN_IK_FLAG_Y_UP: u32 = 8u32
+pub const SDF_MAX_PRIMS: u32 = 256u32
+pub const SDF_MAX_BONES: u32 = 64u32
+pub const SDF_PRIM_SPHERE: u32 = 0u32
+pub const SDF_PRIM_CAPSULE: u32 = 1u32
+pub const SDF_PRIM_ELLIPSOID: u32 = 2u32
+pub const SDF_PRIM_ROUND_BOX: u32 = 3u32
+pub const SDF_PRIM_TORUS: u32 = 4u32
+pub const SDF_OP_UNION: u32 = 0u32
+pub const SDF_OP_SMOOTH_UNION: u32 = 1u32
+pub const SDF_OP_SUBTRACT: u32 = 2u32
+pub const SDF_OP_SMOOTH_SUBTRACT: u32 = 3u32
+pub const SDF_OP_INTERSECT: u32 = 4u32
+pub const SDF_FLAG_SKINNED: u32 = 1u32
+pub const SDF_FLAG_TRIPLANAR: u32 = 2u32
+pub const SDF_FLAG_UPLOAD_MESH: u32 = 4u32
+pub const GPU_FLORA_MAX_LAYERS: u32 = 8u32
+pub const GPU_FLORA_LAYER_CAP: u32 = 4096u32
+pub const GPU_FLORA_MAX_INSTANCES: u32 = 32768u32
+pub const FLORA_FLAG_ACTIVE: u32 = 1u32
+pub const FLORA_FLAG_IS_PLANT: u32 = 2u32
+pub const FLORA_FLAG_ALIGN_SLOPE: u32 = 4u32
+pub const FLORA_FLAG_ZUP_MESH: u32 = 8u32
+// END generated RHI constants
 
 /// Exact 64-byte hardware capability descriptor matching `TrRhiCaps`.
 @repr(C, nopad) @derive(Copy, Eq, Show)
@@ -449,14 +573,771 @@ pub struct StreamStats {
     pub peak_submit_us: u64 = 0u64
 }
 
-/// Raw `threert_rhi` C-ABI service capability.
+// BEGIN generated RHI bindings
+// Generated from cpp/rhi_api.h by native/tools/gen-rhi-bindings.mjs --write.
+@repr(C, nopad) @derive(Copy)
+pub struct WeatherConfig {
+    pub enabled: u32
+    pub storm_mode: u32
+    pub storm_level: f32
+    pub volcanic_glow: f32
+    pub wx_zenith: [f32; 4]
+    pub wx_horizon: [f32; 4]
+    pub wx_optics: [f32; 4]
+    pub wx_formation: [f32; 4]
+    pub wx_phenomena: [f32; 4]
+    pub wx_lightning: [f32; 4]
+    pub wx_sky_flow: [f32; 4]
+    pub wx_surface: [f32; 4]
+    pub wx_wind_fog: [f32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct AlphaVertex {
+    pub pos: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: u32
+    pub tex_id: u32
+    pub flags: u32
+}
+
+@align(16) @repr(C, nopad) @derive(Copy)
+pub struct AlphaQuad {
+    pub center: [f32; 3]
+    pub color: u32
+    pub axis_u: [f32; 3]
+    pub tex_id: u32
+    pub axis_v: [f32; 3]
+    pub flags: u32
+    pub uv_rect: [f32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct LineVertex {
+    pub pos: [f32; 3]
+    pub color: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct OverlayVertex {
+    pub pos: [f32; 2]
+    pub uv: [f32; 2]
+    pub color: u32
+    pub tex_id: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct PassTimings {
+    pub valid: u32
+    pub frame_index: u32
+    pub cull_us: u32
+    pub vsm_zpre_us: u32
+    pub opaque_pass1_us: u32
+    pub hiz_pass2_us: u32
+    pub sky_us: u32
+    pub rt_us: u32
+    pub transparent_vfx_us: u32
+    pub gtao_vol_us: u32
+    pub upscaler_us: u32
+    pub post_us: u32
+    pub total_gpu_us: u32
+    pub cpu_encode_us: u32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct FoliageStamp {
+    pub world_x: f32
+    pub world_z: f32
+    pub radius: f32
+    pub kind: u32
+    pub dir_x: f32
+    pub dir_z: f32
+    pub strength: f32
+    pub char_amt: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct NextGenConfig {
+    pub ray_reconstruction_mode: u32
+    pub frame_gen_mode: u32
+    pub rt_water_enabled: u32
+    pub max_smoke_domains: u32
+    pub asset_override_max_scope: u32
+    pub foliage_stamps_enabled: u32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct NextGenStats {
+    pub dlss_rr_supported: u32
+    pub dlss_rr_active: u32
+    pub frame_gen_supported_mask: u32
+    pub frame_gen_active: u32
+    pub frame_gen_multiplier: u32
+    pub rt_water_active: u32
+    pub rt_clustered_lights_active: u32
+    pub rt_skinned_hit_shading_active: u32
+    pub foliage_stamps_active: u32
+    pub foliage_stamp_count: u32
+    pub smoke_active_domains: u32
+    pub smoke_froxel_injected: u32
+    pub asset_overrides_registered: u32
+    pub asset_overrides_applied: u32
+    pub asset_override_max_scope: u32
+    pub dlss_rr_bypassed_atrous: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct EntityUpsert {
+    pub entity_id: u64
+    pub mesh_slot: u32
+    pub flags: u32
+    pub inst: threert_scene.InstanceGpu
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct EntityDelta {
+    pub entity_id: u64
+    pub flags: u32
+    pub emissive_w: f32
+    pub model_3x4: [f32; 12]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct GpuVfxEmitter {
+    pub pos_rad: [f32; 4]
+    pub vel_spread: [f32; 4]
+    pub color_int: [f32; 4]
+    pub size_life: [f32; 4]
+    pub kind: u32
+    pub burst_count: u32
+    pub flags: u32
+    pub seed: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase5Config {
+    pub vbuffer_enabled: u32
+    pub gpu_vfx_enabled: u32
+    pub parallel_encode: u32
+    pub meshlet_cache_enabled: u32
+    pub gpu_vfx_max_particles: u32
+    pub vram_budget_mb: u32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase5Stats {
+    pub vbuffer_active: u32
+    pub vbuffer_draws: u32
+    pub retained_entities_active: u32
+    pub retained_delta_updates: u32
+    pub parallel_encode_active: u32
+    pub static_tlas_cached: u32
+    pub gpu_vfx_active: u32
+    pub gpu_vfx_emitters: u32
+    pub gpu_vfx_capacity: u32
+    pub meshlet_cache_hits: u32
+    pub meshlet_cache_misses: u32
+    pub meshlet_cache_writes: u32
+    pub bindless_evictions: u32
+    pub vram_bindless_mb: u32
+    pub gpu_vfx_spawned_total: u32
+    pub reserved0: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase6Config {
+    pub cluster_lod_enabled: u32
+    pub restir_di_enabled: u32
+    pub restir_gi_enabled: u32
+    pub vol_clouds_enabled: u32
+    pub pathtrace_enabled: u32
+    pub pathtrace_max_bounces: u32
+    pub pathtrace_reset: u32
+    pub restir_spatial_passes: u32
+    pub cluster_lod_error_px: f32
+    pub hdr_shadow_lift: f32
+    pub cloud_coverage: f32
+    pub cloud_base_alt: f32
+    pub cloud_top_alt: f32
+    pub cloud_density: f32
+    pub cloud_shadow_strength: f32
+    pub ring_intensity: f32
+    pub ring_tilt_rad: f32
+    pub pathtrace_aperture: f32
+    pub pathtrace_focus_dist: f32
+    pub pathtrace_exposure: f32
+    pub tonemap_mode: u32
+    pub cloud_shadow_enabled: u32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase6Stats {
+    pub cluster_lod_active: u32
+    pub cluster_lod_meshes: u32
+    pub cluster_lod_total_clusters: u32
+    pub cluster_lod0_emitted: u32
+    pub cluster_lod_coarse_emitted: u32
+    pub cluster_lod_tris_saved_pct: u32
+    pub restir_di_active: u32
+    pub restir_gi_active: u32
+    pub restir_lights_sampled: u32
+    pub vol_clouds_active: u32
+    pub cloud_shadow_active: u32
+    pub planetary_rings_active: u32
+    pub hdr_display_supported: u32
+    pub hdr_active_mode: u32
+    pub hdr_output_max_nits: f32
+    pub hdr_output_min_nits: f32
+    pub pathtrace_active: u32
+    pub pathtrace_samples: u32
+    pub pathtrace_bounces: u32
+    pub pathtrace_converged: u32
+    pub restir_pass_us: u32
+    pub clouds_pass_us: u32
+    pub pathtrace_pass_us: u32
+    pub reserved0: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct BattleScar {
+    pub pos_radius: [f32; 4]
+    pub normal_temp: [f32; 4]
+    pub birth_cool_seed_flags: [f32; 4]
+    pub color_tint: [f32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct TerrainCrater {
+    pub world_x: f32
+    pub world_z: f32
+    pub radius: f32
+    pub depth: f32
+    pub lip_height: f32
+    pub scorch: f32
+    pub flags: u32
+    pub pad0: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase7Config {
+    pub crater_map_enabled: u32
+    pub battle_scars_enabled: u32
+    pub hull_fracture_enabled: u32
+    pub crater_depth_scale: f32
+    pub scar_heat_scale: f32
+    pub reserved: [u32; 3]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase7Stats {
+    pub crater_map_active: u32
+    pub craters_stamped_total: u32
+    pub crater_vsm_invalidations: u32
+    pub battle_scars_active: u32
+    pub battle_scars_count: u32
+    pub fracture_splits_total: u32
+    pub fracture_cap_tris_total: u32
+    pub crater_pass_us: u32
+    pub crater_world_min_x: f32
+    pub crater_world_min_z: f32
+    pub crater_world_span: f32
+    pub reserved: [u32; 5]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct UiPrim {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub radius: f32
+    pub border_px: f32
+    pub fill_rgba: u32
+    pub stroke_rgba: u32
+    pub kind: u32
+    pub flags: u32
+    pub param0: f32
+    pub param1: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase9Config {
+    pub ui_vector_enabled: u32
+    pub hdr_paper_white_nits: f32
+    pub aa_softness: f32
+    pub reserved: [u32; 5]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase9Stats {
+    pub ui_vector_active: u32
+    pub ui_prims_count: u32
+    pub ui_glyph_prims_count: u32
+    pub ui_draw_calls: u32
+    pub ui_pass_us: u32
+    pub hdr_paper_white_nits: f32
+    pub reserved: [u32; 6]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase11Config {
+    pub mdi_enabled: u32
+    pub vsm_static_split: u32
+    pub rt_checkerboard: u32
+    pub async_gtao_enabled: u32
+    pub vrs_mode: u32
+    pub drs_target_fps: u32
+    pub drs_min_scale: f32
+    pub rt_tlas_prune_dist: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase11Stats {
+    pub pso_cache_active: u32
+    pub pso_cache_hits: u32
+    pub pso_cache_misses: u32
+    pub pso_cache_kb: u32
+    pub pso_init_us: u32
+    pub mdi_active: u32
+    pub mdi_vbuf_calls: u32
+    pub mdi_vbuf_buckets: u32
+    pub mdi_opaque_calls: u32
+    pub mdi_vsm_calls: u32
+    pub vsm_static_split_active: u32
+    pub vsm_dyn_only_pages: u32
+    pub vsm_static_pages_saved: u32
+    pub rt_checkerboard_active: u32
+    pub rt_tlas_pruned_count: u32
+    pub async_gtao_active: u32
+    pub vrs_tier: u32
+    pub vrs_active: u32
+    pub drs_current_scale: f32
+    pub drs_active: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SkinRigBone {
+    pub rest_pos: [f32; 3]
+    pub parent_index: i32
+    pub rest_quat: [f32; 4]
+    pub rest_scale: [f32; 3]
+    pub flags: u32
+    pub inv_bind_mat: [f32; 16]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SkinKeyframe {
+    pub pos: [f32; 3]
+    pub vis: f32
+    pub quat: [f32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct GpuSkinEvalReq {
+    pub skin_slot: u32
+    pub rig_id: u32
+    pub clip_a: u32
+    pub frame_a0: u32
+    pub frame_a1: u32
+    pub alpha_a: f32
+    pub clip_b: u32
+    pub frame_b0: u32
+    pub frame_b1: u32
+    pub alpha_b: f32
+    pub blend_weight: f32
+    pub flags: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase12Config {
+    pub gpu_skin_enabled: u32
+    pub reserved: [u32; 7]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase12Stats {
+    pub gpu_skin_active: u32
+    pub gpu_skin_rigs_registered: u32
+    pub gpu_skin_clips_registered: u32
+    pub gpu_skin_slots_evaluated: u32
+    pub gpu_skin_max_slots: u32
+    pub gpu_skin_pass_us: u32
+    pub gpu_skin_total_evals: u64
+    pub reserved: [u32; 8]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct PoseSample {
+    pub pos: [f32; 3]
+    pub mesh_slot: u32
+    pub quat: [f32; 4]
+    pub scale: [f32; 3]
+    pub flags_skin: u32
+    pub color_rgba8: u32
+    pub emissive: f32
+    pub metallic: f32
+    pub roughness: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct CameraOverride {
+    pub active: u32
+    pub pad: [u32; 3]
+    pub view_proj: [f32; 16]
+    pub inv_view_proj: [f32; 16]
+    pub cam_pos: [f32; 4]
+    pub frustum_planes: [f32; 24]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase14Config {
+    pub free_run_enabled: u32
+    pub gpu_interp_enabled: u32
+    pub gpu_tlas_enabled: u32
+    pub gpu_bolt_lights_enabled: u32
+    pub direct_bridge_enabled: u32
+    pub max_bolt_lights: u32
+    pub tlas_refit_interval: u32
+    pub reserved: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase14Stats {
+    pub free_run_active: u32
+    pub free_run_frames: u32
+    pub gpu_interp_active: u32
+    pub gpu_interp_instances: u32
+    pub gpu_interp_alpha: f32
+    pub gpu_tlas_active: u32
+    pub gpu_tlas_refits: u32
+    pub gpu_tlas_rebuilds: u32
+    pub gpu_bolt_lights_active: u32
+    pub gpu_bolt_lights_emitted: u32
+    pub meta_cache_hits: u32
+    pub gpu_indirect_resets: u32
+    pub cpu_encode_us: u32
+    pub direct_bridge_active: u32
+    pub direct_bridge_instances: u32
+    pub reserved: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase15Stats {
+    pub instance_cap: u32
+    pub max_pose_instances: u32
+    pub max_vfx: u32
+    pub max_ui_prims: u32
+    pub max_host_ui_prims: u32
+    pub host_ui_active: u32
+    pub host_ui_prims_count: u32
+    pub host_ui_draw_calls: u32
+    pub direct_feed_frames: u32
+    pub direct_feed_poses: u32
+    pub direct_feed_vfx: u32
+    pub mega_scale_tlas_active: u32
+    pub reserved: [u32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct EntityHudState {
+    pub pos: [f32; 3]
+    pub radius: f32
+    pub vel: [f32; 3]
+    pub bar_height_off: f32
+    pub hp_frac: f32
+    pub shield_frac: f32
+    pub color_rgba: u32
+    pub flags: u32
+    pub ao_alpha: f32
+    pub icon_scale: f32
+    pub sim_time_base: f32
+    pub entity_id: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase16Config {
+    pub placed_tex_pool_enabled: u32
+    pub deferred_release_budget_us: u32
+    pub hitch_profiler_enabled: u32
+    pub hitch_log_stderr: u32
+    pub hitch_threshold_ms: f32
+    pub entity_hud_enabled: u32
+    pub ground_ao_enabled: u32
+    pub ground_ao_strength: f32
+    pub icon_cutoff_px: f32
+    pub icon_cutoff_max_radius: f32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase16Stats {
+    pub placed_tex_pool_active: u32
+    pub placed_tex_heaps: u32
+    pub placed_tex_live_allocs: u32
+    pub placed_tex_total_allocs: u32
+    pub placed_tex_total_frees: u32
+    pub placed_tex_fallbacks: u32
+    pub placed_tex_used_mb: u32
+    pub placed_tex_cap_mb: u32
+    pub deferred_pending: u32
+    pub deferred_total_queued: u32
+    pub deferred_total_freed: u32
+    pub deferred_budget_deferrals: u32
+    pub wait_for_idle_avoided: u32
+    pub hitch_profiler_active: u32
+    pub hitch_frames_over_16ms: u32
+    pub hitch_frames_over_25ms: u32
+    pub hitch_worst_frame_us: u32
+    pub hitch_worst_bucket: u32
+    pub hitch_last_frame_us: u32
+    pub hitch_last_submit_us: u32
+    pub hitch_last_present_us: u32
+    pub hitch_last_deferred_free_us: u32
+    pub entity_hud_active: u32
+    pub entity_hud_active_count: u32
+    pub entity_hud_high_water: u32
+    pub entity_hud_dirty_spans: u32
+    pub entity_hud_dirty_elems: u32
+    pub entity_hud_draw_calls: u32
+    pub ground_ao_draw_calls: u32
+    pub icon_cutoff_active: u32
+    pub icon_cutoff_px: f32
+    pub reserved0: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase17Config {
+    pub fg_mode: u32
+    pub fg_multiplier: u32
+    pub hudless_ui_split: u32
+    pub allow_async_fg: u32
+    pub auto_hwnd_swapchain: u32
+    pub allow_tearing: u32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase17Stats {
+    pub fg_supported_mask: u32
+    pub fg_active_backend: u32
+    pub fg_requested_mode: u32
+    pub fg_multiplier: u32
+    pub fg_max_multiplier: u32
+    pub surface_mode: u32
+    pub swapchain_proxy_kind: u32
+    pub hudless_ui_split_active: u32
+    pub xell_active: u32
+    pub reflex_active: u32
+    pub optiscaler_detected: u32
+    pub mfg_unlocker_detected: u32
+    pub fg_last_status: u32
+    pub fg_ui_pixels_drawn: u32
+    pub fg_real_frames: u64
+    pub fg_generated_frames: u64
+    pub fg_total_presented_frames: u64
+    pub reserved: [u64; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase20Config {
+    pub auto_bc7_enabled: u32
+    pub auto_bc7_min_dim: u32
+    pub bc7_try_mode5: u32
+    pub bc7_gdeflate_readback: u32
+    pub reserved: [u32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase20Stats {
+    pub bc7_encoder_ready: u32
+    pub auto_bc7_enabled: u32
+    pub bc7_gpu_encoded_count: u32
+    pub bc7_gdeflate_warm_hits: u32
+    pub bc7_readbacks_completed: u32
+    pub bc7_readbacks_pending: u32
+    pub bc7_gpu_encode_us_total: u64
+    pub bc7_vram_saved_bytes: u64
+    pub bc7_total_vram_bytes: u64
+    pub rgba_fallback_count: u64
+    pub reserved: [u64; 3]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Bc7ReadbackMeta {
+    pub tex_hash: u64
+    pub format_id: u32
+    pub width: u32
+    pub height: u32
+    pub mip_count: u32
+    pub byte_size: u32
+    pub reserved0: u32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SkinIkChain {
+    pub skin_slot: u32
+    pub pelvis_bone: u32
+    pub hip_bone: u32
+    pub knee_bone: u32
+    pub ankle_bone: u32
+    pub flags: u32
+    pub weight: f32
+    pub pelvis_drop: f32
+    pub target_model: [f32; 3]
+    pub max_reach_frac: f32
+    pub pole_model: [f32; 3]
+    pub ankle_slope_pitch: f32
+    pub foot_world_xz: [f32; 2]
+    pub ankle_slope_roll: f32
+    pub crater_scale: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SdfPrim {
+    pub kind: u32
+    pub op: u32
+    pub bone_index: u32
+    pub smooth_k: f32
+    pub p0: [f32; 4]
+    pub p1: [f32; 4]
+    pub color: [f32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SdfBoneCapsule {
+    pub a: [f32; 3]
+    pub bone_index: u32
+    pub b: [f32; 3]
+    pub radius: f32
+    pub falloff: f32
+    pub reserved: [u32; 3]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SdfGenRequest {
+    pub dst_mesh_slot: u32
+    pub skin_slot: u32
+    pub grid_dim: u32
+    pub prim_count: u32
+    pub bone_count: u32
+    pub flags: u32
+    pub bounds_min: [f32; 3]
+    pub noise_amp: f32
+    pub bounds_max: [f32; 3]
+    pub noise_freq: f32
+    pub seed: u32
+    pub metallic: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct SdfGenResult {
+    pub vertex_count: u32
+    pub index_count: u32
+    pub triangle_count: u32
+    pub grid_dim: u32
+    pub gpu_us: u32
+    pub total_us: u32
+    pub skinned: u32
+    pub watertight_ok: u32
+    pub bound_radius: f32
+    pub status: u32
+    pub reserved: [u32; 2]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase21Config {
+    pub gpu_ik_enabled: u32
+    pub gpu_ik_crater_sample: u32
+    pub sdf_enabled: u32
+    pub triplanar_organic_enabled: u32
+    pub reserved: [u32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase21Stats {
+    pub gpu_ik_active: u32
+    pub gpu_ik_chains_submitted: u32
+    pub gpu_ik_slots_solved: u32
+    pub gpu_ik_pass_us: u32
+    pub sdf_ready: u32
+    pub sdf_meshes_generated: u32
+    pub sdf_last_verts: u32
+    pub sdf_last_tris: u32
+    pub sdf_last_gpu_us: u32
+    pub sdf_last_grid_dim: u32
+    pub sdf_total_gpu_us: u64
+    pub triplanar_meshes_active: u32
+    pub reserved: [u32; 7]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase23Config {
+    pub vt_enabled: u32
+    pub water_refract_enabled: u32
+    pub gpu_flora_enabled: u32
+    pub skirt_blend_enabled: u32
+    pub reserved: [u32; 4]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct Phase23Stats {
+    pub vt_active: u32
+    pub vt_bakes_total: u32
+    pub vt_last_bake_us: u32
+    pub water_refract_active: u32
+    pub gpu_flora_active: u32
+    pub gpu_flora_layers: u32
+    pub gpu_flora_pass_us: u32
+    pub gpu_flora_instances: u32
+    pub reserved: [u32; 8]
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct GpuFloraLayer {
+    pub mesh_slot: u32
+    pub mask_channel: u32
+    pub seed: u32
+    pub flags: u32
+    pub spacing: f32
+    pub density: f32
+    pub min_grade: f32
+    pub max_grade: f32
+    pub scale_min: f32
+    pub scale_max: f32
+    pub width_gain: f32
+    pub max_dist: f32
+    pub base_rgb: [f32; 3]
+    pub tint_mix: f32
+    pub water_level: f32
+    pub water_margin: f32
+    pub min_dist: f32
+    pub mask_threshold: f32
+}
+
+@repr(C, nopad) @derive(Copy)
+pub struct GpuFloraConfig {
+    pub enabled: u32
+    pub layer_count: u32
+    pub mask_w: u32
+    pub mask_h: u32
+    pub world_min_x: f32
+    pub world_min_z: f32
+    pub world_span: f32
+    pub global_density_scale: f32
+    pub water_level: f32
+    pub reserved: [f32; 3]
+}
+
+/// Raw C ABI. Keep *_ref buffers live through the next render_scene_* call.
+/// For @ptr arrays the caller must supply valid extents for all explicit/shared counts.
 pub extern service RhiHost {
-    // Phase 0 Device & Probes
     fn create(width: u32, height: u32, enable_validation: u32) -> u64 = "tr_rhi_create"
     fn create_vulkan(width: u32, height: u32, enable_validation: u32) -> u64 = "tr_rhi_create_vulkan"
     fn vulkan_available() -> u32 = "tr_rhi_vulkan_available"
-    fn create_scene(width: u32, height: u32, instance_cap: u32, enable_validation: u32) -> u64 = "tr_rhi_create_scene"
-    fn create_scene_vulkan(width: u32, height: u32, instance_cap: u32, enable_validation: u32) -> u64 = "tr_rhi_create_scene_vulkan"
     fn destroy(handle: u64) = "tr_rhi_destroy"
     fn query_caps(handle: u64, mut caps_out: RhiCaps) -> u32 = "tr_rhi_query_caps"
     fn adapter_info(handle: u64, mut out: [u8]) -> u64 = "tr_rhi_adapter_info"
@@ -491,6 +1372,7 @@ pub extern service RhiHost {
         height: u32,
         hdr_mode: u32,
     ) -> u32 = "tr_rhi_attach_dcomp_underlay_hwnd"
+    fn probe_hwnd_dcomp(hwnd: u64) -> u32 = "tr_rhi_probe_hwnd_dcomp"
     fn resize_surface(handle: u64, width: u32, height: u32, vsync: u32) -> u32 = "tr_rhi_resize_surface"
     fn detach_surface(handle: u64) = "tr_rhi_detach_surface"
     fn present_smoke(handle: u64, time_sec: f32, mut stats_out: SmokeStats) -> u32 = "tr_rhi_present_smoke"
@@ -503,9 +1385,13 @@ pub extern service RhiHost {
     ) -> u32 = "tr_rhi_build_meshlets_probe"
     fn probe_vendor_dlls() -> u32 = "tr_rhi_probe_vendor_dlls"
     fn probe_thread_window(mut out: WindowProbe) -> u32 = "tr_rhi_probe_thread_window"
-    fn probe_hwnd_dcomp(hwnd: u64) -> u32 = "tr_rhi_probe_hwnd_dcomp"
-
-    // Phase 1 Full Scene Renderer Parity
+    fn create_scene(width: u32, height: u32, instance_cap: u32, enable_validation: u32) -> u64 = "tr_rhi_create_scene"
+    fn create_scene_vulkan(
+        width: u32,
+        height: u32,
+        instance_cap: u32,
+        enable_validation: u32,
+    ) -> u64 = "tr_rhi_create_scene_vulkan"
     fn upload_mesh(handle: u64, slot: u32, vertices: [VertexGpu], indices: [u32]) -> u32 = "tr_rhi_upload_mesh"
     fn upload_skinned_mesh(
         handle: u64,
@@ -516,13 +1402,38 @@ pub extern service RhiHost {
         indices: [u32],
     ) -> u32 = "tr_rhi_upload_skinned_mesh"
     fn update_skin_palette(handle: u64, skin_slot: u32, mat_floats: [f32]) -> u32 = "tr_rhi_update_skin_palette"
-    fn upload_pbr_mesh(handle: u64, slot: u32, vertices: [PbrVertexGpu], indices: [u32]) -> u32 = "tr_rhi_upload_pbr_mesh"
+    fn upload_pbr_mesh(
+        handle: u64,
+        slot: u32,
+        vertices: [PbrVertexGpu],
+        indices: [u32],
+    ) -> u32 = "tr_rhi_upload_pbr_mesh"
     fn set_mesh_material(handle: u64, slot: u32, mat: MeshMaterialGpu) -> u32 = "tr_rhi_set_mesh_material"
+    fn set_terrain_layers(handle: u64, @ptr packed_layers: [u32], count: u32) -> u32 = "tr_rhi_set_terrain_layers"
     fn upload_texture(handle: u64, slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "tr_rhi_upload_texture"
-    fn upload_normal_texture(handle: u64, slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "tr_rhi_upload_normal_texture"
+    fn upload_normal_texture(
+        handle: u64,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_rhi_upload_normal_texture"
     fn upload_dds_texture(handle: u64, slot: u32, is_normal: u32, dds_bytes: [u8]) -> u32 = "tr_rhi_upload_dds_texture"
-    fn upload_pbr_bc3_mips(handle: u64, bank: u32, slot: u32, mip_count: u32, bc3_bytes: [u8]) -> u32 = "tr_rhi_upload_pbr_bc3_mips"
-    fn upload_pbr_rgba(handle: u64, bank: u32, slot: u32, width: u32, height: u32, rgba: [u8]) -> u32 = "tr_rhi_upload_pbr_rgba"
+    fn upload_pbr_bc3_mips(
+        handle: u64,
+        bank: u32,
+        slot: u32,
+        mip_count: u32,
+        bc3_bytes: [u8],
+    ) -> u32 = "tr_rhi_upload_pbr_bc3_mips"
+    fn upload_pbr_rgba(
+        handle: u64,
+        bank: u32,
+        slot: u32,
+        width: u32,
+        height: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_rhi_upload_pbr_rgba"
     fn set_vfx(handle: u64, vfx: [VfxInstanceGpu]) -> u32 = "tr_rhi_set_vfx"
     fn render_scene_rgba8(
         handle: u64,
@@ -556,8 +1467,6 @@ pub extern service RhiHost {
         lights: [threert_scene.PointLightGpu],
         mut stats_out: FrameStats,
     ) -> u32 = "tr_rhi_bench_scene_gpu"
-
-    // Phase 2 Uncapped SM 6.6 Bindless Heap, Mega-Buffer Telemetry & Asset Override Table
     fn upload_dds_bindless(handle: u64, dds_bytes: [u8], is_srgb: u32) -> u32 = "tr_rhi_upload_dds_bindless"
     fn upload_compressed_bindless(
         handle: u64,
@@ -575,26 +1484,50 @@ pub extern service RhiHost {
         gen_mips: u32,
         rgba: [u8],
     ) -> u32 = "tr_rhi_upload_rgba_bindless"
+    fn update_bindless_subrect_rgba(
+        handle: u64,
+        tex_id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: [u8],
+    ) -> u32 = "tr_rhi_update_bindless_subrect_rgba"
     fn release_bindless_texture(handle: u64, tex_id: u32) -> u32 = "tr_rhi_release_bindless_texture"
     fn bindless_stats(handle: u64, mut stats_out: BindlessStats) -> u32 = "tr_rhi_bindless_stats"
     fn mega_mesh_stats(handle: u64, mut stats_out: MegaMeshStats) -> u32 = "tr_rhi_mega_mesh_stats"
+    fn reset_mega_meshes(handle: u64) -> u32 = "tr_rhi_reset_mega_meshes"
     fn hash_asset_key(key: [u8]) -> u64 = "tr_rhi_hash_asset_key"
     fn register_asset_override(handle: u64, ov: AssetOverride) -> u32 = "tr_rhi_register_asset_override"
-    fn resolve_asset_override(handle: u64, key_hash: u64, max_scope: u32, mut ov_out: AssetOverride) -> u32 = "tr_rhi_resolve_asset_override"
+    fn resolve_asset_override(
+        handle: u64,
+        key_hash: u64,
+        max_scope: u32,
+        mut ov_out: AssetOverride,
+    ) -> u32 = "tr_rhi_resolve_asset_override"
     fn clear_asset_overrides(handle: u64) = "tr_rhi_clear_asset_overrides"
-
-    // Phase 3 Temporal Upscaling (DLSS / FSR / XeSS / TAAU), Motion Vectors, Reflex & True HDR
     fn configure_temporal(handle: u64, cfg: TemporalConfig) -> u32 = "tr_rhi_configure_temporal"
     fn set_instance_ids(handle: u64, entity_ids: [u64]) -> u32 = "tr_rhi_set_instance_ids"
     fn reset_temporal_history(handle: u64) -> u32 = "tr_rhi_reset_temporal_history"
     fn temporal_stats(handle: u64, mut stats_out: TemporalStats) -> u32 = "tr_rhi_temporal_stats"
     fn reflex_sleep(handle: u64) -> u32 = "tr_rhi_reflex_sleep"
-
-    // Phase 4 16K VSM, 4,096+ Clustered Lights, Brixel GI & 160x90x64 Froxel Volumetrics
     fn configure_lighting(handle: u64, cfg: LightingConfig) -> u32 = "tr_rhi_configure_lighting"
     fn lighting_stats(handle: u64, mut stats_out: LightingStats) -> u32 = "tr_rhi_lighting_stats"
-
-    // Phase 5 Hardware Ray Tracing (DXR 1.1 / Vulkan 1.3 RayQuery) & DirectStorage 1.4.0 GPU Streaming
+    fn configure_weather(handle: u64, cfg: WeatherConfig) -> u32 = "tr_rhi_configure_weather"
+    fn set_alpha_verts(
+        handle: u64,
+        @ptr verts: [AlphaVertex],
+        alpha_vert_count: u64,
+        additive_vert_count: u64,
+    ) -> u32 = "tr_rhi_set_alpha_verts"
+    fn set_alpha_quads(
+        handle: u64,
+        @ptr quads: [AlphaQuad],
+        blend_count: u64,
+        additive_count: u64,
+    ) -> u32 = "tr_rhi_set_alpha_quads"
+    fn set_line_verts(handle: u64, verts: [LineVertex]) -> u32 = "tr_rhi_set_line_verts"
+    fn set_overlay_verts(handle: u64, verts: [OverlayVertex]) -> u32 = "tr_rhi_set_overlay_verts"
     fn configure_raytracing(handle: u64, cfg: RayTracingConfig) -> u32 = "tr_rhi_configure_raytracing"
     fn raytracing_stats(handle: u64, mut stats_out: RayTracingStats) -> u32 = "tr_rhi_raytracing_stats"
     fn stream_submit_file_dds(
@@ -620,10 +1553,252 @@ pub extern service RhiHost {
         mut dst_out: [u8],
         mut out_len: u64,
     ) -> u32 = "tr_rhi_stream_gdeflate_compress"
+    fn stream_submit_memory_dds(handle: u64, dds_bytes: [u8], is_srgb: u32) -> u32 = "tr_rhi_stream_submit_memory_dds"
+    fn stream_submit_file_gdeflate(
+        handle: u64,
+        path_utf8: [u8],
+        file_offset: u64,
+        compressed_bytes: u32,
+        format_id: u32,
+        width: u32,
+        height: u32,
+        mip_count: u32,
+        uncompressed_footprint_bytes: u32,
+    ) -> u32 = "tr_rhi_stream_submit_file_gdeflate"
+    fn stream_cook_gdeflate_texture(
+        handle: u64,
+        format_id: u32,
+        width: u32,
+        height: u32,
+        mip_count: u32,
+        raw_mips: [u8],
+        mut dst_out: [u8],
+        mut out_compressed_len: u64,
+        mut out_footprint_bytes: u32,
+    ) -> u32 = "tr_rhi_stream_cook_gdeflate_texture"
     fn stream_poll(handle: u64) -> u32 = "tr_rhi_stream_poll"
     fn stream_flush(handle: u64) -> u32 = "tr_rhi_stream_flush"
     fn stream_stats(handle: u64, mut stats_out: StreamStats) -> u32 = "tr_rhi_stream_stats"
+    fn query_pass_timings(handle: u64, mut timings_out: PassTimings) -> u32 = "tr_rhi_query_pass_timings"
+    fn begin_upload_batch(handle: u64) -> u32 = "tr_rhi_begin_upload_batch"
+    fn end_upload_batch(handle: u64) -> u32 = "tr_rhi_end_upload_batch"
+    fn set_alpha_verts_ref(
+        handle: u64,
+        @ptr verts: [AlphaVertex],
+        alpha_vert_count: u64,
+        additive_vert_count: u64,
+    ) -> u32 = "tr_rhi_set_alpha_verts_ref"
+    fn set_alpha_quads_ref(
+        handle: u64,
+        @ptr quads: [AlphaQuad],
+        blend_count: u64,
+        additive_count: u64,
+    ) -> u32 = "tr_rhi_set_alpha_quads_ref"
+    fn set_overlay_verts_ref(handle: u64, verts: [OverlayVertex]) -> u32 = "tr_rhi_set_overlay_verts_ref"
+    fn set_static_instances(
+        handle: u64,
+        instances: [threert_scene.InstanceGpu],
+        mesh_offsets: [u32],
+        mesh_counts: [u32],
+    ) -> u32 = "tr_rhi_set_static_instances"
+    fn clear_static_instances(handle: u64) -> u32 = "tr_rhi_clear_static_instances"
+    fn set_static_alpha_verts(
+        handle: u64,
+        @ptr verts: [AlphaVertex],
+        alpha_vert_count: u64,
+        additive_vert_count: u64,
+    ) -> u32 = "tr_rhi_set_static_alpha_verts"
+    fn clear_static_alpha_verts(handle: u64) -> u32 = "tr_rhi_clear_static_alpha_verts"
+    fn reflex_set_fps_cap(handle: u64, fps_cap: u32) -> u32 = "tr_rhi_reflex_set_fps_cap"
+    fn reflex_marker(handle: u64, marker_kind: u32) -> u32 = "tr_rhi_reflex_marker"
+    fn configure_nextgen(handle: u64, cfg: NextGenConfig) -> u32 = "tr_rhi_configure_nextgen"
+    fn nextgen_stats(handle: u64, mut stats_out: NextGenStats) -> u32 = "tr_rhi_nextgen_stats"
+    fn asset_override_count(handle: u64) -> u32 = "tr_rhi_asset_override_count"
+    fn set_foliage_stamps(
+        handle: u64,
+        world_min_x: f32,
+        world_min_z: f32,
+        world_span: f32,
+        dt_sec: f32,
+        @ptr stamps: [FoliageStamp],
+        count: u32,
+        reset: u32,
+    ) -> u32 = "tr_rhi_set_foliage_stamps"
+    fn configure_phase5(handle: u64, cfg: Phase5Config) -> u32 = "tr_rhi_configure_phase5"
+    fn phase5_stats(handle: u64, mut stats_out: Phase5Stats) -> u32 = "tr_rhi_phase5_stats"
+    fn entity_upsert_batch(handle: u64, items: [EntityUpsert]) -> u32 = "tr_rhi_entity_upsert_batch"
+    fn entity_remove_batch(handle: u64, entity_ids: [u64]) -> u32 = "tr_rhi_entity_remove_batch"
+    fn entity_update_transforms(handle: u64, deltas: [EntityDelta]) -> u32 = "tr_rhi_entity_update_transforms"
+    fn entity_clear_all(handle: u64) -> u32 = "tr_rhi_entity_clear_all"
+    fn set_gpu_vfx_emitters(
+        handle: u64,
+        emitters: [GpuVfxEmitter],
+        dt_sec: f32,
+        reset: u32,
+    ) -> u32 = "tr_rhi_set_gpu_vfx_emitters"
+    fn set_meshlet_cache_dir(handle: u64, path_utf8: [u8]) -> u32 = "tr_rhi_set_meshlet_cache_dir"
+    fn evict_unused_bindless(
+        handle: u64,
+        target_vram_bytes: u64,
+        min_age_frames: u32,
+    ) -> u32 = "tr_rhi_evict_unused_bindless"
+    fn configure_phase6(handle: u64, cfg: Phase6Config) -> u32 = "tr_rhi_configure_phase6"
+    fn phase6_stats(handle: u64, mut stats_out: Phase6Stats) -> u32 = "tr_rhi_phase6_stats"
+    fn query_display_hdr(
+        handle: u64,
+        mut supported_out: u32,
+        mut max_nits_out: f32,
+        mut min_nits_out: f32,
+    ) -> u32 = "tr_rhi_query_display_hdr"
+    fn set_surface_hdr_mode(handle: u64, hdr_mode: u32, force_enable: u32) -> u32 = "tr_rhi_set_surface_hdr_mode"
+    fn configure_phase7(handle: u64, cfg: Phase7Config) -> u32 = "tr_rhi_configure_phase7"
+    fn phase7_stats(handle: u64, mut stats_out: Phase7Stats) -> u32 = "tr_rhi_phase7_stats"
+    fn configure_crater_map(
+        handle: u64,
+        world_min_x: f32,
+        world_min_z: f32,
+        world_span: f32,
+        reset: u32,
+    ) -> u32 = "tr_rhi_configure_crater_map"
+    fn stamp_terrain_craters(
+        handle: u64,
+        @ptr craters: [TerrainCrater],
+        count: u32,
+    ) -> u32 = "tr_rhi_stamp_terrain_craters"
+    fn add_battle_scars(
+        handle: u64,
+        @ptr scars: [BattleScar],
+        count: u32,
+        reset: u32,
+    ) -> u32 = "tr_rhi_add_battle_scars"
+    fn split_mesh_by_plane(
+        handle: u64,
+        src_slot: u32,
+        dst_pos_slot: u32,
+        dst_neg_slot: u32,
+        @ptr plane_origin: [f32],
+        @ptr plane_normal: [f32],
+        cap_emissive_scale: f32,
+    ) -> u32 = "tr_rhi_split_mesh_by_plane"
+    fn set_ui_primitives(handle: u64, @ptr prims: [UiPrim], count: u32) -> u32 = "tr_rhi_set_ui_primitives"
+    fn configure_phase9(handle: u64, cfg: Phase9Config) -> u32 = "tr_rhi_configure_phase9"
+    fn phase9_stats(handle: u64, mut stats_out: Phase9Stats) -> u32 = "tr_rhi_phase9_stats"
+    fn set_pso_cache_dir(dir_utf8: std.ffi.CStr) -> u32 = "tr_rhi_set_pso_cache_dir"
+    fn flush_pso_cache(handle: u64) -> u32 = "tr_rhi_flush_pso_cache"
+    fn configure_phase11(handle: u64, cfg: Phase11Config) -> u32 = "tr_rhi_configure_phase11"
+    fn phase11_stats(handle: u64, mut stats_out: Phase11Stats) -> u32 = "tr_rhi_phase11_stats"
+    fn register_skin_rig(
+        handle: u64,
+        rig_id: u32,
+        @ptr bones: [SkinRigBone],
+        bone_count: u32,
+        @ptr bone_map: [u32],
+        bone_map_count: u32,
+    ) -> u32 = "tr_rhi_register_skin_rig"
+    fn register_skin_clip(
+        handle: u64,
+        clip_id: u32,
+        bone_count: u32,
+        frame_count: u32,
+        fps: f32,
+        keyframes: [SkinKeyframe],
+    ) -> u32 = "tr_rhi_register_skin_clip"
+    fn set_gpu_skin_evals(handle: u64, @ptr reqs: [GpuSkinEvalReq], count: u32) -> u32 = "tr_rhi_set_gpu_skin_evals"
+    fn clear_gpu_skin_assets(handle: u64) -> u32 = "tr_rhi_clear_gpu_skin_assets"
+    fn configure_phase12(handle: u64, cfg: Phase12Config) -> u32 = "tr_rhi_configure_phase12"
+    fn phase12_stats(handle: u64, mut stats_out: Phase12Stats) -> u32 = "tr_rhi_phase12_stats"
+    fn configure_phase14(handle: u64, cfg: Phase14Config) -> u32 = "tr_rhi_configure_phase14"
+    fn phase14_stats(handle: u64, mut stats_out: Phase14Stats) -> u32 = "tr_rhi_phase14_stats"
+    fn set_sim_pose_snapshots(
+        handle: u64,
+        @ptr prev_poses: [PoseSample],
+        curr_poses: [PoseSample],
+        @ptr mesh_offsets: [u32],
+        mesh_counts: [u32],
+        sim_dt_sec: f32,
+    ) -> u32 = "tr_rhi_set_sim_pose_snapshots"
+    fn clear_sim_pose_snapshots(handle: u64) -> u32 = "tr_rhi_clear_sim_pose_snapshots"
+    fn render_free_frame(
+        handle: u64,
+        alpha: f32,
+        time_sec: f32,
+        cam_override: CameraOverride,
+        mut stats_out: FrameStats,
+    ) -> u32 = "tr_rhi_render_free_frame"
+    fn set_host_ui_primitives(handle: u64, @ptr prims: [UiPrim], count: u32) -> u32 = "tr_rhi_set_host_ui_primitives"
+    fn mark_direct_feed_frame(handle: u64, pose_count: u32, vfx_count: u32) -> u32 = "tr_rhi_mark_direct_feed_frame"
+    fn phase15_stats(handle: u64, mut stats_out: Phase15Stats) -> u32 = "tr_rhi_phase15_stats"
+    fn configure_phase16(handle: u64, cfg: Phase16Config) -> u32 = "tr_rhi_configure_phase16"
+    fn phase16_stats(handle: u64, mut stats_out: Phase16Stats) -> u32 = "tr_rhi_phase16_stats"
+    fn upsert_entity_hud_batch(
+        handle: u64,
+        @ptr items: [EntityHudState],
+        count: u32,
+    ) -> u32 = "tr_rhi_upsert_entity_hud_batch"
+    fn remove_entity_hud_batch(
+        handle: u64,
+        @ptr entity_ids: [u32],
+        count: u32,
+    ) -> u32 = "tr_rhi_remove_entity_hud_batch"
+    fn clear_entity_hud(handle: u64) -> u32 = "tr_rhi_clear_entity_hud"
+    fn set_entity_hud_safe_rects(
+        handle: u64,
+        top_left_x: f32,
+        top_left_y: f32,
+        bot_right_x: f32,
+        bot_right_y: f32,
+        cur_time_sec: f32,
+    ) -> u32 = "tr_rhi_set_entity_hud_safe_rects"
+    fn configure_phase17(handle: u64, cfg: Phase17Config) -> u32 = "tr_rhi_configure_phase17"
+    fn phase17_stats(handle: u64, mut stats_out: Phase17Stats) -> u32 = "tr_rhi_phase17_stats"
+    fn set_surface_mode(handle: u64, surface_mode: u32, vsync: u32) -> u32 = "tr_rhi_set_surface_mode"
+    fn copy_fg_surface_rgba8(
+        handle: u64,
+        which_surface: u32,
+        mut rgba_out: [u8],
+    ) -> u32 = "tr_rhi_copy_fg_surface_rgba8"
+    fn configure_phase20(handle: u64, cfg: Phase20Config) -> u32 = "tr_rhi_configure_phase20"
+    fn phase20_stats(handle: u64, mut stats_out: Phase20Stats) -> u32 = "tr_rhi_phase20_stats"
+    fn upload_rgba_as_bc7_bindless(
+        handle: u64,
+        width: u32,
+        height: u32,
+        is_srgb: u32,
+        gen_mips: u32,
+        tex_hash: u64,
+        rgba: [u8],
+    ) -> u32 = "tr_rhi_upload_rgba_as_bc7_bindless"
+    fn poll_bc7_readback(
+        handle: u64,
+        mut meta_out: Bc7ReadbackMeta,
+        mut dst_out: [u8],
+    ) -> u32 = "tr_rhi_poll_bc7_readback"
+    fn note_bc7_gdeflate_hit(handle: u64, width: u32, height: u32, mip_count: u32) = "tr_rhi_note_bc7_gdeflate_hit"
+    fn configure_phase21(handle: u64, cfg: Phase21Config) -> u32 = "tr_rhi_configure_phase21"
+    fn phase21_stats(handle: u64, mut stats_out: Phase21Stats) -> u32 = "tr_rhi_phase21_stats"
+    fn set_gpu_skin_ik_chains(
+        handle: u64,
+        @ptr chains: [SkinIkChain],
+        count: u32,
+    ) -> u32 = "tr_rhi_set_gpu_skin_ik_chains"
+    fn generate_sdf_mesh(
+        handle: u64,
+        req: SdfGenRequest,
+        @ptr prims: [SdfPrim],
+        @ptr bones: [SdfBoneCapsule],
+        mut result_out: SdfGenResult,
+    ) -> u32 = "tr_rhi_generate_sdf_mesh"
+    fn configure_phase23(handle: u64, cfg: Phase23Config) -> u32 = "tr_rhi_configure_phase23"
+    fn phase23_stats(handle: u64, mut stats_out: Phase23Stats) -> u32 = "tr_rhi_phase23_stats"
+    fn set_gpu_flora(handle: u64, cfg: GpuFloraConfig, @ptr layers: [GpuFloraLayer]) -> u32 = "tr_rhi_set_gpu_flora"
+    fn upload_gpu_flora_mask(
+        handle: u64,
+        width: u32,
+        height: u32,
+        @ptr rgba8: [u8],
+    ) -> u32 = "tr_rhi_upload_gpu_flora_mask"
 }
+// END generated RHI bindings
 
 pub fn upscaler_name(id: u32) -> str {
     match id {

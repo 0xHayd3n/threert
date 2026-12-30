@@ -95,17 +95,6 @@ struct MeshletDesc {
     uint   lod_tri_equiv;
 };
 
-struct CullMeshMeta {
-    uint  mesh_offset;
-    float bound_radius;
-    uint  base_vertex;
-    uint  first_index;
-    uint  index_count;
-    uint  first_meshlet;
-    uint  meshlet_count;
-    uint  mesh_kind;
-};
-
 StructuredBuffer<RigidVertex>  mega_vb_rigid : register(t0, space2);
 StructuredBuffer<PbrVertex>    mega_vb_pbr   : register(t1, space2);
 StructuredBuffer<MeshletDesc>  mega_meshlets : register(t2, space2);
@@ -357,8 +346,47 @@ float3 transform_normal_inst(InstanceData inst, float3 vnorm) {
 // ============================================================================
 // Compute Deferred Material Shading Pass (1x Shading Per Visible Pixel!)
 // ============================================================================
+// Separate classifier UAVs and shading SRV so indirect arguments and tile lists
+// transition out of UAV state before either consumer. Space 3 selects the list.
+RWStructuredBuffer<uint> vbuf_terrain_tiles_buf : register(u4);
+RWStructuredBuffer<uint> vbuf_generic_tiles_buf : register(u5);
+RWStructuredBuffer<uint> vbuf_indirect_args     : register(u6);
+StructuredBuffer<CullMeshMeta> classify_metas   : register(t32);
+StructuredBuffer<uint> vbuf_tiles              : register(t0, space3);
+groupshared uint tile_classes;
+
 [numthreads(8, 8, 1)]
-void cs_vbuffer_shade(uint3 dtid : SV_DispatchThreadID) {
+void cs_vbuffer_classify(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    if (lane == 0u) tile_classes = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    // Classify in horizontal strips on very large targets (65535 indirect groups per axis).
+    uint2 tile = gid.xy + uint2(0u, draw_push.draw_mesh_id);
+    uint2 px = tile * 8u + tid.xy;
+    if (all(px < uint2(scene.viewport_params.xy + 0.5))) {
+        uint2 vis = vbuf_tex.Load(int3(px, 0));
+        if (vis.y != 0u) {
+            uint mid = vis.x & 0x3FFFu;
+            uint pf = draw_metas[mid].pbr_flags;
+            // Match eval_pbr_ext_opaque_core's terrain branch (TERRAIN_SPLAT set, FOLIAGE clear, PBR mesh).
+            bool terrain = ((pf & (128u | 512u)) == 128u) && (classify_metas[mid].mesh_kind == 2u);
+            InterlockedOr(tile_classes, terrain ? 1u : 2u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u && tile_classes != 0u) {
+        uint packed = tile.x | (tile.y << 16u);
+        uint slot;
+        if (tile_classes == 1u) {
+            InterlockedAdd(vbuf_indirect_args[0], 1u, slot);
+            vbuf_terrain_tiles_buf[slot] = packed;
+        } else {
+            InterlockedAdd(vbuf_indirect_args[3], 1u, slot);
+            vbuf_generic_tiles_buf[slot] = packed;
+        }
+    }
+}
+
+void shade_vbuffer_pixel(uint3 dtid, bool terrain_only) {
     uint rw = uint(scene.viewport_params.x + 0.5);
     uint rh = uint(scene.viewport_params.y + 0.5);
     if (dtid.x >= rw || dtid.y >= rh) return;
@@ -389,7 +417,7 @@ void cs_vbuffer_shade(uint3 dtid : SV_DispatchThreadID) {
     float2 d_ndc   = float2(2.0 * inv_vp.x, -2.0 * inv_vp.y);
 
     PbrShadeResult res;
-    if (cm.mesh_kind == 2u) {
+    if (terrain_only || cm.mesh_kind == 2u) {
         PbrVertex v0 = mega_vb_pbr[cm.base_vertex + i0];
         PbrVertex v1 = mega_vb_pbr[cm.base_vertex + i1];
         PbrVertex v2 = mega_vb_pbr[cm.base_vertex + i2];
@@ -404,12 +432,12 @@ void cs_vbuffer_shade(uint3 dtid : SV_DispatchThreadID) {
         float3 c_inst0 = inst.color_emissive.xyz;
         float3 c_inst1 = c_inst0;
         float3 c_inst2 = c_inst0;
-        if ((dm.pbr_flags & 128u) != 0u && scene.crater_map_bounds.w > 0.01) {
+        if ((terrain_only || (dm.pbr_flags & 128u) != 0u) && scene.crater_map_bounds.w > 0.01) {
             apply_terrain_crater_disp(w0, pw0);
             apply_terrain_crater_disp(w1, pw1);
             apply_terrain_crater_disp(w2, pw2);
         }
-        if ((dm.pbr_flags & 512u) != 0u) {
+        if (!terrain_only && (dm.pbr_flags & 512u) != 0u) {
             apply_foliage_vertex_disp(w0, pw0, c_inst0, inst.m3.y);
             apply_foliage_vertex_disp(w1, pw1, c_inst1, inst.m3.y);
             apply_foliage_vertex_disp(w2, pw2, c_inst2, inst.m3.y);
@@ -456,7 +484,7 @@ void cs_vbuffer_shade(uint3 dtid : SV_DispatchThreadID) {
         res = eval_pbr_ext_opaque_core(
             mid, float4(frag_xy, 0.0, 1.0), world_pos, dpx, dpy, world_n, dnx, dny,
             uv, duvx, duvy, uv2_i, duv2x, duv2y, vcolor, inst_color, mat_info,
-            curr_clip, prev_clip, foot_h, true);
+            curr_clip, prev_clip, foot_h, true, terrain_only, false, 0.0);
     } else {
         RigidVertex v0 = mega_vb_rigid[cm.base_vertex + i0];
         RigidVertex v1 = mega_vb_rigid[cm.base_vertex + i1];
@@ -508,4 +536,24 @@ void cs_vbuffer_shade(uint3 dtid : SV_DispatchThreadID) {
         uav_reactive[dtid.xy] = res.reactive;
         uav_gbuf_nrm[dtid.xy] = res.gbuf_nrm;
     }
+}
+
+uint3 vbuffer_tile_pixel(uint group, uint3 tid) {
+    uint tile = vbuf_tiles[group];
+    return uint3(uint2(tile & 0xFFFFu, tile >> 16u) * 8u + tid.xy, 0u);
+}
+
+[numthreads(8, 8, 1)]
+void cs_vbuffer_shade_terrain(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    shade_vbuffer_pixel(vbuffer_tile_pixel(gid.x, tid), true);
+}
+
+[numthreads(8, 8, 1)]
+void cs_vbuffer_shade_tiled(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    shade_vbuffer_pixel(vbuffer_tile_pixel(gid.x, tid), false);
+}
+
+[numthreads(8, 8, 1)]
+void cs_vbuffer_shade(uint3 dtid : SV_DispatchThreadID) {
+    shade_vbuffer_pixel(dtid, false);
 }

@@ -50,6 +50,19 @@ float3 safe_hdr3(float3 v, float max_val) {
     return bad ? float3(0.0, 0.0, 0.0) : clamp(v, float3(0.0, 0.0, 0.0), float3(max_val, max_val, max_val));
 }
 
+// Shared structured-buffer layout; must match GpuCullMeshMeta in rhi_internal.h.
+struct CullMeshMeta {
+    uint  mesh_offset;
+    float bound_radius;
+    uint  base_vertex;
+    uint  first_index;
+    uint  index_count;
+    uint  first_meshlet;
+    uint  meshlet_count;
+    uint  mesh_kind;
+    uint  bucket_capacity;
+};
+
 struct SceneParams {
     Mat4Cols view_proj;
     Mat4Cols inv_view_proj;

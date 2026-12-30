@@ -15,6 +15,7 @@
 #include "g_vsm_scroll_cs_dxil.h"
 #include "g_vsm_mark_cs_dxil.h"
 #include "g_vsm_alloc_cs_dxil.h"
+#include "g_vsm_args_cs_dxil.h"
 #include "g_vsm_build_cs_dxil.h"
 #include "g_vsm_clear_vs_dxil.h"
 #include "g_vsm_clear_static_vs_dxil.h"
@@ -49,6 +50,7 @@
 #include "g_vsm_scroll_cs_spv.h"
 #include "g_vsm_mark_cs_spv.h"
 #include "g_vsm_alloc_cs_spv.h"
+#include "g_vsm_args_cs_spv.h"
 #include "g_vsm_build_cs_spv.h"
 #include "g_vsm_clear_vs_spv.h"
 #include "g_vsm_clear_static_vs_spv.h"
@@ -90,6 +92,12 @@ namespace {
 
 constexpr uint32_t kVsmTotalPairs = 524288u; // 4.0 MB dynamic per-mesh sliced pair pool (prevents Land base shadow dropout!)
 constexpr uint32_t kVsmMaxDirtyPages = 512u;
+// Byte offsets in the shared DX12/Vulkan command stream written by cs_vsm_build_indirect_args.
+struct VsmWorkArgs {
+    nvrhi::DrawIndirectArguments clear_static, copy_static, clear_unified;
+    nvrhi::DispatchIndirectArguments build_static, build_dynamic, build_unified;
+};
+static_assert(sizeof(VsmWorkArgs) == 84u && offsetof(VsmWorkArgs, build_static) == 48u);
 constexpr uint32_t kClusterTotal = TR_RHI_CLUSTER_X * TR_RHI_CLUSTER_Y * TR_RHI_CLUSTER_Z; // 3,456
 constexpr uint32_t kGiVoxelsPerCascade = TR_RHI_GI_DIM_XZ * TR_RHI_GI_DIM_Y * TR_RHI_GI_DIM_XZ; // 16,384
 
@@ -202,6 +210,7 @@ void build_snapped_vsm_clipmap(
 } // namespace
 
 struct Phase4State {
+    GpuLightingParams cached_lp = {}; // Exact contents of the GPU lighting CB.
     // Persistent VSM & GI temporal state
     bool vsm_valid = false;
     bool gi_reset_pending = true;
@@ -225,28 +234,38 @@ struct Phase4State {
     nvrhi::BufferHandle lighting_cb;
 
     // --- 1. 16K Virtual Shadow Maps (VSM) ---
-    nvrhi::TextureHandle vsm_phys_atlas;       // 4096x2048 D32_FLOAT (512 tiles of 128x128)
+    nvrhi::TextureHandle vsm_phys_atlas;       // 32x32 physical tiles of 128x128
     nvrhi::FramebufferHandle vsm_phys_fb;
-    nvrhi::TextureHandle vsm_static_atlas;     // Phase 11.3: 4096x2048 D32_FLOAT cached static-only shadow atlas
+    nvrhi::TextureHandle vsm_static_atlas;     // Cached static-only depth, same dimensions as physical atlas
     nvrhi::FramebufferHandle vsm_static_fb;
     nvrhi::FramebufferHandle zpre_fb;          // depth-only FB wrapping sc.depth_tex
     nvrhi::TextureHandle vsm_page_table[2];    // 32x32x4 R32_UINT ping-pong
-    nvrhi::BufferHandle vsm_counters_buf;      // 6 x uint32 (req, cached, dirty, cursor, dyn_only, full_static)
+    nvrhi::BufferHandle vsm_counters_buf;      // 6 telemetry words + private reservation counter
+    nvrhi::BufferHandle vsm_work_args;         // 3 draws (0/16/32), 3 dispatches (48/60/72)
     nvrhi::BufferHandle vsm_counters_staging[2];  // 2-frame non-blocking readback ring
     nvrhi::EventQueryHandle vsm_counters_event[2];
-    nvrhi::BufferHandle vsm_dirty_buf;         // 512 x GpuVsmDirtyPage
-    nvrhi::BufferHandle vsm_phys_owner_buf;    // 512 x uint32
+    nvrhi::BufferHandle vsm_dirty_buf;         // all dirty pages, then compact static subset
+    nvrhi::BufferHandle vsm_phys_owner_buf;    // One owner tag per physical page
     nvrhi::BufferHandle vsm_moving_buf;        // 512 x GpuMovingSphere
     nvrhi::BufferHandle vsm_pairs_buf;         // 524,288 x GpuVsmPageDrawPair (4 MB dynamic sliced pool)
-    nvrhi::BufferHandle vsm_mesh_slices_buf;   // TR_RHI_MAX_MESHES x uint2 (base, cap)
+    struct VsmCasterTable {
+        nvrhi::BufferHandle slices_buf, entries_buf;
+        nvrhi::BindingSetHandle build, pack, raster;
+        std::vector<uint32_t> counts, slices, entries;
+        uint32_t bucket_caps[3] = {};
+        uint32_t filters = 0;
+        uint64_t mesh_epoch = 0;
+        uint64_t last_frame = 0;
+    } vsm_tables[3]; // Unified, static and dynamic tables stay resident independently.
+    nvrhi::BufferHandle vsm_indirect_template;
+    uint64_t vsm_template_epoch = 0;
+    std::vector<GpuMovingSphere> vsm_skin_bounds, vsm_pose_bounds, vsm_pose_skin_bounds;
+    size_t vsm_pose_count = 0u;
     nvrhi::BufferHandle vsm_indirect_buf;      // TR_RHI_MAX_MESHES x GpuDrawIndexedIndirectArgs
     // Phase 11.2/11.3: 3-Call VSM ExecuteIndirect Multi-Draw-Indirect (rigid, skinned, pbr)
-    nvrhi::BufferHandle vsm_mdi_entries_buf;   // TR_RHI_MAX_MESHES x uint2 (mesh_id, bucket)
     nvrhi::BufferHandle vsm_mdi_args_buf;      // (3 * TR_RHI_MAX_MESHES) x 24B MdiDrawIndexedCmdOut
     nvrhi::BufferHandle vsm_mdi_counts_buf;    // 4 x uint32
     std::vector<GpuDrawIndexedIndirectArgs> vsm_ind_scratch;
-    std::vector<uint32_t> vsm_slices_scratch;
-    std::vector<uint32_t> vsm_mdi_entries_scratch;
     uint32_t vsm_static_pages_saved_total = 0u;
 
     // --- 2. 4,096+ Clustered Forward+ Lighting, Phase 13 Clustered Scars & Phase 14 GPU Bolt Point Lights ---
@@ -265,7 +284,6 @@ struct Phase4State {
     bool                cluster_valid = false;
     bool                froxel_valid = false;
     bool                cached_lp_valid = false;
-    GpuLightingParams   cached_lp = {};
     Phase4AsyncVolHandoff cached_vol_handoff = {};
 
     // --- 3. 2-Cascade Compute Brixel GI ---
@@ -309,7 +327,7 @@ struct Phase4State {
     nvrhi::BufferHandle  smoke_domains_cb;     // 128B CB for cs_froxel_inject (register(b3))
 
     // Shaders
-    nvrhi::ShaderHandle cs_vsm_scroll, cs_vsm_mark, cs_vsm_alloc, cs_vsm_build, cs_mdi_pack_indexed;
+    nvrhi::ShaderHandle cs_vsm_scroll, cs_vsm_mark, cs_vsm_alloc, cs_vsm_args, cs_vsm_build, cs_mdi_pack_indexed;
     nvrhi::ShaderHandle vs_vsm_clear, vs_vsm_clear_static, ps_vsm_copy_static, vs_vsm_rigid, vs_vsm_skinned, vs_vsm_pbr;
     nvrhi::ShaderHandle vs_zpre_rigid, vs_zpre_skinned, vs_zpre_pbr;
     nvrhi::ShaderHandle cs_cluster_aabb, cs_cluster_cull, cs_cluster_scars, cs_emit_bolt_lights;
@@ -318,7 +336,7 @@ struct Phase4State {
     nvrhi::ShaderHandle cs_smoke_advect, cs_smoke_div, cs_smoke_jacobi, cs_smoke_proj, cs_smoke_comp;
 
     // Binding Layouts
-    nvrhi::BindingLayoutHandle bl_vsm_scroll, bl_vsm_mark, bl_vsm_alloc, bl_vsm_build, bl_vsm_mdi_pack;
+    nvrhi::BindingLayoutHandle bl_vsm_scroll, bl_vsm_mark, bl_vsm_alloc, bl_vsm_args, bl_vsm_build, bl_vsm_mdi_pack;
     nvrhi::BindingLayoutHandle bl_vsm_clear, bl_vsm_copy_static, bl_vsm_rast, bl_zpre;
     nvrhi::BindingLayoutHandle bl_cluster_aabb, bl_cluster_cull, bl_emit_bolt_lights;
     nvrhi::BindingLayoutHandle bl_gi_clear, bl_gi_splat_inst, bl_gi_splat_lgt, bl_gi_prop;
@@ -326,8 +344,8 @@ struct Phase4State {
     nvrhi::BindingLayoutHandle bl_smoke_advect, bl_smoke_div, bl_smoke_jacobi, bl_smoke_proj, bl_smoke_comp;
 
     // Binding Sets
-    nvrhi::BindingSetHandle bs_vsm_scroll[2], bs_vsm_mark[2], bs_vsm_alloc[2], bs_vsm_build, bs_vsm_mdi_pack;
-    nvrhi::BindingSetHandle bs_vsm_clear, bs_vsm_copy_static, bs_vsm_rast, bs_zpre;
+    nvrhi::BindingSetHandle bs_vsm_scroll[2], bs_vsm_mark[2], bs_vsm_alloc[2], bs_vsm_args;
+    nvrhi::BindingSetHandle bs_vsm_clear, bs_vsm_copy_static, bs_zpre;
     nvrhi::BindingSetHandle bs_cluster_aabb, bs_cluster_cull, bs_cluster_scars, bs_emit_bolt_lights;
     nvrhi::BindingSetHandle bs_gi_clear, bs_gi_splat_inst, bs_gi_splat_lgt;
     nvrhi::BindingSetHandle bs_gi_prop[2][2];  // [cascade][write_idx]
@@ -338,7 +356,7 @@ struct Phase4State {
     nvrhi::BindingSetHandle bs_smoke_jacobi[2];
 
     // Pipelines
-    nvrhi::ComputePipelineHandle pso_vsm_scroll, pso_vsm_mark, pso_vsm_alloc, pso_vsm_build, pso_vsm_mdi_pack;
+    nvrhi::ComputePipelineHandle pso_vsm_scroll, pso_vsm_mark, pso_vsm_alloc, pso_vsm_args, pso_vsm_build, pso_vsm_mdi_pack;
     nvrhi::GraphicsPipelineHandle pso_vsm_clear, pso_vsm_clear_static, pso_vsm_copy_static, pso_vsm_rigid, pso_vsm_skinned, pso_vsm_pbr;
     nvrhi::GraphicsPipelineHandle pso_zpre_rigid, pso_zpre_skinned, pso_zpre_pbr;
     nvrhi::MeshletPipelineHandle pso_zpre_meshlet_pbr, pso_zpre_meshlet_pbr_ext;
@@ -387,7 +405,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
         if (!p.lighting_cb) return false;
     }
 
-    // 2. VSM Resources (4096x2048 D32_FLOAT physical atlas + 32x32x4 R32_UINT page tables)
+    // 2. VSM Resources (D32_FLOAT physical atlas + 32x32x4 R32_UINT page tables)
     {
         nvrhi::TextureDesc ad;
         ad.width = TR_RHI_VSM_PHYS_PAGES_X * TR_RHI_VSM_PAGE_SIZE;
@@ -444,19 +462,21 @@ bool init_phase4_lighting(RhiContext &ctx) {
             bd.debugName = name;
             return ctx.device->createBuffer(bd);
         };
-        p.vsm_counters_buf    = make_rw_buf(24u, 4u, false, "VsmCounters");
-        p.vsm_dirty_buf       = make_rw_buf(kVsmMaxDirtyPages * sizeof(GpuVsmDirtyPage), sizeof(GpuVsmDirtyPage), false, "VsmDirtyPages");
+        p.vsm_counters_buf    = make_rw_buf(28u, 4u, false, "VsmCounters");
+        p.vsm_work_args       = make_rw_buf(sizeof(VsmWorkArgs), 4u, true, "VsmWorkArgs");
+        p.vsm_dirty_buf       = make_rw_buf(2u * kVsmMaxDirtyPages * sizeof(GpuVsmDirtyPage), sizeof(GpuVsmDirtyPage), false, "VsmDirtyPages");
         p.vsm_phys_owner_buf  = make_rw_buf(TR_RHI_VSM_PHYS_TOTAL * 4u, 4u, false, "VsmPhysOwners");
         p.vsm_moving_buf      = make_rw_buf(512u * sizeof(GpuMovingSphere), sizeof(GpuMovingSphere), false, "VsmMovingSpheres");
         p.vsm_pairs_buf       = make_rw_buf(static_cast<uint64_t>(kVsmTotalPairs) * sizeof(GpuVsmPageDrawPair), sizeof(GpuVsmPageDrawPair), false, "VsmDrawPairs");
-        p.vsm_mesh_slices_buf = make_rw_buf(static_cast<uint64_t>(TR_RHI_MAX_MESHES) * 8u, 8u, false, "VsmMeshSlices");
+        for (auto &table : p.vsm_tables) {
+            table.slices_buf = make_rw_buf(TR_RHI_MAX_MESHES * 8u, 8u, false, "VsmMeshSlices");
+            table.entries_buf = make_rw_buf(TR_RHI_MAX_MESHES * 8u, 8u, false, "VsmMdiEntries");
+            if (!table.slices_buf || !table.entries_buf) return false;
+        }
         p.vsm_indirect_buf    = make_rw_buf(TR_RHI_MAX_MESHES * sizeof(GpuDrawIndexedIndirectArgs), sizeof(GpuDrawIndexedIndirectArgs), true, "VsmIndirectArgs");
-        p.vsm_mdi_entries_buf = make_rw_buf(static_cast<uint64_t>(TR_RHI_MAX_MESHES) * 8u, 8u, false, "VsmMdiEntries");
+        p.vsm_indirect_template = make_rw_buf(TR_RHI_MAX_MESHES * sizeof(GpuDrawIndexedIndirectArgs), sizeof(GpuDrawIndexedIndirectArgs), false, "VsmZeroInstanceTemplate");
         p.vsm_mdi_args_buf    = make_rw_buf(3ull * TR_RHI_MAX_MESHES * 24u, 24u, true, "VsmMdiArgs");
         p.vsm_mdi_counts_buf  = make_rw_buf(16u, 4u, true, "VsmMdiCounts");
-        p.vsm_ind_scratch.resize(TR_RHI_MAX_MESHES);
-        p.vsm_slices_scratch.resize(static_cast<size_t>(TR_RHI_MAX_MESHES) * 2u, 0u);
-        p.vsm_mdi_entries_scratch.reserve(static_cast<size_t>(TR_RHI_MAX_MESHES) * 2u);
 
         nvrhi::BufferDesc stg;
         stg.byteSize = 24u;
@@ -471,8 +491,8 @@ bool init_phase4_lighting(RhiContext &ctx) {
         p.vsm_counters_pending_slot = -1;
 
         if (!p.vsm_counters_buf || !p.vsm_dirty_buf || !p.vsm_phys_owner_buf || !p.vsm_moving_buf ||
-            !p.vsm_pairs_buf || !p.vsm_mesh_slices_buf || !p.vsm_indirect_buf ||
-            !p.vsm_mdi_entries_buf || !p.vsm_mdi_args_buf || !p.vsm_mdi_counts_buf ||
+            !p.vsm_pairs_buf || !p.vsm_indirect_template || !p.vsm_indirect_buf ||
+            !p.vsm_work_args || !p.vsm_mdi_args_buf || !p.vsm_mdi_counts_buf ||
             !p.vsm_counters_staging[0] || !p.vsm_counters_staging[1] ||
             !p.vsm_counters_event[0] || !p.vsm_counters_event[1]) return false;
 
@@ -606,8 +626,8 @@ bool init_phase4_lighting(RhiContext &ctx) {
         cmd->clearTextureFloat(p.smoke_vel_tmp, nvrhi::AllSubresources, nvrhi::Color(0.0f));
         cmd->clearTextureFloat(p.smoke_div_tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
         cmd->clearTextureFloat(p.froxel_int_tex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f));
-        uint32_t z6[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-        cmd->writeBuffer(p.vsm_counters_buf, z6, sizeof(z6));
+        const uint32_t zeros[7] = {};
+        cmd->writeBuffer(p.vsm_counters_buf, zeros, sizeof(zeros));
         std::vector<uint32_t> z_own(TR_RHI_VSM_PHYS_TOTAL, 0u);
         cmd->writeBuffer(p.vsm_phys_owner_buf, z_own.data(), z_own.size() * 4u);
         std::vector<uint32_t> z_grid(kClusterTotal * 2u, 0u);
@@ -631,6 +651,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
     p.cs_vsm_scroll       = mk_cs(g_vsm_scroll_cs, sizeof(g_vsm_scroll_cs), g_vsm_scroll_cs_spv, sizeof(g_vsm_scroll_cs_spv), "cs_vsm_scroll_invalidate");
     p.cs_vsm_mark         = mk_cs(g_vsm_mark_cs,   sizeof(g_vsm_mark_cs),   g_vsm_mark_cs_spv,   sizeof(g_vsm_mark_cs_spv),   "cs_vsm_mark_pages");
     p.cs_vsm_alloc        = mk_cs(g_vsm_alloc_cs,  sizeof(g_vsm_alloc_cs),  g_vsm_alloc_cs_spv,  sizeof(g_vsm_alloc_cs_spv),  "cs_vsm_alloc_pages");
+    p.cs_vsm_args         = mk_cs(g_vsm_args_cs, sizeof(g_vsm_args_cs), g_vsm_args_cs_spv, sizeof(g_vsm_args_cs_spv), "cs_vsm_build_indirect_args");
     p.cs_vsm_build        = mk_cs(g_vsm_build_cs,  sizeof(g_vsm_build_cs),  g_vsm_build_cs_spv,  sizeof(g_vsm_build_cs_spv),  "cs_vsm_build_draws");
     p.cs_mdi_pack_indexed = mk_cs(g_mdi_pack_indexed_cs, sizeof(g_mdi_pack_indexed_cs), g_mdi_pack_indexed_cs_spv, sizeof(g_mdi_pack_indexed_cs_spv), "cs_mdi_pack_indexed");
     p.vs_vsm_clear        = mk_vs(g_vsm_clear_vs,  sizeof(g_vsm_clear_vs),  g_vsm_clear_vs_spv,  sizeof(g_vsm_clear_vs_spv),  "vs_vsm_clear_tile");
@@ -663,7 +684,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
     p.cs_smoke_proj    = mk_cs(g_smoke_proj_cs,   sizeof(g_smoke_proj_cs),   g_smoke_proj_cs_spv,   sizeof(g_smoke_proj_cs_spv),   "cs_smoke_project");
     p.cs_smoke_comp    = mk_cs(g_smoke_comp_cs,   sizeof(g_smoke_comp_cs),   g_smoke_comp_cs_spv,   sizeof(g_smoke_comp_cs_spv),   "cs_smoke_composite");
 
-    if (!p.cs_vsm_scroll || !p.cs_vsm_mark || !p.cs_vsm_alloc || !p.cs_vsm_build ||
+    if (!p.cs_vsm_scroll || !p.cs_vsm_mark || !p.cs_vsm_alloc || !p.cs_vsm_args || !p.cs_vsm_build ||
         !p.vs_vsm_clear || !p.vs_vsm_rigid || !p.vs_vsm_skinned || !p.vs_vsm_pbr ||
         !p.vs_zpre_rigid || !p.vs_zpre_skinned || !p.vs_zpre_pbr ||
         !p.cs_cluster_aabb || !p.cs_cluster_cull || !p.cs_cluster_scars ||
@@ -719,6 +740,16 @@ bool init_phase4_lighting(RhiContext &ctx) {
         nvrhi::BindingLayoutDesc ld;
         ld.setVisibility(nvrhi::ShaderType::Compute)
           .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0))
+          .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(2))
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(6));
+        p.bl_vsm_args = ctx.device->createBindingLayout(ld);
+        p4_add_cs(p.pso_vsm_args, p.cs_vsm_args, p.bl_vsm_args);
+    }
+    {
+        nvrhi::BindingLayoutDesc ld;
+        ld.setVisibility(nvrhi::ShaderType::Compute)
+          .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0))
           .addItem(nvrhi::BindingLayoutItem::PushConstants(1, sizeof(uint32_t)))
           .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(2))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3))
@@ -746,8 +777,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
     {
         nvrhi::BindingLayoutDesc ld;
         ld.setVisibility(nvrhi::ShaderType::Vertex)
-          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5))
-          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5));
         p.bl_vsm_clear = ctx.device->createBindingLayout(ld);
         nvrhi::GraphicsPipelineDesc gpd;
         gpd.VS = p.vs_vsm_clear;
@@ -767,7 +797,6 @@ bool init_phase4_lighting(RhiContext &ctx) {
             nvrhi::BindingLayoutDesc cld;
             cld.setVisibility(nvrhi::ShaderType::AllGraphics)
                .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5))
-               .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
                .addItem(nvrhi::BindingLayoutItem::Texture_SRV(12));
             p.bl_vsm_copy_static = ctx.device->createBindingLayout(cld);
             nvrhi::GraphicsPipelineDesc cgpd = gpd;
@@ -998,6 +1027,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
     }
 
     p4_pso.run(ctx.caps.backend_id == TR_RHI_BACKEND_D3D12);
+    if (!p.pso_vsm_args) return false;
 
     if (p.cs_smoke_advect && p.cs_smoke_div && p.cs_smoke_jacobi && p.cs_smoke_proj && p.cs_smoke_comp) {
 
@@ -1059,54 +1089,55 @@ bool init_phase4_lighting(RhiContext &ctx) {
             p.bl_froxel_int);
     }
 
-    p.bs_vsm_build = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+    p.bs_vsm_args = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
         .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
-        .addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)))
         .addItem(nvrhi::BindingSetItem::ConstantBuffer(2, p.lighting_cb))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, sc.instance_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, sc.cull_mesh_meta_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf))
         .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, p.vsm_counters_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, sc.draw_meta_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, p.vsm_mesh_slices_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, p.vsm_pairs_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, p.vsm_indirect_buf)),
-        p.bl_vsm_build);
-
-    if (p.bl_vsm_mdi_pack) {
-        p.bs_vsm_mdi_pack = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::PushConstants(0, 16u))
-            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, p.vsm_mdi_entries_buf))
-            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, p.vsm_indirect_buf))
-            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, p.vsm_mdi_counts_buf))
-            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, p.vsm_mdi_args_buf)),
-            p.bl_vsm_mdi_pack);
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(6, p.vsm_work_args)), p.bl_vsm_args);
+    if (!p.bs_vsm_args) return false;
+    for (auto &table : p.vsm_tables) {
+        table.build = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
+            .addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)))
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(2, p.lighting_cb))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, sc.instance_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, sc.cull_mesh_meta_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, p.vsm_counters_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, sc.draw_meta_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, table.slices_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, p.vsm_pairs_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, p.vsm_indirect_buf)), p.bl_vsm_build);
+        if (p.bl_vsm_mdi_pack) {
+            table.pack = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, 16u))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, table.entries_buf))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, p.vsm_indirect_buf))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, p.vsm_mdi_counts_buf))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, p.vsm_mdi_args_buf)), p.bl_vsm_mdi_pack);
+        }
+        table.raster = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
+            .addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)))
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(2, p.lighting_cb))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, sc.instance_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, sc.draw_meta_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, sc.skin_mats_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(9, p.vsm_pairs_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, table.slices_buf)), p.bl_vsm_rast);
+        if (!table.build || !table.raster) return false;
     }
 
     p.bs_vsm_clear = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, p.vsm_counters_buf)),
-        p.bl_vsm_clear);
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf)), p.bl_vsm_clear);
 
     if (p.bl_vsm_copy_static) {
         p.bs_vsm_copy_static = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf))
-            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, p.vsm_counters_buf))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(12, p.vsm_static_atlas, depth_srv_format(ctx))),
             p.bl_vsm_copy_static);
     }
-
-    p.bs_vsm_rast = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
-        .addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)))
-        .addItem(nvrhi::BindingSetItem::ConstantBuffer(2, p.lighting_cb))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, sc.instance_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, p.vsm_dirty_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, sc.draw_meta_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, sc.skin_mats_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(9, p.vsm_pairs_buf))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, p.vsm_mesh_slices_buf)),
-        p.bl_vsm_rast);
 
     p.bs_zpre = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
         .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
@@ -1285,6 +1316,7 @@ bool rebuild_phase4_resolution_bindings(RhiContext &ctx) {
 
 void reset_phase4_history(RhiContext &ctx) {
     if (!ctx.scene || !ctx.scene->p4) return;
+    ctx.scene->cached_lp_valid = false;
     ctx.scene->p4->vsm_valid = false;
     ctx.scene->p4->gi_reset_pending = true;
     ctx.scene->p4->cluster_valid = false;
@@ -1370,8 +1402,7 @@ void populate_phase4_post_bindings(const SceneState &sc, nvrhi::BindingSetDesc &
 void prepare_phase4_frame_params(
     RhiContext &ctx,
     const GpuSceneParamsV2 &sp,
-    const TrRhiInstance *instances,
-    size_t n_inst,
+    const float unjittered_inv_vp[16],
     bool reset_history,
     GpuLightingParams &out_lp)
 {
@@ -1392,7 +1423,7 @@ void prepare_phase4_frame_params(
          std::fabs(sun_n[2] - p.prev_sun_dir[2]) > 0.002f);
 
     // Derive camera forward vector from inv_unjittered_vp center ray for tight Battlefront + RTS framing
-    const float *m = sp.base.inv_view_proj;
+    const float *m = unjittered_inv_vp;
     float p_far[4] = { m[8] + m[12], m[9] + m[13], m[10] + m[14], m[11] + m[15] };
     float inv_w = (std::fabs(p_far[3]) > 1e-6f) ? (1.0f / p_far[3]) : 1.0f;
     float fwd[3] = {
@@ -1477,67 +1508,7 @@ void prepare_phase4_frame_params(
     std::memcpy(p.prev_cam_fwd, fwd, sizeof(fwd));
     std::memcpy(p.prev_sun_dir, sun_n, sizeof(sun_n));
 
-    // Detect moving/animated entities (for selective VSM dynamic page invalidation!)
-    // Phase 11.3: Stationary hysteresis avoids shadow-page thrashing from sub-centimeter jitter & distant idle troopers!
     const bool split_enabled = (sc.phase11_cfg.vsm_static_split != 0u);
-    const float rigid_move_thresh = split_enabled ? 0.045f : 0.008f;
-    sc.moving_spheres_scratch.clear();
-    const bool vsm_active_prep = ((sp.base.feature_flags & TR_RHI_FEAT_VSM) != 0u);
-    if (vsm_active_prep && !sun_moved && instances && n_inst > 0u) {
-        for (size_t i = 0u; i < n_inst && sc.moving_spheres_scratch.size() < 512u; ++i) {
-            const float *cm = instances[i].model;
-            const float *pm = sc.prev_models_scratch.data() + i * 16u;
-            uint32_t mid = static_cast<uint32_t>(std::max(instances[i].mat_meta[2], 0.0f) + 0.5f);
-            if (mid < sc.meshes.size()) {
-                const uint32_t pf = sc.meshes[mid].mat.pbr_flags;
-                // Static terrain, water, grass/foliage and orbital sky spheres never cast VSM shadows or move as VSM occluders
-                if ((pf & (TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL)) != 0u) continue;
-            }
-            bool is_skinned = (mid < sc.meshes.size()) && (sc.meshes[mid].mesh_kind == 1u);
-            float diff = std::fabs(cm[12] - pm[12]) + std::fabs(cm[13] - pm[13]) + std::fabs(cm[14] - pm[14]) +
-                         std::fabs(cm[0] - pm[0]) + std::fabs(cm[5] - pm[5]) + std::fabs(cm[10] - pm[10]);
-            bool emit_skinned = false;
-            if (is_skinned) {
-                if (!split_enabled || diff > 0.035f) {
-                    emit_skinned = true;
-                } else {
-                    const float cdx = cm[12] - sp.base.cam_pos[0];
-                    const float cdy = cm[13] - sp.base.cam_pos[1];
-                    const float cdz = cm[14] - sp.base.cam_pos[2];
-                    emit_skinned = (cdx * cdx + cdy * cdy + cdz * cdz) < (65.0f * 65.0f);
-                }
-            }
-            if (emit_skinned || diff > rigid_move_thresh) {
-                float sx = std::sqrt(cm[0]*cm[0] + cm[1]*cm[1] + cm[2]*cm[2]);
-                float sy = std::sqrt(cm[4]*cm[4] + cm[5]*cm[5] + cm[6]*cm[6]);
-                float sz = std::sqrt(cm[8]*cm[8] + cm[9]*cm[9] + cm[10]*cm[10]);
-                float br = (mid < sc.meshes.size()) ? sc.meshes[mid].bound_radius : 3.5f;
-                float wr = std::max(br * std::max({ sx, sy, sz }), 1.2f);
-                sc.moving_spheres_scratch.push_back({ cm[12], cm[13], cm[14], wr });
-                if (diff > rigid_move_thresh && sc.moving_spheres_scratch.size() < 512u) {
-                    // Also invalidate where the unit WAS last frame so its old shadow vanishes cleanly!
-                    sc.moving_spheres_scratch.push_back({ pm[12], pm[13], pm[14], wr });
-                }
-            }
-        }
-    }
-    // Phase 7.3 + 11.3: Selectively invalidate VSM pages overlapping newly stamped terrain craters (negative radius = full static+dynamic rebuild!)
-    if (!sc.crater_vsm_invalidations.empty()) {
-        size_t w = 0u;
-        for (size_t i = 0u; i < sc.crater_vsm_invalidations.size(); ++i) {
-            auto &inv = sc.crater_vsm_invalidations[i];
-            if (sc.moving_spheres_scratch.size() < 512u) {
-                const float enc_rad = split_enabled ? -inv.radius : inv.radius;
-                sc.moving_spheres_scratch.push_back({ inv.x, inv.y, inv.z, enc_rad });
-                ++sc.phase7_stats.crater_vsm_invalidations;
-            }
-            if (inv.frames_left > 1u) {
-                --inv.frames_left;
-                sc.crater_vsm_invalidations[w++] = inv;
-            }
-        }
-        sc.crater_vsm_invalidations.resize(w);
-    }
 
     // 2-Cascade Brixel GI snapped camera-centered world origins
     const float gi_vs0 = rts_scale_world ? 8.0f : 2.0f;
@@ -1590,9 +1561,121 @@ void prepare_phase4_frame_params(
 
     out_lp.vsm_tuning[0] = (sc.lighting_cfg.vsm_bias > 0.01f) ? sc.lighting_cfg.vsm_bias : 1.0f;
     out_lp.vsm_tuning[1] = (sc.lighting_cfg.vsm_softness > 0.01f) ? sc.lighting_cfg.vsm_softness : 1.0f;
-    out_lp.vsm_tuning[2] = static_cast<float>(sc.moving_spheres_scratch.size());
+    out_lp.vsm_tuning[2] = 0.0f; // Per-update invalidations are not part of clipmap identity.
     out_lp.vsm_tuning[3] = (reset_history || p.gi_reset_pending) ? 1.0f : 0.0f;
     std::memcpy(out_lp.terrain_layers, sc.terrain_layers, sizeof(out_lp.terrain_layers));
+}
+
+// Never silently drop the tail of a busy frame. Conservatively grow the last
+// bound on overflow; a negative radius also invalidates the static depth layer.
+static void append_vsm_bound(std::vector<GpuMovingSphere> &bounds, GpuMovingSphere b) {
+    if (bounds.size() < 512u) {
+        bounds.push_back(b);
+        return;
+    }
+    auto &last = bounds.back();
+    const float dx = last.x - b.x, dy = last.y - b.y, dz = last.z - b.z;
+    const float r = std::max(std::fabs(last.radius), std::sqrt(dx*dx + dy*dy + dz*dz) + std::fabs(b.radius));
+    last.radius = (last.radius < 0.0f || b.radius < 0.0f) ? -r : r;
+}
+
+void prepare_vsm_invalidations(RhiContext &ctx, uint32_t feature_flags, const float cam_pos[3], const VsmCasterInputs &casters,
+    bool is_free_frame, GpuLightingParams &lp)
+{
+    auto &sc = *ctx.scene;
+    auto &p = *sc.p4;
+    auto &moving = sc.moving_spheres_scratch;
+    moving.clear();
+    const bool split = (lp.lighting_flags[1] & 0x80000000u) != 0u;
+    const bool is_open_space_vsm = ((feature_flags & TR_RHI_FEAT_SPACE_SKY) != 0u) &&
+                                   ((feature_flags & (TR_RHI_FEAT_ATMO_SKY | TR_RHI_FEAT_LOW_ORBIT | TR_RHI_FEAT_STUDIO_SKY)) == 0u);
+    const float threshold = split ? 0.045f : 0.008f;
+    constexpr uint32_t excluded = TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER |
+        TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL | TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE;
+    auto sphere = [](const float *m, float radius) {
+        const float scale2 = std::max({ v3_dot(m, m), v3_dot(m+4, m+4), v3_dot(m+8, m+8) });
+        return GpuMovingSphere{ m[12], m[13], m[14], std::max(radius * std::sqrt(scale2), 1.2f) };
+    };
+    auto near_cam_skin = [&](float x, float y, float z) {
+        const float cdx = x - cam_pos[0], cdy = y - cam_pos[1], cdz = z - cam_pos[2];
+        return (cdx * cdx + cdy * cdy + cdz * cdz) < (65.0f * 65.0f);
+    };
+    // Only committed simulation frames emit rigid, pose and near-camera skinned caster invalidations;
+    // sub-frame free ticks keep committed shadow pages warm unless craters or camera motion occur.
+    if (!is_free_frame) {
+        p.vsm_skin_bounds.clear();
+        if (sc.any_skin_active) {
+            for (const auto &inst : sc.static_instances_cpu) {
+                const auto mid = static_cast<uint32_t>(std::max(inst.mat_meta[2], 0.0f) + 0.5f);
+                if (mid >= sc.meshes.size() || sc.meshes[mid].mesh_kind != 1u) continue;
+                if (split && !near_cam_skin(inst.model[12], inst.model[13], inst.model[14])) continue;
+                auto b = sphere(inst.model, sc.meshes[mid].bound_radius);
+                if (split) b.radius = -b.radius;
+                append_vsm_bound(p.vsm_skin_bounds, b);
+            }
+        }
+        for (size_t i = 0; casters.instances && i < casters.instance_count; ++i) {
+            const auto &inst = casters.instances[i];
+            const auto mid = static_cast<uint32_t>(std::max(inst.mat_meta[2], 0.0f) + 0.5f);
+            if (mid >= sc.meshes.size() || (sc.meshes[mid].mat.pbr_flags & excluded)) continue;
+            const auto &mesh = sc.meshes[mid];
+            if (is_open_space_vsm && mesh.bound_radius > 0.0f && mesh.bound_radius < 8.0f) continue;
+            const float *cm = inst.model;
+            const bool animated = mesh.mesh_kind == 1u && sc.any_skin_active;
+            float diff = 0.0f;
+            const bool has_prev = !p.vsm_full_reset && (i + 1u) * 16u <= sc.prev_models_scratch.size();
+            const float *pm = has_prev ? (sc.prev_models_scratch.data() + i * 16u) : nullptr;
+            if (pm) {
+                diff = std::fabs(cm[12] - pm[12]) + std::fabs(cm[13] - pm[13]) + std::fabs(cm[14] - pm[14]) +
+                       std::fabs(cm[0] - pm[0]) + std::fabs(cm[5] - pm[5]) + std::fabs(cm[10] - pm[10]);
+            }
+            const bool emit_skinned = animated && (!split || diff > 0.035f || near_cam_skin(cm[12], cm[13], cm[14]));
+            if (emit_skinned) append_vsm_bound(p.vsm_skin_bounds, sphere(cm, mesh.bound_radius));
+            if (pm && diff > threshold) {
+                if (!emit_skinned) append_vsm_bound(moving, sphere(cm, mesh.bound_radius));
+                append_vsm_bound(moving, sphere(pm, mesh.bound_radius));
+            }
+        }
+        // The GPU linearly interpolates translation and scale. One swept sphere per
+        // moving pose covers both endpoints and every intermediate rotation/alpha.
+        const bool pose_set_changed = sc.pose_snap_dirty || p.vsm_pose_count != casters.pose_count;
+        if (pose_set_changed) {
+            for (const auto &b : p.vsm_pose_bounds) append_vsm_bound(moving, b);
+            for (const auto &b : p.vsm_pose_skin_bounds) append_vsm_bound(moving, b);
+        }
+        p.vsm_pose_count = casters.pose_count;
+        p.vsm_pose_bounds.clear();
+        p.vsm_pose_skin_bounds.clear();
+        for (size_t i = 0; i < casters.pose_count; ++i) {
+            const auto &a = sc.pose_prev_cpu[i];
+            const auto &b = sc.pose_curr_cpu[i];
+            if (b.mesh_slot >= sc.meshes.size()) continue;
+            const auto &mesh = sc.meshes[b.mesh_slot];
+            if (mesh.mat.pbr_flags & excluded) continue;
+            if (is_open_space_vsm && mesh.bound_radius > 0.0f && mesh.bound_radius < 8.0f) continue;
+            const bool animated = mesh.mesh_kind == 1u && sc.any_skin_active;
+            const bool pose_unchanged = std::memcmp(a.pos, b.pos, sizeof(a.pos)) == 0 && a.mesh_slot == b.mesh_slot &&
+                std::memcmp(a.quat, b.quat, sizeof(a.quat)) == 0 && std::memcmp(a.scale, b.scale, sizeof(a.scale)) == 0;
+            if (pose_unchanged && (!animated || (split && !near_cam_skin(b.pos[0], b.pos[1], b.pos[2])))) continue;
+            float scale = 0.0f;
+            for (int k = 0; k < 3; ++k) scale = std::max({ scale, std::fabs(a.scale[k]), std::fabs(b.scale[k]) });
+            const float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
+            const float r = std::max(1.2f, mesh.bound_radius * scale) + 0.5f * std::sqrt(dx*dx + dy*dy + dz*dz);
+            append_vsm_bound(animated ? p.vsm_pose_skin_bounds : p.vsm_pose_bounds,
+                { a.pos[0] + dx * 0.5f, a.pos[1] + dy * 0.5f, a.pos[2] + dz * 0.5f, r });
+        }
+        const bool poses_moving = (casters.poses_changed || pose_set_changed) && !p.vsm_pose_bounds.empty();
+        if (poses_moving) {
+            for (const auto &b : p.vsm_pose_bounds) append_vsm_bound(moving, b);
+        }
+        for (const auto &b : p.vsm_pose_skin_bounds) append_vsm_bound(moving, b);
+        for (const auto &b : p.vsm_skin_bounds) append_vsm_bound(moving, b);
+    }
+    for (const auto &cr : sc.crater_vsm_invalidations) {
+        append_vsm_bound(moving, { cr.x, cr.y, cr.z, split ? -cr.radius : cr.radius });
+    }
+    if (p.vsm_full_reset) moving.clear(); // The reset already invalidates every page.
+    lp.vsm_tuning[2] = static_cast<float>(moving.size());
 }
 
 static void poll_vsm_counters_internal(RhiContext &ctx) {
@@ -1624,6 +1707,7 @@ void encode_phase4_pre_scene_passes(
     nvrhi::ICommandList *cmd,
     const GpuSceneParamsV2 &sp,
     const GpuLightingParams &lp,
+    const VsmCasterInputs &casters,
     size_t n_meshes,
     const uint32_t *mesh_counts,
     bool use_gpu_cull,
@@ -1769,10 +1853,10 @@ void encode_phase4_pre_scene_passes(
             }
         }
 
-        // 1b. Reset per-frame VSM counters ([0..2] & [4..5], and also [3] + owners + atlases on atomic full reset!)
+        // 1b. Preserve the physical cursor on normal frames. Word 6 is the per-frame dirty budget.
         if (p.vsm_full_reset || lp.vsm_shift_xy[0][2] != 0) {
-            uint32_t z6[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-            cmd->writeBuffer(p.vsm_counters_buf, z6, sizeof(z6), 0u);
+            const uint32_t zeros[7] = {};
+            cmd->writeBuffer(p.vsm_counters_buf, zeros, sizeof(zeros), 0u);
             std::vector<uint32_t> z_own(TR_RHI_VSM_PHYS_TOTAL, 0u);
             cmd->writeBuffer(p.vsm_phys_owner_buf, z_own.data(), z_own.size() * 4u);
             cmd->clearDepthStencilTexture(p.vsm_phys_atlas, nvrhi::AllSubresources, true, 1.0f, false, 0u);
@@ -1781,9 +1865,8 @@ void encode_phase4_pre_scene_passes(
             }
         } else {
             uint32_t z3[3] = { 0u, 0u, 0u };
-            uint32_t z2[2] = { 0u, 0u };
             cmd->writeBuffer(p.vsm_counters_buf, z3, sizeof(z3), 0u);
-            cmd->writeBuffer(p.vsm_counters_buf, z2, sizeof(z2), 16u);
+            cmd->writeBuffer(p.vsm_counters_buf, z3, sizeof(z3), 16u);
         }
 
         // 1c. Scroll & invalidate static cache into vsm_page_table[0] (canonical read slot!)
@@ -1820,6 +1903,16 @@ void encode_phase4_pre_scene_passes(
             cmd->dispatch(TR_RHI_VSM_VIRTUAL_PAGES / 8u, TR_RHI_VSM_VIRTUAL_PAGES / 8u, TR_RHI_VSM_CLIPMAPS);
         }
 
+        // Consume the current GPU counts, never delayed telemetry. Separate SRV
+        // and UAV bindings let NVRHI insert the allocator -> indirect barriers.
+        {
+            nvrhi::ComputeState cs;
+            cs.pipeline = p.pso_vsm_args;
+            cs.bindings = { p.bs_vsm_args };
+            cmd->setComputeState(cs);
+            cmd->dispatch(1u, 1u, 1u);
+        }
+
         // Snapshot counters into free staging ring slot for zero-stall non-blocking readback
         p.vsm_counters_pending_slot = -1;
         const uint32_t wslot = p.vsm_counters_write_idx & 1u;
@@ -1838,7 +1931,7 @@ void encode_phase4_pre_scene_passes(
                                        ((sp.base.feature_flags & (TR_RHI_FEAT_ATMO_SKY | TR_RHI_FEAT_LOW_ORBIT | TR_RHI_FEAT_STUDIO_SKY)) == 0u);
         auto is_vsm_caster_mesh = [&](size_t m) -> bool {
             const auto &ms = sc.meshes[m];
-            if (!ms.loaded || m >= n_meshes || mesh_counts[m] == 0u || ms.index_count == 0u) return false;
+            if (!ms.loaded || ms.index_count == 0u) return false;
             if (m == 4u && (sp.base.feature_flags & TR_RHI_FEAT_GRID) != 0u) return false;
             if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL | TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE)) != 0u) return false;
             // Phase 13.1: In open space scenes, exclude tiny fighter/debris meshes from 16K VSM casters!
@@ -1846,24 +1939,67 @@ void encode_phase4_pre_scene_passes(
             return true;
         };
 
-        auto build_vsm_slices_and_args = [&](uint32_t filter_mode) {
-            // filter_mode: 0 = all casters, 1 = static casters only, 2 = dynamic casters only
-            uint64_t total_req = 0u;
+        // Index ranges do not depend on the split mode. Keep an immutable GPU
+        // template; each pass copies it even when its dispatch count will be zero.
+        const size_t template_bytes = upload_m * sizeof(GpuDrawIndexedIndirectArgs);
+        if (p.vsm_template_epoch != sc.mesh_meta_epoch || p.vsm_ind_scratch.size() != upload_m) {
+            p.vsm_ind_scratch.resize(upload_m);
             for (size_t m = 0u; m < upload_m; ++m) {
                 const auto &ms = sc.meshes[m];
                 p.vsm_ind_scratch[m] = { ms.index_count, 0u, ms.first_index, static_cast<int32_t>(ms.base_vertex), 0u };
-                bool keep = is_vsm_caster_mesh(m);
-                if (keep && filter_mode == 1u) {
-                    keep = (m < sc.static_mesh_counts.size() && sc.static_mesh_counts[m] > 0u);
+            }
+            cmd->writeBuffer(p.vsm_indirect_template, p.vsm_ind_scratch.data(), template_bytes);
+            p.vsm_template_epoch = sc.mesh_meta_epoch;
+        }
+        const uint32_t filters = (is_open_space_vsm ? 1u : 0u) | (sp.base.feature_flags & TR_RHI_FEAT_GRID);
+        auto live_count = [](uint32_t count, uint32_t offset, size_t limit) {
+            return offset < limit ? std::min(count, static_cast<uint32_t>(limit - offset)) : 0u;
+        };
+        auto update_caster_table = [&](uint32_t mode) {
+            auto &table = p.vsm_tables[mode];
+            bool changed = table.mesh_epoch != sc.mesh_meta_epoch || table.filters != filters || table.counts.size() != upload_m;
+            const bool consecutive = table.last_frame + 1u == sc.frame_index;
+            table.last_frame = sc.frame_index;
+            if (!changed && consecutive && casters.reuse_membership) return;
+            table.counts.resize(upload_m);
+            for (size_t m = 0u; m < upload_m; ++m) {
+                // The merged forward bucket can contain only the static range
+                // even if this same mesh also has dynamic instances.
+                const uint32_t scnt = m < sc.static_mesh_counts.size() && m < sc.static_mesh_offsets.size()
+                    ? live_count(sc.static_mesh_counts[m], sc.static_mesh_offsets[m], sc.static_instances_cpu.size()) : 0u;
+                const uint32_t dcnt = m < casters.mesh_count && casters.mesh_counts && casters.mesh_offsets
+                    ? live_count(casters.mesh_counts[m], casters.mesh_offsets[m], casters.instance_count) : 0u;
+                const uint32_t pcnt = m < sc.pose_mesh_counts.size() && m < sc.pose_mesh_offsets.size()
+                    ? live_count(sc.pose_mesh_counts[m], sc.pose_mesh_offsets[m], casters.pose_count) : 0u;
+                const uint32_t cnt = (mode == 2u ? 0u : scnt) + (mode == 1u ? 0u : dcnt + pcnt);
+                if (table.counts[m] != cnt) {
+                    changed = true;
+                    table.counts[m] = cnt;
                 }
-                const uint32_t cnt = keep ? mesh_counts[m] : 0u;
-                uint32_t want = (cnt > 0u) ? std::max<uint32_t>(cnt * 24u, kVsmMaxDirtyPages) : 0u;
-                p.vsm_slices_scratch[m * 2u + 1u] = want;
+            }
+            if (!changed) return;
+            table.mesh_epoch = sc.mesh_meta_epoch;
+            table.filters = filters;
+            table.slices.resize(upload_m * 2u);
+            table.entries.clear();
+            std::fill_n(table.bucket_caps, 3u, 0u);
+            uint64_t total_req = 0u;
+            for (size_t m = 0u; m < upload_m; ++m) {
+                const uint32_t cnt = table.counts[m];
+                uint32_t want = 0u;
+                if (m < n_meshes && cnt && is_vsm_caster_mesh(m)) {
+                    want = std::max<uint32_t>(cnt * 24u, kVsmMaxDirtyPages);
+                    const uint32_t bkt = std::min<uint32_t>(sc.meshes[m].mesh_kind, 2u);
+                    table.entries.push_back(static_cast<uint32_t>(m));
+                    table.entries.push_back(bkt);
+                    ++table.bucket_caps[bkt];
+                }
+                table.slices[m * 2u + 1u] = want;
                 total_req += want;
             }
             uint32_t cursor = 0u;
             for (size_t m = 0u; m < upload_m; ++m) {
-                uint32_t want = p.vsm_slices_scratch[m * 2u + 1u];
+                const uint32_t want = table.slices[m * 2u + 1u];
                 uint32_t cap = want;
                 if (want > 0u && total_req > kVsmTotalPairs) {
                     cap = std::max<uint32_t>(static_cast<uint32_t>((static_cast<uint64_t>(want) * kVsmTotalPairs) / total_req), 16u);
@@ -1871,12 +2007,35 @@ void encode_phase4_pre_scene_passes(
                 if (cursor + cap > kVsmTotalPairs) {
                     cap = (cursor < kVsmTotalPairs) ? (kVsmTotalPairs - cursor) : 0u;
                 }
-                p.vsm_slices_scratch[m * 2u + 0u] = cursor;
-                p.vsm_slices_scratch[m * 2u + 1u] = cap;
+                table.slices[m * 2u] = cursor;
+                table.slices[m * 2u + 1u] = cap;
                 cursor += cap;
             }
-            cmd->writeBuffer(p.vsm_mesh_slices_buf, p.vsm_slices_scratch.data(), upload_m * 8u);
-            cmd->writeBuffer(p.vsm_indirect_buf, p.vsm_ind_scratch.data(), upload_m * sizeof(GpuDrawIndexedIndirectArgs));
+            cmd->writeBuffer(table.slices_buf, table.slices.data(), upload_m * 8u);
+            if (!table.entries.empty()) {
+                cmd->writeBuffer(table.entries_buf, table.entries.data(), table.entries.size() * sizeof(uint32_t));
+            }
+        };
+        auto build_draws = [&](uint32_t mode, uint32_t offset) {
+            update_caster_table(mode);
+            cmd->copyBuffer(p.vsm_indirect_buf, 0u, p.vsm_indirect_template, 0u, template_bytes);
+            nvrhi::ComputeState cs;
+            cs.pipeline = p.pso_vsm_build;
+            cs.bindings = { p.vsm_tables[mode].build };
+            cs.indirectParams = p.vsm_work_args;
+            cmd->setComputeState(cs);
+            cmd->setPushConstants(&mode, sizeof(mode));
+            cmd->dispatchIndirect(offset);
+        };
+        auto draw_tiles = [&](nvrhi::IGraphicsPipeline *pipeline, nvrhi::IFramebuffer *fb, nvrhi::IBindingSet *bindings, uint32_t offset) {
+            nvrhi::GraphicsState gs;
+            gs.pipeline = pipeline;
+            gs.framebuffer = fb;
+            gs.viewport.addViewportAndScissorRect(avp);
+            gs.bindings = { bindings };
+            gs.indirectParams = p.vsm_work_args;
+            cmd->setGraphicsState(gs);
+            cmd->drawIndirect(offset);
         };
 
 #ifdef _WIN32
@@ -1887,33 +2046,22 @@ void encode_phase4_pre_scene_passes(
         void *d3d_cl = nullptr;
 #endif
         const bool use_vsm_mdi = (sc.phase11_cfg.mdi_enabled != 0u) && (d3d_cl != nullptr) &&
-                                 p.pso_vsm_mdi_pack && p.bs_vsm_mdi_pack &&
-                                 p.vsm_mdi_entries_buf && p.vsm_mdi_args_buf && p.vsm_mdi_counts_buf;
+                                 p.pso_vsm_mdi_pack && p.vsm_mdi_args_buf && p.vsm_mdi_counts_buf;
 
         auto raster_vsm_meshes = [&](nvrhi::IFramebuffer *target_fb, uint32_t filter_mode) {
-            if (use_vsm_mdi) {
+            const auto &table = p.vsm_tables[filter_mode];
+            const uint32_t entry_count = static_cast<uint32_t>(table.entries.size() / 2u);
+            if (!entry_count) return;
+            if (use_vsm_mdi && table.pack) {
                 nvrhi::IGraphicsPipeline *bucket_psos[3] = { p.pso_vsm_rigid.Get(), p.pso_vsm_skinned.Get(), p.pso_vsm_pbr.Get() };
                 nvrhi::IBuffer *bucket_vbs[3] = { sc.mega_vb_rigid.buf.Get(), sc.mega_vb_skinned.buf.Get(), sc.mega_vb_pbr.buf.Get() };
-                uint32_t bucket_caps[3] = {};
-                p.vsm_mdi_entries_scratch.clear();
-                for (size_t m = 0u; m < n_meshes; ++m) {
-                    if (!is_vsm_caster_mesh(m)) continue;
-                    if (filter_mode == 1u && (m >= sc.static_mesh_counts.size() || sc.static_mesh_counts[m] == 0u)) continue;
-                    const uint32_t bkt = std::min<uint32_t>(sc.meshes[m].mesh_kind, 2u);
-                    p.vsm_mdi_entries_scratch.push_back(static_cast<uint32_t>(m));
-                    p.vsm_mdi_entries_scratch.push_back(bkt);
-                    ++bucket_caps[bkt];
-                }
-                const uint32_t entry_count = static_cast<uint32_t>(p.vsm_mdi_entries_scratch.size() / 2u);
-                if (entry_count == 0u) return;
-
-                cmd->writeBuffer(p.vsm_mdi_entries_buf, p.vsm_mdi_entries_scratch.data(), p.vsm_mdi_entries_scratch.size() * sizeof(uint32_t));
+                const auto &bucket_caps = table.bucket_caps;
                 cmd->clearBufferUInt(p.vsm_mdi_counts_buf, 0u);
                 {
                     uint32_t pp[4] = { entry_count, TR_RHI_MAX_MESHES, 0u, 0u };
                     nvrhi::ComputeState cs;
                     cs.pipeline = p.pso_vsm_mdi_pack;
-                    cs.bindings = { p.bs_vsm_mdi_pack };
+                    cs.bindings = { table.pack };
                     cmd->setComputeState(cs);
                     cmd->setPushConstants(pp, sizeof(pp));
                     cmd->dispatch((entry_count + 63u) / 64u, 1u, 1u);
@@ -1925,7 +2073,7 @@ void encode_phase4_pre_scene_passes(
                     gs.pipeline = bucket_psos[b];
                     gs.framebuffer = target_fb;
                     gs.viewport.addViewportAndScissorRect(avp);
-                    gs.bindings = { p.bs_vsm_rast };
+                    gs.bindings = { table.raster };
                     gs.vertexBuffers = { { bucket_vbs[b], 0u, 0u } };
                     gs.indexBuffer = { sc.mega_ib.buf, nvrhi::Format::R32_UINT, 0u };
                     gs.indirectParams = p.vsm_mdi_args_buf;
@@ -1942,9 +2090,8 @@ void encode_phase4_pre_scene_passes(
                 return;
             }
 
-            for (size_t m = 0u; m < n_meshes; ++m) {
-                if (!is_vsm_caster_mesh(m)) continue;
-                if (filter_mode == 1u && (m >= sc.static_mesh_counts.size() || sc.static_mesh_counts[m] == 0u)) continue;
+            for (uint32_t entry = 0u; entry < entry_count; ++entry) {
+                const uint32_t m = table.entries[entry * 2u];
                 const auto &ms = sc.meshes[m];
                 nvrhi::IBuffer *vb = (ms.mesh_kind == 1u) ? sc.mega_vb_skinned.buf.Get()
                                    : (ms.mesh_kind == 2u) ? sc.mega_vb_pbr.buf.Get()
@@ -1955,7 +2102,7 @@ void encode_phase4_pre_scene_passes(
                                                    : p.pso_vsm_rigid;
                 gs.framebuffer = target_fb;
                 gs.viewport.addViewportAndScissorRect(avp);
-                gs.bindings = { p.bs_vsm_rast };
+                gs.bindings = { table.raster };
                 gs.vertexBuffers = { { vb, 0u, 0u } };
                 gs.indexBuffer = { sc.mega_ib.buf, nvrhi::Format::R32_UINT, 0u };
                 gs.indirectParams = p.vsm_indirect_buf;
@@ -1977,84 +2124,42 @@ void encode_phase4_pre_scene_passes(
             const uint32_t n_dyn_vsm = (sp.base.total_instances > n_static_vsm) ? (sp.base.total_instances - n_static_vsm) : 0u;
 
             // Sub-pass A: Static casters -> vsm_static_atlas (skipped entirely on GPU for DYN_ONLY dirty tiles!)
-            build_vsm_slices_and_args(1u);
-            {
-                uint32_t mode_static = 1u;
-                nvrhi::ComputeState cs;
-                cs.pipeline = p.pso_vsm_build;
-                cs.bindings = { p.bs_vsm_build };
-                cmd->setComputeState(cs);
-                cmd->setPushConstants(&mode_static, sizeof(mode_static));
-                cmd->dispatch((n_static_vsm + 63u) / 64u, 1u, 1u);
-            }
-            {
-                nvrhi::GraphicsState gs;
-                gs.pipeline = p.pso_vsm_clear_static;
-                gs.framebuffer = p.vsm_static_fb;
-                gs.viewport.addViewportAndScissorRect(avp);
-                gs.bindings = { p.bs_vsm_clear };
-                cmd->setGraphicsState(gs);
-                nvrhi::DrawArguments da;
-                da.vertexCount = 6u;
-                da.instanceCount = kVsmMaxDirtyPages;
-                cmd->draw(da);
-            }
+            build_draws(1u, offsetof(VsmWorkArgs, build_static));
+            draw_tiles(p.pso_vsm_clear_static, p.vsm_static_fb, p.bs_vsm_clear, offsetof(VsmWorkArgs, clear_static));
             raster_vsm_meshes(p.vsm_static_fb, 1u);
 
             // Sub-pass Copy: Blit cached static depth for ALL dirty tiles into vsm_phys_atlas (1 hardware depth quad!)
-            {
-                nvrhi::GraphicsState gs;
-                gs.pipeline = p.pso_vsm_copy_static;
-                gs.framebuffer = p.vsm_phys_fb;
-                gs.viewport.addViewportAndScissorRect(avp);
-                gs.bindings = { p.bs_vsm_copy_static };
-                cmd->setGraphicsState(gs);
-                nvrhi::DrawArguments da;
-                da.vertexCount = 6u;
-                da.instanceCount = kVsmMaxDirtyPages;
-                cmd->draw(da);
-            }
+            draw_tiles(p.pso_vsm_copy_static, p.vsm_phys_fb, p.bs_vsm_copy_static, offsetof(VsmWorkArgs, copy_static));
 
             // Sub-pass B: Dynamic casters -> vsm_phys_atlas on top of cached static depth!
             if (n_dyn_vsm > 0u) {
-                build_vsm_slices_and_args(2u);
-                {
-                    uint32_t mode_dyn = 2u;
-                    nvrhi::ComputeState cs;
-                    cs.pipeline = p.pso_vsm_build;
-                    cs.bindings = { p.bs_vsm_build };
-                    cmd->setComputeState(cs);
-                    cmd->setPushConstants(&mode_dyn, sizeof(mode_dyn));
-                    cmd->dispatch((n_dyn_vsm + 63u) / 64u, 1u, 1u);
-                }
+                build_draws(2u, offsetof(VsmWorkArgs, build_dynamic));
                 raster_vsm_meshes(p.vsm_phys_fb, 2u);
             }
         } else {
-            build_vsm_slices_and_args(0u);
-            {
-                uint32_t mode_all = 0u;
-                nvrhi::ComputeState cs;
-                cs.pipeline = p.pso_vsm_build;
-                cs.bindings = { p.bs_vsm_build };
-                cmd->setComputeState(cs);
-                cmd->setPushConstants(&mode_all, sizeof(mode_all));
-                cmd->dispatch((sp.base.total_instances + 63u) / 64u, 1u, 1u);
-            }
-            {
-                nvrhi::GraphicsState gs;
-                gs.pipeline = p.pso_vsm_clear;
-                gs.framebuffer = p.vsm_phys_fb;
-                gs.viewport.addViewportAndScissorRect(avp);
-                gs.bindings = { p.bs_vsm_clear };
-                cmd->setGraphicsState(gs);
-                nvrhi::DrawArguments da;
-                da.vertexCount = 6u;
-                da.instanceCount = kVsmMaxDirtyPages;
-                cmd->draw(da);
-            }
+            build_draws(0u, offsetof(VsmWorkArgs, build_unified));
+            draw_tiles(p.pso_vsm_clear, p.vsm_phys_fb, p.bs_vsm_clear, offsetof(VsmWorkArgs, clear_unified));
             raster_vsm_meshes(p.vsm_phys_fb, 0u);
         }
         p.vsm_valid = true;
+        p.vsm_full_reset = false;
+        p.vsm_need_zprepass = false;
+        // Only the reusable CPU snapshot is scrubbed. p.cached_lp must continue
+        // to describe the exact GPU CB so the next upload cannot be elided.
+        for (auto &shift : sc.cached_lp.vsm_shift_xy) {
+            shift[0] = shift[1] = shift[2] = 0; // .w is the absolute owner origin.
+        }
+        sc.cached_lp.vsm_tuning[2] = 0.0f;
+        sc.moving_spheres_scratch.clear();
+        auto &craters = sc.crater_vsm_invalidations;
+        sc.phase7_stats.crater_vsm_invalidations += static_cast<uint32_t>(craters.size());
+        for (auto &cr : craters) if (cr.frames_left > 0u) --cr.frames_left;
+        craters.erase(std::remove_if(craters.begin(), craters.end(), [](const CraterVsmInvalidation &cr) {
+            return cr.frames_left == 0u;
+        }), craters.end());
+    } else {
+        // Clipmap preparation without a VSM pass cannot advance GPU history.
+        p.vsm_valid = false;
     }
 
     // ------------------------------------------------------------------------
@@ -2228,6 +2333,8 @@ bool encode_phase4_async_volumetrics(
     const TrRhiPointLight *lights,
     size_t light_count,
     bool use_volumetrics,
+    bool is_free_frame,
+    bool cam_static,
     Phase4AsyncVolHandoff &out_handoff)
 {
     out_handoff = {};
@@ -2236,7 +2343,10 @@ bool encode_phase4_async_volumetrics(
     sc.lighting_stats.volumetrics_active = use_volumetrics ? 1u : 0u;
     sc.nextgen_stats.smoke_active_domains = 0u;
     sc.nextgen_stats.smoke_froxel_injected = 0u;
-    if (!use_volumetrics) return false;
+    if (!use_volumetrics) {
+        p.froxel_valid = false;
+        return false;
+    }
 
     const uint64_t tv0 = now_us();
 
@@ -2244,6 +2354,7 @@ bool encode_phase4_async_volumetrics(
     //    Runs BEFORE cs_froxel_inject so curling smoke density & blackbody fire inject directly into Froxels!
     Phase4State::GpuSmokeDomainsParams dom_cb = {};
     uint32_t active_domains = 0u;
+    bool smoke_stepped = false;
     const bool is_space = ((sp.base.feature_flags & TR_RHI_FEAT_SPACE_SKY) != 0u) || ((sp.base.feature_flags & TR_RHI_FEAT_LOW_ORBIT) != 0u);
     const bool is_land  = ((sp.base.feature_flags & TR_RHI_FEAT_ATMO_SKY) != 0u);
     const uint32_t max_doms = std::clamp<uint32_t>(sc.nextgen_cfg.max_smoke_domains ? sc.nextgen_cfg.max_smoke_domains : Phase4State::kSmokeDomains, 1u, Phase4State::kSmokeDomains);
@@ -2389,6 +2500,7 @@ bool encode_phase4_async_volumetrics(
         for (uint32_t d = 0u; d < max_doms; ++d) {
             auto &dom = p.smoke_domains[d];
             if (dom.cooldown_sec <= 0.01f) continue;
+            smoke_stepped = true; // Includes first-frame/reset advection before a domain is composited.
 
             float target_c[3] = {
                 dom.emitter_pos[0],
@@ -2500,6 +2612,12 @@ bool encode_phase4_async_volumetrics(
             }
         }
     }
+    // Check after emitter matching and cooldown, including a final clean inject
+    // when the last plume expires. Reuse never rotates the scatter history.
+    if (is_free_frame && cam_static && p.froxel_valid && !smoke_stepped && p.cached_vol_handoff.active_smoke_count == 0u) {
+        out_handoff = p.cached_vol_handoff;
+        return false; // No queue submission; composite still runs against this frame's depth and HDR.
+    }
     cmd->writeBuffer(p.smoke_domains_cb, &dom_cb, sizeof(dom_cb));
     sc.nextgen_stats.smoke_active_domains = active_domains;
     sc.nextgen_stats.smoke_froxel_injected = (active_domains > 0u) ? 1u : 0u;
@@ -2522,6 +2640,8 @@ bool encode_phase4_async_volumetrics(
     }
     p.frox_idx ^= 1u;
     out_handoff.run_vol_apply = true;
+    p.cached_vol_handoff = out_handoff;
+    p.froxel_valid = true;
 
     sc.lighting_stats.lighting_pass_us += (now_us() - tv0);
     return true;
@@ -2568,25 +2688,9 @@ void encode_phase4_post_scene_volumetrics(
     bool is_free_frame,
     bool cam_static)
 {
-    auto &sc = *ctx.scene;
-    auto &p = *sc.p4;
-    if (!use_volumetrics) {
-        sc.lighting_stats.volumetrics_active = 0u;
-        sc.nextgen_stats.smoke_active_domains = 0u;
-        sc.nextgen_stats.smoke_froxel_injected = 0u;
-        return;
-    }
-    if (is_free_frame && cam_static && p.froxel_valid) {
-        sc.lighting_stats.volumetrics_active = 1u;
-        encode_phase4_composite_volumetrics(ctx, cmd, p.cached_vol_handoff);
-        return;
-    }
     Phase4AsyncVolHandoff handoff = {};
-    if (encode_phase4_async_volumetrics(ctx, cmd, sp, lights, light_count, use_volumetrics, handoff)) {
-        p.cached_vol_handoff = handoff;
-        p.froxel_valid = true;
-        encode_phase4_composite_volumetrics(ctx, cmd, handoff);
-    }
+    encode_phase4_async_volumetrics(ctx, cmd, sp, lights, light_count, use_volumetrics, is_free_frame, cam_static, handoff);
+    encode_phase4_composite_volumetrics(ctx, cmd, handoff);
 }
 
 void flush_phase4_post_execute(RhiContext &ctx) {
@@ -2635,6 +2739,10 @@ uint32_t tr_rhi_configure_lighting(uint64_t handle, const TrRhiLightingConfig *c
     auto &sc = *ctx->scene;
     const bool toggled_vsm = (cfg->enable_vsm != sc.lighting_cfg.enable_vsm);
     const bool toggled_gi  = (cfg->enable_gi  != sc.lighting_cfg.enable_gi);
+    if (std::memcmp(&sc.lighting_cfg, cfg, sizeof(*cfg)) != 0) {
+        sc.cached_lp_valid = false;
+        sc.p4->froxel_valid = false;
+    }
     sc.lighting_cfg = *cfg;
     if (toggled_vsm || toggled_gi) {
         threert_rhi::reset_phase4_history(*ctx);

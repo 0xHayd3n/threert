@@ -96,12 +96,18 @@ struct VulkanRuntimeState {
     bool             has_swapchain_ext = false;
 
     // Optional native Vulkan window surface & swapchain
+    static constexpr uint32_t kVkFramesInFlight = 2u;
     VkSurfaceKHR             surface = VK_NULL_HANDLE;
     VkSwapchainKHR           swapchain = VK_NULL_HANDLE;
     VkFormat                 swapchain_format = VK_FORMAT_B8G8R8A8_UNORM;
     std::vector<VkImage>     swapchain_images;
-    VkSemaphore              acquire_sem = VK_NULL_HANDLE;
-    VkFence                  acquire_fence = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> acquire_sems;
+    std::vector<VkSemaphore> present_sems;
+    std::vector<nvrhi::EventQueryHandle> frame_queries;
+    std::vector<bool>        frame_query_armed;
+    nvrhi::CommandListHandle present_signal_cmd;
+    uint32_t                 frame_slot = 0u;
+    uint32_t                 acquired_slot = 0u;
 };
 
 void VulkanRuntimeDeleter::operator()(VulkanRuntimeState *p) const {
@@ -125,19 +131,24 @@ void vulkan_detach_surface(RhiContext &ctx) {
         ctx.device->runGarbageCollection();
     }
     if (vk.device != VK_NULL_HANDLE) {
-        if (vk.acquire_fence != VK_NULL_HANDLE) {
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyFence(vk.device, vk.acquire_fence, nullptr);
-            vk.acquire_fence = VK_NULL_HANDLE;
+        for (VkSemaphore s : vk.acquire_sems) {
+            if (s != VK_NULL_HANDLE) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(vk.device, s, nullptr);
         }
-        if (vk.acquire_sem != VK_NULL_HANDLE) {
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(vk.device, vk.acquire_sem, nullptr);
-            vk.acquire_sem = VK_NULL_HANDLE;
+        vk.acquire_sems.clear();
+        for (VkSemaphore s : vk.present_sems) {
+            if (s != VK_NULL_HANDLE) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(vk.device, s, nullptr);
         }
+        vk.present_sems.clear();
         if (vk.swapchain != VK_NULL_HANDLE) {
             VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySwapchainKHR(vk.device, vk.swapchain, nullptr);
             vk.swapchain = VK_NULL_HANDLE;
         }
     }
+    vk.frame_queries.clear();
+    vk.frame_query_armed.clear();
+    vk.present_signal_cmd = nullptr;
+    vk.frame_slot = 0u;
+    vk.acquired_slot = 0u;
     vk.swapchain_images.clear();
     if (vk.instance != VK_NULL_HANDLE && vk.surface != VK_NULL_HANDLE) {
         VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySurfaceKHR(vk.instance, vk.surface, nullptr);
@@ -270,10 +281,41 @@ bool build_vulkan_swapchain_images(RhiContext &ctx, uint32_t width, uint32_t hei
         if (!ctx.swapchain_fbs[i]) return false;
     }
 
-    if (vk.acquire_fence == VK_NULL_HANDLE) {
-        VkFenceCreateInfo fci = {};
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateFence(vk.device, &fci, nullptr, &vk.acquire_fence);
+    // Create per-frame-in-flight acquire semaphores, NVRHI event queries, and per-swapchain-image present semaphores
+    for (VkSemaphore s : vk.acquire_sems) {
+        if (s != VK_NULL_HANDLE) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(vk.device, s, nullptr);
+    }
+    vk.acquire_sems.clear();
+    for (VkSemaphore s : vk.present_sems) {
+        if (s != VK_NULL_HANDLE) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroySemaphore(vk.device, s, nullptr);
+    }
+    vk.present_sems.clear();
+    vk.frame_queries.clear();
+    vk.frame_query_armed.clear();
+    vk.frame_slot = 0u;
+    vk.acquired_slot = 0u;
+
+    VkSemaphoreCreateInfo sci_sem = {};
+    sci_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    vk.acquire_sems.resize(VulkanRuntimeState::kVkFramesInFlight, VK_NULL_HANDLE);
+    vk.frame_queries.resize(VulkanRuntimeState::kVkFramesInFlight);
+    vk.frame_query_armed.assign(VulkanRuntimeState::kVkFramesInFlight, false);
+    for (uint32_t i = 0u; i < VulkanRuntimeState::kVkFramesInFlight; ++i) {
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateSemaphore(vk.device, &sci_sem, nullptr, &vk.acquire_sems[i]) != VK_SUCCESS) {
+            return false;
+        }
+        vk.frame_queries[i] = ctx.device->createEventQuery();
+        if (!vk.frame_queries[i]) return false;
+    }
+    vk.present_sems.resize(real_count, VK_NULL_HANDLE);
+    for (uint32_t i = 0u; i < real_count; ++i) {
+        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateSemaphore(vk.device, &sci_sem, nullptr, &vk.present_sems[i]) != VK_SUCCESS) {
+            return false;
+        }
+    }
+    if (!vk.present_signal_cmd) {
+        vk.present_signal_cmd = ctx.device->createCommandList();
+        if (!vk.present_signal_cmd) return false;
     }
 
     ctx.surface_pipeline = build_smoke_graphics_pipeline(ctx, ctx.swapchain_fbs[0]->getFramebufferInfo());
@@ -334,28 +376,51 @@ bool vulkan_resize_surface(RhiContext &ctx, uint32_t width, uint32_t height, uin
 }
 
 bool vulkan_acquire_backbuffer(RhiContext &ctx, uint32_t &out_index) {
-    if (!ctx.vk_rt || ctx.vk_rt->swapchain == VK_NULL_HANDLE) return false;
+    if (!ctx.vk_rt || ctx.vk_rt->swapchain == VK_NULL_HANDLE || !ctx.device || !ctx.raw_device) return false;
     auto &vk = *ctx.vk_rt;
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkResetFences(vk.device, 1u, &vk.acquire_fence);
+    if (vk.acquire_sems.empty() || vk.frame_queries.empty()) return false;
+    const uint32_t slot = vk.frame_slot % VulkanRuntimeState::kVkFramesInFlight;
+    if (vk.frame_query_armed[slot]) {
+        ctx.device->waitEventQuery(vk.frame_queries[slot]);
+        ctx.device->resetEventQuery(vk.frame_queries[slot]);
+        vk.frame_query_armed[slot] = false;
+        ctx.device->runGarbageCollection();
+    }
     uint32_t idx = 0u;
     VkResult res = VULKAN_HPP_DEFAULT_DISPATCHER.vkAcquireNextImageKHR(
-        vk.device, vk.swapchain, 5000000000ULL, VK_NULL_HANDLE, vk.acquire_fence, &idx);
+        vk.device, vk.swapchain, 5000000000ULL, vk.acquire_sems[slot], VK_NULL_HANDLE, &idx);
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) return false;
-    VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitForFences(vk.device, 1u, &vk.acquire_fence, VK_TRUE, 5000000000ULL);
+    if (idx >= ctx.swapchain_fbs.size() || idx >= vk.present_sems.size()) return false;
+    auto *vk_dev = static_cast<nvrhi::vulkan::IDevice *>(ctx.raw_device.Get());
+    vk_dev->queueWaitForSemaphore(nvrhi::CommandQueue::Graphics, vk.acquire_sems[slot], 0u);
+    vk.acquired_slot = slot;
     out_index = idx;
-    return idx < ctx.swapchain_fbs.size();
+    return true;
 }
 
 bool vulkan_present_backbuffer(RhiContext &ctx, uint32_t index) {
-    if (!ctx.vk_rt || ctx.vk_rt->swapchain == VK_NULL_HANDLE) return false;
+    if (!ctx.vk_rt || ctx.vk_rt->swapchain == VK_NULL_HANDLE || !ctx.device || !ctx.raw_device) return false;
     auto &vk = *ctx.vk_rt;
-    if (ctx.device) ctx.device->waitForIdle();
+    if (index >= vk.present_sems.size() || !vk.present_signal_cmd) return false;
+    const uint32_t slot = vk.acquired_slot % VulkanRuntimeState::kVkFramesInFlight;
+    auto *vk_dev = static_cast<nvrhi::vulkan::IDevice *>(ctx.raw_device.Get());
+    vk_dev->queueSignalSemaphore(nvrhi::CommandQueue::Graphics, vk.present_sems[index], 0u);
+    vk.present_signal_cmd->open();
+    vk.present_signal_cmd->close();
+    ctx.device->executeCommandList(vk.present_signal_cmd);
+    ctx.device->setEventQuery(vk.frame_queries[slot], nvrhi::CommandQueue::Graphics);
+    vk.frame_query_armed[slot] = true;
+
+    VkSemaphore wait_sem = vk.present_sems[index];
     VkPresentInfoKHR pi = {};
-    pi.sType          = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    pi.swapchainCount = 1u;
-    pi.pSwapchains    = &vk.swapchain;
-    pi.pImageIndices  = &index;
+    pi.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1u;
+    pi.pWaitSemaphores    = &wait_sem;
+    pi.swapchainCount     = 1u;
+    pi.pSwapchains        = &vk.swapchain;
+    pi.pImageIndices      = &index;
     VkResult res = VULKAN_HPP_DEFAULT_DISPATCHER.vkQueuePresentKHR(vk.graphics_queue, &pi);
+    vk.frame_slot = (slot + 1u) % VulkanRuntimeState::kVkFramesInFlight;
     return (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR);
 }
 

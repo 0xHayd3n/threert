@@ -33,7 +33,7 @@ uint64_t now_us() {
 
 void RhiMessageCallback::message(nvrhi::MessageSeverity severity, const char *messageText) {
     if (!messageText) return;
-    if (severity == nvrhi::MessageSeverity::Error || severity == nvrhi::MessageSeverity::Fatal) {
+    if (severity == nvrhi::MessageSeverity::Warning || severity == nvrhi::MessageSeverity::Error || severity == nvrhi::MessageSeverity::Fatal) {
         std::fprintf(stderr, "[threert_rhi][NVRHI] %s\n", messageText);
     }
 }
@@ -1003,7 +1003,6 @@ void tr_rhi_destroy(uint64_t handle) {
     if (!handle) return;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     threert_rhi::flush_pso_cache_internal(*ctx);
-    threert_rhi::shutdown_meshlet_cache_writer();
     if (ctx->caps.backend_id != TR_RHI_BACKEND_VULKAN) {
         // Tear down HWND/DComp swapchains & Frame Generation proxies BEFORE unloading upscaler/FG DLLs!
         threert_rhi::detach_surface_internal(*ctx);
@@ -1062,7 +1061,16 @@ uint32_t tr_rhi_backend_id(uint64_t handle) {
 }
 
 uint32_t tr_rhi_has_bc_compression(uint64_t handle) {
-    return handle ? 1u : 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx || !ctx->device) return 0u;
+    using F = nvrhi::Format;
+    const auto required = nvrhi::FormatSupport::Texture | nvrhi::FormatSupport::ShaderSample;
+    for (auto format : {F::BC1_UNORM, F::BC1_UNORM_SRGB, F::BC2_UNORM, F::BC2_UNORM_SRGB,
+                        F::BC3_UNORM, F::BC3_UNORM_SRGB, F::BC4_UNORM, F::BC5_UNORM,
+                        F::BC6H_UFLOAT, F::BC7_UNORM, F::BC7_UNORM_SRGB}) {
+        if ((ctx->device->queryFormatSupport(format) & required) != required) return 0u;
+    }
+    return 1u;
 }
 
 uint32_t tr_rhi_surface_format(uint64_t handle) {
@@ -1591,6 +1599,9 @@ uint32_t tr_rhi_build_meshlets_probe(
     }
 
     const size_t vertex_count = float_count / 3u;
+    for (size_t i = 0; i < index_count; ++i) {
+        if (indices[i] >= vertex_count) return 0u;
+    }
     const size_t max_vertices = 64u;
     const size_t max_triangles = 124u;
     const float cone_weight = 0.25f;

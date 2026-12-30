@@ -75,6 +75,14 @@ if(NOT DXC_EXECUTABLE)
 endif()
 message(STATUS "threert_rhi: using DXC = ${DXC_EXECUTABLE}")
 
+# Rebuild shader headers when DXC is upgraded in place, not only when its path changes.
+set(DXC_INPUTS "${DXC_EXECUTABLE}")
+get_filename_component(DXC_BIN_DIR "${DXC_EXECUTABLE}" DIRECTORY)
+foreach(dll dxcompiler.dll dxil.dll)
+    if(EXISTS "${DXC_BIN_DIR}/${dll}")
+        list(APPEND DXC_INPUTS "${DXC_BIN_DIR}/${dll}")
+    endif()
+endforeach()
 set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(SHADER_GEN_DIR "${CMAKE_BINARY_DIR}/generated_shaders")
 set(COMMON_HLSLI   "${SHADER_SRC_DIR}/common.hlsli")
@@ -89,7 +97,7 @@ function(threert_compile_hlsl_dual SHADER_FILE ENTRY PROFILE SYMBOL)
         OUTPUT "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}"
         COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}" -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}"
         COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0 -E "${ENTRY}" -T "${PROFILE}" -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
-        DEPENDS "${SHADER_FILE}" "${COMMON_HLSLI}" "${PBR_SHADING_HLSLI}"
+        DEPENDS ${DXC_INPUTS} "${SHADER_FILE}" "${COMMON_HLSLI}" "${PBR_SHADING_HLSLI}"
         COMMENT "DXC SM 6.6 dual compile (${PROFILE} ${ENTRY} -> DXIL + Vulkan 1.3 SPIR-V)"
         VERBATIM
     )
@@ -105,7 +113,7 @@ function(threert_compile_hlsl_mesh_dual SHADER_FILE ENTRY PROFILE SYMBOL)
         OUTPUT "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}"
         COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}" -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}"
         COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0 -E "${ENTRY}" -T "${PROFILE}" -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
-        DEPENDS "${SHADER_FILE}" "${COMMON_HLSLI}" "${PBR_SHADING_HLSLI}"
+        DEPENDS ${DXC_INPUTS} "${SHADER_FILE}" "${COMMON_HLSLI}" "${PBR_SHADING_HLSLI}"
         COMMENT "DXC SM 6.6 mesh-shader dual compile (${PROFILE} ${ENTRY} -> DXIL + Vulkan 1.3 SPIR-V)"
         VERBATIM
     )
@@ -121,7 +129,7 @@ function(threert_compile_hlsl_rayquery_dual SHADER_FILE ENTRY PROFILE SYMBOL)
         OUTPUT "${DXIL_HEADER}" "${SPV_HEADER}" "${SPV_OUT}"
         COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -E "${ENTRY}" -T "${PROFILE}" -Fh "${DXIL_HEADER}" -Vn "${SYMBOL}" "${SHADER_FILE}"
         COMMAND "${DXC_EXECUTABLE}" -nologo -WX -O3 -I "${SHADER_SRC_DIR}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout -fspv-extension=SPV_KHR_ray_query -fspv-extension=SPV_EXT_descriptor_indexing -fvk-t-shift 0 0 -fvk-s-shift 128 0 -fvk-b-shift 256 0 -fvk-u-shift 384 0 -E "${ENTRY}" -T "${PROFILE}" -Fh "${SPV_HEADER}" -Vn "${SYMBOL}_spv" -Fo "${SPV_OUT}" "${SHADER_FILE}"
-        DEPENDS "${SHADER_FILE}" "${COMMON_HLSLI}"
+        DEPENDS ${DXC_INPUTS} "${SHADER_FILE}" "${COMMON_HLSLI}"
         COMMENT "DXC SM 6.6 RayQuery dual compile (${PROFILE} ${ENTRY} -> DXIL + Vulkan 1.3 SPIR-V)"
         VERBATIM
     )
@@ -155,6 +163,7 @@ threert_compile_hlsl_dual("${SHADER_SRC_DIR}/pbr.hlsl"       "vs_pbr_skinned"   
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/pbr.hlsl"       "fs_pbr"            "ps_6_6" "g_pbr_fs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/pbr.hlsl"       "vs_pbr_ext"        "vs_6_6" "g_pbr_ext_vs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/pbr.hlsl"       "fs_pbr_ext"        "ps_6_6" "g_pbr_ext_fs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/pbr.hlsl"       "fs_pbr_foliage"    "ps_6_6" "g_pbr_foliage_fs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vfx.hlsl"       "vs_vfx"            "vs_6_6" "g_vfx_vs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vfx.hlsl"       "fs_vfx"            "ps_6_6" "g_vfx_fs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha.hlsl"     "vs_alpha"          "vs_6_6" "g_alpha_vs")
@@ -180,6 +189,7 @@ threert_compile_hlsl_dual("${SHADER_SRC_DIR}/overlay.hlsl"   "fs_overlay"       
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "cs_vsm_scroll_invalidate" "cs_6_6" "g_vsm_scroll_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "cs_vsm_mark_pages"        "cs_6_6" "g_vsm_mark_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "cs_vsm_alloc_pages"       "cs_6_6" "g_vsm_alloc_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "cs_vsm_build_indirect_args" "cs_6_6" "g_vsm_args_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "cs_vsm_build_draws"       "cs_6_6" "g_vsm_build_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "vs_vsm_clear_tile"        "vs_6_6" "g_vsm_clear_vs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "vs_vsm_clear_static_tile" "vs_6_6" "g_vsm_clear_static_vs")
@@ -230,6 +240,9 @@ threert_compile_hlsl_mesh_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"        "ms_vbuf_
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"             "ps_vbuf_opaque"           "ps_6_6" "g_vbuf_opaque_ps")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"             "ps_vbuf_alpha"            "ps_6_6" "g_vbuf_alpha_ps")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"             "cs_vbuffer_shade"         "cs_6_6" "g_vbuf_shade_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"             "cs_vbuffer_classify"      "cs_6_6" "g_vbuf_classify_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"             "cs_vbuffer_shade_terrain" "cs_6_6" "g_vbuf_shade_terrain_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vbuffer.hlsl"             "cs_vbuffer_shade_tiled"   "cs_6_6" "g_vbuf_shade_tiled_cs")
 
 # Phase 5.3: 1M-Particle GPU Compute VFX & Ribbon Simulator (4 entry points)
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vfx_sim.hlsl"             "cs_gpu_vfx_emit"          "cs_6_6" "g_gpu_vfx_emit_cs")

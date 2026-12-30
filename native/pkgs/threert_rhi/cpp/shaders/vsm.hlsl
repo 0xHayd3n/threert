@@ -23,15 +23,16 @@ ConstantBuffer<DrawPush> draw_push : register(b1);
 
 // ============================================================================
 // Pass V0: Scroll & Invalidate Static Cache (32x32x4 virtual pages)
-// Phase 11.3: Static vs. Dynamic VSM Page Split bits (unused PTE bits 20 & 21, dirty phys_idx bit 31)
+// Static cache validity, dynamic-only invalidation and deferred dirty work use PTE bits 20..22.
 static const uint VSM_PTE_STATIC_VALID   = (1u << 20u);
 static const uint VSM_PTE_DYN_ONLY       = (1u << 21u);
-static const uint VSM_DIRTY_DYN_ONLY_BIT = 0x80000000u;
+// Invalidated but not yet refreshed (not requested, or beyond the dirty budget).
+static const uint VSM_PTE_PENDING        = (1u << 22u);
 
 Texture2DArray<uint>           vsm_pt_prev    : register(t0);
 StructuredBuffer<MovingSphere> moving_spheres : register(t1);
 RWTexture2DArray<uint>         vsm_pt_curr    : register(u0);
-RWStructuredBuffer<uint>       vsm_counters   : register(u1); // [0]=req, [1]=cached, [2]=dirty, [3]=phys_cursor, [4]=dyn_only, [5]=full_static
+RWStructuredBuffer<uint>       vsm_counters   : register(u1); // [0]=req, [1]=cached, [2]=emitted, [3]=phys_cursor, [4]=dyn_only, [5]=full_static, [6]=reservations
 
 [numthreads(8, 8, 1)]
 void cs_vsm_scroll_invalidate(uint3 dtid : SV_DispatchThreadID) {
@@ -61,6 +62,9 @@ void cs_vsm_scroll_invalidate(uint3 dtid : SV_DispatchThreadID) {
 
     // Preserve static cached physical page unless a moving entity or crater overlaps this virtual page!
     uint pte = (prev & 0x3FFu) | VSM_PTE_ALLOCATED | VSM_PTE_CACHED | static_bit;
+    if ((prev & VSM_PTE_PENDING) != 0u) {
+        pte = (prev & 0x3FFu) | VSM_PTE_ALLOCATED | VSM_PTE_DIRTY | static_bit | (prev & VSM_PTE_DYN_ONLY);
+    }
     uint m_cnt = uint(lp.vsm_tuning.z + 0.5);
     if (m_cnt > 0u) {
         float p_min_x = float(dtid.x);
@@ -101,6 +105,7 @@ void cs_vsm_scroll_invalidate(uint3 dtid : SV_DispatchThreadID) {
             }
         }
     }
+    if ((pte & VSM_PTE_DIRTY) != 0u) pte |= VSM_PTE_PENDING;
     vsm_pt_curr[dtid] = pte;
 }
 
@@ -217,9 +222,11 @@ void cs_vsm_alloc_pages(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    uint dirty_slot = 0u;
-    InterlockedAdd(vsm_counters[2], 1u, dirty_slot);
-    if (dirty_slot >= VSM_MAX_DIRTY_PAGES) {
+    // Reserve budget before allocating physical storage, but publish a dense slot
+    // only on success. A failed allocation must never leave a hole in the list.
+    uint ticket;
+    InterlockedAdd(vsm_counters[6], 1u, ticket);
+    if (ticket >= VSM_MAX_DIRTY_PAGES) {
         if (!allocated) {
             vsm_pt_curr[dtid] = 0u;
         }
@@ -231,6 +238,10 @@ void cs_vsm_alloc_pages(uint3 dtid : SV_DispatchThreadID) {
         InterlockedAdd(vsm_counters[3], 1u, cur);
         // Never wrap & clobber a live cached tile mid-dispatch! Host triggers atomic reset before pool fills.
         if (cur >= VSM_PHYS_TOTAL) {
+            // Saturate the cursor and return this reservation. Existing pages
+            // can still refresh without consuming new physical storage.
+            InterlockedMin(vsm_counters[3], VSM_PHYS_TOTAL);
+            InterlockedAdd(vsm_counters[6], 0xFFFFFFFFu);
             vsm_pt_curr[dtid] = 0u;
             return;
         }
@@ -239,34 +250,28 @@ void cs_vsm_alloc_pages(uint3 dtid : SV_DispatchThreadID) {
         is_dyn_only = false;
     }
 
-    if (is_dyn_only) {
-        InterlockedAdd(vsm_counters[4], 1u, dummy);
-    } else {
-        InterlockedAdd(vsm_counters[5], 1u, dummy);
-    }
-
+    uint dirty_slot;
+    InterlockedAdd(vsm_counters[2], 1u, dirty_slot);
     vsm_pt_curr[dtid] = phys_idx | VSM_PTE_ALLOCATED | VSM_PTE_DIRTY | VSM_PTE_REQUESTED | (split_on ? VSM_PTE_STATIC_VALID : 0u);
 
     VsmDirtyPage dp;
     dp.clip_idx = dtid.z;
     dp.vx = dtid.x;
     dp.vy = dtid.y;
-    dp.phys_idx = phys_idx | (is_dyn_only ? VSM_DIRTY_DYN_ONLY_BIT : 0u);
+    dp.phys_idx = phys_idx;
     vsm_dirty_out[dirty_slot] = dp;
+    if (is_dyn_only) {
+        InterlockedAdd(vsm_counters[4], 1u, dummy);
+    } else {
+        // Static and dynamic allocations interleave. Keep a separate dense static
+        // range for both clear and cull rather than taking a prefix of all pages.
+        uint static_slot;
+        InterlockedAdd(vsm_counters[5], 1u, static_slot);
+        if (split_on) vsm_dirty_out[VSM_MAX_DIRTY_PAGES + static_slot] = dp;
+    }
 }
 
 // Pass V3: Per-Page Light-Space Culling -> Disjoint Per-Mesh Indirect Pairs
-struct CullMeshMetaVsm {
-    uint  mesh_offset;
-    float bound_radius;
-    uint  base_vertex;
-    uint  first_index;
-    uint  index_count;
-    uint  first_meshlet;
-    uint  meshlet_count;
-    uint  mesh_kind;
-};
-
 struct DrawIndexedIndirectArgsVsm {
     uint index_count;
     uint instance_count;
@@ -276,7 +281,7 @@ struct DrawIndexedIndirectArgsVsm {
 };
 
 StructuredBuffer<InstanceData>                 vsm_instances  : register(t3);
-StructuredBuffer<CullMeshMetaVsm>              vsm_cull_metas : register(t4);
+StructuredBuffer<CullMeshMeta>              vsm_cull_metas : register(t4);
 StructuredBuffer<VsmDirtyPage>                 vsm_dirty_in   : register(t5);
 StructuredBuffer<uint>                         vsm_cnt_in     : register(t6);
 StructuredBuffer<DrawMeta>                     vsm_draw_metas : register(t7);
@@ -287,6 +292,28 @@ StructuredBuffer<uint2>                        vsm_mesh_slices: register(t11); /
 RWStructuredBuffer<VsmPageDrawPair>            vsm_pairs_out  : register(u4);
 RWStructuredBuffer<DrawIndexedIndirectArgsVsm> vsm_ind_out    : register(u5);
 
+RWStructuredBuffer<uint> vsm_work_args : register(u6);
+
+// 3 x DrawIndirectArguments followed by 3 x DispatchIndirectArguments.
+[numthreads(1, 1, 1)]
+void cs_vsm_build_indirect_args() {
+    uint dirty = min(vsm_cnt_in[2], VSM_MAX_DIRTY_PAGES);
+    uint full = min(vsm_cnt_in[5], dirty);
+    uint total = scene.total_instances;
+    uint statics = (lp.lighting_flags.y & 0x80000000u) ? min(lp.lighting_flags.y & 0x7FFFFFFFu, total) : 0u;
+    [unroll] for (uint i = 0u; i < 3u; ++i) {
+        uint count = i == 0u ? full : dirty;
+        uint instances = i == 0u ? statics : (i == 1u ? total - statics : total);
+        vsm_work_args[4u * i + 0u] = 6u;
+        vsm_work_args[4u * i + 1u] = count;
+        vsm_work_args[4u * i + 2u] = 0u;
+        vsm_work_args[4u * i + 3u] = 0u;
+        vsm_work_args[12u + 3u * i] = count != 0u ? (instances + 63u) / 64u : 0u;
+        vsm_work_args[13u + 3u * i] = 1u;
+        vsm_work_args[14u + 3u * i] = 1u;
+    }
+}
+
 [numthreads(64, 1, 1)]
 void cs_vsm_build_draws(uint3 dtid : SV_DispatchThreadID) {
     // Phase 11.3: draw_push.draw_mesh_id encodes pass_mode: 0 = unified all, 1 = static-only, 2 = dynamic-only
@@ -296,10 +323,9 @@ void cs_vsm_build_draws(uint3 dtid : SV_DispatchThreadID) {
     if (iid >= scene.total_instances) return;
     if (pass_mode == 1u && iid >= n_static) return;
 
-    uint dirty_cnt = min(vsm_cnt_in[2], VSM_MAX_DIRTY_PAGES);
+    uint dirty_base = pass_mode == 1u ? VSM_MAX_DIRTY_PAGES : 0u;
+    uint dirty_cnt = min(vsm_cnt_in[pass_mode == 1u ? 5u : 2u], VSM_MAX_DIRTY_PAGES);
     if (dirty_cnt == 0u) return;
-    // Fast GPU early-out: skip ALL static culling when every dirty page already has cached static depth!
-    if (pass_mode == 1u && vsm_cnt_in[5] == 0u) return;
 
     InstanceData inst = vsm_instances[iid];
     uint mid = uint(inst.mat_meta.z + 0.5);
@@ -309,7 +335,7 @@ void cs_vsm_build_draws(uint3 dtid : SV_DispatchThreadID) {
     DrawMeta dm = vsm_draw_metas[mid];
     if ((dm.pbr_flags & (128u | 256u | 512u | 1024u)) != 0u) return;
 
-    CullMeshMetaVsm cm = vsm_cull_metas[mid];
+    CullMeshMeta cm = vsm_cull_metas[mid];
     if (cm.index_count == 0u) return;
 
     float3 wc = inst.m3.xyz;
@@ -332,8 +358,7 @@ void cs_vsm_build_draws(uint3 dtid : SV_DispatchThreadID) {
     if (sl.y == 0u) return;
     for (uint di = 0u; di < dirty_cnt; ++di) {
         if (vsm_ind_out[mid].instance_count >= sl.y) break;
-        VsmDirtyPage dp = vsm_dirty_in[di];
-        if (pass_mode == 1u && (dp.phys_idx & VSM_DIRTY_DYN_ONLY_BIT) != 0u) continue;
+        VsmDirtyPage dp = vsm_dirty_in[dirty_base + di];
         float2 pc = pg_c[dp.clip_idx];
         float  pr = pg_r[dp.clip_idx];
         float x0 = float(dp.vx);
@@ -345,7 +370,7 @@ void cs_vsm_build_draws(uint3 dtid : SV_DispatchThreadID) {
             if (local_idx < sl.y) {
                 VsmPageDrawPair pair;
                 pair.instance_idx = iid;
-                pair.dirty_page_idx = di;
+                pair.dirty_page_idx = dirty_base + di;
                 vsm_pairs_out[sl.x + local_idx] = pair;
             }
         }
@@ -353,12 +378,8 @@ void cs_vsm_build_draws(uint3 dtid : SV_DispatchThreadID) {
 }
 
 // Pass V4a: Hardware D32_FLOAT Dirty-Tile Depth Clear (all dirty tiles OR static-only dirty tiles)
-float4 vs_vsm_clear_tile(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {
-    uint dirty_cnt = min(vsm_cnt_in[2], VSM_MAX_DIRTY_PAGES);
-    if (iid >= dirty_cnt) {
-        return float4(2.0, 2.0, 2.0, 1.0);
-    }
-    VsmDirtyPage dp = vsm_dirty_in[iid];
+float4 vsm_clear_vertex(uint vid, uint dirty_index) {
+    VsmDirtyPage dp = vsm_dirty_in[dirty_index];
     uint phys = dp.phys_idx & 0x3FFu;
     uint px = phys % VSM_PHYS_X;
     uint py = phys / VSM_PHYS_X;
@@ -373,28 +394,12 @@ float4 vs_vsm_clear_tile(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_
     return float4(nx, ny, 1.0, 1.0);
 }
 
-float4 vs_vsm_clear_static_tile(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {
-    uint dirty_cnt = min(vsm_cnt_in[2], VSM_MAX_DIRTY_PAGES);
-    if (iid >= dirty_cnt) {
-        return float4(2.0, 2.0, 2.0, 1.0);
-    }
-    VsmDirtyPage dp = vsm_dirty_in[iid];
-    // Skip dynamic-only dirty tiles so cached static depth in vsm_static_atlas stays intact!
-    if ((dp.phys_idx & VSM_DIRTY_DYN_ONLY_BIT) != 0u) {
-        return float4(2.0, 2.0, 2.0, 1.0);
-    }
-    uint phys = dp.phys_idx & 0x3FFu;
-    uint px = phys % VSM_PHYS_X;
-    uint py = phys / VSM_PHYS_X;
+float4 vs_vsm_clear_tile(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {
+    return vsm_clear_vertex(vid, iid);
+}
 
-    static const float2 kTri[6] = {
-        float2(0.0, 0.0), float2(1.0, 0.0), float2(1.0, 1.0),
-        float2(0.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)
-    };
-    float2 q = kTri[vid % 6u];
-    float nx = ((float(px) + q.x) / float(VSM_PHYS_X)) * 2.0 - 1.0;
-    float ny = 1.0 - ((float(py) + q.y) / float(VSM_PHYS_Y)) * 2.0;
-    return float4(nx, ny, 1.0, 1.0);
+float4 vs_vsm_clear_static_tile(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {
+    return vsm_clear_vertex(vid, VSM_MAX_DIRTY_PAGES + iid);
 }
 
 Texture2D<float> vsm_static_copy_src : register(t12);
