@@ -1,0 +1,38 @@
+namespace threert_math
+
+priv fn coordinate(mut random: std.Tape) -> f32 {
+    random.int_span(-128, 128).to_f32() / 16.0f32
+}
+
+@tag("property")
+test "property: Mat4 TRS acts like scale then rotation then translation and inverts both ways" (seed: u64, mut random: std.Tape) {
+    let t = Vec3.new(coordinate(mut random), coordinate(mut random), coordinate(mut random))
+    let q = Quat.from_euler_yxz(coordinate(mut random), coordinate(mut random), coordinate(mut random)).normalize()
+    let sx = random.uint_span(1, 16).to_f32() * 0.25f32
+    let sy = random.uint_span(1, 16).to_f32() * 0.25f32
+    let sz = random.uint_span(1, 16).to_f32() * 0.25f32
+    let m = Mat4.compose_trs(t, q, Vec3.new(sx, sy, sz))
+    let p = Vec3.new(coordinate(mut random), coordinate(mut random), coordinate(mut random))
+    let expected = q.rotate_vec3(Vec3.new(p.x * sx, p.y * sy, p.z * sz)).add(t)
+    assert m.transform_point(p).distance(expected) < 0.0001f32
+    if m.invert() is .Some(inv) {
+        let left = m.mul(inv)
+        let right = inv.mul(m)
+        let id = Mat4.identity()
+        for i in 0u64..16u64 {
+            assert std.f32.abs(left.m[i] - id.m[i]) < 0.0001f32
+            assert std.f32.abs(right.m[i] - id.m[i]) < 0.0001f32
+        }
+        assert inv.transform_point(expected).distance(p) < 0.0001f32
+    } else { assert false }
+}
+
+@tag("property")
+test "property: frustum rejects non-finite centers and radii but preserves unbounded sentinels" (seed: u64, mut random: std.Tape) {
+    let fr = Frustum.from_view_proj(Mat4.identity())
+    let invalid = if random.bool() { std.f32.NAN } else { std.f32.INFINITY }
+    let x = coordinate(mut random)
+    assert !fr.test_sphere(Sphere { x: invalid, y: x, z: 0.5f32, r: 1.0f32 })
+    assert !fr.test_sphere(Sphere { x, y: 0.0f32, z: 0.5f32, r: invalid })
+    assert fr.test_sphere(Sphere { x, y: 0.0f32, z: 0.5f32, r: -1.0f32 })
+}

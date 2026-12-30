@@ -1,0 +1,42 @@
+namespace threert_scene
+
+@tag("property")
+test "property: scene world positions and stable visible mesh buckets match a parent-first traversal" (seed: u64, mut random: std.Tape) {
+    let scene = SoaScene.with_capacity(20)
+    let one = threert_math.Vec3.one()
+    let rot = threert_math.Quat.identity()
+    let expected = [threert_math.Vec3.zero(); 20]
+    let counts = [0u32; 8]
+    for i in 0u64..20u64 {
+        let p = random.pick(i + 1u64).to_i32() - 1i32
+        let pos = threert_math.Vec3.new(random.int_span(-8, 8).to_f32(), i.to_f32(), random.int_span(-8, 8).to_f32())
+        let mesh = random.pick(8)
+        let id = scene.add_node(p, pos, rot, one, mesh.to_u32(), 1.0f32, one, 0.0f32, 0.0f32, 0.5f32)
+        expected[i] = if p < 0i32 { pos } else { pos.add(expected[p.to_u64()]) }
+        let visible = random.bool()
+        scene.set_visible(id, visible)
+        if visible { counts[mesh] = counts[mesh] + 1u32 }
+    }
+    let buckets = DynamicDrawSummary.with_mesh_slots(8)
+    scene.prepare_frame_all_dynamic(mut buckets)
+    assert buckets.updated_nodes == 20u32
+    for i in 0u64..20u64 { assert scene.world_position(i.to_u32()) == expected[i] }
+    let run = 0u64
+    for m in 0u64..8u64 {
+        assert buckets.mesh_counts[m] == counts[m]
+        if counts[m] != 0u32 { assert buckets.mesh_offsets[m].to_u64() == run }
+        for i in 0u64..20u64 {
+            if scene.mesh_id[i] == m.to_u32() && scene.visible[i] != 0u8 {
+                assert scene.packed_entity_ids[run] == i + 1u64
+                assert scene.packed[run].mat_meta[2] == m.to_f32()
+                assert scene.packed[run].model[12] == expected[i].x
+                assert scene.packed[run].model[13] == expected[i].y
+                assert scene.packed[run].model[14] == expected[i].z
+                run = run + 1u64
+            }
+        }
+    }
+    assert buckets.visible_count.to_u64() == run
+    scene.prepare_frame_all_dynamic(mut buckets)
+    assert buckets.updated_nodes == 0u32 && buckets.visible_count.to_u64() == run
+}

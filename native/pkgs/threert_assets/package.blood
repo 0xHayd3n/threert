@@ -1,5 +1,8 @@
 Package {
     name: "threert_assets"
+    // VFS operations require caller-provided std.sys.Fs; no host provider here.
+    caps: []
+    test_caps: []
     deps: [
         Dep { name: "threert_math" }
         Dep { name: "threert_scene" }

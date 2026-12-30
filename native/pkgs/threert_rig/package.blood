@@ -1,6 +1,8 @@
 /// Skeletal animation, C2 pose inertialization, analytic 2-bone IK, and parallel SIMD skinning.
 Package {
     name: "threert_rig"
+    caps: []
+    test_caps: [.Scheduler] // PoolTasks serial/parallel parity test only
     deps: [
         Dep { name: "threert_math" }
     ]

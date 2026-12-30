@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // node native/tools/gen-rhi-bindings.mjs --check | --print | --write
-// Only the two marked regions are generated. Keep wrapper APIs and record defaults by hand.
-import { readFileSync, writeFileSync } from 'node:fs';
+// Generate the two marked regions and abi_tests.blood. Keep wrapper APIs and record defaults by hand.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const root = new URL('../pkgs/threert_rhi/', import.meta.url);
 const bloodFile = new URL('rhi.blood', root);
+const testFile = new URL('abi_tests.blood', root);
 const read = file => readFileSync(new URL(file, root), 'utf8').replaceAll('\r\n', '\n');
 const uncomment = text => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
 const header = uncomment(read('cpp/rhi_api.h'));
@@ -55,26 +56,41 @@ function typeOf(c) {
 const manual = uncomment(source.split('// BEGIN generated RHI bindings')[0]);
 const scene = uncomment(read('../threert_scene/scene.blood'));
 const structs = [];
+// Take sizes from the header assertions, not from the Blood declarations.
+// On x64 each scalar aligns to its width; arrays inherit element alignment.
+const sizes = new Map();
+for (const [, c, n] of header.matchAll(/TR_RHI_STATIC_ASSERT\(sizeof\((TrRhi\w+)\)\s*==\s*(\d+)u/g)) {
+  insert(sizes, c, n);
+}
+const alignments = new Map([['float', 4], ['uint32_t', 4], ['int32_t', 4], ['uint64_t', 8], ['uint8_t', 1]]);
+const checks = [];
 for (const [c, body] of records) {
   const name = typeOf(c).split('.').at(-1);
   const alignment = body.match(/^TR_RHI_ALIGNAS\((\d+)\)\s*/);
+  let align = Number(alignment?.[1] ?? 1);
   const fields = body.slice(alignment?.[0].length ?? 0).split(';').filter(s => s.trim()).map(field => {
     const match = field.trim().match(/^(\w+)\s+(\w+)(?:\[(\d+)\])?$/);
     if (!match) throw new Error(`Unsupported field in ${c}: ${field}`);
     const [, type, key, size] = match;
+    if (!alignments.has(type)) throw new Error(`Unknown alignment for ${type} in ${c}`);
+    align = Math.max(align, alignments.get(type));
     return `    pub ${key}: ${size ? `[${typeOf(type)}; ${size}]` : typeOf(type)}`;
   });
+  alignments.set(c, align);
+  if (!sizes.has(c)) throw new Error(`Missing sizeof assertion for ${c}`);
+  checks.push(`    check_record<${typeOf(c)}>("${name}", ${sizes.get(c)}, ${align})`);
   const external = typeOf(c).startsWith('threert_scene.');
   const existing = (external ? scene : manual).match(new RegExp(`((?:@[^\\n]+\\n)*)pub struct ${name} \\{([^}]*)\\}`));
   if (external && !existing) throw new Error(`Missing scene record: ${name}`);
   if (existing) {
     const actual = existing[2].trim().replace(/\s*=.*$/gm, '').replace(/\s/g, '');
-    if (alignment || !existing[1].includes('@repr(C, nopad)') || actual !== fields.join('').replace(/\s/g, '')) {
+    if (alignment || !existing[1].includes('@repr(C, nopad)') || !/\babi\.C\b/.test(existing[1]) || !/\babi\.Hlsl\b/.test(existing[1])
+        || actual !== fields.join('').replace(/\s/g, '')) {
       throw new Error(`Handwritten record ${name} no longer matches ${c}`);
     }
   } else {
-    const align = alignment ? `@align(${alignment[1]}) ` : '';
-    structs.push(`${align}@repr(C, nopad) @derive(Copy)\npub struct ${name} {\n${fields.join('\n')}\n}`);
+    const attr = alignment ? `@align(${alignment[1]}) ` : '';
+    structs.push(`${attr}@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)\npub struct ${name} {\n${fields.join('\n')}\n}`);
   }
 }
 
@@ -149,10 +165,28 @@ ${[...functions.values()].join('\n')}
 let output = replaceRegion(source, 'constants', [...constants.values()].join('\n'));
 output = replaceRegion(output, 'bindings', [...structs, service].join('\n\n'));
 
+const tests = `${notice}
+namespace threert_rhi
+
+priv fn check_record<T: abi.C + abi.Hlsl>(name: str, size: u64, align: u64) needs { std.test.Asserts } {
+    assert std.mem.size_of<T>() == size
+    assert std.mem.align_of<T>() == align
+    let decl = abi.C.c_decl(Option<T>.None)
+    assert decl.contains("sizeof(\${name}) == \${size},")
+    assert decl.contains("_Alignof(\${name}) == \${align},")
+    assert abi.Hlsl.hlsl_decl(Option<T>.None).contains("size=\${size} align=\${align}\\nstruct \${name} {")
+}
+
+test "abi: C and HLSL record layouts match rhi_api.h" {
+${checks.join('\n')}
+}
+`;
 if (mode === '--print') {
   process.stdout.write(output);
 } else {
   if (mode === '--write' && output !== source) writeFileSync(bloodFile, output);
+  const staleTests = !existsSync(testFile) || read('abi_tests.blood') !== tests;
+  if (mode === '--write' && staleTests) writeFileSync(testFile, tests);
   const current = mode === '--write' ? output : source;
   const code = uncomment(current);
   const liveConstants = new Map();
@@ -169,7 +203,7 @@ if (mode === '--print') {
   const covered = functions.size - badFunctions.length;
   console.log(`RHI: ${covered}/${functions.size} tr_rhi_* bindings (${(covered * 100 / functions.size).toFixed(2)}%); ` +
     `${constants.size} constants, ${badConstants.length} drifted constants; ${records.size} ABI records.`);
-  if (current !== output || badConstants.length || badFunctions.length || liveFunctions.size !== functions.size) {
+  if (current !== output || (mode === '--check' && staleTests) || badConstants.length || badFunctions.length || liveFunctions.size !== functions.size) {
     if (badConstants.length) console.error('Missing or changed constants:', badConstants.join(', '));
     if (badFunctions.length) console.error('Missing or changed signatures:', badFunctions.join(', '));
     console.error('RHI bindings are stale. Run: node native/tools/gen-rhi-bindings.mjs --write');

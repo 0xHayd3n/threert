@@ -46,7 +46,7 @@ pub const VFX_EXPLOSION: f32 = 4.0f32
 pub const VFX_SCORCH_DECAL: f32 = 5.0f32
 
 /// 48-byte additive HDR VFX primitive matching `TrWgpuVfxInstance`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct VfxInstanceGpu {
     pub p0_rad: [f32; 4]
     pub p1_kind: [f32; 4]
@@ -54,7 +54,7 @@ pub struct VfxInstanceGpu {
 }
 
 /// 40-byte C-ABI frame telemetry matching `TrWgpuFrameStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct FrameStats {
     pub compute_render_us: u64 = 0u64
     pub readback_us: u64 = 0u64
@@ -66,7 +66,7 @@ pub struct FrameStats {
 }
 
 /// 32-byte vertex layout matching `TrWgpuVertex` (`pos: vec3, normal: vec3, uv: vec2`).
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct VertexGpu {
     pub pos: [f32; 3]
     pub normal: [f32; 3]
@@ -74,7 +74,7 @@ pub struct VertexGpu {
 }
 
 /// 64-byte GPU-skinned vertex layout matching `TrWgpuSkinnedVertex`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct SkinnedVertexGpu {
     pub pos: [f32; 3]
     pub normal: [f32; 3]
@@ -84,7 +84,7 @@ pub struct SkinnedVertexGpu {
 }
 
 /// 48-byte extended PBR vertex layout matching `TrWgpuPbrVertex` (`pos, normal, uv, uv2, rgba8 color`).
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct PbrVertexGpu {
     pub pos: [f32; 3]
     pub normal: [f32; 3]
@@ -95,7 +95,7 @@ pub struct PbrVertexGpu {
 }
 
 /// 64-byte per-mesh PBR material descriptor matching `TrWgpuMeshMaterial`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct MeshMaterialGpu {
     pub pbr_albedo_slot: u32 = 0u32
     pub pbr_normal_slot: u32 = 0u32
@@ -110,7 +110,7 @@ pub struct MeshMaterialGpu {
 }
 
 /// 464-byte frame parameters matching `TrWgpuSceneParams`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct SceneParamsGpu {
     pub view_proj: [f32; 16]
     pub inv_view_proj: [f32; 16]

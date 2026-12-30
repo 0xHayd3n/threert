@@ -1,0 +1,11 @@
+namespace threert_assets_cabi
+
+// No shared structs: the public ABI consists of scalar arguments and pointer/size_t pairs.
+test "abi: asset exports preserve caller-owned buffers, widths and length arguments" {
+    assert C_for_tr_assets_abi_version().contains("uint32_t tr_assets_abi_version(void);")
+    assert C_for_tr_assets_meg_probe_header().contains("uint32_t tr_assets_meg_probe_header(const uint8_t *hdr_ptr, size_t hdr_len, uint64_t file_size, uint64_t *out_meta_ptr, size_t out_meta_len);")
+    assert C_for_tr_assets_meg_parse_index().contains("uint32_t tr_assets_meg_parse_index(const uint8_t *hdr_ptr, size_t hdr_len, uint64_t file_size, uint64_t *out_entries_ptr, size_t out_entries_len, uint32_t max_entries, uint8_t *out_name_buf_ptr, size_t out_name_buf_len, uint64_t *out_name_len_ptr, size_t out_name_len_len);")
+    assert C_for_tr_assets_bpack_validate().contains("uint32_t tr_assets_bpack_validate(const uint8_t *data_ptr, size_t data_len, uint32_t *out_meta_ptr, size_t out_meta_len);")
+    assert C_for_tr_assets_bpack_lookup().contains("uint32_t tr_assets_bpack_lookup(const uint8_t *data_ptr, size_t data_len, const uint8_t *key_ptr, size_t key_len, uint32_t *out_match_ptr, size_t out_match_len);")
+    assert C_for_tr_assets_dds_decode_bc().contains("uint32_t tr_assets_dds_decode_bc(const uint8_t *blocks_ptr, size_t blocks_len, uint32_t width, uint32_t height, uint32_t mode, uint8_t *out_rgba_ptr, size_t out_rgba_len);")
+}

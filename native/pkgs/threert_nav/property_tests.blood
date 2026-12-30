@@ -1,0 +1,259 @@
+namespace threert_nav
+
+priv fn check_route(pass: [u8], xy: [i32], n: i32, sy: i32, gy: i32) needs { std.test.Asserts } {
+    assert n >= 2i32 && n <= 64i32
+    assert xy[0] == 0i32 && xy[1] == sy
+    let end = (n - 1i32).to_u64() * 2u64
+    assert xy[end] == 7i32 && xy[end + 1u64] == gy
+    for i in 1u64..n.to_u64() {
+        let b = 2u64 * i
+        let x = xy[b]; let y = xy[b + 1u64]
+        assert x >= 0i32 && x < 8i32 && y >= 0i32 && y < 8i32
+        assert pass[(y * 8i32 + x).to_u64()] == 1u8
+        assert grid_los_impl(pass, 8, xy[b - 2u64], xy[b - 1u64], x, y) == 1i32
+    }
+}
+
+@tag("property")
+test "property: A*, JPS and Lazy Theta* cross connected obstacle fields with passable segments" (seed: u64, mut random: std.Tape) {
+    // Preserve a path via the side columns and one random row. Don't mistake
+    // NavGrid's direct-goal fallback on disconnected maps for a solved route.
+    let grid = NavGrid.new(8, 8, 8.0f32)
+    let pass = [1u8; 64]
+    let corridor = random.pick(8)
+    let sy = random.pick(8).to_i32(); let gy = random.pick(8).to_i32()
+    for y in 0u64..8u64 {
+        for x in 1u64..7u64 {
+            if y != corridor && random.pick(4) == 0u64 {
+                pass[8u64 * y + x] = 0u8
+                grid.set_blocked(x.to_u32(), y.to_u32(), true)
+            }
+        }
+    }
+    let (sx, sz) = grid.cell_to_world(0, sy.to_u32())
+    let (gx, gz) = grid.cell_to_world(7, gy.to_u32())
+    let path = grid.find_path(sx, sz, gx, gz)
+    let px = 0i32; let py = sy
+    assert path.len() > 0u64 && path.len() <= 64u64
+    for p in path {
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.z)
+        let (x, y) = grid.world_to_cell(p.x, p.z)
+        assert grid.is_passable(x.to_i32(), y.to_i32()) && grid.has_los(px, py, x.to_i32(), y.to_i32())
+        px = x.to_i32(); py = y.to_i32()
+    }
+    assert px == 7i32 && py == gy && !grid.is_passable(-1, sy) && !grid.is_passable(8, gy)
+
+    let g = [0.0f32; 64]; let parent = [-1i32; 64]; let closed = [0u8; 64]
+    let ids = [0i32; 256]; let f = [0.0f32; 256]; let xy = [0i32; 128]; let stats = [0u32; 2]
+    let jps = jps_find_path_impl(pass, 8, 0, sy, 7, gy, 256, mut g, mut parent, mut closed, mut ids, mut f, mut xy, mut stats)
+    check_route(pass, xy, jps, sy, gy)
+    let theta = lazy_theta_find_path_impl(pass, 8, 0, sy, 7, gy, 256, mut g, mut parent, mut closed, mut ids, mut f, mut xy, mut stats)
+    check_route(pass, xy, theta, sy, gy)
+    assert jps_find_path_impl(pass, 8, -1, sy, 7, gy, 256, mut g, mut parent, mut closed, mut ids, mut f, mut xy, mut stats) == 0i32
+    assert lazy_theta_find_path_impl(pass, 8, 0, sy, 7, gy, 256, mut g, mut parent, mut closed, mut ids, mut f, mut xy[0u64..3u64], mut stats) == -1i32
+}
+
+@tag("property")
+test "property: 2D EDT matches exhaustive nearest-obstacle distances in world units" (seed: u64, mut random: std.Tape) {
+    let blocked = [0u8; 36]
+    let open = random.pick(8) == 0u64
+    if !open {
+        for i in 0u64..36u64 { if random.pick(5) == 0u64 { blocked[i] = 1u8 } }
+        blocked[random.pick(36)] = 1u8
+    }
+    let cell = random.uint_span(1, 16).to_f32() * 0.25f32
+    let work = [0.0f64; 36]; let f = [0.0f64; 6]; let d = [0.0f64; 6]
+    let v = [0i32; 6]; let z = [0.0f64; 7]; let out = [0.0f32; 36]
+    assert edt_2d_impl(blocked, 6, cell, mut work, mut f, mut d, mut v, mut z[0u64..6u64], mut out) == -1i32
+    let rc = edt_2d_impl(blocked, 6, cell, mut work, mut f, mut d, mut v, mut z, mut out)
+    assert rc == (if open { 0i32 } else { 1i32 })
+    for i in 0u64..36u64 {
+        let best = 10000.0f32
+        for j in 0u64..36u64 {
+            if blocked[j] != 0u8 {
+                let dx = (i % 6u64).to_f32() - (j % 6u64).to_f32()
+                let dy = (i / 6u64).to_f32() - (j / 6u64).to_f32()
+                best = std.f32.min(best, std.f32.sqrt(dx * dx + dy * dy) * cell)
+            }
+        }
+        assert std.f32.abs(out[i] - best) < 0.0001f32
+    }
+}
+
+@tag("property")
+test "property: QTPFS build and dirty-rect repair open a route through a solid wall" (seed: u64, mut random: std.Tape) {
+    let wall = random.uint_span(1, 6).to_i32(); let gap = random.pick(8).to_i32()
+    let row = random.pick(8).to_i32()
+    let bits = [0i32; 64]
+    for y in 0u64..8u64 { bits[y * 8u64 + wall.to_u64()] = 4i32 }
+    let nodes = [0i32; 512]; let children = [-1i32; 512]; let leaves = [-1i32; 64]
+    let meta = [0i32; 4]; let stack = [0i32; 64]
+    let nc = qtpfs_build_tree(8, 1, 1, bits, mut nodes, mut children, mut leaves, mut meta)
+    assert nc > 0u32 && meta[0] == nc.to_i32()
+    let g = [0.0f64; 128]; let f = [0.0f64; 128]; let parent = [-1i32; 128]; let stamps = [0i32; 128]
+    let heap = [0i32; 128]; let epoch = [0i32; 1]; let xy = [0.0f64; 128]; let stats = [0u32; 2]
+    assert qtpfs_search_path(8, nc, 0, row, 7, row, nodes, leaves, mut g, mut f, mut parent,
+        mut stamps, mut heap, mut epoch, mut xy, 64, mut stats) == 0u32
+    bits[(gap * 8i32 + wall).to_u64()] = 0i32
+    assert qtpfs_repair_dirty_rect(8, 1, 1, wall, gap, wall, gap, bits, mut nodes, mut children, mut leaves, mut meta, mut stack) > 0u32
+    for i in 0u64..64u64 {
+        assert leaves[i] >= 0i32 && leaves[i] < meta[0]
+        let state = nodes[leaves[i].to_u64() * 4u64 + 3u64]
+        assert state == (if bits[i] == 0i32 { 1i32 } else { 2i32 })
+    }
+    let n = qtpfs_search_path(8, meta[0].to_u32(), 0, row, 7, row, nodes, leaves, mut g, mut f, mut parent,
+        mut stamps, mut heap, mut epoch, mut xy, 64, mut stats)
+    assert n >= 3u32 && n <= 64u32 && stats[1] == n
+    assert xy[0] == 0.5f64 && xy[2u64 * n.to_u64() - 2u64] == 7.5f64
+    let crossed = false
+    for i in 0u64..n.to_u64() {
+        let x = xy[i * 2u64]; let y = xy[i * 2u64 + 1u64]
+        assert x >= 0.0f64 && x < 8.0f64 && y >= 0.0f64 && y < 8.0f64
+        assert bits[y.to_u64() * 8u64 + x.to_u64()] == 0i32
+        if x.to_i32() == wall { assert y.to_i32() == gap; crossed = true }
+    }
+    assert crossed
+    assert qtpfs_search_path(8, meta[0].to_u32(), -1, row, 7, row, nodes, leaves, mut g, mut f, mut parent,
+        mut stamps, mut heap, mut epoch, mut xy, 64, mut stats) == 0u32
+}
+
+@tag("property")
+test "property: ORCA and HRVO keep opposing agents finite and speed limited" (seed: u64, mut random: std.Tape) {
+    let x = random.pick(40).to_f32(); let y = random.int_span(-10, 10).to_f32()
+    let speed = random.uint_span(1, 12).to_f32()
+    let agents = [0.0f32, 0.0f32, speed, 0.0f32, speed, 0.0f32, 4.0f32, 12.0f32, 3.0f32, 1.0f32, 1.0f32,
+                  x, y, -speed, 0.0f32, -speed, 0.0f32, 4.0f32, 12.0f32, 3.0f32, 1.0f32, 2.0f32]
+    let horizon = [random.uint_span(1, 12).to_f32() / 4.0f32]
+    let vel = [0.0f32; 6]
+    assert orca_batch_impl(agents, 3, horizon, mut vel) == -1i32
+    assert orca_batch_impl(agents, 2, horizon, mut vel) == 2i32
+    for i in [0u64, 3u64] {
+        let vx = vel[i]; let vy = vel[i + 1u64]
+        assert vx * vx + vy * vy <= 144.001f32 && std.f32.is_finite(vel[i + 2u64])
+    }
+    let v = speed.to_f64()
+    let a = [0.0f64, 0.0f64, v, 0.0f64, v, 0.0f64, 4.0f64, 12.0f64]
+    let nb = [x.to_f64(), y.to_f64(), -v, 0.0f64, 4.0f64, 0.0f64]
+    let out = [0.0f64; 5]
+    assert hrvo_compute_velocity(a, nb, 1, horizon[0].to_f64(), 0.5, mut out[0u64..4u64]) == HRVO_SIDE_CLEAR
+    let side = hrvo_compute_velocity(a, nb, 1, horizon[0].to_f64(), 0.5, mut out)
+    for value in out { assert std.f64.is_finite(value) }
+    assert side <= 2u32 && out[4] == side.to_f64()
+    assert out[0] * out[0] + out[1] * out[1] <= 144.001f64
+}
+
+priv fn check_step(pass: [u8], side: i32, x: i32, y: i32, px: i32, py: i32) needs { std.test.Asserts } {
+    assert x >= 0i32 && x < side && y >= 0i32 && y < side
+    assert pass[(y * side + x).to_u64()] == 1u8
+    assert std.i32.abs(x - px) <= 1i32 && std.i32.abs(y - py) <= 1i32
+}
+
+@tag("property")
+test "property: PIBT returns legal collision-free steps and clears both occupancy maps" (seed: u64, mut random: std.Tape) {
+    let pass = [1u8; 25]
+    for i in 0u64..25u64 { if random.pick(5) == 0u64 { pass[i] = 0u8 } }
+    let agents = [0i32; 15]
+    for i in 0u64..3u64 {
+        pass[11u64 + i] = 1u8
+        agents[5u64*i] = i.to_i32() + 1i32; agents[5u64*i + 1u64] = 2i32
+        agents[5u64*i + 2u64] = random.pick(5).to_i32(); agents[5u64*i + 3u64] = random.pick(5).to_i32()
+        agents[5u64*i + 4u64] = 1i32
+    }
+    let now = [-1i32; 25]; let next = [-1i32; 25]; let out = [0i32; 9]
+    assert pibt_step_impl(pass, 5, agents, 4, 0, mut now, mut next, mut out) == -1i32
+    let moved = pibt_step_impl(pass, 5, agents, 3, 0, mut now, mut next, mut out)
+    let count = 0i32
+    for i in 0u64..3u64 {
+        let x = out[3u64*i]; let y = out[3u64*i + 1u64]
+        check_step(pass, 5, x, y, i.to_i32() + 1i32, 2)
+        if x != i.to_i32() + 1i32 || y != 2i32 { count = count + 1i32 }
+        for j in 0u64..i {
+            let u = out[3u64*j]; let v = out[3u64*j + 1u64]
+            assert x != u || y != v
+            assert !(y == 2i32 && v == 2i32 && x == j.to_i32() + 1i32 && u == i.to_i32() + 1i32)
+        }
+    }
+    assert count == moved
+    for i in 0u64..25u64 { assert now[i] == -1i32 && next[i] == -1i32 }
+}
+
+@tag("property")
+test "property: WHCA* follows passable time-adjacent cells and avoids reserved vertices" (seed: u64, mut random: std.Tape) {
+    let pass = [1u8; 49]
+    let goal = random.int_span(-2, 2).to_i32()
+    let reserved = [4i32, random.int_span(2, 4).to_i32(), 1i32]
+    let edges = [0i32; 5]; let path = [0i32; 16]; let meta = [0i32; 3]
+    pass[random.pick(21)] = 0u8
+    assert whca_plan_windowed_path(3, goal, 3, 128, pass[0u64..48u64], reserved, 1, edges, 0, mut path, mut meta) == 0u32
+    let n = whca_plan_windowed_path(3, goal, 3, 128, pass, reserved, 1, edges, 0, mut path, mut meta)
+    assert n >= 2u32 && n <= 4u32 && meta[0] == n.to_i32()
+    assert path[0] == 0i32 && path[1] == 0i32
+    for i in 1u64..n.to_u64() {
+        let b = 4u64*i
+        let x = path[b] + 3i32; let y = path[b+1] + 3i32
+        check_step(pass, 7, x, y, path[b-4] + 3i32, path[b-3] + 3i32)
+        assert path[b+2] == i.to_i32()
+        assert !(i == 1u64 && x == reserved[0] && y == reserved[1])
+    }
+}
+
+@tag("property")
+test "property: LaCAM swaps opposing agents through a passing bay without collisions" (seed: u64, mut random: std.Tape) {
+    let pass = [0u8; 15]
+    for i in 5u64..10u64 { pass[i] = 1u8 }
+    let bay = random.uint_span(1, 3)
+    pass[bay + (if random.bool() { 10u64 } else { 0u64 })] = 1u8
+    let sx = [0i32, 4i32]; let sy = [1i32, 1i32]; let gx = [4i32, 0i32]
+    let priorities = [random.pick(100).to_f64(), random.pick(100).to_f64()]
+    let steps = [0i32; 64]; let meta = [0i32; 4]
+    assert lacam_solve_bottleneck(2, 5, 3, 256, 14, sx, sy, gx, sy, priorities, pass[0u64..14u64], mut steps, mut meta) == 0u32
+    let n = lacam_solve_bottleneck(2, 5, 3, 256, 14, sx, sy, gx, sy, priorities, pass, mut steps, mut meta)
+    assert n >= 2u32 && n <= 15u32 && meta[1] == n.to_i32()
+    let ax = sx[0]; let ay = sy[0]; let bx = sx[1]; let by = sy[1]
+    for i in 0u64..n.to_u64() {
+        let b = i * 4u64
+        let x = steps[b]; let y = steps[b+1]; let u = steps[b+2]; let v = steps[b+3]
+        check_step(pass, 5, x, y, ax, ay)
+        check_step(pass, 5, u, v, bx, by)
+        assert x != u || y != v
+        assert !(x == bx && y == by && u == ax && v == ay)
+        ax = x; ay = y; bx = u; by = v
+    }
+    assert meta[0] == 1i32 && ax == gx[0] && bx == gx[1] && ay == sy[0] && by == sy[1]
+}
+
+@tag("property")
+test "property: space_path reaches forward goals with a finite, acyclic kinematic chain" (seed: u64, mut random: std.Tape) {
+    let p = [0.0f64; 80]
+    p[0] = random.int_span(-400, 400).to_f64(); p[1] = random.int_span(-400, 400).to_f64()
+    let distance = random.uint_span(250, 750).to_f64()
+    p[2] = p[0] + distance; p[3] = p[1]
+    p[5] = 30.0; p[6] = 20.0; p[7] = 30.0
+    p[17] = -2000.0; p[18] = -2000.0; p[19] = 2000.0; p[20] = 2000.0
+    // Cruise speed, turn rate, acceleration, braking, then eight heading bins.
+    p[21] = 50.0; p[22] = 0.5; p[23] = 20.0; p[24] = 30.0
+    p[25] = 8.0; p[26] = 0.7853981633974483; p[27] = 100.0; p[28] = 66.6666667
+    p[29] = 100.0; p[30] = 70.710678; p[31] = 29.289322; p[32] = 1.5707963
+    p[33] = 10.0; p[34] = 136.0; p[35] = 100.0; p[36] = 0.8
+    p[37] = 200.0; p[38] = 6.0; p[39] = 10.0; p[40] = 20.0
+    p[41] = 1.0; p[43] = 1.0; p[44] = 50.0; p[49] = 0.0333333
+    p[50] = distance; p[51] = 236.0; p[52] = 20.0; p[53] = 30.0
+    let sf = [0.0f64; 8]; let si = [0i32; 4]; let tf = [0.0f32; 4]; let td = [0.0f64; 4]; let ti = [0i32; 4]
+    let nf = [0.0f64; 1792]; let ni = [0i32; 1024]; let hi = [0i32; 1536]; let hf = [0.0f64; 512]
+    assert space_path_search_impl(mut p[0u64..79u64], sf, mut si, tf, td, mut ti, mut nf, mut ni, mut hi, mut hf) == -1i32
+    let id = space_path_search_impl(mut p, sf, mut si, tf, td, mut ti, mut nf, mut ni, mut hi, mut hf)
+    assert id > 0i32 && id < 256i32
+    assert std.f64.abs(nf[id.to_u64()] - p[2]) < 0.001 && std.f64.abs(nf[256u64 + id.to_u64()] - p[3]) < 0.001
+    for i in 60u64..68u64 { assert std.f64.is_finite(p[i]) }
+    while id >= 0i32 {
+        let i = id.to_u64()
+        for lane in 0u64..7u64 { assert std.f64.is_finite(nf[lane * 256u64 + i]) }
+        let parent = ni[256u64 + i]
+        if id == 0i32 { assert parent == -1i32 && nf[0] == p[0] && nf[256] == p[1] }
+        else {
+            assert parent >= 0i32 && parent < id
+            assert nf[768u64 + parent.to_u64()] <= nf[768u64 + i]
+        }
+        id = parent
+    }
+}

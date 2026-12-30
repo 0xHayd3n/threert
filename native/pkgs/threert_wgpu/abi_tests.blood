@@ -1,0 +1,26 @@
+namespace threert_wgpu
+
+priv fn check_storage<T: abi.C + abi.Wgsl>(name: str, size: u64) needs { std.test.Asserts } {
+    assert std.mem.size_of<T>() == size && std.mem.align_of<T>() == 4
+    let decl = abi.C.c_decl(Option<T>.None)
+    assert decl.contains("sizeof(${name}) == ${size},")
+    assert decl.contains("_Alignof(${name}) == 4,")
+    assert abi.Wgsl.wgsl_decl(Option<T>.None).contains("size=${size} align=4\nstruct ${name} {")
+}
+
+test "abi: storage and telemetry layouts match wgpu_shim.h" {
+    // Resolve the actual shim as well: a null renderer must report no backend.
+    provide { WgpuHost } { assert WgpuHost.backend_id(0u64) == 0u32 }
+    check_storage<VertexGpu>("VertexGpu", 32)
+    check_storage<SkinnedVertexGpu>("SkinnedVertexGpu", 64)
+    check_storage<PbrVertexGpu>("PbrVertexGpu", 48)
+    check_storage<MeshMaterialGpu>("MeshMaterialGpu", 64)
+    check_storage<VfxInstanceGpu>("VfxInstanceGpu", 48)
+    check_storage<SceneParamsGpu>("SceneParamsGpu", 464)
+    check_storage<threert_scene.InstanceGpu>("InstanceGpu", 96)
+    check_storage<threert_scene.PointLightGpu>("PointLightGpu", 32)
+    // Host-only frame timings contain u64, which WGSL does not support.
+    assert std.mem.size_of<FrameStats>() == 40 && std.mem.align_of<FrameStats>() == 8
+    assert abi.C.c_decl(Option<FrameStats>.None).contains("offsetof(FrameStats, instance_count) == 24,")
+    assert abi.Hlsl.hlsl_decl(Option<FrameStats>.None).contains("size=40 align=8\nstruct FrameStats {")
+}

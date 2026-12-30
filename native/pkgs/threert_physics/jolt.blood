@@ -9,7 +9,7 @@ pub const JOLT_MOTION_KINEMATIC: u32 = 1u32
 pub const JOLT_MOTION_DYNAMIC: u32   = 2u32
 
 /// Exact 64-byte kinematic body state matching `TrJoltBodyState`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct JoltBodyState {
     pub pos: [f32; 3] = [0.0f32; 3]
     pub rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
@@ -21,7 +21,7 @@ pub struct JoltBodyState {
 }
 
 /// Exact 48-byte narrow-phase raycast hit matching `TrJoltRaycastHit`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Wgsl)
 pub struct JoltRaycastHit {
     pub point: [f32; 3] = [0.0f32; 3]
     pub normal: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
@@ -34,7 +34,7 @@ pub struct JoltRaycastHit {
 }
 
 /// Exact 48-byte multithreaded Jolt world telemetry matching `TrJoltStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct JoltStats {
     pub worker_threads: u32 = 0u32
     pub total_bodies: u32 = 0u32

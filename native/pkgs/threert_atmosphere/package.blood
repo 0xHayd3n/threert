@@ -3,4 +3,6 @@
 /// Zero FFI, zero unsafe, zero host imports.
 Package {
     name: "threert_atmosphere"
+    caps: []
+    test_caps: []
 }

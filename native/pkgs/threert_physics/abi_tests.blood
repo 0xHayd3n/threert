@@ -1,0 +1,14 @@
+namespace threert_physics
+
+test "abi: body, narrow-phase hit and telemetry records match jolt_api.h" {
+    assert std.mem.size_of<JoltBodyState>() == 64 && std.mem.align_of<JoltBodyState>() == 4
+    assert abi.C.c_decl(Option<JoltBodyState>.None).contains("offsetof(JoltBodyState, body_id) == 52,")
+    assert abi.Hlsl.hlsl_decl(Option<JoltBodyState>.None).contains("size=64 align=4\nstruct JoltBodyState {")
+    assert std.mem.size_of<JoltRaycastHit>() == 48 && std.mem.align_of<JoltRaycastHit>() == 4
+    assert abi.C.c_decl(Option<JoltRaycastHit>.None).contains("offsetof(JoltRaycastHit, distance) == 24,")
+    // The existing field `point` is reserved in HLSL, not WGSL.
+    assert abi.Wgsl.wgsl_decl(Option<JoltRaycastHit>.None).contains("size=48 align=4\nstruct JoltRaycastHit {")
+    assert std.mem.size_of<JoltStats>() == 48 && std.mem.align_of<JoltStats>() == 8
+    assert abi.C.c_decl(Option<JoltStats>.None).contains("offsetof(JoltStats, step_us) == 32,")
+    assert abi.Hlsl.hlsl_decl(Option<JoltStats>.None).contains("size=48 align=8\nstruct JoltStats {")
+}

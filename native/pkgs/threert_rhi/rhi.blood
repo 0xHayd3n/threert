@@ -255,7 +255,7 @@ pub const FLORA_FLAG_ZUP_MESH: u32 = 8u32
 // END generated RHI constants
 
 /// Exact 64-byte hardware capability descriptor matching `TrRhiCaps`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct RhiCaps {
     pub backend_id: u32 = 0u32
     pub shader_model: u32 = 0u32
@@ -276,7 +276,7 @@ pub struct RhiCaps {
 }
 
 /// Exact 40-byte smoke/frame telemetry matching `TrRhiSmokeStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct SmokeStats {
     pub gpu_us: u64 = 0u64
     pub readback_us: u64 = 0u64
@@ -288,7 +288,7 @@ pub struct SmokeStats {
 }
 
 /// Exact 16-byte meshlet build telemetry matching `TrRhiMeshletStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct MeshletStats {
     pub meshlet_count: u32 = 0u32
     pub total_vertices: u32 = 0u32
@@ -297,7 +297,7 @@ pub struct MeshletStats {
 }
 
 /// Exact 16-byte Win32 thread window probe matching `TrRhiWindowProbe`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct WindowProbe {
     pub hwnd: u64 = 0u64
     pub style: u32 = 0u32
@@ -305,7 +305,7 @@ pub struct WindowProbe {
 }
 
 /// 48-byte additive HDR VFX primitive matching `TrRhiVfxInstance`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct VfxInstanceGpu {
     pub p0_rad: [f32; 4]
     pub p1_kind: [f32; 4]
@@ -313,7 +313,7 @@ pub struct VfxInstanceGpu {
 }
 
 /// 40-byte C-ABI frame telemetry matching `TrRhiFrameStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct FrameStats {
     pub compute_render_us: u64 = 0u64
     pub readback_us: u64 = 0u64
@@ -325,7 +325,7 @@ pub struct FrameStats {
 }
 
 /// 32-byte rigid vertex layout matching `TrRhiVertex`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct VertexGpu {
     pub pos: [f32; 3]
     pub normal: [f32; 3]
@@ -333,7 +333,7 @@ pub struct VertexGpu {
 }
 
 /// 64-byte GPU-skinned vertex layout matching `TrRhiSkinnedVertex`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SkinnedVertexGpu {
     pub pos: [f32; 3]
     pub normal: [f32; 3]
@@ -343,7 +343,7 @@ pub struct SkinnedVertexGpu {
 }
 
 /// 48-byte extended PBR vertex layout matching `TrRhiPbrVertex`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct PbrVertexGpu {
     pub pos: [f32; 3]
     pub normal: [f32; 3]
@@ -354,7 +354,7 @@ pub struct PbrVertexGpu {
 }
 
 /// 64-byte per-mesh PBR material descriptor matching `TrRhiMeshMaterial`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct MeshMaterialGpu {
     pub pbr_albedo_slot: u32 = 0u32
     pub pbr_normal_slot: u32 = 0u32
@@ -369,7 +369,7 @@ pub struct MeshMaterialGpu {
 }
 
 /// 464-byte frame parameters matching `TrRhiSceneParams`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SceneParamsGpu {
     pub view_proj: [f32; 16]
     pub inv_view_proj: [f32; 16]
@@ -391,7 +391,7 @@ pub struct SceneParamsGpu {
 }
 
 /// Exact 48-byte SM 6.6 bindless texture heap telemetry matching `TrRhiBindlessStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct BindlessStats {
     pub vram_bytes: u64 = 0u64
     pub live_textures: u32 = 0u32
@@ -407,7 +407,7 @@ pub struct BindlessStats {
 }
 
 /// Exact 48-byte unified mega-buffer & meshlet geometry telemetry matching `TrRhiMegaMeshStats`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct MegaMeshStats {
     pub mega_vram_bytes: u64 = 0u64
     pub mesh_slots_used: u32 = 0u32
@@ -423,7 +423,7 @@ pub struct MegaMeshStats {
 }
 
 /// Exact 40-byte RTX-Remix style runtime asset override entry matching `TrRhiAssetOverride`.
-@repr(C, nopad) @derive(Copy, Eq, Show)
+@repr(C, nopad) @derive(Copy, Eq, Show, abi.C, abi.Hlsl)
 pub struct AssetOverride {
     pub key_hash: u64 = 0u64
     pub scope: u32 = 0u32
@@ -437,7 +437,7 @@ pub struct AssetOverride {
 }
 
 /// Exact 64-byte Phase 3 temporal upscaler & HDR configuration matching `TrRhiTemporalConfig`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct TemporalConfig {
     pub upscaler_mode: u32 = 0u32
     pub quality_mode: u32 = 1u32
@@ -458,7 +458,7 @@ pub struct TemporalConfig {
 }
 
 /// Exact 64-byte Phase 3 temporal upscaler telemetry matching `TrRhiTemporalStats`.
-@repr(C, nopad) @derive(Copy, Show)
+@repr(C, nopad) @derive(Copy, Show, abi.C, abi.Hlsl)
 pub struct TemporalStats {
     pub frame_index: u64 = 0u64
     pub upscale_us: u64 = 0u64
@@ -477,7 +477,7 @@ pub struct TemporalStats {
 }
 
 /// Exact 64-byte Phase 4 lighting & atmosphere configuration matching `TrRhiLightingConfig`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct LightingConfig {
     pub enable_vsm: u32 = 0u32
     pub enable_clustered: u32 = 0u32
@@ -498,7 +498,7 @@ pub struct LightingConfig {
 }
 
 /// Exact 64-byte Phase 4 live lighting telemetry matching `TrRhiLightingStats`.
-@repr(C, nopad) @derive(Copy, Show)
+@repr(C, nopad) @derive(Copy, Show, abi.C, abi.Hlsl)
 pub struct LightingStats {
     pub vsm_active: u32 = 0u32
     pub vsm_virtual_res: u32 = 0u32
@@ -518,7 +518,7 @@ pub struct LightingStats {
 }
 
 /// Exact 64-byte Phase 5 hardware ray tracing configuration matching `TrRhiRayTracingConfig`.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct RayTracingConfig {
     pub enable_rt_reflections: u32 = 0u32
     pub enable_rt_shadows: u32 = 0u32
@@ -539,7 +539,7 @@ pub struct RayTracingConfig {
 }
 
 /// Exact 64-byte Phase 5 live hardware ray tracing telemetry matching `TrRhiRayTracingStats`.
-@repr(C, nopad) @derive(Copy, Show)
+@repr(C, nopad) @derive(Copy, Show, abi.C, abi.Hlsl)
 pub struct RayTracingStats {
     pub hw_supported: u32 = 0u32
     pub rt_reflections_active: u32 = 0u32
@@ -558,7 +558,7 @@ pub struct RayTracingStats {
 }
 
 /// Exact 64-byte Phase 5 DirectStorage / async IStreamQueue telemetry matching `TrRhiStreamStats`.
-@repr(C, nopad) @derive(Copy, Show)
+@repr(C, nopad) @derive(Copy, Show, abi.C, abi.Hlsl)
 pub struct StreamStats {
     pub dstorage_active: u32 = 0u32
     pub gpu_decompression: u32 = 0u32
@@ -575,7 +575,7 @@ pub struct StreamStats {
 
 // BEGIN generated RHI bindings
 // Generated from cpp/rhi_api.h by native/tools/gen-rhi-bindings.mjs --write.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct WeatherConfig {
     pub enabled: u32
     pub storm_mode: u32
@@ -592,7 +592,7 @@ pub struct WeatherConfig {
     pub wx_wind_fog: [f32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct AlphaVertex {
     pub pos: [f32; 3]
     pub uv: [f32; 2]
@@ -601,7 +601,7 @@ pub struct AlphaVertex {
     pub flags: u32
 }
 
-@align(16) @repr(C, nopad) @derive(Copy)
+@align(16) @repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct AlphaQuad {
     pub center: [f32; 3]
     pub color: u32
@@ -612,13 +612,13 @@ pub struct AlphaQuad {
     pub uv_rect: [f32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct LineVertex {
     pub pos: [f32; 3]
     pub color: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct OverlayVertex {
     pub pos: [f32; 2]
     pub uv: [f32; 2]
@@ -626,7 +626,7 @@ pub struct OverlayVertex {
     pub tex_id: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct PassTimings {
     pub valid: u32
     pub frame_index: u32
@@ -645,7 +645,7 @@ pub struct PassTimings {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct FoliageStamp {
     pub world_x: f32
     pub world_z: f32
@@ -657,7 +657,7 @@ pub struct FoliageStamp {
     pub char_amt: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct NextGenConfig {
     pub ray_reconstruction_mode: u32
     pub frame_gen_mode: u32
@@ -668,7 +668,7 @@ pub struct NextGenConfig {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct NextGenStats {
     pub dlss_rr_supported: u32
     pub dlss_rr_active: u32
@@ -688,7 +688,7 @@ pub struct NextGenStats {
     pub dlss_rr_bypassed_atrous: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct EntityUpsert {
     pub entity_id: u64
     pub mesh_slot: u32
@@ -696,7 +696,7 @@ pub struct EntityUpsert {
     pub inst: threert_scene.InstanceGpu
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct EntityDelta {
     pub entity_id: u64
     pub flags: u32
@@ -704,7 +704,7 @@ pub struct EntityDelta {
     pub model_3x4: [f32; 12]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct GpuVfxEmitter {
     pub pos_rad: [f32; 4]
     pub vel_spread: [f32; 4]
@@ -716,7 +716,7 @@ pub struct GpuVfxEmitter {
     pub seed: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase5Config {
     pub vbuffer_enabled: u32
     pub gpu_vfx_enabled: u32
@@ -727,7 +727,7 @@ pub struct Phase5Config {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase5Stats {
     pub vbuffer_active: u32
     pub vbuffer_draws: u32
@@ -747,7 +747,7 @@ pub struct Phase5Stats {
     pub reserved0: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase6Config {
     pub cluster_lod_enabled: u32
     pub restir_di_enabled: u32
@@ -774,7 +774,7 @@ pub struct Phase6Config {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase6Stats {
     pub cluster_lod_active: u32
     pub cluster_lod_meshes: u32
@@ -802,7 +802,7 @@ pub struct Phase6Stats {
     pub reserved0: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct BattleScar {
     pub pos_radius: [f32; 4]
     pub normal_temp: [f32; 4]
@@ -810,7 +810,7 @@ pub struct BattleScar {
     pub color_tint: [f32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct TerrainCrater {
     pub world_x: f32
     pub world_z: f32
@@ -822,7 +822,7 @@ pub struct TerrainCrater {
     pub pad0: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase7Config {
     pub crater_map_enabled: u32
     pub battle_scars_enabled: u32
@@ -832,7 +832,7 @@ pub struct Phase7Config {
     pub reserved: [u32; 3]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase7Stats {
     pub crater_map_active: u32
     pub craters_stamped_total: u32
@@ -848,7 +848,7 @@ pub struct Phase7Stats {
     pub reserved: [u32; 5]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct UiPrim {
     pub x0: f32
     pub y0: f32
@@ -864,7 +864,7 @@ pub struct UiPrim {
     pub param1: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase9Config {
     pub ui_vector_enabled: u32
     pub hdr_paper_white_nits: f32
@@ -872,7 +872,7 @@ pub struct Phase9Config {
     pub reserved: [u32; 5]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase9Stats {
     pub ui_vector_active: u32
     pub ui_prims_count: u32
@@ -883,7 +883,7 @@ pub struct Phase9Stats {
     pub reserved: [u32; 6]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase11Config {
     pub mdi_enabled: u32
     pub vsm_static_split: u32
@@ -895,7 +895,7 @@ pub struct Phase11Config {
     pub rt_tlas_prune_dist: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase11Stats {
     pub pso_cache_active: u32
     pub pso_cache_hits: u32
@@ -919,7 +919,7 @@ pub struct Phase11Stats {
     pub drs_active: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SkinRigBone {
     pub rest_pos: [f32; 3]
     pub parent_index: i32
@@ -929,14 +929,14 @@ pub struct SkinRigBone {
     pub inv_bind_mat: [f32; 16]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SkinKeyframe {
     pub pos: [f32; 3]
     pub vis: f32
     pub quat: [f32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct GpuSkinEvalReq {
     pub skin_slot: u32
     pub rig_id: u32
@@ -952,13 +952,13 @@ pub struct GpuSkinEvalReq {
     pub flags: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase12Config {
     pub gpu_skin_enabled: u32
     pub reserved: [u32; 7]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase12Stats {
     pub gpu_skin_active: u32
     pub gpu_skin_rigs_registered: u32
@@ -970,7 +970,7 @@ pub struct Phase12Stats {
     pub reserved: [u32; 8]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct PoseSample {
     pub pos: [f32; 3]
     pub mesh_slot: u32
@@ -983,7 +983,7 @@ pub struct PoseSample {
     pub roughness: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct CameraOverride {
     pub active: u32
     pub pad: [u32; 3]
@@ -993,7 +993,7 @@ pub struct CameraOverride {
     pub frustum_planes: [f32; 24]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase14Config {
     pub free_run_enabled: u32
     pub gpu_interp_enabled: u32
@@ -1005,7 +1005,7 @@ pub struct Phase14Config {
     pub reserved: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase14Stats {
     pub free_run_active: u32
     pub free_run_frames: u32
@@ -1025,7 +1025,7 @@ pub struct Phase14Stats {
     pub reserved: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase15Stats {
     pub instance_cap: u32
     pub max_pose_instances: u32
@@ -1042,7 +1042,7 @@ pub struct Phase15Stats {
     pub reserved: [u32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct EntityHudState {
     pub pos: [f32; 3]
     pub radius: f32
@@ -1058,7 +1058,7 @@ pub struct EntityHudState {
     pub entity_id: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase16Config {
     pub placed_tex_pool_enabled: u32
     pub deferred_release_budget_us: u32
@@ -1073,7 +1073,7 @@ pub struct Phase16Config {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase16Stats {
     pub placed_tex_pool_active: u32
     pub placed_tex_heaps: u32
@@ -1109,7 +1109,7 @@ pub struct Phase16Stats {
     pub reserved0: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase17Config {
     pub fg_mode: u32
     pub fg_multiplier: u32
@@ -1120,7 +1120,7 @@ pub struct Phase17Config {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase17Stats {
     pub fg_supported_mask: u32
     pub fg_active_backend: u32
@@ -1142,7 +1142,7 @@ pub struct Phase17Stats {
     pub reserved: [u64; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase20Config {
     pub auto_bc7_enabled: u32
     pub auto_bc7_min_dim: u32
@@ -1151,7 +1151,7 @@ pub struct Phase20Config {
     pub reserved: [u32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase20Stats {
     pub bc7_encoder_ready: u32
     pub auto_bc7_enabled: u32
@@ -1166,7 +1166,7 @@ pub struct Phase20Stats {
     pub reserved: [u64; 3]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Bc7ReadbackMeta {
     pub tex_hash: u64
     pub format_id: u32
@@ -1177,7 +1177,7 @@ pub struct Bc7ReadbackMeta {
     pub reserved0: u32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SkinIkChain {
     pub skin_slot: u32
     pub pelvis_bone: u32
@@ -1196,7 +1196,7 @@ pub struct SkinIkChain {
     pub crater_scale: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SdfPrim {
     pub kind: u32
     pub op: u32
@@ -1207,7 +1207,7 @@ pub struct SdfPrim {
     pub color: [f32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SdfBoneCapsule {
     pub a: [f32; 3]
     pub bone_index: u32
@@ -1217,7 +1217,7 @@ pub struct SdfBoneCapsule {
     pub reserved: [u32; 3]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SdfGenRequest {
     pub dst_mesh_slot: u32
     pub skin_slot: u32
@@ -1233,7 +1233,7 @@ pub struct SdfGenRequest {
     pub metallic: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct SdfGenResult {
     pub vertex_count: u32
     pub index_count: u32
@@ -1248,7 +1248,7 @@ pub struct SdfGenResult {
     pub reserved: [u32; 2]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase21Config {
     pub gpu_ik_enabled: u32
     pub gpu_ik_crater_sample: u32
@@ -1257,7 +1257,7 @@ pub struct Phase21Config {
     pub reserved: [u32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase21Stats {
     pub gpu_ik_active: u32
     pub gpu_ik_chains_submitted: u32
@@ -1274,7 +1274,7 @@ pub struct Phase21Stats {
     pub reserved: [u32; 7]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase23Config {
     pub vt_enabled: u32
     pub water_refract_enabled: u32
@@ -1283,7 +1283,7 @@ pub struct Phase23Config {
     pub reserved: [u32; 4]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct Phase23Stats {
     pub vt_active: u32
     pub vt_bakes_total: u32
@@ -1296,7 +1296,7 @@ pub struct Phase23Stats {
     pub reserved: [u32; 8]
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct GpuFloraLayer {
     pub mesh_slot: u32
     pub mask_channel: u32
@@ -1318,7 +1318,7 @@ pub struct GpuFloraLayer {
     pub mask_threshold: f32
 }
 
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl)
 pub struct GpuFloraConfig {
     pub enabled: u32
     pub layer_count: u32

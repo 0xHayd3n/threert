@@ -76,6 +76,7 @@
     "build:physics": "node tools/blood-physics-wasm/run-physics-blood.mjs build",
     "test:physics": "node tools/blood-physics-wasm/run-physics-blood.mjs test",
     "test:prove": "node tools/verify-prove-kernels.mjs",
+    "test:fuzz": "node tools/run-fuzz-tests.mjs",
     "test": "node --test tests/*.mjs",
     "test:abi": "node --test tests/test_engine_abi.mjs tests/test_wasm_engine.mjs",
     "bench": "node benchmarks/run-compute-bench.mjs",

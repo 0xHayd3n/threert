@@ -11,7 +11,7 @@ pub const MAT_METAL: u32     = 1u32
 pub const MAT_WOOD: u32      = 2u32
 pub const MAT_CONCRETE: u32  = 3u32
 
-@repr(C, nopad)
+@repr(C, nopad) @derive(abi.C, abi.Hlsl)
 pub struct AcousticsStats {
     pub steam_audio_active: u32
     pub hrtf_active: u32

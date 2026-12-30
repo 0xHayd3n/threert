@@ -1,0 +1,9 @@
+namespace threert_audio
+
+test "abi: TrAudioAcousticsStats matches audio_shim.h" {
+    assert std.mem.size_of<AcousticsStats>() == 48 && std.mem.align_of<AcousticsStats>() == 8
+    assert abi.Hlsl.hlsl_decl(Option<AcousticsStats>.None).contains("size=48 align=8\nstruct AcousticsStats {")
+    let decl = abi.C.c_decl(Option<AcousticsStats>.None)
+    assert decl.contains("offsetof(AcousticsStats, rays_traced) == 24,")
+    assert decl.contains("offsetof(AcousticsStats, last_dsp_us) == 40,")
+}

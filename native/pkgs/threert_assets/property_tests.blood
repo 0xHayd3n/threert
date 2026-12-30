@@ -1,0 +1,131 @@
+namespace threert_assets
+
+// Keep arbitrary bytes and structured mutations: a random four-byte magic almost
+// never reaches the variable-length portions of these readers on its own.
+priv fn probe_readers(data: [u8]) needs { std.test.Asserts } {
+    let _ = parse_glb(data)
+    let _ = parse_glb_scene(data)
+    let _ = parse_glb_materials(data)
+    let _ = parse_alo(data, true)
+    let _ = parse_ala_info(data)
+    let _ = parse_ala(data)
+    let _ = parse_ted(data)
+    if parse_trm1(data) is .Some(model) { assert model.parts.len() <= 128u64 }
+    if decode_dds(data) is .Some(img) { assert img.pixels.len() == img.width.to_u64() * img.height.to_u64() * 4u64 }
+    if MegArchive.parse_index_bytes("", data.len(), data) is .Some(archive) {
+        for entry in archive.entries { assert entry.start + entry.size <= data.len() }
+    }
+    if bpack_validate(data) is .Some(h) { assert h.payload_off.to_u64() + h.payload_len.to_u64() <= data.len() }
+    if parse_xml(data) is .Some(root) { assert root.tag.len() > 0u64 }
+}
+
+@tag("property")
+test "property: binary asset and XML readers tolerate arbitrary and sub-header slices" (seed: u64, mut random: std.Tape) {
+    let bytes = random.bytes(384)
+    let short = random.bytes(7)
+    probe_readers(bytes.view_of())
+    probe_readers(short.view_of())
+    assert parse_alo(short.view_of(), true) is .None
+    assert parse_ala(short.view_of()) is .None
+    assert parse_ted(short.view_of()) is .None
+    assert parse_glb(short.view_of()) is .None
+    assert decode_dds(short.view_of()) is .None
+    assert parse_trm1(short.view_of()) is .None
+    assert MegArchive.parse_index_bytes("", short.len(), short.view_of()) is .None
+    assert bpack_validate(short.view_of()) is .None
+}
+
+@tag("property")
+test "property: nested ALO, ALA and TED chunks reject broken extents without trapping" (seed: u64, mut random: std.Tape) {
+    let data = random.bytes(128)
+    let nested = Vec.new<u8>()
+    push_chunk(mut nested, 0x202, true, data.view_of())
+    let alo = Vec.new<u8>()
+    push_chunk(mut alo, 0x200, true, nested.view_of())
+    let _ = parse_alo(alo.view_of(), random.bool())
+    let cut = random.pick(alo.len())
+    assert parse_alo(alo.view_of()[0u64..cut], false) is .None
+
+    let headers = Vec.new<u8>()
+    push_chunk(mut headers, 0x1001, false, data.view_of())
+    let ala = Vec.new<u8>()
+    push_chunk(mut ala, 0x1000, true, headers.view_of())
+    assert parse_ala(ala.view_of()) is .Some(_)
+    put_u32_le(mut ala.view_of_mut(), 12, random.draw<u32>())
+    let _ = parse_ala_info(ala.view_of())
+    let _ = parse_ala(ala.view_of())
+
+    let ted = Vec.new<u8>()
+    push_chunk(mut ted, 0, false, data.view_of())
+    push_chunk(mut ted, 1, true, nested.view_of())
+    put_u32_le(mut ted.view_of_mut(), 4, random.draw<u32>())
+    let _ = parse_ted(ted.view_of())
+}
+
+@tag("property")
+test "property: GLB JSON, XML text and TRM part count mutations stay bounded" (seed: u64, mut random: std.Tape) {
+    let data = random.bytes(192)
+    let glb = Vec.new<u8>()
+    write_u32_le(mut glb, 0x4654_6c67)
+    write_u32_le(mut glb, 2)
+    write_u32_le(mut glb, 20u32 + data.len().to_u32())
+    write_u32_le(mut glb, data.len().to_u32())
+    write_u32_le(mut glb, 0x4e4f_534a)
+    for byte in data { glb.push(byte) }
+    assert parse_glb(glb.view_of()) is .None // No BIN chunk.
+    let _ = parse_glb_materials(glb.view_of())
+    put_u32_le(mut glb.view_of_mut(), 12, data.len().to_u32() + random.uint_span(1, 128).to_u32())
+    assert parse_glb_scene(glb.view_of()) is .None
+
+    let xml = std.bytes.of_str("<Root><Item>")
+    for byte in data { xml.push(byte) }
+    xml.push_str("</Item></Root>")
+    if parse_xml(xml.view_of()) is .Some(root) { assert root.tag == "Root" } else { assert false }
+
+    let trm = Vec.new<u8>()
+    write_u32_le(mut trm, TRM1_MAGIC)
+    write_u32_le(mut trm, TRM1_VERSION)
+    write_u32_le(mut trm, random.uint_span(1, 3).to_u32())
+    for byte in data { trm.push(byte) }
+    if parse_trm1(trm.view_of()) is .Some(model) { assert model.parts.len() == read_u32_le(trm.view_of(), 8).to_u64() }
+}
+
+@tag("property")
+test "property: DDS block payloads decode to exactly width times height pixels or reject truncation" (seed: u64, mut random: std.Tape) {
+    let dds = make_test_dds_bc1()
+    let width = random.uint_span(1, 8).to_u32()
+    let height = random.uint_span(1, 8).to_u32()
+    put_u32_le(mut dds.view_of_mut(), 12, height)
+    put_u32_le(mut dds.view_of_mut(), 16, width)
+    for i in 128u64..160u64 { dds[i] = random.draw<u8>() }
+    if decode_dds(dds.view_of()) is .Some(img) {
+        assert img.width == width && img.height == height
+        assert img.pixels.len() == width.to_u64() * height.to_u64() * 4u64
+    } else { assert false }
+    let required = 128u64 + ((width.to_u64() + 3u64) / 4u64) * ((height.to_u64() + 3u64) / 4u64) * 8u64
+    assert decode_dds(dds.view_of()[0u64..random.pick(required)]) is .None
+}
+
+@tag("property")
+test "property: MEG and BPK1 round-trip arbitrary payloads and reject damaged directory headers" (seed: u64, mut random: std.Tape) {
+    let paths = ["data/item.bin"]
+    let items = [random.bytes(128)]
+    let meg = build_meg_v1(paths, items)
+    if MegArchive.parse_index_bytes("", meg.len(), meg.view_of()) is .Some(archive) {
+        assert archive.entries.len() == 1u64
+        let entry = archive.entries[0]
+        assert entry.start + entry.size == meg.len() && entry.size == items[0].len()
+        for i in 0u64..entry.size { assert meg[entry.start + i] == items[0][i] }
+    } else { assert false }
+    let cut = random.pick(meg.len() - items[0].len())
+    assert MegArchive.parse_index_bytes("", meg.len(), meg.view_of()[0u64..cut]) is .None
+    let pack = build_bpack(paths, items)
+    if bpack_lookup(pack.view_of(), "DATA/ITEM.BIN") is .Some(hit) {
+        assert hit.payload_len.to_u64() == items[0].len()
+        for i in 0u64..items[0].len() { assert pack[hit.payload_off.to_u64() + i] == items[0][i] }
+    } else { assert false }
+    let index = random.pick(BPK1_HDR_LEN)
+    pack[index] = pack[index] ^ 1u8
+    assert bpack_validate(pack.view_of()) is .None
+    assert bpack_lookup(pack.view_of(), paths[0]) is .None
+}

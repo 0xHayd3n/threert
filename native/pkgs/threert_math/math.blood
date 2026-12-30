@@ -477,6 +477,10 @@ pub fn Frustum.from_view_proj(vp: Mat4) -> Frustum {
 @inline @budget(max_heap_allocs: 0)
 pub fn Frustum.test_sphere(f: Frustum, s: Sphere) -> bool {
     if s.r < 0.0f32 { return true }
+    // Match batch culling: NaN would otherwise pass every plane comparison.
+    if !(std.f32.is_finite(s.x) && std.f32.is_finite(s.y) && std.f32.is_finite(s.z) && std.f32.is_finite(s.r)) {
+        return false
+    }
     let neg_r = -s.r
     let p: u64 = 0u64
     while p < 6u64 {

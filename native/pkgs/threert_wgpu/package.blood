@@ -2,6 +2,7 @@
 Package {
     name: "threert_wgpu"
     deps: [
+        Dep { name: "abi", source: .Blood }
         Dep { name: "threert_scene" }
     ]
     ffi: .Some { value: Ffi {

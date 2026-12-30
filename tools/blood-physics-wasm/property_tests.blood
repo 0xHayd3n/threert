@@ -1,0 +1,475 @@
+namespace threert_physics_wasm
+
+// std.hot handles need native execution, while a Tape parameter on the test
+// itself forces Blood 0.0.22's VM. Run one shrinkable std.Tape trial per CLI
+// seed instead. Return the predicate *after* cleanup so replays get fresh worlds.
+test "property: zero, foreign, random and destroyed worlds reject calls" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "world handles") { mut random =>
+        let p3 = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let p2 = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let c3 = col3d_create(16)
+        let c2 = col2d_create(16)
+        let valid = phys3d_destroy(c3) == 0 && phys2d_destroy(c2) == 0
+            && col3d_destroy(p3) == 0 && col2d_destroy(p2) == 0
+        let dropped = phys3d_destroy(p3) == 1 && phys2d_destroy(p2) == 1
+            && col3d_destroy(c3) == 1 && col2d_destroy(c2) == 1
+        let dead: [u64; 7] = [0u64, random.draw<u64>(), 0xffffffffffffffffu64, p3, p2, c3, c2]
+        let stats: [u32; 4] = [77u32; 4]
+        let out: [f32; 9] = [77.0f32; 9]
+        for i in 0..dead.len() {
+            let h = dead[i]
+            valid = valid && phys3d_spawn_sphere(h, 0.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0) == 0u64
+                && phys2d_spawn_circle(h, 0.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0) == 0u64
+                && phys3d_step(h, 0.016, 4, mut stats) == 0 && phys2d_step(h, 0.016, mut stats) == 0
+                && col3d_spawn_sphere(h, 0.0, 0.0, 0.0, 1.0) == 0u64 && col2d_spawn_circle(h, 0.0, 0.0, 1.0) == 0u64
+                && col3d_trace_ray(h, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 8.0, mut out) == 0u64
+                && col2d_trace_ray(h, 0.0, 3.0, 0.0, -1.0, 8.0, mut out) == 0u64
+                && phys3d_destroy(h) == 0 && phys2d_destroy(h) == 0 && col3d_destroy(h) == 0 && col2d_destroy(h) == 0
+        }
+        valid && dropped && stats[0] == 77u32 && out[0] == 77.0f32
+    }
+}
+
+// Force an out-of-range index even when the shrinker zeroes every draw.
+priv fn bad_ids(mut random: std.Tape, stale: u64) -> [u64; 4] {
+    [0u64, stale, random.draw<u64>() | 0x80000000u64, 0xffffffffffffffffu64]
+}
+
+test "property: 3D invalid body, collider and joint IDs cannot mutate replacements" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "3D IDs") { mut random =>
+        let h = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let c = col3d_create(16)
+        let old = phys3d_spawn_sphere(h, 0.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+        let col = col3d_spawn_sphere(c, 0.0, 0.0, 0.0, 0.5)
+        let valid = phys3d_despawn(h, old) == 1 && col3d_despawn(c, col) == 1
+        let a = phys3d_spawn_sphere(h, 0.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+        let b = phys3d_spawn_sphere(h, 2.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+        let live = col3d_spawn_sphere(c, 0.0, 0.0, 0.0, 0.5)
+        let j = phys3d_add_distance_joint(h, a, b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0)
+        valid = valid && a != old && live != col && live != 0u64 && phys3d_remove_joint(h, j) == 1
+        let next = phys3d_add_distance_joint(h, a, b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0)
+        let before = phys3d_state_checksum(h)
+        let bodies = bad_ids(mut random, old)
+        let colliders = bad_ids(mut random, col)
+        let joints = bad_ids(mut random, j)
+        let out: [f32; 14] = [99.0f32; 14]
+        for i in 0..bodies.len() {
+            let id = bodies[i]
+            valid = valid && phys3d_is_alive(h, id) == 0 && phys3d_set_velocity(h, id, 1.0, 0.0, 0.0) == 0
+                && phys3d_get_body_state(h, id, mut out) == 0 && phys3d_despawn(h, id) == 0
+                // Body A may be a world anchor; B always requires a live ID.
+                && phys3d_add_distance_joint(h, a, id, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0) == 0u64
+                && phys3d_remove_joint(h, joints[i]) == 0
+                && col3d_set_transform(c, colliders[i], 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0) == 0
+                && col3d_despawn(c, colliders[i]) == 0
+        }
+        valid = valid && next != 0u64 && next != j && out[0] == 99.0f32 && phys3d_state_checksum(h) == before
+            && phys3d_joint_count(h) == 1u32 && phys3d_is_alive(h, a) == 1 && col3d_collider_count(c) == 1u32
+        phys3d_destroy(h) == 1 && col3d_destroy(c) == 1 && valid
+    }
+}
+
+test "property: 2D invalid body, collider and joint IDs cannot mutate replacements" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "2D IDs") { mut random =>
+        let h = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let c = col2d_create(16)
+        let old = phys2d_spawn_circle(h, 0.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+        let col = col2d_spawn_circle(c, 0.0, 0.0, 0.5)
+        let valid = phys2d_despawn(h, old) == 1 && col2d_despawn(c, col) == 1
+        let a = phys2d_spawn_circle(h, 0.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+        let b = phys2d_spawn_circle(h, 2.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+        let live = col2d_spawn_circle(c, 0.0, 0.0, 0.5)
+        let j = phys2d_add_distance_joint(h, a, b, 2.0)
+        valid = valid && a != old && live != col && live != 0u64 && phys2d_remove_joint(h, j) == 1
+        let next = phys2d_add_distance_joint(h, a, b, 2.0)
+        let before = phys2d_state_checksum(h)
+        let bodies = bad_ids(mut random, old)
+        let colliders = bad_ids(mut random, col)
+        let joints = bad_ids(mut random, j)
+        let out: [f32; 7] = [99.0f32; 7]
+        for i in 0..bodies.len() {
+            let id = bodies[i]
+            valid = valid && phys2d_is_alive(h, id) == 0 && phys2d_set_velocity(h, id, 1.0, 0.0) == 0
+                && phys2d_get_body_state(h, id, mut out) == 0 && phys2d_despawn(h, id) == 0
+                && phys2d_add_distance_joint(h, a, id, 2.0) == 0u64 && phys2d_remove_joint(h, joints[i]) == 0
+                && col2d_set_transform(c, colliders[i], 1.0, 2.0, 0.0) == 0 && col2d_despawn(c, colliders[i]) == 0
+        }
+        valid = valid && next != 0u64 && next != j && out[0] == 99.0f32 && phys2d_state_checksum(h) == before
+            && phys2d_joint_count(h) == 1u32 && phys2d_is_alive(h, a) == 1 && col2d_collider_count(c) == 1u32
+        phys2d_destroy(h) == 1 && col2d_destroy(c) == 1 && valid
+    }
+}
+
+test "property: malformed meshes, hulls, heightfields, polylines and chains fail safely" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "geometry") { mut random =>
+        let p3 = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let p2 = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let c3 = col3d_create(16)
+        let c2 = col2d_create(16)
+        let empty: [f32; 0] = []
+        let none: [u32; 0] = []
+        let vertices: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+        let tri: [u32; 3] = [0, 1, 2]
+        let bad: [u32; 3] = [0, 1, random.uint_span(3, 0xffffffffu64).to_u32()]
+        let partial = Vec.filled(3u64 * random.uint_span(3, 9) + random.uint_span(1, 2), 1.0f32)
+        let x = random.uint_span(1, 32).to_f32()
+        let line: [f32; 12] = [0.0, 0.0, 0.0, x, 0.0, 0.0, -x, 0.0, 0.0, x + x, 0.0, 0.0]
+        let xy: [f32; 6] = [0.0, 0.0, x, 0.0, -x, 0.0]
+        let odd = Vec.filled(2u64 * random.uint_span(2, 8) + 1u64, 1.0f32)
+        let side = random.pick(2).to_u32()
+        let cols = random.uint_span(2, 64).to_u32()
+        let valid = phys3d_add_trimesh(p3, empty, none, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 0u64
+            && col3d_register_trimesh(c3, empty, none) == 0u64
+            && phys3d_add_trimesh(p3, partial, tri, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 0u64
+            && col3d_register_trimesh(c3, partial, tri) == 0u64
+            && phys3d_add_trimesh(p3, vertices, bad, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 0u64
+            && col3d_register_trimesh(c3, vertices, bad) == 0u64
+            && phys3d_register_convex_hull(p3, line) == 0u32 && col3d_register_hull(c3, line) == 0u64
+            && phys3d_add_heightfield(p3, 0, 0, 1.0, empty, 0.0, 0.0, 0.0) == 0u64
+            && col3d_register_heightfield(c3, 0, 0, 1.0, empty, 0.0, 0.0, 0.0) == 0u64
+            && phys3d_add_heightfield(p3, cols, 2, 1.0, vertices, 0.0, 0.0, 0.0) == 0u64
+            && col3d_register_heightfield(c3, cols, 2, 1.0, vertices, 0.0, 0.0, 0.0) == 0u64
+            && phys2d_add_chain(p2, empty, 0, side) == 0u64 && col2d_register_chain(c2, empty, 1, side) == 0u64
+            && phys2d_add_chain(p2, odd, 1, side) == 0u64 && col2d_register_chain(c2, odd, 0, side) == 0u64
+            && phys2d_register_poly(p2, xy, 0.0) == 0u32 && col2d_register_poly(c2, xy, 0.0) == 0u64
+        phys3d_destroy(p3) == 1 && phys2d_destroy(p2) == 1 && col3d_destroy(c3) == 1 && col2d_destroy(c2) == 1 && valid
+    }
+}
+
+priv fn all_finite(values: [f32]) -> bool {
+    for i in 0..values.len() { if !std.f32.is_finite(values[i]) { return false } }
+    true
+}
+
+test "property: nonfinite inputs are rejected or sanitized without poisoning simulation state" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "nonfinite") { mut random =>
+        let p3 = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let p2 = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let c3 = col3d_create(16)
+        let c2 = col2d_create(16)
+        let a = phys3d_spawn_sphere(p3, 1.0, 2.0, 3.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+        let b = phys2d_spawn_circle(p2, 1.0, 2.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+        let nan = std.f32.from_bits(0x7fc00000u32 | random.pick(0x400000u64).to_u32())
+        let bad: [f32; 3] = [nan, std.f32.INFINITY, std.f32.NEG_INFINITY]
+        let stats: [u32; 4] = [77u32; 4]
+        let state: [f32; 14] = [0.0f32; 14]
+        let valid = a != 0u64 && b != 0u64
+        for i in 0..bad.len() {
+            let v = bad[i]
+            let before3 = phys3d_state_checksum(p3)
+            let before2 = phys2d_state_checksum(p2)
+            // Fletch 3D ignores invalid vectors on live bodies; status reports liveness.
+            let _ = phys3d_set_position(p3, a, v, 0.0, 0.0)
+            let _ = phys3d_set_velocity(p3, a, 0.0, v, 0.0)
+            valid = valid && phys2d_set_position(p2, b, v, 0.0) == 0 && phys2d_set_velocity(p2, b, 0.0, v) == 0
+                && phys3d_step(p3, v, 4, mut stats) == 0 && phys2d_step(p2, v, mut stats) == 0 && stats[0] == 77u32
+                && phys2d_spawn_circle(p2, v, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0) == 0u64
+                && phys2d_spawn_circle(p2, 0.0, 0.0, v, 1.0, 0, 0.0, 0, 0, 0.5, 0.0) == 0u64
+                && col3d_spawn_sphere(c3, v, 0.0, 0.0, 0.5) == 0u64 && col3d_spawn_sphere(c3, 0.0, 0.0, 0.0, v) == 0u64
+                && col2d_spawn_circle(c2, v, 0.0, 0.5) == 0u64 && col2d_spawn_circle(c2, 0.0, 0.0, v) == 0u64
+                && phys3d_state_checksum(p3) == before3 && phys2d_state_checksum(p2) == before2
+            // 3D body creation substitutes a finite origin and radius.
+            let safe = phys3d_spawn_sphere(p3, v, 0.0, 0.0, v, 1.0, 0, 0, 0.5, 0.0)
+            if safe != 0u64 {
+                valid = valid && phys3d_get_body_state(p3, safe, mut state) == 1 && all_finite(state)
+                    && phys3d_despawn(p3, safe) == 1
+            }
+        }
+        valid = valid && phys3d_step(p3, 0.016, 4, mut stats) == 1 && phys2d_step(p2, 0.016, mut stats) == 1
+            && phys3d_get_body_state(p3, a, mut state) == 1 && all_finite(state)
+            && phys2d_get_body_state(p2, b, mut state) == 1 && all_finite(state)
+        phys3d_destroy(p3) == 1 && phys2d_destroy(p2) == 1 && col3d_destroy(c3) == 1 && col2d_destroy(c2) == 1 && valid
+    }
+}
+
+priv fn untouched(values: [f32]) -> bool {
+    for i in 0..values.len() { if values[i] != 77.0f32 { return false } }
+    true
+}
+
+test "property: short output buffers reject live rows without partial writes or lost leases" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "short buffers") { mut random =>
+        let p3 = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let p2 = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let c3 = col3d_create(16)
+        let c2 = col2d_create(16)
+        let a = phys3d_spawn_sphere(p3, 0.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+        let b = phys2d_spawn_circle(p2, 0.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+        let ids3: [u64; 2] = [a, a]
+        let ids2: [u64; 2] = [b, b]
+        let stats = Vec.filled(random.pick(4), 77u32)
+        let row3 = Vec.filled(random.pick(14), 77.0f32)
+        let row2 = Vec.filled(random.pick(6), 77.0f32)
+        let hit3 = Vec.filled(random.pick(9), 77.0f32)
+        let hit2 = Vec.filled(random.pick(7), 77.0f32)
+        let valid = col3d_spawn_sphere(c3, 0.0, 0.0, 0.0, 0.5) != 0u64 && col2d_spawn_circle(c2, 0.0, 0.0, 0.5) != 0u64
+            && phys3d_step(p3, 0.016, 4, mut stats) == 0 && phys2d_step(p2, 0.016, mut stats) == 0
+            && phys3d_read_transforms(p3, ids3, mut row3) == 0u32 && phys2d_read_transforms(p2, ids2, mut row2) == 0u32
+            && phys3d_get_body_state(p3, a, mut row3) == 0 && phys2d_get_body_state(p2, b, mut row2) == 0
+            && phys3d_raycast(p3, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 8.0, mut hit3) == 0u64
+            && phys3d_sphere_cast(p3, 0.0, 3.0, 0.0, 0.25, 0.0, -1.0, 0.0, 8.0, mut hit3) == 0u64
+            && phys2d_raycast(p2, 0.0, 3.0, 0.0, -1.0, 8.0, mut hit2) == 0u64
+            && col3d_trace_ray(c3, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 8.0, mut hit3) == 0u64
+            && col2d_trace_ray(c2, 0.0, 3.0, 0.0, -1.0, 8.0, mut hit2) == 0u64
+            && untouched(row3) && untouched(row2) && untouched(hit3) && untouched(hit2)
+            && phys3d_is_alive(p3, a) == 1 && phys2d_is_alive(p2, b) == 1
+        for i in 0..stats.len() { valid = valid && stats[i] == 77u32 }
+        phys3d_destroy(p3) == 1 && phys2d_destroy(p2) == 1 && col3d_destroy(c3) == 1 && col2d_destroy(c2) == 1 && valid
+    }
+}
+
+// Both FPS formats use a 16-byte header followed by the gravity vector.
+// Include malformed payloads with a correct wire checksum to reach the decoder,
+// not only its header and integrity checks.
+priv fn refresh_wire_checksum(mut bytes: Vec<u8>) {
+    let checksum = std.hash.fnv1a(bytes.view_range(16u64, bytes.len()))
+    std.bytes.store_u64_le_slice(mut bytes, 8u64, checksum)
+}
+
+priv fn malformed_snapshots(bytes: Vec<u8>, mut random: std.Tape) -> Vec<Vec<u8>> {
+    let cases: Vec<Vec<u8>> = []
+    if bytes.len() < 20u64 { return cases }
+    let cut = random.uint_span(16u64, bytes.len() - 1u64)
+    let pos = random.uint_span(16u64, bytes.len() - 1u64)
+    random.show("cut", cut)
+    random.show("corrupt byte", pos)
+    cases.push([])
+    cases.push(random.bytes(256))
+    cases.push(bytes.slice(0u64, random.pick(16)))
+    cases.push(bytes.slice(0u64, cut))
+    let truncated = bytes.slice(0u64, cut)
+    refresh_wire_checksum(mut truncated)
+    cases.push(move truncated)
+    let corrupt = bytes.clone()
+    corrupt[pos] = corrupt[pos] ^ random.uint_span(1, 255).to_u8()
+    cases.push(move corrupt)
+    let bad_header = bytes.clone()
+    let k = random.pick(16)
+    bad_header[k] = bad_header[k] ^ 1u8
+    cases.push(move bad_header)
+    let garbage = bytes.slice(0u64, 16u64)
+    let payload = random.bytes(128)
+    garbage.push_bytes(payload)
+    refresh_wire_checksum(mut garbage)
+    cases.push(move garbage)
+    let nan_gravity = bytes.clone()
+    std.bytes.store_u32_le_slice(mut nan_gravity, 16u64, 0x7fc00000u32)
+    refresh_wire_checksum(mut nan_gravity)
+    cases.push(move nan_gravity)
+    cases
+}
+
+priv fn fps_header(bytes: [u8], dimension: u8) -> bool {
+    bytes.len() >= 20u64 && bytes[0] == 70u8 && bytes[1] == 80u8 && bytes[2] == 83u8 && bytes[3] == dimension
+}
+
+test "property: FPS3 corrupted, truncated and random restores preserve the live world" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "FPS3 rejection") { mut random =>
+        let h = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let a = phys3d_spawn_sphere(h, 0.0, 2.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+        let saved = phys3d_state_checksum(h)
+        let n = phys3d_capture_snapshot(h)
+        let bytes = Vec.filled(n.to_u64(), 0u8)
+        let short = Vec.filled(random.pick(std.num.max(1u64, n.to_u64())), 77u8)
+        let stats: [u32; 4] = [0u32; 4]
+        let valid = a != 0u64 && phys3d_read_snapshot_bytes(h, mut short) == 0u32
+            && phys3d_read_snapshot_bytes(h, mut bytes) == n && fps_header(bytes, 51u8)
+            && phys3d_step(h, 0.016, 4, mut stats) == 1
+        for i in 0..short.len() { valid = valid && short[i] == 77u8 }
+        let live = phys3d_state_checksum(h)
+        let cases = malformed_snapshots(bytes, mut random)
+        for i in 0..cases.len() {
+            let rejected = phys3d_restore_snapshot_bytes(h, cases[i]) == 0 && phys3d_state_checksum(h) == live
+            if !rejected { random.show("case", i) }
+            valid = valid && rejected
+        }
+        valid = valid && saved != live && phys3d_restore_snapshot_bytes(h, bytes) == 1 && phys3d_state_checksum(h) == saved
+        phys3d_destroy(h) == 1 && valid
+    }
+}
+
+test "property: FPS2 corrupted, truncated and random restores preserve the live world" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "FPS2 rejection") { mut random =>
+        let h = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let a = phys2d_spawn_circle(h, 0.0, 2.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+        let saved = phys2d_state_checksum(h)
+        let n = phys2d_capture_snapshot(h)
+        let bytes = Vec.filled(n.to_u64(), 0u8)
+        let short = Vec.filled(random.pick(std.num.max(1u64, n.to_u64())), 77u8)
+        let stats: [u32; 4] = [0u32; 4]
+        let valid = a != 0u64 && phys2d_read_snapshot_bytes(h, mut short) == 0u32
+            && phys2d_read_snapshot_bytes(h, mut bytes) == n && fps_header(bytes, 50u8)
+            && phys2d_step(h, 0.016, mut stats) == 1
+        for i in 0..short.len() { valid = valid && short[i] == 77u8 }
+        let live = phys2d_state_checksum(h)
+        let cases = malformed_snapshots(bytes, mut random)
+        for i in 0..cases.len() {
+            let rejected = phys2d_restore_snapshot_bytes(h, cases[i]) == 0 && phys2d_state_checksum(h) == live
+            if !rejected { random.show("case", i) }
+            valid = valid && rejected
+        }
+        valid = valid && saved != live && phys2d_restore_snapshot_bytes(h, bytes) == 1 && phys2d_state_checksum(h) == saved
+        phys2d_destroy(h) == 1 && valid
+    }
+}
+
+priv fn velocity(mut random: std.Tape) -> f32 { random.int_span(-16, 16).to_f32() * 0.125f32 }
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false } }
+    true
+}
+
+test "property: FPS3 replay matches every checksum and finite transform bits" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "FPS3 replay") { mut random =>
+        let h = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+        let floor = phys3d_spawn_box(h, 0.0, -0.5, 0.0, 12.0, 0.5, 12.0, 1.0, 1, 0, 0.5, 0.0)
+        let count = random.uint_span(1, 4)
+        let frames = random.uint_span(4, 32)
+        let ids = Vec.filled(count, 0u64)
+        let valid = floor != 0u64
+        for i in 0..count {
+            let x = i.to_f32() * 2.0f32 - 3.0f32
+            let y = random.uint_span(4, 24).to_f32() * 0.125f32
+            let r = random.uint_span(2, 4).to_f32() * 0.125f32
+            let a = phys3d_spawn_sphere(h, x, y, 0.0, r, 1.0, 0, 0, 0.5, 0.25)
+            ids[i] = a
+            let vx = velocity(mut random)
+            let vy = velocity(mut random)
+            let vz = velocity(mut random)
+            valid = valid && phys3d_set_velocity(h, a, vx, vy, vz) == 1 && phys3d_set_angular_velocity(h, a, vz, vx, vy) == 1
+        }
+        let stats: [u32; 4] = [0u32; 4]
+        valid = valid && phys3d_step(h, 0.016, 6, mut stats) == 1
+        let saved = phys3d_state_checksum(h)
+        let n = phys3d_capture_snapshot(h)
+        let bytes = Vec.filled(n.to_u64(), 0u8)
+        valid = valid && phys3d_read_snapshot_bytes(h, mut bytes) == n && fps_header(bytes, 51u8)
+        let checksums = Vec.filled(frames, 0u64)
+        let future = Vec.filled(count * 7u64, 0.0f32)
+        let replay = Vec.filled(count * 7u64, 0.0f32)
+        for i in 0..frames {
+            valid = valid && phys3d_step(h, 0.016, 6, mut stats) == 1
+                && phys3d_read_transforms(h, ids, mut future) == count.to_u32() && all_finite(future)
+            checksums[i] = phys3d_state_checksum(h)
+        }
+        valid = valid && checksums[0] != saved && phys3d_restore_snapshot_bytes(h, bytes) == 1 && phys3d_state_checksum(h) == saved
+        for i in 0..frames {
+            valid = valid && phys3d_step(h, 0.016, 6, mut stats) == 1 && phys3d_state_checksum(h) == checksums[i]
+                && phys3d_read_transforms(h, ids, mut replay) == count.to_u32() && all_finite(replay)
+        }
+        phys3d_destroy(h) == 1 && valid && same_bits(future, replay)
+    }
+}
+
+test "property: FPS2 replay matches every checksum and finite transform bits" (seed: u64) {
+    verify.property(seed: seed, trials: 1, name: "FPS2 replay") { mut random =>
+        let h = phys2d_create(0.0, -9.81, 8, 32, 4)
+        let floor = phys2d_spawn_box(h, 0.0, -0.5, 12.0, 0.5, 1.0, 1, 0.0, 0, 0, 0.5, 0.0)
+        let count = random.uint_span(1, 4)
+        let frames = random.uint_span(4, 32)
+        let ids = Vec.filled(count, 0u64)
+        let valid = floor != 0u64
+        for i in 0..count {
+            let x = i.to_f32() * 2.0f32 - 3.0f32
+            let y = random.uint_span(4, 24).to_f32() * 0.125f32
+            let r = random.uint_span(2, 4).to_f32() * 0.125f32
+            let a = phys2d_spawn_circle(h, x, y, r, 1.0, 0, 0.0, 0, 0, 0.5, 0.25)
+            ids[i] = a
+            let vx = velocity(mut random)
+            let vy = velocity(mut random)
+            let spin = velocity(mut random)
+            valid = valid && phys2d_set_velocity(h, a, vx, vy) == 1 && phys2d_set_angular_velocity(h, a, spin) == 1
+        }
+        let stats: [u32; 4] = [0u32; 4]
+        valid = valid && phys2d_step(h, 0.016, mut stats) == 1
+        let saved = phys2d_state_checksum(h)
+        let n = phys2d_capture_snapshot(h)
+        let bytes = Vec.filled(n.to_u64(), 0u8)
+        valid = valid && phys2d_read_snapshot_bytes(h, mut bytes) == n && fps_header(bytes, 50u8)
+        let checksums = Vec.filled(frames, 0u64)
+        let future = Vec.filled(count * 3u64, 0.0f32)
+        let replay = Vec.filled(count * 3u64, 0.0f32)
+        for i in 0..frames {
+            valid = valid && phys2d_step(h, 0.016, mut stats) == 1
+                && phys2d_read_transforms(h, ids, mut future) == count.to_u32() && all_finite(future)
+            checksums[i] = phys2d_state_checksum(h)
+        }
+        valid = valid && checksums[0] != saved && phys2d_restore_snapshot_bytes(h, bytes) == 1 && phys2d_state_checksum(h) == saved
+        for i in 0..frames {
+            valid = valid && phys2d_step(h, 0.016, mut stats) == 1 && phys2d_state_checksum(h) == checksums[i]
+                && phys2d_read_transforms(h, ids, mut replay) == count.to_u32() && all_finite(replay)
+        }
+        phys2d_destroy(h) == 1 && valid && same_bits(future, replay)
+    }
+}
+
+// @export calls must live in test roots. Expand the loop there but keep the
+// budget on a separate, non-inlined function so each invocation is charged.
+@budget(max_heap_allocs: 0)
+priv fn allocation_free(run: () -> bool) -> bool { run() }
+
+@inline
+priv fn steady(run: () -> bool) needs { std.test.Asserts } {
+    for _i in 0..8u64 { assert allocation_free() { run() } }
+}
+
+test "zero alloc: steady 3D body reads, casts and FPS3 copies" {
+    let h = phys3d_create(0.0, -9.81, 0.0, 8, 32)
+    let a = phys3d_spawn_sphere(h, 0.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    let b = phys3d_spawn_sphere(h, 2.0, 0.0, 0.0, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    let ids: [u64; 2] = [a, b]
+    let out: [f32; 14] = [0.0f32; 14]
+    let n = phys3d_capture_snapshot(h)
+    let bytes = Vec.filled(n.to_u64(), 0u8)
+    assert a != 0u64 && b != 0u64 && n > 16u32
+    assert phys3d_raycast(h, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 8.0, mut out) == a
+    assert phys3d_sphere_cast(h, 0.0, 3.0, 0.0, 0.25, 0.0, -1.0, 0.0, 8.0, mut out) == a
+    steady() { phys3d_read_transforms(h, ids, mut out) == 2u32 && out[7] == 2.0f32 }
+    steady() { phys3d_get_body_state(h, a, mut out) == 1 && out[6] == 1.0f32 }
+    steady() { phys3d_raycast(h, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 8.0, mut out) == a && out[1] == 2.5f32 }
+    steady() { phys3d_sphere_cast(h, 0.0, 3.0, 0.0, 0.25, 0.0, -1.0, 0.0, 8.0, mut out) == a && out[1] == 2.25f32 }
+    steady() { phys3d_read_snapshot_bytes(h, mut bytes) == n && bytes[3] == 51u8 }
+    assert phys3d_destroy(h) == 1
+}
+
+test "zero alloc: steady ragdoll and cloth packing" {
+    let h = phys3d_create(0.0, -9.81, 0.0, 32, 128)
+    let rag = phys3d_ragdoll_spawn_humanoid(h, 0.0, 3.0, 0.0, 1.0)
+    let grid = phys3d_cloth_create_grid(h, 0.0, 5.0, 0.0, 4, 4, 0.2, 1.0, 1)
+    let out: [f32; 70] = [0.0f32; 70]
+    steady() { phys3d_ragdoll_read_limb_transforms(h, rag, mut out) == 10u32 && out[6] > 0.9f32 }
+    steady() { phys3d_cloth_read_positions(h, grid, mut out) == 16u32 && out[1] == 5.0f32 }
+    assert phys3d_destroy(h) == 1
+}
+
+test "zero alloc: steady 2D body reads, raycasts and FPS2 copies" {
+    let h = phys2d_create(0.0, -9.81, 8, 32, 4)
+    let a = phys2d_spawn_circle(h, 0.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+    let b = phys2d_spawn_circle(h, 2.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+    let ids: [u64; 2] = [a, b]
+    let out: [f32; 7] = [0.0f32; 7]
+    let n = phys2d_capture_snapshot(h)
+    let bytes = Vec.filled(n.to_u64(), 0u8)
+    assert a != 0u64 && b != 0u64 && n > 16u32
+    assert phys2d_raycast(h, 0.0, 3.0, 0.0, -1.0, 8.0, mut out) == a
+    steady() { phys2d_read_transforms(h, ids, mut out) == 2u32 && out[3] == 2.0f32 }
+    steady() { phys2d_get_body_state(h, a, mut out) == 1 && out[3] == 0.0f32 }
+    steady() { phys2d_raycast(h, 0.0, 3.0, 0.0, -1.0, 8.0, mut out) == a && out[1] == 2.5f32 }
+    steady() { phys2d_read_snapshot_bytes(h, mut bytes) == n && bytes[3] == 50u8 }
+    assert phys2d_destroy(h) == 1
+}
+
+test "zero alloc: steady standalone collision traces" {
+    let c3 = col3d_create(16)
+    let c2 = col2d_create(16)
+    let a = col3d_spawn_sphere(c3, 0.0, 0.0, 0.0, 0.5)
+    let b = col2d_spawn_circle(c2, 0.0, 0.0, 0.5)
+    assert a != 0u64 && b != 0u64
+    assert col3d_sync(c3) == 1 && col2d_sync(c2) == 1
+    let out: [f32; 9] = [0.0f32; 9]
+    steady() { col3d_trace_ray(c3, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 8.0, mut out) == a && out[8] == 2.0f32 }
+    steady() { col2d_trace_ray(c2, 0.0, 3.0, 0.0, -1.0, 8.0, mut out) == b && out[6] == 2.0f32 }
+    assert col3d_destroy(c3) == 1 && col2d_destroy(c2) == 1
+}

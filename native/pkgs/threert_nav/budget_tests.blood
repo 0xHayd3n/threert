@@ -1,0 +1,26 @@
+namespace threert_nav
+
+@budget(max_heap_allocs: 0)
+priv fn path_query(pass: [u8], goal: i32, mut g: [f32], mut parent: [i32], mut closed: [u8],
+                   mut ids: [i32], mut f: [f32], mut xy: [i32], mut stats: [u32]) -> i32 {
+    jps_find_path_impl(pass, 8, 0, 0, 7, goal, 128, mut g, mut parent, mut closed, mut ids, mut f, mut xy, mut stats)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crowd_tick(pass: [u8], agents: [i32], mut now: [i32], mut next: [i32], mut out: [i32]) -> i32 {
+    pibt_step_impl(pass, 8, agents, 2, 0, mut now, mut next, mut out)
+}
+
+test "budget: JPS queries and PIBT steps reuse path and occupancy workspaces" {
+    let pass = [1u8; 64]
+    let g = [0.0f32; 64]; let parent = [-1i32; 64]; let closed = [0u8; 64]
+    let ids = [0i32; 128]; let f = [0.0f32; 128]; let xy = [0i32; 128]; let stats = [0u32; 2]
+    let agents = [0i32, 0i32, 7i32, 0i32, 1i32, 7i32, 7i32, 0i32, 7i32, 1i32]
+    let now = [-1i32; 64]; let next = [-1i32; 64]; let out = [0i32; 6]
+    for i in 0i32..4i32 {
+        let n = path_query(pass, i, mut g, mut parent, mut closed, mut ids, mut f, mut xy, mut stats)
+        assert n >= 2i32 && xy[n.to_u64() * 2u64 - 1u64] == i
+        assert crowd_tick(pass, agents, mut now, mut next, mut out) == 2i32
+        agents[0] = out[0]; agents[1] = out[1]; agents[5] = out[3]; agents[6] = out[4]
+    }
+}

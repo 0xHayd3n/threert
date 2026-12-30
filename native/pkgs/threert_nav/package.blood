@@ -2,6 +2,8 @@
 /// A*, JPS, Lazy Theta*, QTPFS Adaptive Quad-Tree, 2D EDT, RVO2 ORCA, HRVO, PIBT, WHCA*, LaCAM & 3D Space A*.
 Package {
     name: "threert_nav"
+    caps: []
+    test_caps: []
     deps: [
         Dep { name: "threert_math" }
         Dep { name: "threert_assets" }

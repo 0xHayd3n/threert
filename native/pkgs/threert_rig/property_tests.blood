@@ -1,0 +1,38 @@
+namespace threert_rig
+
+priv fn joint_offset(mut random: std.Tape) -> threert_math.Vec3 {
+    threert_math.Vec3.new(random.int_span(-32, 32).to_f32(), random.int_span(-32, 32).to_f32(), random.int_span(-32, 32).to_f32()).scale(0.0625f32)
+}
+
+@tag("property")
+test "property: skin palettes are identity at bind and finite after joint rotation" (seed: u64, mut random: std.Tape) {
+    let one = threert_math.Vec3.one()
+    let q = threert_math.Quat.identity()
+    let skel = Skeleton.new([-1i32, 0i32, 1i32], [joint_offset(mut random), joint_offset(mut random), joint_offset(mut random)], [q, q, q], [one, one, one])
+    let pose = Pose.from_bind(skel)
+    let scratch = [0.0f32; 48]; let skin = [0.0f32; 48]
+    assert eval_skin_palette_simd(skel, pose, mut scratch, mut skin) == 3u32
+    let id = threert_math.Mat4.identity()
+    for i in 0u64..48u64 { assert std.f32.abs(skin[i] - id.m[i % 16u64]) < 0.0001f32 }
+    let angles = joint_offset(mut random)
+    pose.rot[random.pick(3)] = threert_math.Quat.from_euler_yxz(angles.x, angles.y, angles.z)
+    assert eval_skin_palette_simd(skel, pose, mut scratch, mut skin) == 3u32
+    for i in 0u64..48u64 { assert std.f32.is_finite(skin[i]) && std.f32.is_finite(scratch[i]) }
+    assert eval_skin_palette_simd(skel, pose, mut scratch[0u64..47u64], mut skin) == 0u32
+}
+
+@tag("property")
+test "property: two-bone IK stays finite and preserves lengths at reachable, clamped and coincident targets" (seed: u64, mut random: std.Tape) {
+    let hip = joint_offset(mut random)
+    let knee = hip.add(threert_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    let ankle = knee.add(threert_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    let delta = joint_offset(mut random)
+    let pole = if random.bool() { hip } else { joint_offset(mut random) }
+    for target in [hip, hip.add(delta), hip.add(delta.scale(4.0f32))] {
+        let (k, a) = solve_two_bone_ik(hip, knee, ankle, target, pole)
+        assert std.f32.abs(hip.distance(k) - 1.0f32) < 0.001f32
+        assert std.f32.abs(k.distance(a) - 1.0f32) < 0.001f32
+        assert std.f32.abs(hip.distance(a) - std.f32.min(2.0f32, hip.distance(target))) < 0.001f32
+        if hip.distance(target) <= 2.0f32 { assert a.distance(target) < 0.001f32 }
+    }
+}

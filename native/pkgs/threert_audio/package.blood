@@ -2,6 +2,7 @@
 Package {
     name: "threert_audio"
     deps: [
+        Dep { name: "abi", source: .Blood }
         Dep { name: "threert_math" }
     ]
     ffi: .Some { value: Ffi {

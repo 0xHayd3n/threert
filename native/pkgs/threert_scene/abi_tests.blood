@@ -1,0 +1,15 @@
+namespace threert_scene
+
+test "abi: instance and light storage layouts match rhi_api.h and wgpu_shim.h" {
+    assert std.mem.size_of<InstanceGpu>() == 96 && std.mem.align_of<InstanceGpu>() == 4
+    let instance = abi.C.c_decl(Option<InstanceGpu>.None)
+    assert instance.contains("offsetof(InstanceGpu, color_emissive) == 64,")
+    assert instance.contains("offsetof(InstanceGpu, mat_meta) == 80,")
+    assert abi.Hlsl.hlsl_decl(Option<InstanceGpu>.None).contains("float model[16];")
+    assert abi.Wgsl.wgsl_decl(Option<InstanceGpu>.None).contains("model: array<f32, 16>")
+
+    assert std.mem.size_of<PointLightGpu>() == 32 && std.mem.align_of<PointLightGpu>() == 4
+    assert abi.C.c_decl(Option<PointLightGpu>.None).contains("offsetof(PointLightGpu, color_intensity) == 16,")
+    assert abi.Hlsl.hlsl_decl(Option<PointLightGpu>.None).contains("float pos_radius[4];")
+    assert abi.Wgsl.wgsl_decl(Option<PointLightGpu>.None).contains("pos_radius: array<f32, 4>")
+}

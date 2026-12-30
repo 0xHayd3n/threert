@@ -1,0 +1,74 @@
+namespace threert_cull
+
+@tag("property")
+test "property: SIMD frustum and scalar tail match the finite sphere oracle" (seed: u64, mut random: std.Tape) {
+    let fr = threert_math.Frustum.from_view_proj(threert_math.Mat4.perspective_zo(1.0f32, 1.5f32, 0.5f32, 20.0f32))
+    let xs = [0.0f32; 19]; let ys = [0.0f32; 19]; let zs = [0.0f32; 19]
+    let rs = [0.0f32; 19]; let mask = [255u8; 19]
+    for i in 0u64..19u64 {
+        xs[i] = random.int_span(-16, 16).to_f32()
+        ys[i] = random.int_span(-12, 12).to_f32()
+        zs[i] = random.int_span(-24, 3).to_f32()
+        rs[i] = random.pick(17).to_f32() / 4.0f32
+    }
+    xs[random.pick(8)] = std.f32.NAN
+    ys[8u64 + random.pick(8)] = std.f32.NEG_INFINITY
+    rs[16] = std.f32.INFINITY; rs[17] = std.f32.NAN; rs[18] = -1.0f32
+    let count = cull_spheres_soa_simd(fr.planes, xs, ys, zs, rs, mut mask)
+    let expected = 0i32
+    for i in 0u64..19u64 {
+        let finite = std.f32.is_finite(xs[i]) && std.f32.is_finite(ys[i]) && std.f32.is_finite(rs[i])
+        let visible = finite && fr.test_sphere(threert_math.Sphere { x: xs[i], y: ys[i], z: zs[i], r: rs[i] })
+        if visible { assert mask[i] == 1u8; expected = expected + 1i32 }
+        else { assert mask[i] == 0u8 }
+    }
+    assert expected == count
+}
+
+@tag("property")
+test "property: stable radix order is a permutation including duplicate and high-bit keys" (seed: u64, mut random: std.Tape) {
+    let keys = [0u32; 32]; let order = [0u32; 32]; let seen = [false; 32]
+    let a = [0u32; 32]; let b = [0u32; 32]; let tmp = [0u32; 32]; let hist = [0u32; 2048]
+    for i in 0u64..32u64 { keys[i] = random.draw<u32>() }
+    keys[0] = 0u32; keys[1] = 0xFFFF_FFFFu32; keys[2] = keys[31]
+    assert radix_sort_u32(keys, mut order, mut a, mut b, mut tmp, mut hist)
+    for i in 0u64..32u64 {
+        let j = order[i].to_u64()
+        assert j < 32u64 && !seen[j]
+        seen[j] = true
+        if i > 0u64 {
+            let prev = order[i - 1u64].to_u64()
+            assert keys[prev] < keys[j] || (keys[prev] == keys[j] && prev < j)
+        }
+    }
+}
+
+@tag("property")
+test "property: AABB box and ray hits match independent segment overlap and entry distances" (seed: u64, mut random: std.Tape) {
+    let boxes = [0.0f32; 96]
+    for i in 0u64..16u64 {
+        let b = i * 6u64
+        for axis in 0u64..3u64 {
+            let x = random.int_span(-4, 4).to_f32()
+            boxes[b + axis] = x
+            boxes[b + axis + 3u64] = x + random.uint_span(1, 6).to_f32()
+        }
+    }
+    let x = random.int_span(-2, 2).to_f32() + 0.5f32
+    let ray = threert_math.Ray { ox: x, oy: 0.5f32, oz: 0.0f32, dx: 0.0f32, dy: 0.0f32, dz: 1.0f32 }
+    let query = threert_math.Aabb { min_x: x, min_y: 0.5f32, min_z: 0.0f32, max_x: x, max_y: 0.5f32, max_z: 3.0f32 }
+    let ids = [0u32; 16]; let hits = [0u32; 16]; let ts = [0.0f32; 16]
+    let n = aabb_raycast_batch(ray, 3.0f32, boxes, mut ids, mut ts)
+    assert aabb_query_box(query, boxes, mut hits) == n
+    let count = 0u64
+    for i in 0u64..16u64 {
+        let b = i * 6u64
+        if boxes[b] <= x && x <= boxes[b+3] && boxes[b+1] <= 0.5f32 && 0.5f32 <= boxes[b+4]
+            && boxes[b+2] <= 3.0f32 && boxes[b+5] >= 0.0f32 {
+            assert count < n.to_u64() && ids[count] == i.to_u32() && hits[count] == ids[count]
+            assert ts[count] == std.f32.max(0.0f32, boxes[b+2])
+            count = count + 1u64
+        }
+    }
+    assert count == n.to_u64()
+}

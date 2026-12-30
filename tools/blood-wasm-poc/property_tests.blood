@@ -1,0 +1,814 @@
+namespace threert_blood_poc;
+
+// Replay a failure with blood test --seed N -k 'property: ...'. Keep fixture
+// construction and tape draws outside the allocation budgets.
+@budget(max_heap_allocs: 0)
+priv fn budget_bpack(data: [u8], mut hdr: [u32]) -> i32 {
+    bpack_validate_impl(data, mut hdr)
+}
+
+@tag("tape")
+test "property: BPK1 validates arbitrary bytes and a single-entry index" (seed: u64, mut random: std.Tape) {
+    let hdr = [0u32; 12].to_vec()
+    let data = random.bytes(256u64)
+    let path = random.bytes(32u64)
+    let status = blood_bpack_validate(data.view_of(), mut hdr.view_of_mut())
+    assert status == 1i32 || (status >= -8i32 && status <= -2i32)
+    let found = blood_bpack_lookup_path(data.view_of(), path.view_of(), mut hdr.view_of_mut())
+    assert found >= -1i32 && found <= 2i32
+
+    let pack = single_entry_pack(mut random)
+    assert budget_bpack(pack.view_of(), mut hdr.view_of_mut()) == 1i32
+    assert hdr[2u64] == 1u32
+    assert blood_bpack_lookup_path(pack.view_of(), pack[88u64..89u64], mut hdr.view_of_mut()) == 1i32
+    let cut = random.uint_span(0u64, 88u64)
+    assert blood_bpack_validate(pack[0u64..cut], mut hdr.view_of_mut()) < 0i32
+}
+
+priv fn single_entry_pack(mut random: std.Tape) -> Vec<u8> {
+    // 64-byte header | u64 hash | 16-byte metadata | canonical single-letter name.
+    let name: Vec<u8> = [random.uint_span(65u64, 90u64).to_u8()]
+    let pack: Vec<u8> = Vec.with_capacity(89u64)
+    let fields: Vec<u32> = [0x314b5042u32, 1u32, 0u32, 1u32, 64u32, 72u32, 88u32,
+        1u32, 0u32, 89u32, 89u32, 0u32, random.draw<u32>(), 0u32, 89u32]
+    for x in fields { push_u32_le(mut pack, x) }
+    let crc = bp_fnv1a_32_slice(pack.view_of(), 0u64, 60u64)
+    push_u32_le(mut pack, crc)
+    push_u64_le(mut pack, bp_hash_path_canonical(name.view_of(), 0u64, 1u64))
+    for i in 0u64..3u64 { push_u32_le(mut pack, 0u32) }
+    push_u32_le(mut pack, 1u32)
+    pack.push(name[0u64])
+    pack
+}
+
+@tag("tape")
+test "property: ALO ALA TED and MEG readers tolerate arbitrary and truncated records" (seed: u64, mut random: std.Tape) {
+    let data = random.bytes(384u64)
+    let meta = [0u32; 9].to_vec()
+    let ted = [0i32; 7].to_vec()
+    for i in 0u64..2u64 {
+        let len = if i == 0u64 { data.len() } else { random.uint_span(0u64, data.len()) }
+        let bytes = data[0u64..len]
+        let alo = blood_alo_inspect(bytes, mut meta.view_of_mut())
+        let ala = blood_ala_inspect(bytes, mut meta.view_of_mut())
+        let map = blood_ted_inspect(bytes, mut ted.view_of_mut())
+        let meg = blood_meg_inspect(bytes, mut meta.view_of_mut())
+        assert alo <= 1u32 && (ala == 0i32 || ala == 1i32)
+        assert (map == 0i32 || map == 1i32) && (meg == 0i32 || meg == 1i32)
+        if len < 8u64 { assert alo == 0u32 && ala == 0i32 && map == 0i32 && meg == 0i32 }
+    }
+    assert blood_alo_inspect(data.view_of(), mut meta.slice_mut(0u64, 7u64)) == 0u32
+    assert blood_ala_inspect(data.view_of(), mut meta.slice_mut(0u64, 8u64)) == -1i32
+    assert blood_ted_inspect(data.view_of(), mut ted.slice_mut(0u64, 6u64)) == -1i32
+    assert blood_meg_inspect(data.view_of(), mut meta.slice_mut(0u64, 4u64)) == -1i32
+}
+
+@tag("tape")
+test "property: ALO deinterleaving requires whole vertex records" (seed: u64, mut random: std.Tape) {
+    let raw = random.bytes(320u64)
+    let pos = [0.0f32; 6].to_vec()
+    let normal = [0.0f32; 6].to_vec()
+    let uv = [0.0f32; 4].to_vec()
+    let tan = [0.0f32; 6].to_vec()
+    let bin = [0.0f32; 6].to_vec()
+    let col = [0.0f32; 8].to_vec()
+    let idx = [0.0f32; 8].to_vec()
+    let weight = [0.0f32; 8].to_vec()
+    let n = random.uint_span(1u64, 2u64)
+    let stride = if random.bool() { 128u64 } else { 144u64 }
+    let flags = random.draw<u32>()
+    for i in 0u64..3u64 {
+        let st = if i == 0u64 { stride - 1u64 } else { stride }
+        let got = blood_alo_deinterleave(raw.view_of(), n.to_u32(), st.to_u32(), flags,
+            mut pos.view_of_mut(), mut normal.view_of_mut(), mut uv.view_of_mut(), mut tan.view_of_mut(),
+            mut bin.view_of_mut(), mut col.view_of_mut(), mut idx.view_of_mut(), mut weight.view_of_mut())
+        let want = if st == stride && raw.len() >= n * st { n.to_u32() } else { 0u32 }
+        assert got == want
+        if i == 1u64 {
+            while raw.len() < n * stride { raw.push(random.draw<u8>()) }
+        }
+    }
+}
+
+@tag("tape")
+test "property: RGBE scanlines reject inconsistent dimensions and truncated payloads" (seed: u64, mut random: std.Tape) {
+    let bytes = random.bytes(96u64)
+    let span = random.uint_span(1u64, 12u64).to_u32()
+    let row = [0u8; 48].to_vec()
+    let pixels = [0.0f32; 96].to_vec()
+    let flip = if random.bool() { 1u32 } else { 0u32 }
+    let status = blood_parse_rgbe_hdr(bytes.view_of(), 0u32, 2u32, span, flip, flip, 0u32, span, 2u32,
+        mut row.view_of_mut(), mut pixels.view_of_mut())
+    assert status == span.to_i32() * 8i32 || (status >= -6i32 && status <= -2i32)
+    assert blood_parse_rgbe_hdr(bytes[0u64..0u64], 0u32, 1u32, span, 0u32, 0u32, 1u32, 1u32, span,
+        mut row.view_of_mut(), mut pixels.view_of_mut()) == -2i32
+    // Declared width is one pixel short even though the scanline fits scratch.
+    let line = [0u8; 48].to_vec()
+    for b in mut line { b = random.draw<u8>() }
+    for i in 0u64..span.to_u64() { line[i * 4u64] = 3u8 }
+    assert blood_parse_rgbe_hdr(line.view_of(), 0u32, 1u32, span, flip, flip, 1u32, 1u32, span,
+        mut row.view_of_mut(), mut pixels.view_of_mut()) == 4i32 * span.to_i32()
+    assert blood_parse_rgbe_hdr(line.view_of(), 0u32, 1u32, span, 0u32, 0u32, 0u32, span - 1u32, 1u32,
+        mut row.view_of_mut(), mut pixels.slice_mut(0u64, 4u64 * (span.to_u64() - 1u64))) == -1i32
+}
+
+@tag("tape")
+test "property: XPBD preserves pins and rejects malformed topology before integration" (seed: u64, mut random: std.Tape) {
+    let x = draw_small_f32(mut random)
+    let pos: Vec<f32> = [x, 2.0f32, 0.0f32, x + 1.0f32, 2.0f32, 0.0f32]
+    let prev = pos.clone()
+    let vel = [0.0f32; 6].to_vec()
+    let mass: Vec<f32> = [0.0f32, 1.0f32]
+    let edges: Vec<u32> = [0u32, 1u32]
+    let rest: Vec<f32> = [1.0f32]
+    let lambda = [0.0f32; 1].to_vec()
+    let torn = [0u8; 1].to_vec()
+    let tet_lambda = [0.0f32; 1].to_vec()
+    let tet_torn = [0u8; 1].to_vec()
+    let tet_ids = [0u32; 4].to_vec()
+    let tet_edges = [0u32; 6].to_vec()
+    let params: Vec<f32> = [0.01f32, 0.0f32, -9.8f32, 0.0f32, 0.0f32, 0.5f32, 0.0f32,
+        1.0f32, 2.0f32, 0.0f32, 0.0f32, 2.0f32]
+    for i in 0u64..6u64 {
+        let size = if i == 0u64 { random.uint_span(0u64, 11u64) } else { 12u64 }
+        let nt = if i == 3u64 || i == 4u64 { 1u32 } else { 0u32 }
+        tet_ids[3u64] = if i == 3u64 { random.uint_span(2u64, 100u64).to_u32() } else { 0u32 }
+        tet_edges[5u64] = if i == 4u64 { random.uint_span(1u64, 100u64).to_u32() } else { 0u32 }
+        edges[1u64] = if i == 1u64 { random.uint_span(2u64, 100u64).to_u32() } else { 1u32 }
+        params[7u64] = if i == 2u64 { std.f32.NAN } else { 1.0f32 }
+        let status = blood_softbody_step_xpbd(mut pos.view_of_mut(), mut prev.view_of_mut(), mut vel.view_of_mut(), mass.view_of(),
+            2u32, edges.view_of(), rest.view_of(), mut lambda.view_of_mut(), mut torn.view_of_mut(), 1u32,
+            tet_ids.view_of(), tet_edges.view_of(), rest.view_of(), mut tet_lambda.view_of_mut(), mut tet_torn.view_of_mut(),
+            nt, rest.view_of(), 0u32, params[0u64..size])
+        if i < 5u64 { assert status == -1i32 && pos[4u64] == 2.0f32 }
+        else { assert status == 0i32 && pos[4u64] < 2.0f32 && std.f32.is_finite(pos[4u64]) }
+        assert pos[0u64] == x && pos[1u64] == 2.0f32 && pos[2u64] == 0.0f32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_bc3(src: [u8], w: u32, h: u32, mut rgba: [u8]) -> u32 {
+    decode_bc3_into(src, w, h, mut rgba)
+}
+
+@tag("tape")
+test "property: BC3 rejects short spans and writes only the requested pixels" (seed: u64, mut random: std.Tape) {
+    let w = random.uint_span(1u64, 12u64)
+    let h = random.uint_span(1u64, 12u64)
+    let n = w * h * 4u64
+    let size = ((w + 3u64) / 4u64) * ((h + 3u64) / 4u64) * 16u64
+    let blocks = random.bytes(size)
+    while blocks.len() < size { blocks.push(random.draw<u8>()) }
+    let out = [0xabu8; 577].to_vec()
+    assert blood_decode_bc(3u32, blocks[0u64..size - 1u64], w.to_u32(), h.to_u32(), mut out.view_of_mut()) == 0u32
+    assert blood_decode_bc(3u32, blocks.view_of(), w.to_u32(), h.to_u32(), mut out.slice_mut(0u64, n - 1u64)) == 0u32
+    assert out[0u64] == 0xabu8
+    assert blood_decode_bc(3u32, blocks.view_of(), w.to_u32(), h.to_u32(), mut out.view_of_mut()) == n.to_u32()
+    assert out[n] == 0xabu8
+    assert budget_bc3(blocks.view_of(), w.to_u32(), h.to_u32(), mut out.view_of_mut()) == n.to_u32()
+    assert out[n] == 0xabu8
+}
+
+// Blood 0.0.22 injects tapes only on the VM. --skip-tag tape retains these
+// seeded native budget checks for release, guard and sanitizer runs.
+test "native budgets: BPK1 and BC3" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let pack = single_entry_pack(mut random)
+    let hdr = [0u32; 12].to_vec()
+    let rgba = [0u8; 64].to_vec()
+    assert budget_bpack(pack.view_of(), mut hdr.view_of_mut()) == 1i32
+    assert budget_bc3(pack[0u64..16u64], 4u32, 4u32, mut rgba.view_of_mut()) == 64u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cull_soa(pl: [f32], x: [f32], y: [f32], z: [f32], r: [f32], mut mask: [u8]) -> i32 {
+    cull_spheres_soa_impl(pl, x, y, z, r, mut mask)
+}
+
+@tag("tape")
+test "property: cull masks agree across layouts and precision" (seed: u64, mut random: std.Tape) {
+    let n = 2u64 * random.uint_span(1u64, 12u64)
+    let pl = [0.0f32; 24].to_vec()
+    let pl64 = [0.0f64; 24].to_vec()
+    for axis in 0u64..3u64 {
+        pl[axis * 8u64 + axis] = 1.0f32
+        pl[axis * 8u64 + axis + 4u64] = -1.0f32
+        pl[axis * 8u64 + 3u64] = 5.0f32
+        pl[axis * 8u64 + 7u64] = 5.0f32
+    }
+    for j in 0u64..24u64 { pl64[j] = pl[j].to_f64() }
+    let aos = [0.0f32; 96].to_vec()
+    let soa = [0.0f32; 96].to_vec()
+    let wide = [0.0f64; 96].to_vec()
+    for i in 0u64..n {
+        for j in 0u64..4u64 {
+            let value = if j == 3u64 { random.uint_span(0u64, 4u64).to_f32() } else { draw_small_f32(mut random) }
+            aos[4u64 * i + j] = value
+            soa[n * j + i] = value
+            wide[n * j + i] = value.to_f64()
+        }
+    }
+    let a = [255u8; 24].to_vec()
+    let b = [255u8; 24].to_vec()
+    let bits = [255u8; 12].to_vec()
+    let x = soa[0u64..n]; let y = soa[n..2u64 * n]
+    let z = soa[2u64 * n..3u64 * n]; let r = soa[3u64 * n..4u64 * n]
+    let visible = blood_cull_spheres(pl.view_of(), aos.view_of(), mut a.slice_mut(0u64, n))
+    assert blood_cull_spheres_soa(pl.view_of(), x, y, z, r, mut b.slice_mut(0u64, n)) == visible
+    assert blood_cull_spheres_f64(pl64.view_of(), wide.view_of(), n.to_u32(), mut bits.view_of_mut()) == n.to_i32() / 2i32
+    let total = 0i32
+    for i in 0u64..n {
+        let limit = 5.0f32 + r[i]
+        let inside = std.f32.abs(x[i]) <= limit && std.f32.abs(y[i]) <= limit && std.f32.abs(z[i]) <= limit
+        assert a[i] <= 1u8 && a[i] == b[i] && (a[i] == 1u8) == inside
+        // f64 returns packed *outside* bits, not a byte per visible sphere.
+        let pair = bits[i / 2u64]
+        assert pair <= 3u8 && (((pair >> (i % 2u64).to_u8()) & 1u8) == 0u8) == inside
+        total = total + a[i].to_i32()
+    }
+    assert total == visible
+    assert blood_cull_spheres(pl.view_of(), aos[0u64..n * 4u64 - 1u64], mut a.slice_mut(0u64, n)) == -1i32
+    assert blood_cull_spheres_soa(pl.view_of(), x, y, z, r, mut b.slice_mut(0u64, 0u64)) == 0i32
+    assert blood_cull_spheres_f64(pl64.view_of(), wide.view_of(), n.to_u32() - 1u32, mut bits.view_of_mut()) == -1i32
+    pl[random.uint_span(0u64, 23u64)] = if random.bool() { std.f32.NAN } else { std.f32.INFINITY }
+    assert blood_cull_spheres(pl.view_of(), aos.view_of(), mut a.slice_mut(0u64, n)) == -1i32
+    assert blood_cull_spheres_soa(pl.view_of(), x, y, z, r, mut b.slice_mut(0u64, n)) == -1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_mat4(a: [f32], b: [f32], count: u32, mut out: [f32]) -> i32 {
+    mat4_mul_contig_impl(a, b, count, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_skin(a: [f32], b: [f32], count: u32, mut out: [f32]) -> u32 {
+    skin_eval_contig_impl(a, b, count, mut out)
+}
+
+@tag("tape")
+test "property: matrix and skin batches match scalar products and check spans" (seed: u64, mut random: std.Tape) {
+    let count = random.uint_span(1u64, 4u64).to_u32()
+    let size = count.to_u64() * 16u64
+    let a = [0.0f32; 64].to_vec()
+    let b = [0.0f32; 64].to_vec()
+    for k in 0u64..size { a[k] = draw_small_f32(mut random); b[k] = draw_small_f32(mut random) }
+    let jobs: Vec<u32> = []
+    let map: Vec<u32> = []
+    for i in 0u32..count { jobs.push(i); jobs.push(i); jobs.push(i); map.push(i) }
+    let bind = [0.0f32; 32].to_vec()
+    let out = [0.0f32; 64].to_vec()
+    let batch = out.clone(); let skin = out.clone(); let palette = out.clone()
+    assert blood_mat4_mul_contig(a.view_of(), b.view_of(), count, mut out.view_of_mut()) == count.to_i32()
+    assert blood_mat4_mul_batch(a.view_of(), b.view_of(), jobs.view_of(), mut batch.view_of_mut()) == count.to_i32()
+    assert blood_skin_eval_contig(a.view_of(), b.view_of(), count, mut skin.view_of_mut()) == count
+    assert blood_skin_eval_batch(a.view_of(), b.view_of(), count, map.view_of(), count,
+        bind[0u64..0u64], mut palette.view_of_mut()) == count
+    for i in 0u64..count.to_u64() {
+        let base = 16u64 * i
+        let want = scalar_mat4_mul(a.view_of(), base, b.view_of(), base)
+        for j in 0u64..16u64 {
+            let k = base + j
+            assert out[k] == want[j] && batch[k] == want[j] && skin[k] == want[j] && palette[k] == want[j]
+        }
+    }
+    let short = random.uint_span(0u64, size - 1u64)
+    assert blood_mat4_mul_contig(a[0u64..short], b.view_of(), count, mut out.view_of_mut()) == -1i32
+    assert blood_skin_eval_contig(a.view_of(), b.view_of(), count, mut out.slice_mut(0u64, short)) == 0u32
+    jobs[0u64] = 4u32
+    assert blood_mat4_mul_batch(a.view_of(), b.view_of(), jobs.view_of(), mut batch.view_of_mut()) == -1i32
+    bind[random.uint_span(0u64, 31u64)] = std.f32.NAN
+    assert blood_skin_eval_batch(a.view_of(), b.view_of(), count, map.view_of(), count,
+        bind.view_of(), mut palette.view_of_mut()) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_half(bits: [u32], mut out: [u16]) -> i32 {
+    f32_to_f16_u32_impl(bits, mut out)
+}
+
+@tag("tape")
+test "property: half packing matches scalar conversion on normal and exceptional lanes" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(32u64, 47u64)
+    let words = [0u32; 47].to_vec()
+    let half = [0u16; 47].to_vec()
+    for i in 0u64..16u64 { words[i] = std.f32.to_bits(draw_small_f32(mut random)) }
+    words[16u64] = 0x7f800000u32; words[17u64] = 0xff800000u32; words[18u64] = 0x7fc00000u32
+    for i in 19u64..n { words[i] = random.draw<u32>() }
+    assert blood_f32_to_f16(words[0u64..n], mut half.slice_mut(0u64, n - 1u64)) == -1i32
+    assert blood_f32_to_f16(words[0u64..0u64], mut half.view_of_mut()) == 0i32
+    assert blood_f32_to_f16(words[0u64..n], mut half.view_of_mut()) == n.to_i32()
+    for i in 0u64..n { assert half[i] == f32_bits_to_f16_clamped(words[i]) }
+    assert half[16u64] == 0x7c00u16 && half[17u64] == 0xfc00u16 && half[18u64] == 0x7e00u16
+}
+
+test "native budgets: cull matrices skin and half conversion" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let planes = [0.0f32; 24].to_vec()
+    let a = [0.0f32; 32].to_vec()
+    let b = [0.0f32; 32].to_vec()
+    let mask = [0u8; 16].to_vec()
+    let words = [0u32; 32].to_vec()
+    let half = [0u16; 32].to_vec()
+    for i in 0u64..32u64 {
+        a[i] = draw_small_f32(mut random); b[i] = draw_small_f32(mut random)
+        words[i] = std.f32.to_bits(a[i])
+    }
+    let out = [0.0f32; 32].to_vec()
+    let skin = out.clone()
+    assert budget_cull_soa(planes.view_of(), a.view_of(), b.view_of(), a.view_of(), b.view_of(), mut mask.view_of_mut()) == 16i32
+    assert budget_mat4(a.view_of(), b.view_of(), 2u32, mut out.view_of_mut()) == 2i32
+    assert budget_skin(a.view_of(), b.view_of(), 2u32, mut skin.view_of_mut()) == 2u32
+    assert budget_half(words.view_of(), mut half.view_of_mut()) == 32i32
+    for i in 0u64..32u64 { assert skin[i] == out[i] && half[i] == f32_bits_to_f16_clamped(words[i]) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_particles(mut x: [f32], mut y: [f32], mut z: [f32], mut vx: [f32], mut vy: [f32], mut vz: [f32],
+    mut age: [f32], life: [f32], count: u32, mut alive: [u32]) -> i32 {
+    particle_step_soa_impl(mut x, mut y, mut z, mut vx, mut vy, mut vz, mut age, life, count,
+        0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, mut alive)
+}
+
+@tag("tape")
+test "property: particle integration compacts live indices in order" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(8u64, 24u64)
+    let x = [0.0f32; 24].to_vec(); let y = x.clone(); let z = x.clone()
+    let vx = x.clone(); let vy = x.clone(); let vz = x.clone()
+    let age = x.clone(); let life = x.clone()
+    let alive = [0u32; 24].to_vec()
+    for i in 0u64..n {
+        vx[i] = draw_small_f32(mut random)
+        life[i] = random.uint_span(0u64, 8u64).to_f32() * 0.125f32
+    }
+    life[random.uint_span(0u64, n - 1u64)] = std.f32.NAN
+    for pass in 0u64..3u64 {
+        let count = if pass == 0u64 { 0u32 } else { n.to_u32() }
+        let cap = if pass == 1u64 { n - 1u64 } else { n }
+        let result = blood_particle_step_soa(mut x.view_of_mut(), mut y.view_of_mut(), mut z.view_of_mut(),
+            mut vx.view_of_mut(), mut vy.view_of_mut(), mut vz.view_of_mut(), mut age.view_of_mut(), life.view_of(),
+            count, 0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, mut alive.slice_mut(0u64, cap))
+        if pass == 0u64 { assert result == 0i32 }
+        if pass == 1u64 { assert result == -1i32 }
+        if pass == 2u64 {
+            let live = 0u64
+            for i in 0u64..n {
+                assert age[i] == 0.25f32 && x[i] == vx[i] * 0.25f32
+                if life[i] > 0.25f32 { assert alive[live] == i.to_u32(); live = live + 1u64 }
+            }
+            assert result == live.to_i32()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_radix(keys: [u32], count: u32, mut order: [u32], mut scratch: [u32]) -> i32 {
+    radix_sort_u32_impl(keys, count, mut order, mut scratch)
+}
+
+@tag("tape")
+test "property: radix sort is a stable non-decreasing permutation" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(1u64, 128u64)
+    let keys = [0u32; 128].to_vec()
+    let order = [0u32; 128].to_vec(); let tmp = order.clone()
+    let seen = [false; 128]
+    let sorted = true
+    for i in 0u64..n {
+        keys[i] = if random.bool() { random.draw<u32>() } else { random.uint_span(0u64, 4u64).to_u32() }
+        if i > 0u64 && keys[i - 1u64] > keys[i] { sorted = false }
+    }
+    assert blood_radix_sort_u32(keys.view_of(), 0u32, mut order.view_of_mut(), mut tmp.view_of_mut()) == 0i32
+    assert blood_radix_sort_u32(keys.view_of(), n.to_u32(), mut order.view_of_mut(), mut tmp.slice_mut(0u64, n - 1u64)) == -1i32
+    let result = blood_radix_sort_u32(keys.view_of(), n.to_u32(), mut order.view_of_mut(), mut tmp.view_of_mut())
+    assert (sorted && result == 0i32) || (!sorted && result == 1i32)
+    for i in 0u64..n {
+        let id = order[i].to_u64()
+        assert id < n && !seen[id]
+        seen[id] = true
+        if i > 0u64 {
+            let prev = order[i - 1u64].to_u64()
+            assert keys[prev] < keys[id] || (keys[prev] == keys[id] && prev < id)
+        }
+    }
+    for i in 0u64..n { assert seen[i] }
+}
+
+test "native budgets: particle step and radix sort" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let x = [0.0f32; 16].to_vec(); let y = x.clone(); let z = x.clone()
+    let vx = x.clone(); let vy = x.clone(); let vz = x.clone(); let age = x.clone()
+    let life = [1.0f32; 16].to_vec()
+    let alive = [0u32; 16].to_vec(); let tmp = alive.clone(); let keys = alive.clone()
+    for i in 0u64..16u64 { keys[i] = random.draw<u32>() }
+    assert budget_particles(mut x.view_of_mut(), mut y.view_of_mut(), mut z.view_of_mut(), mut vx.view_of_mut(),
+        mut vy.view_of_mut(), mut vz.view_of_mut(), mut age.view_of_mut(), life.view_of(), 16u32, mut alive.view_of_mut()) == 16i32
+    assert budget_radix(keys.view_of(), 16u32, mut alive.view_of_mut(), mut tmp.view_of_mut()) >= 0i32
+}
+
+// Only test roots can call @export functions. The two spatial exports with
+// inline budgets are exercised directly; wrap their inner kernels here too.
+@budget(max_heap_allocs: 0)
+priv fn budget_qbvh_raycast(nodes: [f32], count: u32, rays: [f32], mut ids: [i32], mut ts: [f32]) -> i32 {
+    sp_raycast(nodes, count, true, rays, ids.len().to_u32(), mut ids, mut ts)
+}
+
+// Independent scalar oracle: the flat and tree exports share SIMD slab code.
+priv fn brute_ray(boxes: [f32], n: u64, ray: [f32]) -> (i32, f32) {
+    let id = -1i32
+    let best = ray[6u64]
+    for i in 0u64..n {
+        let enter = 0.0f32
+        let leave = best
+        for axis in 0u64..3u64 {
+            let lo = boxes[axis * n + i]; let hi = boxes[(axis + 3u64) * n + i]
+            let origin = ray[axis]; let dir = ray[axis + 3u64]
+            if dir == 0.0f32 {
+                if origin < lo || origin > hi { leave = -1.0f32 }
+            } else {
+                let a = (lo - origin) / dir; let b = (hi - origin) / dir
+                enter = std.f32.max(enter, std.f32.min(a, b))
+                leave = std.f32.min(leave, std.f32.max(a, b))
+            }
+        }
+        if enter <= leave && enter < best { best = enter; id = i.to_i32() }
+    }
+    (id, if id < 0i32 { -1.0f32 } else { best })
+}
+
+@tag("tape")
+test "property: QBVH agrees with brute-force AABB rays and box overlaps" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(5u64, 24u64)
+    let boxes = [0.0f32; 144].to_vec()
+    for i in 0u64..3u64 * n {
+        boxes[i] = random.int_span(-12i64, 12i64).to_f32()
+        boxes[3u64 * n + i] = boxes[i] + random.uint_span(1u64, 8u64).to_f32()
+    }
+    let nodes = [0.0f32; 252].to_vec() // 24 leaves -> 6 + 2 + 1 nodes
+    let keys = [0u32; 24].to_vec()
+    let order = [0u32; 24].to_vec()
+    let tmp = [0u32; 24].to_vec()
+    assert blood_qbvh_build(boxes[0u64..0u64], 0u32, mut nodes.view_of_mut(), mut keys.view_of_mut(),
+        mut order.view_of_mut(), mut tmp.view_of_mut()) == 0i32
+    assert blood_qbvh_build(boxes[0u64..6u64 * n - 1u64], n.to_u32(), mut nodes.view_of_mut(),
+        mut keys.view_of_mut(), mut order.view_of_mut(), mut tmp.view_of_mut()) == -1i32
+    let count = blood_qbvh_build(boxes.view_of(), n.to_u32(), mut nodes.view_of_mut(),
+        mut keys.view_of_mut(), mut order.view_of_mut(), mut tmp.view_of_mut())
+    assert count > 0i32 && count <= 9i32
+    let nc = count.to_u32()
+    let rays = [0.0f32; 56].to_vec()
+    for r in 0u64..8u64 {
+        let base = r * 7u64
+        for j in 0u64..3u64 {
+            rays[base + j] = random.int_span(-20i64, 20i64).to_f32()
+            rays[base + 3u64 + j] = random.int_span(-2i64, 2i64).to_f32()
+        }
+        rays[base + 6u64] = 64.0f32
+    }
+    // One guaranteed face hit, one guaranteed miss, plus oblique and parallel rays.
+    rays[0u64] = -32.0f32; rays[1u64] = boxes[n]; rays[2u64] = boxes[2u64 * n]
+    rays[3u64] = 1.0f32; rays[4u64] = 0.0f32; rays[5u64] = 0.0f32
+    rays[7u64] = 32.0f32; rays[10u64] = 1.0f32
+    let ids = [0i32; 8].to_vec()
+    let ts = [0.0f32; 8].to_vec()
+    let ref_ids = [0i32; 8].to_vec()
+    let ref_ts = [0.0f32; 8].to_vec()
+    let hits = blood_aabb_raycast_batch(boxes.view_of(), n.to_u32(), rays.view_of(), 8u32,
+        mut ref_ids.view_of_mut(), mut ref_ts.view_of_mut())
+    assert hits > 0i32 && hits < 8i32
+    assert blood_qbvh_raycast_batch(nodes.view_of(), nc, rays.view_of(), 8u32,
+        mut ids.view_of_mut(), mut ts.view_of_mut()) == hits
+    for i in 0u64..8u64 {
+        let (id, t) = brute_ray(boxes.view_of(), n, rays[7u64 * i..7u64 * i + 7u64])
+        assert ids[i] == id && ts[i] == t
+        assert ids[i] == ref_ids[i] && ts[i] == ref_ts[i]
+    }
+    assert blood_qbvh_raycast_batch(nodes.view_of(), nc, rays[0u64..55u64], 8u32,
+        mut ids.view_of_mut(), mut ts.view_of_mut()) == -1i32
+    let q = random.uint_span(1u64, 10u64).to_f32()
+    let found = blood_qbvh_query_box(nodes.view_of(), nc, -q, -q, -q, q, q, q, mut order.view_of_mut())
+    assert found >= 0i32 && found <= n.to_i32()
+    let seen = [false; 24]
+    for i in 0u64..found.to_u64() {
+        let id = order[i].to_u64()
+        assert id < n && !seen[id]
+        seen[id] = true
+    }
+    for i in 0u64..n {
+        let overlaps = boxes[i] <= q && boxes[n + i] <= q && boxes[2u64 * n + i] <= q
+            && boxes[3u64 * n + i] >= -q && boxes[4u64 * n + i] >= -q && boxes[5u64 * n + i] >= -q
+        assert seen[i] == overlaps
+    }
+    assert blood_qbvh_query_box(nodes.view_of(), nc, -q, -q, -q, q, q, q, mut order.slice_mut(0u64, 0u64)) == -1i32
+    boxes[0u64] = std.f32.NAN
+    assert blood_qbvh_build(boxes.view_of(), 1u32, mut nodes.view_of_mut(), mut keys.view_of_mut(),
+        mut order.view_of_mut(), mut tmp.view_of_mut()) == 0i32
+}
+
+test "native budgets: QBVH raycast" {
+    let boxes: Vec<f32> = [-1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let nodes = [0.0f32; 28].to_vec()
+    let keys = [0u32; 1].to_vec()
+    let order = [0u32; 1].to_vec()
+    let tmp = [0u32; 1].to_vec()
+    assert blood_qbvh_build(boxes.view_of(), 1u32, mut nodes.view_of_mut(), mut keys.view_of_mut(),
+        mut order.view_of_mut(), mut tmp.view_of_mut()) == 1i32
+    let ids = [0i32; 1].to_vec()
+    let ts = [0.0f32; 1].to_vec()
+    let rays: Vec<f32> = [0.0f32, 0.0f32, -4.0f32, 0.0f32, 0.0f32, 1.0f32, 10.0f32]
+    assert blood_qbvh_raycast_batch(nodes.view_of(), 1u32, rays.view_of(), 1u32, mut ids.view_of_mut(), mut ts.view_of_mut()) == 1i32
+    assert budget_qbvh_raycast(nodes.view_of(), 1u32, rays.view_of(), mut ids.view_of_mut(), mut ts.view_of_mut()) == 1i32
+    assert ids[0u64] == 0i32 && ts[0u64] == 3.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cached(alive: [u8], ids: [u32], colors: [f32], planes: [f32], meshes: [u32],
+    world: [f32], mut boxes: [f32], mut vis: [u32], mut inst: [f32], mut cmds: [u32], mut counts: [u32]) -> i32 {
+    ru_cull_pack(alive, alive, colors[0u64..0u64], ids, colors, alive.len(), planes, meshes, 1u64,
+        world, mut boxes, true, mut vis, mut inst, mut cmds, mut counts)
+}
+
+@tag("tape")
+test "property: cached SoA culling reproduces a fresh update" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(1u64, 8u64)
+    let parents = [-1i32; 8].to_vec()
+    let alive = [1u8; 8].to_vec()
+    let trs = [0.0f32; 80].to_vec()
+    let radii = [1.0f32; 8].to_vec()
+    let ids = [0u32; 8].to_vec()
+    let colors = [1.0f32; 32].to_vec()
+    let planes = [0.0f32; 24].to_vec()
+    planes[0u64] = 1.0f32; planes[3u64] = draw_small_f32(mut random)
+    let meshes: Vec<u32> = [3u32, 0u32, 0u32]
+    let world = [0.0f32; 128].to_vec()
+    let boxes = [0.0f32; 56].to_vec()
+    let vis = [0u32; 8].to_vec(); let cached = [99u32; 8].to_vec()
+    let inst = [0.0f32; 160].to_vec(); let packed = inst.clone()
+    let cmds = [0u32; 5].to_vec(); let counts = [0u32; 2].to_vec()
+    for i in 0u64..n {
+        alive[i] = if random.bool() { 1u8 } else { 0u8 }
+        trs[10u64 * i] = draw_small_f32(mut random)
+        for j in 6u64..10u64 { trs[10u64 * i + j] = 1.0f32 }
+        radii[i] = random.uint_span(1u64, 8u64).to_f32()
+    }
+    for pass in 0u64..2u64 {
+        let len = if pass == 0u64 { 10u64 * n - 1u64 } else { 10u64 * n }
+        let result = blood_soa_update_and_cull(parents.view_of(), alive.view_of(), alive.view_of(), trs[0u64..len],
+            radii.view_of(), ids.view_of(), ids.view_of(), colors.view_of(), n.to_u32(), planes.view_of(), meshes.view_of(),
+            1u32, mut world.view_of_mut(), mut boxes.view_of_mut(), mut vis.view_of_mut(), mut inst.view_of_mut(),
+            mut cmds.view_of_mut(), mut counts.view_of_mut())
+        if pass == 0u64 { assert result == -1i32 }
+        else {
+            assert result >= 0i32 && result <= n.to_i32() && counts[0u64] == result.to_u32()
+            assert blood_soa_cull_cached(alive.view_of(), alive.view_of(), ids.view_of(), colors.view_of(), n.to_u32(),
+                planes.view_of(), meshes.view_of(), 1u32, world.view_of(), mut boxes.view_of_mut(), mut cached.view_of_mut(),
+                mut packed.view_of_mut(), mut cmds.view_of_mut(), mut counts.view_of_mut()) == result
+            for i in 0u64..result.to_u64() { assert vis[i] == cached[i] }
+            for i in 0u64..result.to_u64() * 20u64 { assert inst[i] == packed[i] }
+        }
+    }
+    assert blood_soa_cull_cached(alive.view_of(), alive.view_of(), ids.view_of(), colors.view_of(), n.to_u32(),
+        planes.view_of(), meshes.view_of(), 1u32, world.view_of(), mut boxes.slice_mut(0u64, 7u64 * n - 1u64),
+        mut cached.view_of_mut(), mut packed.view_of_mut(), mut cmds.view_of_mut(), mut counts.view_of_mut()) == -1i32
+}
+
+test "native budgets: cached SoA culling" {
+    let alive: Vec<u8> = [1u8]; let ids: Vec<u32> = [0u32]
+    let colors = [1.0f32; 4].to_vec(); let planes = [0.0f32; 24].to_vec()
+    let meshes: Vec<u32> = [3u32, 0u32, 0u32]
+    let world = [0.0f32; 16].to_vec()
+    for i in 0u64..4u64 { world[i * 5u64] = 1.0f32 }
+    let boxes: Vec<f32> = [-1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let vis = [0u32; 1].to_vec(); let inst = [0.0f32; 20].to_vec()
+    let cmds = [0u32; 5].to_vec(); let counts = [0u32; 2].to_vec()
+    assert blood_soa_cull_cached(alive.view_of(), alive.view_of(), ids.view_of(), colors.view_of(), 1u32,
+        planes.view_of(), meshes.view_of(), 1u32, world.view_of(), mut boxes.view_of_mut(), mut vis.view_of_mut(),
+        mut inst.view_of_mut(), mut cmds.view_of_mut(), mut counts.view_of_mut()) == 1i32
+    assert budget_cached(alive.view_of(), ids.view_of(), colors.view_of(), planes.view_of(), meshes.view_of(),
+        world.view_of(), mut boxes.view_of_mut(), mut vis.view_of_mut(), mut inst.view_of_mut(), mut cmds.view_of_mut(),
+        mut counts.view_of_mut()) == 1i32
+    assert counts[0u64] == 1u32 && counts[1u64] == 1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_edt(blocked: [u8], n: u32, cell: f32, mut grid: [f64], mut f: [f64], mut d: [f64],
+    mut v: [i32], mut z: [f64], mut dist: [f32]) -> i32 {
+    edt_2d_impl(blocked, n, cell, mut grid, mut f, mut d, mut v, mut z, mut dist)
+}
+
+@tag("tape")
+test "property: EDT matches nearest blocked cells and handles empty grids" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(2u64, 7u64)
+    let cell = random.uint_span(1u64, 16u64).to_f32() * 0.25f32
+    let blocked = [0u8; 49].to_vec()
+    let grid = [0.0f64; 49].to_vec()
+    let f = [0.0f64; 7].to_vec(); let d = f.clone()
+    let v = [0i32; 7].to_vec(); let z = [0.0f64; 8].to_vec()
+    let dist = [-1.0f32; 49].to_vec()
+    assert blood_edt_2d(blocked.view_of(), n.to_u32(), cell, mut grid.view_of_mut(), mut f.view_of_mut(),
+        mut d.view_of_mut(), mut v.view_of_mut(), mut z.slice_mut(0u64, n), mut dist.view_of_mut()) == -1i32
+    assert blood_edt_2d(blocked.view_of(), n.to_u32(), cell, mut grid.view_of_mut(), mut f.view_of_mut(),
+        mut d.view_of_mut(), mut v.view_of_mut(), mut z.view_of_mut(), mut dist.view_of_mut()) == 0i32
+    for i in 0u64..n * n {
+        assert dist[i] == 10000.0f32
+        if random.uint_span(0u64, 3u64) == 0u64 { blocked[i] = 1u8 }
+    }
+    blocked[random.uint_span(0u64, n * n - 1u64)] = 1u8
+    assert blood_edt_2d(blocked.view_of(), n.to_u32(), cell, mut grid.view_of_mut(), mut f.view_of_mut(),
+        mut d.view_of_mut(), mut v.view_of_mut(), mut z.view_of_mut(), mut dist.view_of_mut()) == 1i32
+    for i in 0u64..n * n {
+        let best = 10000.0f64
+        for j in 0u64..n * n {
+            if blocked[j] != 0u8 {
+                let dx = (i % n).to_f64() - (j % n).to_f64()
+                let dy = (i / n).to_f64() - (j / n).to_f64()
+                best = std.f64.min(best, dx * dx + dy * dy)
+            }
+        }
+        assert std.f32.is_finite(dist[i]) && dist[i] >= 0.0f32
+        assert dist[i] == (std.f64.sqrt(best) * cell.to_f64()).to_f32()
+    }
+}
+
+@tag("tape")
+test "property: JPS and Lazy Theta reach clear goals and reject short grids" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(3u64, 8u64)
+    let row = random.uint_span(0u64, n - 1u64)
+    let gx = (n - 1u64).to_i32(); let y = row.to_i32()
+    let pass = [1u8; 64].to_vec()
+    for i in 0u64..n * n { if i / n != row && random.bool() { pass[i] = 0u8 } }
+    let g = [0.0f32; 64].to_vec(); let parent = [0i32; 64].to_vec()
+    let closed = [0u8; 64].to_vec(); let heap_id = [0i32; 128].to_vec()
+    let heap_f = [0.0f32; 128].to_vec(); let xy = [0i32; 128].to_vec(); let stats = [0u32; 2].to_vec()
+    for i in 0u64..3u64 {
+        let len = if i == 0u64 { random.uint_span(0u64, n * n - 1u64) } else { n * n }
+        if i == 2u64 { pass[row * n + n - 1u64] = 0u8 }
+        for algo in 0u64..2u64 {
+            let points = if algo == 0u64 {
+                blood_jps_find_path(pass[0u64..len], n.to_u32(), 0i32, y, gx, y, 128u32, mut g.view_of_mut(),
+                    mut parent.view_of_mut(), mut closed.view_of_mut(), mut heap_id.view_of_mut(), mut heap_f.view_of_mut(),
+                    mut xy.view_of_mut(), mut stats.view_of_mut())
+            } else {
+                blood_lazy_theta_find_path(pass[0u64..len], n.to_u32(), 0i32, y, gx, y, 128u32, mut g.view_of_mut(),
+                    mut parent.view_of_mut(), mut closed.view_of_mut(), mut heap_id.view_of_mut(), mut heap_f.view_of_mut(),
+                    mut xy.view_of_mut(), mut stats.view_of_mut())
+            }
+            if i == 0u64 { assert points == -1i32 }
+            else if i == 2u64 { assert points == 0i32 }
+            else {
+                assert points >= 2i32 && points <= n.to_i32()
+                let end = 2u64 * (points.to_u64() - 1u64)
+                assert xy[0u64] == 0i32 && xy[1u64] == y && xy[end] == gx && xy[end + 1u64] == y
+                for k in 0u64..points.to_u64() { assert xy[2u64 * k + 1u64] == y }
+            }
+        }
+    }
+}
+
+@tag("tape")
+test "property: PIBT keeps destinations unique and clears occupancy" (seed: u64, mut random: std.Tape) {
+    let pass = [1u8; 36].to_vec()
+    let now = [-1i32; 36].to_vec(); let next = now.clone()
+    let agents = [0i32; 30].to_vec(); let out = [0i32; 18].to_vec()
+    let n = random.uint_span(2u64, 6u64)
+    for i in 0u64..n {
+        agents[5u64 * i] = i.to_i32(); agents[5u64 * i + 1u64] = random.int_span(0i64, 5i64).to_i32()
+        agents[5u64 * i + 2u64] = random.int_span(0i64, 5i64).to_i32()
+        agents[5u64 * i + 3u64] = random.int_span(0i64, 5i64).to_i32(); agents[5u64 * i + 4u64] = 1i32
+    }
+    assert blood_pibt_step(pass.view_of(), 6u32, agents.view_of(), 0u32, 1u32,
+        mut now.view_of_mut(), mut next.view_of_mut(), mut out.view_of_mut()) == 0i32
+    assert blood_pibt_step(pass.view_of(), 6u32, agents[0u64..n * 5u64 - 1u64], n.to_u32(), 1u32,
+        mut now.view_of_mut(), mut next.view_of_mut(), mut out.view_of_mut()) == -1i32
+    let moved = blood_pibt_step(pass.view_of(), 6u32, agents.view_of(), n.to_u32(), 1u32,
+        mut now.view_of_mut(), mut next.view_of_mut(), mut out.view_of_mut())
+    let seen = [false; 36]
+    let total = 0i32
+    for i in 0u64..n {
+        let x = out[3u64 * i]; let y = out[3u64 * i + 1u64]
+        assert x >= 0i32 && y >= 0i32 && x < 6i32 && y < 6i32
+        let at = (6i32 * y + x).to_u64()
+        assert !seen[at]
+        seen[at] = true
+        if x != agents[5u64 * i] || y != agents[5u64 * i + 1u64] { total = total + 1i32 }
+    }
+    assert moved == total
+    for i in 0u64..36u64 { assert now[i] == -1i32 && next[i] == -1i32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_orca(agents: [f32], n: u32, params: [f32], mut out: [f32]) -> i32 {
+    orca_batch_impl(agents, n, params, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_land_crowd(agents: [f32], n: u32, hazards: [f32], params: [f32], mut out: [f32]) -> i32 {
+    land_crowd_step_impl(agents, n, hazards, 1u32, params, mut out)
+}
+
+priv fn crowd_agents(mut random: std.Tape, n: u64, mut orca: [f32], mut land: [f32]) {
+    for i in 0u64..n {
+        let a = 11u64 * i; let b = 13u64 * i
+        let speed = random.uint_span(4u64, 30u64).to_f32()
+        for j in 0u64..6u64 {
+            let value = if j < 2u64 { random.int_span(-15i64, 15i64).to_f32() }
+                else { random.int_span(-7i64, 7i64).to_f32() * speed * 0.1f32 }
+            orca[a + j] = value; land[b + j] = value
+        }
+        orca[a + 6u64] = 3.0f32; land[b + 7u64] = 3.0f32
+        orca[a + 7u64] = speed; land[b + 8u64] = speed
+        orca[a + 8u64] = 3.0f32; land[b + 9u64] = 3.0f32
+        orca[a + 9u64] = 1.0f32; land[b + 10u64] = 3.0f32
+        orca[a + 10u64] = i.to_f32(); land[b + 11u64] = i.to_f32()
+    }
+}
+
+priv fn check_velocity(x: f32, y: f32, max_speed: f32) {
+    assert std.f32.is_finite(x) && std.f32.is_finite(y)
+    assert x * x + y * y <= max_speed * max_speed + 0.001f32
+}
+
+@tag("tape")
+test "property: ORCA and land crowd velocities are finite and speed bounded" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(1u64, 8u64)
+    let orca = [0.0f32; 88].to_vec(); let land = [0.0f32; 104].to_vec()
+    crowd_agents(mut random, n, mut orca.view_of_mut(), mut land.view_of_mut())
+    let params: Vec<f32> = [0.35f32, 1.4f32, 14.0f32, 2.6f32, 1.35f32, 1.6f32]
+    let hazards: Vec<f32> = [draw_small_f32(mut random), draw_small_f32(mut random), 24.0f32]
+    let vel = [std.f32.NAN; 24].to_vec(); let steer = [std.f32.NAN; 48].to_vec()
+    assert blood_orca_batch(orca.view_of(), 0u32, params.view_of(), mut vel.view_of_mut()) == 0i32
+    assert blood_land_crowd_step(land.view_of(), 0u32, hazards.view_of(), 0u32, params.view_of(), mut steer.view_of_mut()) == 0i32
+    assert blood_orca_batch(orca[0u64..11u64 * n - 1u64], n.to_u32(), params.view_of(), mut vel.view_of_mut()) == -1i32
+    assert blood_land_crowd_step(land.view_of(), n.to_u32(), hazards[0u64..2u64], 1u32,
+        params.view_of(), mut steer.view_of_mut()) == -1i32
+    assert blood_orca_batch(orca.view_of(), n.to_u32(), params[4u64..5u64], mut vel.view_of_mut()) == n.to_i32()
+    assert blood_land_crowd_step(land.view_of(), n.to_u32(), hazards.view_of(), 1u32,
+        params.view_of(), mut steer.view_of_mut()) == n.to_i32()
+    for i in 0u64..n {
+        let speed = orca[11u64 * i + 7u64]
+        check_velocity(steer[6u64 * i], steer[6u64 * i + 1u64], speed)
+        check_velocity(vel[3u64 * i], vel[3u64 * i + 1u64], speed)
+        assert std.f32.is_finite(steer[6u64 * i + 3u64]) && std.f32.is_finite(steer[6u64 * i + 4u64])
+    }
+    // Also check agreement for an over-limit preference outside the normal
+    // input domain. Seed 6 exposes the shared no-neighbor clamp gap: both
+    // return (54, -16.2) for maxSpeed 27. Add check_velocity here when the
+    // synchronized WASM/native land_crowd kernels clamp that fast path.
+    if n == 1u64 {
+        orca[4u64] = 2.0f32 * orca[7u64]; land[4u64] = orca[4u64]
+        assert blood_orca_batch(orca.view_of(), 1u32, params[4u64..5u64], mut vel.view_of_mut()) == 1i32
+        assert blood_land_crowd_step(land.view_of(), 1u32, hazards.view_of(), 1u32, params.view_of(), mut steer.view_of_mut()) == 1i32
+        assert vel[0u64] == steer[0u64] && vel[1u64] == steer[1u64]
+    }
+}
+
+test "native budgets: EDT ORCA and land crowd" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let orca = [0.0f32; 44].to_vec(); let land = [0.0f32; 52].to_vec()
+    crowd_agents(mut random, 4u64, mut orca.view_of_mut(), mut land.view_of_mut())
+    let params: Vec<f32> = [0.35f32, 1.4f32, 14.0f32, 2.6f32, 1.35f32, 1.6f32]
+    let hazards: Vec<f32> = [1.0f32, 2.0f32, 24.0f32]
+    let out = [0.0f32; 24].to_vec()
+    assert budget_orca(orca.view_of(), 4u32, params[4u64..5u64], mut out.view_of_mut()) == 4i32
+    assert budget_land_crowd(land.view_of(), 4u32, hazards.view_of(), params.view_of(), mut out.view_of_mut()) == 4i32
+    let blocked = [0u8; 16].to_vec()
+    blocked[random.uint_span(0u64, 15u64)] = 1u8
+    let grid = [0.0f64; 16].to_vec()
+    let f = [0.0f64; 4].to_vec(); let d = f.clone()
+    let v = [0i32; 4].to_vec(); let z = [0.0f64; 5].to_vec()
+    assert budget_edt(blocked.view_of(), 4u32, 1.0f32, mut grid.view_of_mut(), mut f.view_of_mut(),
+        mut d.view_of_mut(), mut v.view_of_mut(), mut z.view_of_mut(), mut out.view_of_mut()) == 1i32
+}
+
+@tag("tape")
+test "property: space path reaches translated clear goals and rejects short buffers" (seed: u64, mut random: std.Tape) {
+    // Heading zero, no obstacles, goal straight ahead. Offsets are the packed search ABI.
+    let p = [0.0f64; 80].to_vec()
+    let distance = random.uint_span(3u64, 6u64).to_f64() * 100.0f64
+    p[0u64] = random.int_span(-500i64, 500i64).to_f64(); p[1u64] = random.int_span(-500i64, 500i64).to_f64()
+    p[2u64] = p[0u64] + distance; p[3u64] = p[1u64]
+    p[5u64] = 30.0f64; p[6u64] = 20.0f64; p[7u64] = 30.0f64
+    p[17u64] = -2000.0f64; p[18u64] = -2000.0f64; p[19u64] = 2000.0f64; p[20u64] = 2000.0f64
+    p[21u64] = 50.0f64; p[22u64] = 0.5f64; p[23u64] = 20.0f64; p[24u64] = 30.0f64
+    p[25u64] = 8.0f64; p[26u64] = 0.7853981633974483f64; p[27u64] = 100.0f64; p[28u64] = 66.6666667f64
+    p[29u64] = 100.0f64; p[30u64] = 70.710678f64; p[31u64] = 29.289322f64; p[32u64] = 1.5707963f64
+    p[33u64] = 10.0f64; p[34u64] = 136.0f64; p[35u64] = 100.0f64; p[36u64] = 0.8f64
+    p[37u64] = 80.0f64; p[38u64] = 6.0f64; p[39u64] = 10.0f64; p[40u64] = 20.0f64
+    p[41u64] = 1.0f64; p[43u64] = 1.0f64; p[44u64] = 50.0f64; p[49u64] = 0.0333333f64
+    p[50u64] = distance; p[51u64] = 236.0f64; p[52u64] = 20.0f64; p[53u64] = 30.0f64
+    let still: Vec<f64> = []; let si: Vec<i32> = []
+    let track: Vec<f32> = []; let ti: Vec<i32> = []
+    let nf = [0.0f64; 896].to_vec(); let ni = [0i32; 512].to_vec()
+    let hi = [0i32; 768].to_vec(); let hf = [0.0f64; 256].to_vec()
+    for i in 0u64..3u64 {
+        let plen = if i == 0u64 { random.uint_span(0u64, 79u64) } else { 80u64 }
+        let hlen = if i == 1u64 { 767u64 } else { 768u64 }
+        let goal = blood_space_path_search(mut p.slice_mut(0u64, plen), still.view_of(), mut si.view_of_mut(),
+            track.view_of(), still.view_of(), mut ti.view_of_mut(), mut nf.view_of_mut(), mut ni.view_of_mut(),
+            mut hi.slice_mut(0u64, hlen), mut hf.view_of_mut())
+        if i < 2u64 { assert goal == -1i32 }
+        else {
+            assert goal > 0i32 && goal < 128i32
+            assert nf[goal.to_u64()] == p[2u64] && nf[128u64 + goal.to_u64()] == p[3u64]
+            assert p[60u64] > 0.0f64 && p[62u64] == 0.0f64
+        }
+    }
+}

@@ -1,7 +1,10 @@
 /// SoA scene graph, camera, hierarchical SIMD transforms, and zero-alloc GPU instance packing.
 Package {
     name: "threert_scene"
+    caps: []
+    test_caps: []
     deps: [
+        Dep { name: "abi", source: .Blood }
         Dep { name: "threert_math" }
         Dep { name: "threert_cull" }
     ]

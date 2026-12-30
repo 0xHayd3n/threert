@@ -1,0 +1,23 @@
+namespace threert_scene
+
+@budget(max_heap_allocs: 0)
+priv fn scene_tick(mut scene: SoaScene, cam: Camera, mut buckets: DynamicDrawSummary, x: f32) {
+    scene.set_transform(0, threert_math.Vec3.new(x, 0.0f32, 0.0f32), threert_math.Quat.identity(), threert_math.Vec3.one())
+    scene.prepare_frame_dynamic(cam, mut buckets)
+}
+
+test "budget: animated scene update, culling and dynamic packing reuse capacity" {
+    let scene = SoaScene.with_capacity(4)
+    let buckets = DynamicDrawSummary.with_mesh_slots(4)
+    let cam = Camera.orbit(0.0f32, 0.2f32, 30.0f32, threert_math.Vec3.zero(), 1.0f32)
+    for i in 0u32..4u32 {
+        let _ = scene.add_node(i.to_i32() - 1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(),
+            threert_math.Vec3.one(), i, 1.0f32, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.5f32)
+    }
+    scene.prepare_frame_dynamic(cam, mut buckets)
+    for i in 1u32..5u32 {
+        scene_tick(mut scene, cam, mut buckets, i.to_f32())
+        assert buckets.visible_count == 4u32 && buckets.updated_nodes == 4u32
+        assert scene.packed[3].model[12] == i.to_f32()
+    }
+}

@@ -2,6 +2,7 @@
 /// All buffers are caller-owned flat slices so zero heap ownership crosses the DLL boundary.
 namespace threert_assets_cabi
 
+@derive(abi.C)
 @export("tr_assets_abi_version")
 pub fn tr_assets_abi_version() -> u32 {
     1u32
@@ -10,6 +11,7 @@ pub fn tr_assets_abi_version() -> u32 {
 /// Probes a v1 / v2 / v3 `.MEG` archive header prefix (>= 8 bytes, >= 20 bytes for v2/v3).
 /// Writes `[num_names, num_files, known_data_start, is_v2_or_v3]` into `out_meta[0..4]`.
 /// Returns 1 on valid header, 0 otherwise.
+@derive(abi.C)
 @export("tr_assets_meg_probe_header")
 @overflow(wrap)
 pub fn tr_assets_meg_probe_header(hdr: [u8], file_size: u64, mut out_meta: [u64]) -> u32 {
@@ -41,6 +43,7 @@ pub fn tr_assets_meg_probe_header(hdr: [u8], file_size: u64, mut out_meta: [u64]
 /// and writes canonical uppercase backslash-separated ASCII path bytes into `out_name_buf`.
 /// Stores total name bytes written into `out_name_len[0]`.
 /// Returns parsed entry count (0 on failure or if `hdr` prefix is too short to contain the full index).
+@derive(abi.C)
 @export("tr_assets_meg_parse_index")
 @overflow(wrap)
 pub fn tr_assets_meg_parse_index(
@@ -92,6 +95,7 @@ pub fn tr_assets_meg_parse_index(
 /// Validates a `BPK1` binary asset pack buffer.
 /// Writes `[version, flags, entry_count, payload_off, payload_len, ted_count]` to `out_meta[0..6]`.
 /// Returns 1 if valid, 0 otherwise.
+@derive(abi.C)
 @export("tr_assets_bpack_validate")
 pub fn tr_assets_bpack_validate(data: [u8], mut out_meta: [u32]) -> u32 {
     if out_meta.len() < 6u64 { return 0u32 }
@@ -111,6 +115,7 @@ pub fn tr_assets_bpack_validate(data: [u8], mut out_meta: [u32]) -> u32 {
 
 /// Looks up a UTF-8 path key inside a validated `BPK1` binary pack.
 /// Writes `[index, payload_off, payload_len]` into `out_match[0..3]`. Returns 1 on hit, 0 on miss.
+@derive(abi.C)
 @export("tr_assets_bpack_lookup")
 pub fn tr_assets_bpack_lookup(data: [u8], key: [u8], mut out_match: [u32]) -> u32 {
     if out_match.len() < 3u64 { return 0u32 }
@@ -129,6 +134,7 @@ pub fn tr_assets_bpack_lookup(data: [u8], key: [u8], mut out_match: [u32]) -> u3
 /// Decodes BC1 (`mode=1`), BC2 (`mode=2`), BC3 (`mode=3`), BC4 (`mode=4`), or BC5 (`mode=5`)
 /// compressed blocks directly into caller-owned `out_rgba` (`width * height * 4` bytes).
 /// Returns 1 on success, 0 on invalid arguments.
+@derive(abi.C)
 @export("tr_assets_dds_decode_bc")
 pub fn tr_assets_dds_decode_bc(
     blocks: [u8],

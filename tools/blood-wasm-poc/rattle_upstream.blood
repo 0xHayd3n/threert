@@ -294,7 +294,11 @@ pub fn parse_rgbe_hdr_impl(
     let w: u64 = width.to_u64()
     let hh: u64 = height.to_u64()
     let blen: u64 = bytes.len()
-    if sp == 0u64 || r_n == 0u64 || row_scratch.len() < sp * 4u64 || out_rgba.len() < w * hh * 4u64 {
+    // The scanline traversal and destination stride must describe the same image.
+    // Compare pixels, not channels: two u32 dimensions fit u64 before the x4.
+    let row_major: bool = major_x == 0u32
+    if sp == 0u64 || r_n == 0u64 || row_scratch.len() < sp * 4u64 || w * hh > out_rgba.len() / 4u64
+        || (row_major && (sp != w || r_n != hh)) || (!row_major && (sp != hh || r_n != w)) {
         return -1i32
     }
     let p: u64 = p_start.to_u64()
@@ -893,7 +897,12 @@ pub fn softbody_step_xpbd_impl(
         return -1i32
     }
     let dt: f32 = params[0u64]
+    if !std.f32.is_finite(dt) { return -1i32 }
     if dt <= 0.0f32 { return 0i32 }
+    // u64.MAX rounds up to 2^64 as f32, an exclusive bound for the casts below.
+    let count_limit: f32 = std.u64.MAX.to_f32()
+    if !(params[7u64] >= 1.0f32 && params[7u64] < count_limit)
+        || !(params[8u64] >= 1.0f32 && params[8u64] < count_limit) { return -1i32 }
     let gx: f32 = params[1u64]; let gy: f32 = params[2u64]; let gz: f32 = params[3u64]
     let floor_y: f32 = params[4u64]
     let restitution: f32 = params[5u64]
@@ -903,7 +912,23 @@ pub fn softbody_step_xpbd_impl(
     let edge_comp: f32 = params[9u64]
     let vol_comp: f32 = params[10u64]
     let max_stretch: f32 = params[11u64]
-    if substeps == 0u64 || iterations == 0u64 { return -1i32 }
+    // Validate the caller's topology once, before mutating the simulation state.
+    // The backing slices may have spare capacity beyond the active counts.
+    let k: u64 = 0u64
+    while k < ne * 2u64 {
+        if edge_ids[k] >= vert_count { return -1i32 }
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < nt * 4u64 {
+        if tet_ids[k] >= vert_count { return -1i32 }
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < nt * 6u64 {
+        if tet_edges[k] >= edge_count { return -1i32 }
+        k = k + 1u64
+    }
 
     let h: f32 = dt / substeps.to_f32()
     let inv_h: f32 = 1.0f32 / h

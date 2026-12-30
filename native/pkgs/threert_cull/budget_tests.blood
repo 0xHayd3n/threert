@@ -1,0 +1,27 @@
+namespace threert_cull
+
+@budget(max_heap_allocs: 0)
+priv fn cull_tick(planes: [f32], xs: [f32], zeros: [f32], mut mask: [u8]) -> i32 {
+    cull_spheres_soa_simd(planes, xs, zeros, zeros, zeros, mut mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_tick(keys: [u32], mut order: [u32], mut a: [u32], mut b: [u32], mut tmp: [u32], mut hist: [u32]) -> bool {
+    radix_sort_u32(keys, mut order, mut a, mut b, mut tmp, mut hist)
+}
+
+test "budget: SIMD visibility and draw sorting reuse frame scratch" {
+    let fr = threert_math.Frustum.from_view_proj(threert_math.Mat4.identity())
+    let xs = [0.0f32, 2.0f32, -0.5f32, -2.0f32, 0.25f32]
+    let zeros = [0.0f32; 5]; let mask = [0u8; 5]
+    let keys = [77u32, 2u32, 0u32, 2u32, 41u32]
+    let order = [0u32; 5]; let a = [0u32; 5]; let b = [0u32; 5]; let tmp = [0u32; 5]; let hist = [0u32; 2048]
+    for tick in 0u64..4u64 {
+        xs[1] = tick.to_f32()
+        let visible = cull_tick(fr.planes, xs, zeros, mut mask)
+        assert visible == (if tick < 2u64 { 4i32 } else { 3i32 })
+        keys[0] = tick.to_u32() + 2u32
+        assert sort_tick(keys, mut order, mut a, mut b, mut tmp, mut hist)
+        assert order[0] == 2u32 && order[4] == 4u32
+    }
+}

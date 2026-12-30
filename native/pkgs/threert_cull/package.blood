@@ -1,6 +1,8 @@
 /// Multi-core SIMD frustum culling, LOD selection, radix draw-key sort, and spatial ray/box queries.
 Package {
     name: "threert_cull"
+    caps: []
+    test_caps: [.Scheduler] // PoolTasks serial/parallel parity test only
     deps: [
         Dep { name: "threert_math" }
     ]

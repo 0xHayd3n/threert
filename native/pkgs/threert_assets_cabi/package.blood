@@ -3,6 +3,7 @@
 Package {
     name: "threert_assets_cabi"
     deps: [
+        Dep { name: "abi", source: .Blood }
         Dep { name: "threert_assets" }
     ]
     ffi: Ffi {

@@ -1,0 +1,20 @@
+namespace threert_rig
+
+@budget(max_heap_allocs: 0)
+priv fn skin_tick(skel: Skeleton, mut pose: Pose, angle: f32, mut world: [f32], mut skin: [f32]) -> u32 {
+    pose.rot[0] = threert_math.Quat.from_euler_yxz(0.0f32, 0.0f32, angle)
+    eval_skin_palette_simd(skel, pose, mut world, mut skin)
+}
+
+test "budget: changing skin poses reuse world and palette buffers" {
+    let q = threert_math.Quat.identity()
+    let one = threert_math.Vec3.one()
+    let skel = Skeleton.new([-1i32, 0i32], [threert_math.Vec3.zero(), one], [q, q], [one, one])
+    let pose = Pose.from_bind(skel)
+    let world = [0.0f32; 32]; let skin = [0.0f32; 32]
+    for i in 1u64..5u64 {
+        let angle = i.to_f32() * 0.125f32
+        assert skin_tick(skel, mut pose, angle, mut world, mut skin) == 2u32
+        assert std.f32.abs(skin[16] - std.f32.cos(angle)) < 0.0001f32
+    }
+}

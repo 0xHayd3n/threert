@@ -12,7 +12,7 @@ pub const MAX_TEXTURE_SLOTS: u32 = 256u32
 pub const MAX_LIGHT_SLOTS: u32 = 128u32
 
 /// 96-byte GPU-aligned per-instance transform & PBR material override matching `wgpu_shim.c` WGSL.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl, abi.Wgsl)
 pub struct InstanceGpu {
     pub model: [f32; 16]
     pub color_emissive: [f32; 4]
@@ -20,7 +20,7 @@ pub struct InstanceGpu {
 }
 
 /// 32-byte GPU-aligned dynamic point light matching `wgpu_shim.c` WGSL.
-@repr(C, nopad) @derive(Copy)
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl, abi.Wgsl)
 pub struct PointLightGpu {
     pub pos_radius: [f32; 4]      // xyz = world position, w = attenuation radius
     pub color_intensity: [f32; 4] // rgb = linear color, w = intensity
