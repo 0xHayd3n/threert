@@ -2,33 +2,49 @@
 
 # Plasma Engine
 
-**A multi-backend 3D engine uniting the `three-rattle` (`three.rt`) WebGPU & WebGL2 browser runtime, a zero-import Blood & Rattle WASM SIMD128 compute layer, and a native DirectX 12 / Vulkan 1.3 RHI.**
+**A multi-backend 3D rendering & real-time simulation engine uniting the `three-rattle` (`three.rt`) WebGPU & WebGL2 browser runtime, a zero-import Blood & Rattle WASM SIMD128 compute layer, and a native DirectX 12 / Vulkan 1.3 RHI.**
 
 [![Package](https://img.shields.io/badge/npm-three--rattle%201.0.0-38f5d7?style=flat-square&labelColor=0d1117)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-58a6ff?style=flat-square&labelColor=0d1117)](LICENSE)
 [![WASM Imports](https://img.shields.io/badge/WASM%20host%20imports-0-38f5d7?style=flat-square&labelColor=0d1117)](src/ENGINE_WASM_ABI.md)
 [![Blood WASM](https://img.shields.io/badge/Blood%20WASM-282%20KB%20·%200%20unsafe-ff8a4c?style=flat-square&labelColor=0d1117)](tools/blood-wasm-poc/README.md)
-[![Subpaths](https://img.shields.io/badge/modular%20subpaths-32-a882ff?style=flat-square&labelColor=0d1117)](package.json)
-[![Native RHI](https://img.shields.io/badge/native%20RHI-DX12%20%2B%20Vulkan%201.3-f97583?style=flat-square&labelColor=0d1117)](native/README.md)
+[![Subpaths](https://img.shields.io/badge/modular%20subpaths-34-a882ff?style=flat-square&labelColor=0d1117)](package.json)
+[![Native RHI](https://img.shields.io/badge/native%20RHI-DX12%20%2B%20Vulkan%201.3%20·%2049%20SM6.6%20shaders-f97583?style=flat-square&labelColor=0d1117)](native/README.md)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-3fb950?style=flat-square&labelColor=0d1117)](package.json)
+
+<br>
+
+[Why Plasma?](#why-plasma-engine-three-rattle) · [Head-to-Head Benchmarks](#head-to-head-performance) · [Native DX12 / Vulkan RHI](#native-desktop-engine-native--plasma-rhi--blood-workspace) · [Quickstart](#quickstart) · [34 JS Subpaths](#modular-package-architecture-34-js-subpaths) · [Verification](#verification-trust-boundaries--reproducibility)
 
 <br>
 
 ![Heliostat 07 rendered live in WebGPU by Plasma Engine / three-rattle](docs/media/relay07-webgpu.gif)
 
-<sub><b>Heliostat 07</b> — live WebGPU capture on RTX 3070 with AgX tone mapping, refractive glass transmission, PCF shadows, half-res SSAO, HDR bloom, rippling twilight ocean, counter-rotating gyroscope gimbals, and 2,048 Blood WASM SIMD128 indirect orbital shards. Run locally with <code>npm run demo</code>.</sub>
+<sub><b>Heliostat 07</b> — live WebGPU capture on RTX 3070 with AgX tone mapping, refractive glass transmission, PCF shadows, half-res SSAO, HDR bloom, rippling twilight ocean, counter-rotating gyroscope gimbals, and 2,048 Blood WASM SIMD128 indirect orbital shards. Launch locally in seconds with <code>npm run demo</code>.</sub>
 
 </div>
 
 ---
 
-## What is Plasma Engine (`three-rattle`)?
+## Why Plasma Engine (`three-rattle`)?
 
-**Plasma Engine** is the unified multi-backend 3D rendering and real-time simulation engine that grew out of `three.rt` as Blood, Rattle, WebGPU, and native DX12/Vulkan 1.3 converged into one stack. The browser/WASM npm package keeps the **`three-rattle`** (`three.rt`) name for drop-in stability across existing projects, while the full web + native engine architecture carries the **Plasma Engine** brand:
+**Plasma Engine** brings browser WebGPU/WebGL2 rendering, zero-import WebAssembly SIMD128 compute, and a full native DirectX 12 / Vulkan 1.3 RHI under one cohesive, MIT-licensed architecture. The browser/WASM npm package keeps the **`three-rattle`** (`three.rt`) package name for drop-in stability across existing projects, while the full web + native stack carries the **Plasma Engine** brand.
 
-1. **WebGPU & WebGL2 Runtime (`three-rattle`) — familiar Three.js-style ergonomics, zero Three.js dependency.** The root, `webgpu`, `webgl2`, and `scene` entries expose **626 strictly typed runtime exports** — covering **419/419 Three.js r169 core names**, loaders, controls, TSL node shaders (compiling to both WGSL and GLSL), WebGPU/WebGL2 renderers, `FrameGraph`, `GPURenderBundle` replay, and **32 modular JS subpath packages** spanning Clustered Forward+ lighting, Hi-Z occlusion culling, 3D World SDF GI, Navier-Stokes smoke, GPU meshlets, Karis-Kawase compute bloom, spatial upscaling (FSR1 EASU/RCAS + Lanczos-3), 2D grid navigation, and cooperative crowd steering.
-2. **Import-Free Blood & Rattle WASM SIMD128 Compute Underneath.** Hot CPU loops — frustum culling, SoA scene-graph traversal, skeletal skinning, BC1–BC5 texture decoding, radix sorting, particle kinematics, PMREM/BRDF LUT generation, 2D pathfinding, and crowd steering — run inside a compact **Blood-native WASM SIMD128 backend** (`wasm/threert_blood.wasm`: **282.1 KB raw / 100.6 KB gzip · 82 exports · 0 host imports · zero `unsafe` · 0.20 ms cold init**), backed by the full **Rattle (`.rt`) core** (`wasm/threert_engine.wasm`: **207 exports · 0 host imports**) and automatic pure-JS fallbacks.
-3. **Native Desktop Engine Workspace ([native/](native/README.md) — Plasma RHI + Blood Runtime).** A 14-package native Blood + C++/HLSL engine workspace featuring **DirectX 12 (Agility SDK, DXR 1.1) & Vulkan 1.3 SPIR-V** via NVIDIA NVRHI (`threert_rhi`), V-Buffer & Virtual Shadow Maps, ReSTIR DI/GI, Brixel GI, GPU meshlets with persistent `.trmesh` caching, GPU compute skinning + BLAS refit, DLSS / FSR / XeSS / TAAU / Reflex, DirectStorage 1.4.0 GPU GDeflate streaming, **Jolt Physics v5.3.0** (`threert_physics`), and **Valve Steam Audio v4.8.1 + miniaudio** (`threert_audio`).
+```mermaid
+flowchart LR
+  App["App / Game / Simulation"] --> Web["three-rattle (34 JS Subpaths)\nWebGPU + WebGL2 + TSL WGSL/GLSL"]
+  App --> Native["Plasma Native Workspace (14 Blood Pkgs)\nC-ABI + Pure-Blood ECS, Nav, Assets"]
+  Web --> Wasm["Blood WASM SIMD128 (282 KB · 0 unsafe · 0 imports)\n+ Rattle Core WASM + Pure JS Fallbacks"]
+  Native --> RHI["Plasma RHI (threert_rhi)\nDX12 Agility SDK + DXR 1.1 + Vulkan 1.3 SPIR-V\n49 Dual-Compiled HLSL SM 6.6 Shaders"]
+  Native --> PhysAud["Jolt Physics v5.3.0\nSteam Audio v4.8.1 + miniaudio"]
+```
+
+1. **WebGPU-First Browser Runtime (`three-rattle`) — familiar ergonomics, zero Three.js dependency.**
+   Exposes **626 strictly typed exports** across root, `webgpu`, `webgl2`, and `scene` entries (covering **419/419 Three.js r169 core names**), TSL node shaders compiling to both WGSL and GLSL, `FrameGraph`, `GPURenderBundle` replay, dynamic-offset uniform slabs, and **34 modular JS subpath packages** — spanning Clustered Forward+ lighting, Hi-Z occlusion culling, 3D World SDF GI, Navier-Stokes buoyant & zero-G smoke, GPU meshlets, Karis-Kawase compute bloom, FSR1/Lanczos spatial upscaling, physical water/ice/molten/SPOM optics, weather FX, 2D grid navigation, and cooperative crowd steering.
+2. **Import-Free Blood & Rattle WASM SIMD128 Compute Layer.**
+   Hot CPU loops — frustum culling, SoA scene-graph traversal, QBVH raycasting, skeletal skinning, BC1–BC5 texture decoding, radix sorting, particle kinematics, PMREM/BRDF LUT generation, 2D pathfinding, and crowd steering — run inside **`wasm/threert_blood.wasm`** (**282.1 KB raw / 100.6 KB gzip · 82 exports · 0 host imports · zero `unsafe` · 0.20 ms cold init**), backed by **`wasm/threert_engine.wasm`** (207 exports, 0 host imports) and automatic pure-JS fallbacks.
+3. **Native Desktop Engine ([native/](native/README.md) — Plasma RHI + 14-Package Blood Workspace).**
+   A 100% game-agnostic desktop engine featuring **DirectX 12 (Agility SDK, DXR 1.1) & Vulkan 1.3 SPIR-V** via NVIDIA NVRHI (`threert_rhi`, **49 dual-compiled HLSL SM 6.6 shaders**), **65,536-instance GPU-driven rendering**, **zero-hitch 64 MiB placed texture heaps & `<= 1 ms` deferred graveyard**, **multi-vendor upscaling & Frame Generation** (DLSS-G/MFG, FSR 3.1/4 FI, XeSS-FG/XeLL, Reflex, HUD-less UI split), **GPU compute BC7 auto-transcoding**, **GPU compute 2-bone IK & SDF Surface Nets mesh generation**, **2-level Virtual Terrain Clipmaps & 32,768-instance GPU Compute Flora**, **V-Buffer, 16K VSM, Brixel GI, ReSTIR DI/GI**, **Jolt Physics v5.3.0**, **Valve Steam Audio v4.8.1 + miniaudio**, and a **pure-Blood multi-agent tactical navigation suite** (A\*, JPS, Lazy Theta\*, QTPFS, 2D EDT, ORCA, HRVO, PIBT, WHCA\*, LaCAM & 3D Space A\*).
 
 > **Compatibility note:** Name coverage does not imply drop-in behavioral or pixel parity with Three.js. Plasma Engine (`three-rattle`) is an independent engine with its own WebGPU/WebGL2 backends, WASM SoA runtime, WebGPU compute subsystems, and native DX12/Vulkan 1.3 RHI.
 
@@ -36,7 +52,7 @@
 
 ## Head-to-Head Performance
 
-All benchmarks below are **completely application-agnostic**, verify bit-exact or `< 1e-4` parity before timing, and are reproducible from the [benchmarks/](benchmarks/) directory (`npm run bench`).
+All benchmarks below are **completely application-agnostic**, verify bit-exact or `< 1e-4` parity before timing, and are reproducible from [benchmarks/](benchmarks/) (`npm run bench`).
 
 ### 1. Live WebGPU & WebGL2 GPU Head-to-Head (`three.rt` vs Three.js r182)
 
@@ -61,10 +77,10 @@ Measured solo per engine on **Windows 11 · Intel Core i7-12700KF · NVIDIA GeFo
 
 <sub>\* Three.js r182 WebGL2 hit a mid-run stall (`1% low = 3.8 FPS`) during the 50k world run; its steady-state median frame time was `2.7 ms` vs `2.8 ms` for `three.rt` WebGL2 (`263` 1% low).</sub>
 
-**What this shows:**
+**Key architectural takeaways:**
 - **6-for-6 WebGPU sweep:** `three.rt` WebGPU outperforms Three.js r182 WebGPU across **every** tested instanced and multi-mesh scene — up to **+36% FPS** on 50k instanced worlds and **3.10× to 4.93× FPS** on 1,000–2,500 un-instanced PBR meshes, with **1.48×–6.25× higher 1% low stability** on the heavy workloads.
-- **Single-slab uniform uploads + `GPURenderBundle` replay on the built-in PBR path:** `WebGPURenderer` packs object uniforms into one dynamic-offset slab with dirty-word uploads, deduplicates material texture bind groups per frame, caches opaque and shadow `GPURenderBundle`s, runs half-res SSAO with sky early-outs, and uniform-gates PBR/Basic shader paths — hitting **1,680.7 FPS (`0.4 ms` CPU)** on 1,000 individual meshes and **801.9 FPS (`1.0 ms` CPU)** on 2,500 individual meshes (**1.71×–2.18× faster than even Three.js r182 WebGL2**). At full **1920×1080** with PCF shadows, half-res SSAO, HDR bloom, AgX tone mapping, and FXAA across 1,600 animated PBR meshes, hardware GPU timestamps measure **413.3 FPS** (`0.85 ms` CPU · `1.48 ms` GPU).
-- **Zero-churn AAA compute passes:** `WebGpuLightingCompute` caches all ping-pong bind groups (`0` `createBindGroup` calls/frame steady-state), keeps `ssrView` handle-stable across frames, skips dry/space SSR passes cleanly, amortizes log-luminance auto-exposure, and exposes `'ultra' | 'high' | 'balanced' | 'performance'` tiers; `WebGpuVolumetricFog` uses 3D checkerboard temporal froxel injection; `WorldSdfLighting` and `ClusteredForwardSystem` skip redundant GPU dispatches on unchanged scenes — bringing the full 1080p lighting + volumetric + SDF GI + clustered forward compute stack down to **`0.383 ms` GPU** (1.87× faster than baseline).
+- **Single-slab uniform uploads + `GPURenderBundle` replay:** `WebGPURenderer` packs object uniforms into one dynamic-offset slab with dirty-word uploads, deduplicates material texture bind groups per frame, caches opaque and shadow `GPURenderBundle`s, runs half-res SSAO with sky early-outs, and uniform-gates PBR/Basic shader paths — hitting **1,680.7 FPS (`0.4 ms` CPU)** on 1,000 individual meshes and **801.9 FPS (`1.0 ms` CPU)** on 2,500 individual meshes (**1.71×–2.18× faster than even Three.js r182 WebGL2**). At full **1920×1080** with PCF shadows, half-res SSAO, HDR bloom, AgX tone mapping, and FXAA across 1,600 animated PBR meshes, hardware GPU timestamps measure **413.3 FPS** (`0.85 ms` CPU · `1.48 ms` GPU).
+- **Zero-churn AAA WebGPU compute stack:** `WebGpuLightingCompute` caches all ping-pong bind groups (`0` `createBindGroup` calls/frame steady-state), keeps `ssrView` handle-stable, skips dry/space SSR cleanly, amortizes auto-exposure, and exposes `'ultra' | 'high' | 'balanced' | 'performance'` tiers; `WebGpuVolumetricFog` runs 3D checkerboard temporal froxel injection; `WorldSdfLighting` and `ClusteredForwardSystem` skip redundant dispatches on unchanged scenes — bringing the full 1080p lighting + volumetric + SDF GI + clustered forward stack down to **`0.383 ms` GPU** (1.87× faster than baseline).
 - **Where Three.js WebGL2 still leads:** On legacy WebGL2 without WebGPU, Three.js WebGL2 stays ahead on 25k static instances, dynamic swarms, and un-instanced draws (`368` vs `206` FPS on 2,500 draws). When targeting WebGPU — `three.rt`'s primary backend — `three.rt` wins across the board.
 
 ---
@@ -81,12 +97,12 @@ Measured solo per engine on **Windows 11 · Intel Core i7-12700KF · NVIDIA GeFo
 
 Every competitor executes the **exact same deterministic dataset and algorithm** with bit-exact or `< 1e-4` parity asserted prior to timing ([benchmarks/run-compute-bench.mjs](benchmarks/run-compute-bench.mjs), [benchmarks/compute-results.json](benchmarks/compute-results.json)):
 - **`three.rt` Blood WASM**: `wasm/threert_blood.wasm` (SIMD128, **0 `unsafe`**, bounds-checked slices, **0 host imports**).
-- **Rust WASM SIMD128**: [benchmarks/competitors/rust_kernels.rs](benchmarks/competitors/rust_kernels.rs) compiled via `rustc 1.97.1 --target wasm32-unknown-unknown -C opt-level=3 -C lto=fat -C target-feature=+simd128` using explicit `core::arch::wasm32` `unsafe` raw-pointer SIMD128 intrinsics (strongest un-handicapped Rust WASM baseline).
-- **AssemblyScript SIMD128**: [benchmarks/competitors/as_kernels.ts](benchmarks/competitors/as_kernels.ts) compiled via `asc 0.28.20 --optimizeLevel 3 --converge --noAssert --enable simd --runtime stub` (0 host imports).
-- **`three.rt` Rattle WASM**: `wasm/threert_engine.wasm` (legacy `rt2rs` Rust-lowered WASM).
+- **Rust WASM SIMD128**: [benchmarks/competitors/rust_kernels.rs](benchmarks/competitors/rust_kernels.rs) (`rustc 1.97.1 --target wasm32-unknown-unknown -C opt-level=3 -C lto=fat -C target-feature=+simd128` using explicit `unsafe` raw-pointer SIMD128 intrinsics).
+- **AssemblyScript SIMD128**: [benchmarks/competitors/as_kernels.ts](benchmarks/competitors/as_kernels.ts) (`asc 0.28.20 --optimizeLevel 3 --converge --noAssert --enable simd --runtime stub`, 0 host imports).
+- **`three.rt` Rattle WASM**: `wasm/threert_engine.wasm` (`rt2rs` Rust-lowered WASM).
 - **Pure JS (V8)**: Zero-allocation typed-array JavaScript in Node.js 22.17 (V8 TurboFan JIT).
 - **Three.js r182 CPU**: `three@0.182.0` standard CPU APIs (`Frustum.intersectsSphere`, `Matrix4.multiplyMatrices`, `Skeleton.update`, `DataUtils.toHalfFloat`).
-- **Native Rust x86-64**: [benchmarks/competitors/rust_native.rs](benchmarks/competitors/rust_native.rs) compiled via `rustc 1.97.1 -C opt-level=3 -C target-cpu=native` (safe idiomatic native x86-64 ceiling reference).
+- **Native Rust x86-64**: [benchmarks/competitors/rust_native.rs](benchmarks/competitors/rust_native.rs) (`rustc 1.97.1 -C opt-level=3 -C target-cpu=native` idiomatic safe x86-64 reference).
 
 | Workload (median ms · lower is faster) | Blood WASM (`0 unsafe`) | Rust WASM (`unsafe` SIMD) | AssemblyScript (`noAssert` SIMD) | Rattle WASM | Pure JS (V8) | Three.js r182 | Native Rust x64 | Blood vs JS / Three |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -106,7 +122,7 @@ Every competitor executes the **exact same deterministic dataset and algorithm**
 
 **Honest takeaways from the compute numbers:**
 - **Blood WASM beats Pure JS on 10/10 workloads (`1.41×` to `10.12×`) and beats Three.js r182 CPU on 4/4 shared workloads (`1.24×` to `9.16×`)** — all with **zero `unsafe`**, bounds-checked slices, `@budget(max_heap_allocs: 0)` verification, and **0 host imports**.
-- **Blood WASM matches or beats hand-tuned `unsafe` Rust WASM and AssemblyScript on BC3 decoding (`11.46 ms` vs `13.40 ms` / `12.35 ms`) and stays within `1.14×–1.19×` on culling, radix sort, and SoA particle physics.**
+- **Blood WASM beats hand-tuned `unsafe` Rust WASM and AssemblyScript on BC3 decoding (`11.46 ms` vs `13.40 ms` / `12.35 ms`) and stays within `1.14×–1.19×` on culling, radix sort, and SoA particle physics.**
 - **Where raw-pointer `unsafe` Rust WASM / AssemblyScript pull ahead (`2.4×–3.2×` on mat4/skinning)**: `blood_mat4_mul_batch` and `blood_skin_eval_batch` perform two-pass safe index-table validation (`jobs` / `boneMap` pre-validation before any writes) and slice bounds checks with zero `unsafe`, whereas the standalone Rust/AS micro-kernels use unchecked raw pointers on contiguous arrays.
 
 ---
@@ -120,6 +136,35 @@ Every competitor executes the **exact same deterministic dataset and algorithm**
 | **`three.rt` Core WebGPU + Shim JS** (39 ES modules, unminified) | 981.1 KB | 285.3 KB | — | 626 | — |
 | **Three.js r182 WebGL** (`core.min` + `module.min`) | 718.8 KB | 181.3 KB | — | 419+ | — |
 | **Three.js r182 WebGPU** (`core.min` + `webgpu.min`) | 973.9 KB | 265.9 KB | — | 419+ | — |
+
+---
+
+## Native Desktop Engine (`native/` — Plasma RHI & Blood Workspace)
+
+When targeting native Windows (`x86_64-pc-windows-msvc`) or Linux (`Vulkan 1.3`), [native/](native/README.md) ships a **100% game-agnostic 14-package Blood + C++/HLSL engine workspace** (keeping `threert_*` package and C-ABI identifiers for stable native linkage).
+
+### Plasma RHI (`threert_rhi`) — DirectX 12 & Vulkan 1.3 Highlights
+
+Built on NVIDIA NVRHI with **18 C++20 modules, 6 zero-dependency core headers, and 49 HLSL Shader Model 6.6 shaders** dual-compiled via DXC (`-WX -O3`) to both DXIL (DirectX 12 Agility SDK + DXR 1.1) and Vulkan 1.3 SPIR-V:
+
+| Subsystem | Native RHI Capabilities |
+| --- | --- |
+| **65,536-Instance GPU-Driven Pipeline** | Bindless SM 6.6 descriptor heaps (16,384 meshes / textures), `ExecuteIndirect` MDI, GPU TRS pose snapshot interpolation (`interp_instances.hlsl`) for free-running async presentation, GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX, and up to 512 GPU-emitted clustered bolt point lights straight from the VFX buffer |
+| **Zero-Hitch DX12 Core & Telemetry** | **64 MiB `ID3D12Heap` Placed Texture Heap Pool** with `O(log N)` address-sorted coalescing (eliminates `CreateCommittedResource` kernel stalls), time-budgeted **`<= 1.0 ms/frame` Deferred Release Graveyard**, **`~7 ns/scope` `rdtsc` exclusive hitch-bucket profiler** (`rhi_hitch.h`), dirty-span ring SSBO updater (`0 B/frame` when idle), and **multi-threaded parallel PSO compilation** (`rhi_pso_parallel.h`) |
+| **Multi-Vendor Upscaling & Frame Generation** | Native **NVIDIA DLSS / DLSS-G / Multi-Frame Generation (MFG) / Reflex**, **AMD FSR 3.1/4 Frame Interpolation**, **Intel XeSS / XeSS-FG / XeLL**, TAAU, OptiScaler & MFG-Unlocker interop detection, dynamic HWND/DComp swapchain switching, and **HUD-less color + isolated UI overlay split** (`ui_composite.hlsl`, zero HUD ghosting on generated frames) |
+| **GPU Compute World, Material & Rig Generators** | **GPU Compute Mipmap + BC7 Mode 5/6 Auto-Transcoder** (`bc7_encode.hlsl`, 4× VRAM reduction + async fence-polled DirectStorage GDeflate cache readback), **GPU Compute Two-Bone Skeletal IK** (2,048 chains with crater-map height lookup & ankle slope alignment in `skin_pose.hlsl`), **`< 2 ms` GPU Compute SDF + Surface Nets** organic mesh extractor (`sdf_surfacenets.hlsl`, CSG primitives + 3D FBM + automatic 4-bone capsule skin baking), **2-Level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`, cutting ~27 splat fetches to 2 coherent bilinear fetches + ground-skirt contact blend), and **`< 0.1 ms` GPU Compute Flora** (`flora_scatter.hlsl`, up to 32,768 GPU-scattered indirect instances) |
+| **Lighting, Ray Tracing & Photoreal Surfaces** | Visibility Buffer (V-Buffer), 16K Virtual Shadow Maps (VSM), Clustered Forward+ (4,096 lights + projected battle-scar decals), 2-cascade Brixel GI, ReSTIR DI/GI, DXR 1.1 GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, DirectStorage 1.4.0 GPU GDeflate streaming, volumetric clouds, 3D galaxy raymarching, depth-refractive water, triplanar organic micro-relief, 3D ray-box interior parallax rooms, and GPU-projected entity HUD + soft contact ground AO plates (`entity_overlay.hlsl`) |
+
+### 14-Package Native Workspace
+
+| Layer | Packages | Highlights |
+| --- | --- | --- |
+| **Plasma Native RHI** | `threert_rhi`, `threert_wgpu`, `threert_gpu` | Primary DX12 + Vulkan 1.3 NVRHI renderer (`threert_rhi`), typed `wgpu-native` fallback (`threert_wgpu`), and high-level `RhiEngineRenderer` + procedural meshes (`threert_gpu`) |
+| **Core Blood Simulation & Navigation** | `threert_math`, `threert_cull`, `threert_scene`, `threert_rig`, `threert_atmosphere`, `threert_nav` | Pure-Blood SIMD math, sphere culling, SoA scene graph, skeletal rigging, Bruneton atmospheres, and a full **multi-agent tactical navigation suite**: A\*, JPS, Lazy Theta\*, **QTPFS adaptive quad-tree with `O(dirty_rect)` incremental crater/obstacle repair**, exact 2D EDT, RVO2 ORCA, **HRVO asymmetric passing**, Social Force, PIBT, **WHCA\* space-time A\***, **LaCAM bottleneck solver**, and 3D kinematic space A\* |
+| **Assets, Physics & Audio** | `threert_assets`, `threert_assets_cabi`, `threert_physics`, `threert_audio` | Pure-Blood DDS (BC1–BC5/DX10), TGA, HDR RGBE, GLB, ALO, ALA, TED, TRM, MEG, BPK1, XML codecs + C ABI; **Jolt Physics v5.3.0** multithreaded rigid bodies/craters/ragdolls; **miniaudio + Valve Steam Audio v4.8.1** KEMAR HRTF & raytraced acoustic occlusion |
+| **Showcase & Harness** | `threert_app` | Standalone native DX12/Vulkan + `pkg/ui` showcase and automated benchmark/smoke runner |
+
+See [native/README.md](native/README.md) for Windows & Linux build instructions.
 
 ---
 
@@ -171,7 +216,7 @@ pack.dispose();
 npm install three-rattle
 ```
 
-Launch the included **Heliostat 07** standalone WebGPU/WebGL2 scene (Node.js 22+, zero build step):
+Launch the included **Heliostat 07** standalone WebGPU/WebGL2 showcase (Node.js 22+, zero build step):
 
 ```sh
 npm --prefix node_modules/three-rattle run demo
@@ -260,9 +305,26 @@ self.onmessage = async ({ data }) => {
 };
 ```
 
+### Procedural Atmosphere, Clouds, Stars & Orbital Terrain
+
+Synchronous Blood/Rattle WASM generators produce owned GPU-ready `DataTexture` / `Data3DTexture` / indexed mesh buffers with zero external assets:
+
+```ts
+import {
+  initRattleEngine, generateAtmosphereLuts, generateCloudVolumes,
+  generateStarCatalog, buildCurvedTerrainGrid,
+} from 'three-rattle';
+
+await initRattleEngine(undefined, { required: true, bloodOnly: true });
+const sky = generateAtmosphereLuts({ planetId: 0 });           // RGBA16F Bruneton transmittance, irradiance & 3D scattering
+const clouds = generateCloudVolumes({ seed: 42 });             // Tileable RGBA8 3D shape/detail + 2D curl & weather
+const stars = generateStarCatalog(9096, 42);                   // 8 floats/star: dir XYZ, linear RGB, magnitude, phase
+const grid = buildCurvedTerrainGrid(129, 600, 6360, 20);       // Indexed spherical-curvature terrain patch
+```
+
 ---
 
-## Modular Package Architecture (32 JS Subpaths)
+## Modular Package Architecture (34 JS Subpaths)
 
 Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript declarations (`.d.ts`) and zero Three.js dependencies.
 
@@ -270,7 +332,7 @@ Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript dec
 
 | Subpath | Capabilities |
 | --- | --- |
-| `three-rattle` / `webgpu` / `webgl2` / `scene` | 626 shared exports: 419 r169 core APIs, `WebGPURenderer`, `WebGL2Renderer`, `EffectComposer`, `FrameGraph`, `GPURenderBundle`, `RattleSoaScene`, `RattleRig`, glTF/GLB/OBJ/STL/PLY/HDR/EXR/ALO loaders, Web Audio, WebXR |
+| `three-rattle` / `webgpu` / `webgl2` / `scene` | 626 shared exports: 419 r169 core APIs, `WebGPURenderer`, `WebGL2Renderer`, `EffectComposer`, `FrameGraph`, `GPURenderBundle`, `RattleSoaScene`, `RattleRig`, subdivided `IcosahedronGeometry` with spherical UVs, glTF/GLB/OBJ/STL/PLY/HDR/EXR/ALO loaders, Web Audio, WebXR |
 | `three-rattle/tsl` | 84 TSL shader graph operators, inputs, and `NodeMaterial` compiling to both WGSL and GLSL |
 | `three-rattle/splats` | Binary Gaussian PLY loader, Blood/Rattle depth sorting, and instanced splat clouds |
 | `three-rattle/meshlet` | CPU meshlet construction, culling, and screen-space LOD |
@@ -296,7 +358,7 @@ Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript dec
 | `three-rattle/hiz` | `HiZOcclusionSystem` — single-pass / two-phase Hierarchical-Z max-Z depth pyramid & `O(1)` 4-tap occlusion culling |
 | `three-rattle/clustered-lighting` | `ClusteredForwardSystem` — `16×9×24` (3,456-cluster) Clustered Forward+ lighting (512 dynamic lights) & 128 3D OBB projected PBR decals |
 | `three-rattle/world-sdf` | `WorldSdfLighting`, `bakeWorldSdf`, `patchWorldSdfCrater` — 3D world-space SDF, Fast-SDF-AO, analytical penumbra soft shadows, `32×32×12` bounce GI probe volume & CSG carving |
-| `three-rattle/smoke-ns` | `NavierStokesSmokePlume` — real-time 3D incompressible Navier-Stokes buoyant smoke (MacCormack advection, Fedkiw vorticity confinement, Jacobi Poisson projection) & Beer-Lambert ray-marcher |
+| `three-rattle/smoke-ns` | `NavierStokesSmokePlume` — real-time 3D incompressible Navier-Stokes smoke (terrestrial buoyancy + zero-G radial helical swirl, MacCormack advection, Fedkiw vorticity confinement, Jacobi Poisson projection) & Beer-Lambert ray-marcher with dynamic point/blast light scattering |
 | `three-rattle/meshlet-gpu` | `VgmMeshletEngine`, `buildMeshletClusters` — GPU-driven meshlet cluster cone/frustum culling & DAG screen-space geometric-error LOD |
 | `three-rattle/gpu-pmrem` | `GpuHdrProbeSystem` — GPU compute linear-HDR GGX importance-sampled PMREM prefilter & 6-face solid-angle irradiance reducer |
 | `three-rattle/gpu-skin-particles` | `GpuSkinBlender` (GPU compute skeletal pose cross-fade & hierarchy skinning) + `GpuComputeParticles` (birth-only compute particle pool) |
@@ -315,50 +377,19 @@ Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript dec
 | `three-rattle/space-sky` | Procedural starfields, blackbody color ramps, and diffraction spikes |
 | `three-rattle/anim-rig` | Second-order dynamics, C2 pose inertialization, analytic 2-bone IK, walker/suspension/craft kinematics & WebGPU skin compute |
 | `three-rattle/energy-fx` | Optical plasma bolts, Mach-diamond ion plumes, Fresnel shield arcs & anamorphic lens streaks (WGSL/GLSL) |
-| `three-rattle/nebula-fx` | Volumetric nebulae and planetary atmosphere shaders |
-| `three-rattle/weather-fx` | Optical motion-smeared rain streaks and puddle ripples |
-| `three-rattle/water-fx` | Gerstner wave displacement and Beer-Lambert optical water |
-
----
-
-## Atmosphere, Clouds & Orbital Terrain
-
-Synchronous Blood/Rattle WASM generators produce owned GPU-ready `DataTexture` / `Data3DTexture` / indexed mesh buffers with zero external assets:
-
-```ts
-import {
-  initRattleEngine, generateAtmosphereLuts, generateCloudVolumes,
-  generateStarCatalog, buildCurvedTerrainGrid,
-} from 'three-rattle';
-
-await initRattleEngine(undefined, { required: true, bloodOnly: true });
-const sky = generateAtmosphereLuts({ planetId: 0 });           // RGBA16F Bruneton transmittance, irradiance & 3D scattering
-const clouds = generateCloudVolumes({ seed: 42 });             // Tileable RGBA8 3D shape/detail + 2D curl & weather
-const stars = generateStarCatalog(9096, 42);                   // 8 floats/star: dir XYZ, linear RGB, magnitude, phase
-const grid = buildCurvedTerrainGrid(129, 600, 6360, 20);       // Indexed spherical-curvature terrain patch
-```
-
----
-
-## Native Desktop Engine (`native/` — Plasma RHI & Blood Workspace)
-
-For native desktop targets, [native/](native/README.md) ships a 14-package game-agnostic Blood + C++/HLSL workspace (keeping `threert_*` package/C-ABI identifiers for stable native linkage):
-
-| Layer | Packages | Highlights |
-| --- | --- | --- |
-| **Plasma Native RHI** | `threert_rhi`, `threert_wgpu`, `threert_gpu` | DirectX 12 (Agility SDK, DXR 1.1) & Vulkan 1.3 SPIR-V via NVRHI, dual-compiled HLSL SM 6.6 shaders, V-Buffer, 16K VSM, Clustered Forward+, Brixel GI, ReSTIR DI/GI, GPU meshlets + `.trmesh` disk cache, GPU compute skinning + BLAS refit, DLSS/FSR/XeSS/TAAU/Reflex, DirectStorage 1.4.0 GPU GDeflate streaming, volumetric clouds & galaxy raymarching, plus a `wgpu-native` fallback |
-| **Core Blood Simulation** | `threert_math`, `threert_cull`, `threert_scene`, `threert_rig`, `threert_atmosphere`, `threert_nav` | Pure-Blood SIMD math, frustum culling, SoA scene graph, skeletal skinning, Bruneton atmospheres, and 2D/3D pathfinding & crowd steering |
-| **Assets, Physics & Audio** | `threert_assets`, `threert_assets_cabi`, `threert_physics`, `threert_audio` | Pure-Blood DDS/TGA/HDR/GLB/ALO/ALA/TED/MEG/BPK1/XML codecs + C ABI, Jolt Physics v5.3.0 multithreaded rigid bodies/craters/ragdolls, and miniaudio + Valve Steam Audio v4.8.1 KEMAR HRTF & raytraced acoustic occlusion |
-| **Showcase & Harness** | `threert_app` | Standalone DX12/Vulkan + `pkg/ui` native showcase and automated benchmark/smoke runner |
-
-See [native/README.md](native/README.md) for Windows & Linux build instructions.
+| `three-rattle/nebula-fx` | Volumetric nebulae and planetary atmosphere shaders (WGSL/GLSL) |
+| `three-rattle/weather-fx` | Optical motion-smeared rain streaks, dual-ring puddle ripples, coupled storm-front cloud shadows, gust-coupled harmonic foliage wind-bend & porosity-aware wet surface film (WGSL/GLSL) |
+| `three-rattle/water-fx` | 5-band wind-spectrum Gerstner slopes, shoreline shoaling & run-up foam, rock-obstacle eddies, Snell's window & floor caustics, polar seasonal cracking ice, Beer-Lambert absorption & expanding blast shockwaves (WGSL/GLSL) |
+| `three-rattle/molten-fx` | Domain-warped thermal lava crust tearing, Voronoi fissure heat breathing, AgX blackbody magma ramp, pyroclastic valley ash curtains & wind-driven spreading fire fronts (WGSL/GLSL) |
+| `three-rattle/spom-fx` | Horizon-safe Silhouette Parallax Occlusion Mapping (SPOM), directional micro-cavity self-shadowing, zero-bind cliff/masonry facade relief & quality-tier presets (WGSL/GLSL) |
 
 ---
 
 ## Verification, Trust Boundaries & Reproducibility
 
-- **Automated Node & TypeScript Suite:** **284/284 tests** passing across all core, Blood-native, WebGPU render-bundle, bloom compute, performance, photoreal, and WebGPU compute subsystem suites, `626/626` JS↔TS root export parity across all four main entries, and strict `tsc --noEmit` consumer compilation across all 32 JS subpaths.
+- **Automated Node & TypeScript Suite:** **286/286 tests** passing across all core, Blood-native, WebGPU render-bundle, bloom compute, performance, photoreal, optics, and WebGPU compute subsystem suites, `626/626` JS↔TS root export parity across all four main entries, and strict `tsc --noEmit` consumer compilation across all **34 JS subpaths**.
 - **Blood WASM Guarantees:** `24/24` Blood unit, randomized property, and `@budget(max_heap_allocs: 0)` verification checks — **zero `unsafe`**, **zero host imports**.
+- **Native RHI & Blood Workspace:** All **49 HLSL SM 6.6 shaders** dual-compile cleanly via DXC (`-WX -O3`) to DXIL and Vulkan 1.3 SPIR-V alongside MSVC C++20 (`threert_rhi.lib` + `threert_jolt.lib`), all **14 native Blood packages** pass `blood check`, and automated release hygiene tests verify zero local machine path leaks.
 - **Renderer Hardening:** WebGPU `<= 16 MiB` chunked `writeTexture` slicing for large texture arrays, ref-counted WebGL2 GLSL program deduplication with automatic depth-comparison shadow sampler sync, and zero-leak GPU resource disposal verified across all subsystems.
 - **Live GPU Coverage & Limits:** Verified on Windows 11 · NVIDIA GeForce RTX 3070 (Chrome 159, Brave 159, Edge 159, Firefox 162 on WebGPU & WebGL2, plus native DX12 & Vulkan 1.3 via `threert_rhi`, `0` console/GPU errors, `0` leaked resources). Safari, macOS/Metal, Linux browsers, mobile GPUs, and AMD/Intel GPUs remain untested.
 - **Abstract AnTT Proofs:** [verify-antt/](verify-antt/) contains **22 modules** (`168` admitted declarations, `5,845` kernel-checked items, `98/98` theorem reports with `axioms: none`). These prove abstract `Nat` models only — not compiled WASM bytecode or GPU shaders.
@@ -366,19 +397,20 @@ See [native/README.md](native/README.md) for Windows & Linux build instructions.
 ### Build, Test & Benchmark Locally
 
 ```sh
-npm test              # Full Node test suite (284 tests + release/ABI/hygiene checks)
-npm run typecheck     # Strict TypeScript check across all 32 modular JS subpaths
+npm test              # Full Node test suite (286 tests + release/ABI/hygiene checks)
+npm run typecheck     # Strict TypeScript check across all 34 modular JS subpaths
 npm run bench         # Reproduce CPU & WASM head-to-head benchmarks
+npm run demo          # Launch Heliostat 07 live WebGPU/WebGL2 showcase at http://127.0.0.1:8080/
 npm run build:blood   # Rebuild wasm/threert_blood.wasm via Blood in WSL
 npm run test:blood    # Run Blood unit, property & zero-alloc budget checks
 npm run build:wasm    # Rebuild wasm/threert_engine.wasm via Rust/rt2rs
 npm pack --dry-run    # Verify lean npm package contents
 ```
 
-See [src/ENGINE_WASM_ABI.md](src/ENGINE_WASM_ABI.md), [types/index.d.ts](types/index.d.ts), and [types/typecheck_consumer.ts](types/typecheck_consumer.ts) for full ABI and typing documentation.
+See [src/ENGINE_WASM_ABI.md](src/ENGINE_WASM_ABI.md), [native/README.md](native/README.md), [types/index.d.ts](types/index.d.ts), and [types/typecheck_consumer.ts](types/typecheck_consumer.ts) for full ABI and typing documentation.
 
 ---
 
 ## License & Attribution
 
-[MIT](LICENSE). Derived from the MIT-licensed core of [Eugene Hauptmann's `threers` v0.1.4](https://github.com/eugenehp/threers/tree/93657367499209cfab5c48750894cac27f996175). `src/spatial_upscale.mjs` includes an MIT-licensed port of AMD FidelityFX Super Resolution 1 (EASU/RCAS). [Anthropic Rattle & AnTT](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) and [Blood](https://github.com/anomalyco/blood) are external toolchain references, not redistributed here. See [NOTICE](NOTICE).
+[MIT](LICENSE). Derived from the MIT-licensed core of [Eugene Hauptmann's `threers` v0.1.4](https://github.com/eugenehp/threers/tree/93657367499209cfab5c48750894cac27f996175). `src/spatial_upscale.mjs` includes an MIT-licensed port of AMD FidelityFX Super Resolution 1 (EASU/RCAS). `native/pkgs/threert_rhi/cpp/shaders/bc7_encode.hlsl` adapts MIT-licensed GPU compute BC7 Mode 5/6 block-encoding algorithms from [Ian Cadle's `synth-6k`](https://github.com/IanCadle/synth-6k). [Anthropic Rattle & AnTT](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) and [Blood](https://github.com/anomalyco/blood) are external toolchain references, not redistributed here. See [NOTICE](NOTICE).
