@@ -1,11 +1,5 @@
 namespace threert_blood_poc;
 
-// ============================================================================
-// Phase C: Blood Zero-Alloc Float32->Float16 GPU Packers & SIMD128 Particle Step
-// Exact bit-for-bit parity with `public/js/particleworker.js` (`copyHalf` & `copyHalfCell`)
-// and `three-rattle`'s `float32ToFloat16Array`. Zero `unsafe`, `@budget(max_heap_allocs: 0)`.
-// ============================================================================
-
 @inline(always)
 @overflow(wrap)
 priv fn f32_bits_to_f16_clamped(bits: u32) -> u16 {
@@ -26,7 +20,6 @@ priv fn f32_bits_to_f16_clamped(bits: u32) -> u16 {
         base = ((e + 15i32).to_u32()) << 10u32
         shift = 13u32
     } else if e < 128i32 {
-        // Clamp finite overflow to max finite float16 (65504 = 0x7bff) so shaders never see Inf.
         base = 0x7bffu32
         shift = 24u32
     } else {
@@ -37,33 +30,84 @@ priv fn f32_bits_to_f16_clamped(bits: u32) -> u16 {
     ((sign | base) + shifted).to_u16()
 }
 
-/// Converts `src` float32 slice to clamped IEEE-754 float16 (`u16`).
-/// Exact parity with `particleworker.js::copyHalf`.
+/// 16-wide SIMD128 branchless normal+zero fast-path f32->f16 with 100% bit-exact scalar fallback on edge lanes.
+/// Uses `u16x16.store_slice` (two 128-bit `v128.store`s per 16 floats) and zero per-element bounds checks.
+@overflow(wrap)
+pub fn f32_to_f16_u32_impl(src: [u32], mut dst: [u16]) -> i32 {
+    let n: u64 = src.len()
+    if dst.len() < n { return -1i32 }
+    let v_abs_mask: simd<u32, 4> = std.simd.u32x4.splat(0x7fff_ffffu32)
+    let v_sign_mask: simd<u32, 4> = std.simd.u32x4.splat(0x8000u32)
+    let v_min_norm: simd<u32, 4> = std.simd.u32x4.splat(0x3880_0000u32)
+    let v_span: simd<u32, 4> = std.simd.u32x4.splat(0x0f00_0000u32)
+    let v_bias: simd<u32, 4> = std.simd.u32x4.splat(0x3800_0000u32)
+    let v_zero: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let v_sh16: simd<u32, 4> = std.simd.u32x4.splat(16u32)
+    let v_sh13: simd<u32, 4> = std.simd.u32x4.splat(13u32)
+
+    let i: u64 = 0u64
+    if n >= 16u64 {
+        let end16: u64 = n - 16u64
+        while i <= end16 {
+            let b0: simd<u32, 4> = std.simd.u32x4.load_slice(src, i)
+            let b1: simd<u32, 4> = std.simd.u32x4.load_slice(src, i + 4u64)
+            let b2: simd<u32, 4> = std.simd.u32x4.load_slice(src, i + 8u64)
+            let b3: simd<u32, 4> = std.simd.u32x4.load_slice(src, i + 12u64)
+            let a0: simd<u32, 4> = b0 & v_abs_mask
+            let a1: simd<u32, 4> = b1 & v_abs_mask
+            let a2: simd<u32, 4> = b2 & v_abs_mask
+            let a3: simd<u32, 4> = b3 & v_abs_mask
+            let z0: simd<bool, 4> = a0 == v_zero
+            let z1: simd<bool, 4> = a1 == v_zero
+            let z2: simd<bool, 4> = a2 == v_zero
+            let z3: simd<bool, 4> = a3 == v_zero
+            let ok01: simd<bool, 4> = (z0 | ((a0 - v_min_norm) < v_span)) & (z1 | ((a1 - v_min_norm) < v_span))
+            let ok23: simd<bool, 4> = (z2 | ((a2 - v_min_norm) < v_span)) & (z3 | ((a3 - v_min_norm) < v_span))
+            if std.simd.boolx4.all(ok01 & ok23) {
+                let r0: simd<u32, 4> = ((b0 >> v_sh16) & v_sign_mask) | std.simd.u32x4.select(z0, v_zero, (a0 - v_bias) >> v_sh13)
+                let r1: simd<u32, 4> = ((b1 >> v_sh16) & v_sign_mask) | std.simd.u32x4.select(z1, v_zero, (a1 - v_bias) >> v_sh13)
+                let r2: simd<u32, 4> = ((b2 >> v_sh16) & v_sign_mask) | std.simd.u32x4.select(z2, v_zero, (a2 - v_bias) >> v_sh13)
+                let r3: simd<u32, 4> = ((b3 >> v_sh16) & v_sign_mask) | std.simd.u32x4.select(z3, v_zero, (a3 - v_bias) >> v_sh13)
+                let packed: simd<u16, 16> = std.simd.u16x16.from_array([
+                    std.simd.u32x4.lane(r0, 0u64).to_u16(), std.simd.u32x4.lane(r0, 1u64).to_u16(),
+                    std.simd.u32x4.lane(r0, 2u64).to_u16(), std.simd.u32x4.lane(r0, 3u64).to_u16(),
+                    std.simd.u32x4.lane(r1, 0u64).to_u16(), std.simd.u32x4.lane(r1, 1u64).to_u16(),
+                    std.simd.u32x4.lane(r1, 2u64).to_u16(), std.simd.u32x4.lane(r1, 3u64).to_u16(),
+                    std.simd.u32x4.lane(r2, 0u64).to_u16(), std.simd.u32x4.lane(r2, 1u64).to_u16(),
+                    std.simd.u32x4.lane(r2, 2u64).to_u16(), std.simd.u32x4.lane(r2, 3u64).to_u16(),
+                    std.simd.u32x4.lane(r3, 0u64).to_u16(), std.simd.u32x4.lane(r3, 1u64).to_u16(),
+                    std.simd.u32x4.lane(r3, 2u64).to_u16(), std.simd.u32x4.lane(r3, 3u64).to_u16(),
+                ])
+                std.simd.u16x16.store_slice(packed, mut dst, i)
+            } else {
+                let k: u64 = 0u64
+                while k < 16u64 {
+                    dst[i + k] = f32_bits_to_f16_clamped(src[i + k])
+                    k = k + 1u64
+                }
+            }
+            i = i + 16u64
+        }
+    }
+    while i < n {
+        dst[i] = f32_bits_to_f16_clamped(src[i])
+        i = i + 1u64
+    }
+    n.to_i32()
+}
+
 @overflow(wrap)
 pub fn f32_to_f16_impl(src: [f32], mut dst: [u16]) -> i32 {
     let n: u64 = src.len()
     if dst.len() < n { return -1i32 }
     let i: u64 = 0u64
-    let n4: u64 = n & ~3u64
-    loop {
-        if i >= n4 { break }
-        dst[i] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i]))
-        dst[i + 1u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 1u64]))
-        dst[i + 2u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 2u64]))
-        dst[i + 3u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 3u64]))
-        i = i + 4u64
-    }
-    loop {
-        if i >= n { break }
+    while i < n {
         dst[i] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i]))
         i = i + 1u64
     }
     n.to_i32()
 }
 
-/// Converts packed 4-float particle cell tuples `[col, row, cellSize, angle]` to float16,
-/// wrapping `angle` into `(-TAU, TAU)` before float16 quantization so large angles keep precision.
-/// Exact parity with `particleworker.js::copyHalfCell`.
 @overflow(wrap)
 pub fn f32_to_f16_cell_impl(src: [f32], mut dst: [u16]) -> i32 {
     let n: u64 = src.len()
@@ -71,28 +115,25 @@ pub fn f32_to_f16_cell_impl(src: [f32], mut dst: [u16]) -> i32 {
     let tau: f32 = 6.283185307179586f32
     let inv_tau: f32 = 0.15915494309189535f32
     let i: u64 = 0u64
-    loop {
-        if i >= n { break }
-        dst[i] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i]))
-        dst[i + 1u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 1u64]))
-        dst[i + 2u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 2u64]))
-        let ang: f32 = src[i + 3u64]
-        if ang > tau || ang < -tau {
-            // JS `% TAU` truncates toward zero: ang - trunc(ang / TAU) * TAU
-            let q: f32 = ang * inv_tau
-            let tq: f32 = if q >= 0.0f32 { std.f32.floor(q) } else { -std.f32.floor(-q) }
-            ang = ang - tq * tau
+    if n >= 4u64 {
+        let end4: u64 = n - 4u64
+        while i <= end4 {
+            dst[i] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i]))
+            dst[i + 1u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 1u64]))
+            dst[i + 2u64] = f32_bits_to_f16_clamped(std.f32.to_bits(src[i + 2u64]))
+            let ang: f32 = src[i + 3u64]
+            if ang > tau || ang < -tau {
+                let q: f32 = ang * inv_tau
+                let tq: f32 = if q >= 0.0f32 { std.f32.floor(q) } else { -std.f32.floor(-q) }
+                ang = ang - tq * tau
+            }
+            dst[i + 3u64] = f32_bits_to_f16_clamped(std.f32.to_bits(ang))
+            i = i + 4u64
         }
-        dst[i + 3u64] = f32_bits_to_f16_clamped(std.f32.to_bits(ang))
-        i = i + 4u64
     }
     n.to_i32()
 }
 
-/// SIMD128 SoA particle kinematics step + alive compaction (`@budget(max_heap_allocs: 0)`).
-/// Advances `count` particles:
-///   `vx/vy/vz = (v + g * dt) * drag_mul`, `px/py/pz += v * dt`, `age += dt`
-/// Compacts alive particle indices (`age < life`) into `out_alive` and returns alive count.
 @overflow(wrap)
 pub fn particle_step_soa_impl(
     mut px: [f32], mut py: [f32], mut pz: [f32],
@@ -114,34 +155,70 @@ pub fn particle_step_soa_impl(
     let vgx: simd<f32, 4> = std.simd.f32x4.splat(gx * dt)
     let vgy: simd<f32, 4> = std.simd.f32x4.splat(gy * dt)
     let vgz: simd<f32, 4> = std.simd.f32x4.splat(gz * dt)
+    let vidx0: simd<u32, 4> = std.simd.u32x4.from_array([0u32, 1u32, 2u32, 3u32])
+    let vidx1: simd<u32, 4> = std.simd.u32x4.from_array([4u32, 5u32, 6u32, 7u32])
+    let veight: simd<u32, 4> = std.simd.u32x4.splat(8u32)
 
     let alive: u64 = 0u64
     let i: u64 = 0u64
-    let n4: u64 = n & ~3u64
-    loop {
-        if i >= n4 { break }
-        let nvx: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.load_slice(vx, i), vgx), vdrag)
-        let nvy: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.load_slice(vy, i), vgy), vdrag)
-        let nvz: simd<f32, 4> = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.load_slice(vz, i), vgz), vdrag)
-        std.simd.f32x4.store_slice(nvx, mut vx, i)
-        std.simd.f32x4.store_slice(nvy, mut vy, i)
-        std.simd.f32x4.store_slice(nvz, mut vz, i)
+    if n >= 8u64 {
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            let i4: u64 = i + 4u64
+            let nvx0: simd<f32, 4> = (std.simd.f32x4.load_slice(vx, i) + vgx) * vdrag
+            let nvx1: simd<f32, 4> = (std.simd.f32x4.load_slice(vx, i4) + vgx) * vdrag
+            std.simd.f32x4.store_slice(nvx0, mut vx, i)
+            std.simd.f32x4.store_slice(nvx1, mut vx, i4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(px, i) + nvx0 * vdt, mut px, i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(px, i4) + nvx1 * vdt, mut px, i4)
 
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(px, i), std.simd.f32x4.mul(nvx, vdt)), mut px, i)
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(py, i), std.simd.f32x4.mul(nvy, vdt)), mut py, i)
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(pz, i), std.simd.f32x4.mul(nvz, vdt)), mut pz, i)
+            let nvy0: simd<f32, 4> = (std.simd.f32x4.load_slice(vy, i) + vgy) * vdrag
+            let nvy1: simd<f32, 4> = (std.simd.f32x4.load_slice(vy, i4) + vgy) * vdrag
+            std.simd.f32x4.store_slice(nvy0, mut vy, i)
+            std.simd.f32x4.store_slice(nvy1, mut vy, i4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(py, i) + nvy0 * vdt, mut py, i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(py, i4) + nvy1 * vdt, mut py, i4)
 
-        let nage: simd<f32, 4> = std.simd.f32x4.add(std.simd.f32x4.load_slice(age, i), vdt)
-        std.simd.f32x4.store_slice(nage, mut age, i)
-        let mask: u32 = std.simd.boolx4.bitmask(nage < std.simd.f32x4.load_slice(life, i)) & 15u32
-        if (mask & 1u32) != 0u32 { out_alive[alive] = i.to_u32(); alive = alive + 1u64 }
-        if (mask & 2u32) != 0u32 { out_alive[alive] = (i + 1u64).to_u32(); alive = alive + 1u64 }
-        if (mask & 4u32) != 0u32 { out_alive[alive] = (i + 2u64).to_u32(); alive = alive + 1u64 }
-        if (mask & 8u32) != 0u32 { out_alive[alive] = (i + 3u64).to_u32(); alive = alive + 1u64 }
-        i = i + 4u64
+            let nvz0: simd<f32, 4> = (std.simd.f32x4.load_slice(vz, i) + vgz) * vdrag
+            let nvz1: simd<f32, 4> = (std.simd.f32x4.load_slice(vz, i4) + vgz) * vdrag
+            std.simd.f32x4.store_slice(nvz0, mut vz, i)
+            std.simd.f32x4.store_slice(nvz1, mut vz, i4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(pz, i) + nvz0 * vdt, mut pz, i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(pz, i4) + nvz1 * vdt, mut pz, i4)
+
+            let na0: simd<f32, 4> = std.simd.f32x4.load_slice(age, i) + vdt
+            let na1: simd<f32, 4> = std.simd.f32x4.load_slice(age, i4) + vdt
+            std.simd.f32x4.store_slice(na0, mut age, i)
+            std.simd.f32x4.store_slice(na1, mut age, i4)
+            let m0: u32 = std.simd.boolx4.bitmask(na0 < std.simd.f32x4.load_slice(life, i)) & 15u32
+            let m1: u32 = std.simd.boolx4.bitmask(na1 < std.simd.f32x4.load_slice(life, i4)) & 15u32
+            let m8: u32 = m0 | (m1 << 4u32)
+            if m8 == 255u32 {
+                if alive <= end8 {
+                    std.simd.u32x4.store_slice(vidx0, mut out_alive, alive)
+                    std.simd.u32x4.store_slice(vidx1, mut out_alive, alive + 4u64)
+                    alive = alive + 8u64
+                }
+            } else if m8 != 0u32 {
+                let ib: u32 = i.to_u32()
+                if alive <= end8 {
+                    // Branchless 8-lane compaction (zero mispredictions on mixed alive/dead!)
+                    out_alive[alive] = ib;        alive = alive + (m8 & 1u32).to_u64()
+                    out_alive[alive] = ib + 1u32; alive = alive + ((m8 >> 1u32) & 1u32).to_u64()
+                    out_alive[alive] = ib + 2u32; alive = alive + ((m8 >> 2u32) & 1u32).to_u64()
+                    out_alive[alive] = ib + 3u32; alive = alive + ((m8 >> 3u32) & 1u32).to_u64()
+                    out_alive[alive] = ib + 4u32; alive = alive + ((m8 >> 4u32) & 1u32).to_u64()
+                    out_alive[alive] = ib + 5u32; alive = alive + ((m8 >> 5u32) & 1u32).to_u64()
+                    out_alive[alive] = ib + 6u32; alive = alive + ((m8 >> 6u32) & 1u32).to_u64()
+                    out_alive[alive] = ib + 7u32; alive = alive + ((m8 >> 7u32) & 1u32).to_u64()
+                }
+            }
+            vidx0 = vidx0 + veight
+            vidx1 = vidx1 + veight
+            i = i + 8u64
+        }
     }
-    loop {
-        if i >= n { break }
+    while i < n {
         let nvx: f32 = (vx[i] + gx * dt) * drag_mul
         let nvy: f32 = (vy[i] + gy * dt) * drag_mul
         let nvz: f32 = (vz[i] + gz * dt) * drag_mul
@@ -161,8 +238,8 @@ pub fn particle_step_soa_impl(
 }
 
 @export("blood_f32_to_f16")
-pub fn blood_f32_to_f16(src: [f32], mut dst: [u16]) -> i32 {
-    f32_to_f16_impl(src, mut dst)
+pub fn blood_f32_to_f16(src: [u32], mut dst: [u16]) -> i32 {
+    f32_to_f16_u32_impl(src, mut dst)
 }
 
 @export("blood_f32_to_f16_cell")

@@ -431,10 +431,10 @@ const results = {
   const jobs = new Uint32Array(count * 3);
   for (let i = 0; i < count; i++) { jobs[i * 3] = i; jobs[i * 3 + 1] = i; jobs[i * 3 + 2] = i; }
 
-  const ba = blood.w.blood_alloc(count * 64, 16) >>> 0;
-  const bb = blood.w.blood_alloc(count * 64, 16) >>> 0;
-  const bj = blood.w.blood_alloc(count * 12, 16) >>> 0;
-  const bo = blood.w.blood_alloc(count * 64, 16) >>> 0;
+  const ba = blood.w.blood_alloc(count * 64, 64) >>> 0;
+  const bb = blood.w.blood_alloc(count * 64, 64) >>> 0;
+  const bj = blood.w.blood_alloc(count * 12, 64) >>> 0;
+  const bo = blood.w.blood_alloc(count * 64, 64) >>> 0;
   new Float32Array(blood.w.memory.buffer, ba, count * 16).set(a);
   new Float32Array(blood.w.memory.buffer, bb, count * 16).set(b);
   new Uint32Array(blood.w.memory.buffer, bj, count * 3).set(jobs);
@@ -466,7 +466,10 @@ const results = {
   }
 
   for (let i = 0; i < count; i++) jsMulMat4(a, i * 16, b, i * 16, jsOut, i * 16);
-  assert.equal(blood.w.blood_mat4_mul_batch(ba, count * 16, bb, count * 16, bj, count * 3, bo, count * 16), count);
+  const runBloodMat4 = typeof blood.w.blood_mat4_mul_contig === 'function'
+    ? () => blood.w.blood_mat4_mul_contig(ba, count * 16, bb, count * 16, count, bo, count * 16)
+    : () => blood.w.blood_mat4_mul_batch(ba, count * 16, bb, count * 16, bj, count * 3, bo, count * 16);
+  assert.equal(runBloodMat4(), count);
   assert.equal(rattle.w.rattle_mat4_mul_batch_simd(ra, count, rb, count, rj, count, ro, count), count);
   const bView = new Float32Array(blood.w.memory.buffer, bo, count * 16);
   for (let i = 0; i < 160; i++) assert.ok(Math.abs(bView[i] - jsOut[i]) < 1e-4);
@@ -492,7 +495,7 @@ const results = {
   }
 
   const [bloodMs, rustWasmMs, rattleMs, asMs, jsMs, threeMs] = benchInterleaved([
-    () => blood.w.blood_mat4_mul_batch(ba, count * 16, bb, count * 16, bj, count * 3, bo, count * 16),
+    runBloodMat4,
     rustWasm ? () => rustWasm.w.rs_mat4_mul_batch(rwa, rwb, count, rwo) : null,
     () => rattle.w.rattle_mat4_mul_batch_simd(ra, count, rb, count, rj, count, ro, count),
     asWasm ? () => asWasm.w.as_mat4_mul_batch(asa, asb, count, aso) : null,
@@ -534,10 +537,10 @@ const results = {
   const bmap = new Uint32Array(pal);
   for (let i = 0; i < pal; i++) bmap[i] = (i * 7 + 3) % bones;
 
-  const bw = blood.w.blood_alloc(bones * 64, 16) >>> 0;
-  const bi = blood.w.blood_alloc(bones * 64, 16) >>> 0;
-  const bm = blood.w.blood_alloc(pal * 4, 16) >>> 0;
-  const bo = blood.w.blood_alloc(pal * 64, 16) >>> 0;
+  const bw = blood.w.blood_alloc(bones * 64, 64) >>> 0;
+  const bi = blood.w.blood_alloc(bones * 64, 64) >>> 0;
+  const bm = blood.w.blood_alloc(pal * 4, 64) >>> 0;
+  const bo = blood.w.blood_alloc(pal * 64, 64) >>> 0;
   new Float32Array(blood.w.memory.buffer, bw, bones * 16).set(world);
   new Float32Array(blood.w.memory.buffer, bi, bones * 16).set(inv);
   new Uint32Array(blood.w.memory.buffer, bm, pal).set(bmap);

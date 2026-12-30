@@ -117,14 +117,27 @@ export function radixSortU32(keys, count = keys?.length || 0, outOrder = null) {
 
 /**
  * Batch SIMD128 column-major 4x4 matrix multiplication (`out[i] = a[i] * b[i]`).
- * Uses Blood WASM `blood_mat4_mul_batch` when attached, with exact JS fallback.
+ * Uses Blood WASM `blood_mat4_mul_contig` (zero indirect job table) when available,
+ * falling back to `blood_mat4_mul_batch` or exact JS.
  */
 export function mulMat4Batch(a, b, count = Math.min((a?.length || 0) >> 4, (b?.length || 0) >> 4), out = null) {
   const n = Math.max(0, count | 0);
   const dst = out && out.length >= n * 16 ? out : new Float32Array(n * 16);
   if (!n) return dst;
   const bw = bloodEngine;
-  if (bw?.blood_mat4_mul_batch) {
+  if (bw?.blood_mat4_mul_contig) {
+    const matBytes = (n * 64 + 63) & ~63;
+    const ok = bloodScratch(matBytes * 3, (ptr, w) => {
+      const aPtr = ptr, bPtr = ptr + matBytes, oPtr = bPtr + matBytes;
+      new Float32Array(w.memory.buffer, aPtr, n * 16).set(a.subarray ? a.subarray(0, n * 16) : a.slice(0, n * 16));
+      new Float32Array(w.memory.buffer, bPtr, n * 16).set(b.subarray ? b.subarray(0, n * 16) : b.slice(0, n * 16));
+      const rc = w.blood_mat4_mul_contig(aPtr, n * 16, bPtr, n * 16, n >>> 0, oPtr, n * 16);
+      if (rc !== n) return false;
+      dst.set(new Float32Array(w.memory.buffer, oPtr, n * 16), 0);
+      return true;
+    });
+    if (ok) return dst;
+  } else if (bw?.blood_mat4_mul_batch) {
     const matBytes = (n * 64 + 15) & ~15;
     const jobBytes = (n * 12 + 15) & ~15;
     const ok = bloodScratch(matBytes * 3 + jobBytes, (ptr, w) => {

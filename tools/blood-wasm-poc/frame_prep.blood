@@ -164,12 +164,276 @@ pub fn pack_instances_trs_impl(
     vis.to_i32()
 }
 
-/// Zero-allocation stable O(N) 32-bit radix sort returning sorted index permutation.
-/// - `keys`: `count` u32 sort keys
-/// - `out_order`: `count` u32 permutation (`keys[out_order[i]] <= keys[out_order[i+1]]`)
-/// - `scratch`: `count` u32 temporary index buffer
-/// Includes O(N) already-sorted fast path (returns `0`) and skips uniform upper key bytes.
-/// Returns `1` if reordered, `0` if already sorted, `-1` on invalid arguments.
+/// Zero-allocation stable O(N) Hybrid MSD-8 + L1D-local `(key, idx)` radix sort.
+/// - Pass 0 (sequential): checks already-sorted order, tracks `diff_mask`, and builds top-byte
+///   MSD histogram `h3[256]`.
+/// - Pass 1 (sequential): partitions `0..n` into 256 top-byte buckets in `out_order` (zero random
+///   gathers, 100% L1D-resident 256-stream write!).
+/// - Pass 2 (per bucket, avg ~390 elems for N=100k): gathers `(key, idx)` ONCE into L1D-resident
+///   stack buffers (`bk0/bi0`, `bk1/bi1`, 16 KB total) and sorts the remaining 3 bytes completely
+///   inside L1D cache (insertion sort for tiny buckets, 3-pass L1D LSD for medium buckets, in-place
+///   3-byte LSD fallback for skewed buckets > 1024).
+/// - Reduces random `keys[idx]` L2 gathers from 8xN (naive 4-pass LSD) down to 1xN!
+/// - Zero `unsafe`, zero heap allocations, 100% stable permutation parity.
+@inline(always)
+@overflow(wrap)
+priv fn radix_prefix_sum_256(mut h: [u32])
+    requires h.len == 256u64
+{
+    let sum: u32 = 0u32
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let c: u32 = h[b]
+        h[b] = sum
+        sum = sum + c
+        b = b + 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn radix_zero_256(mut h: [u32])
+    requires h.len == 256u64
+{
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let b: u64 = 0u64
+    while b < 256u64 {
+        std.simd.u32x4.store_slice(z, mut h, b)
+        b = b + 4u64
+    }
+}
+
+/// Stable branchless L1D-local 3-byte LSD sort on packed `u64` `(key << 32 | idx)` pairs!
+/// Packing `(key, idx)` into a single `u64` cuts L1D loads & stores in half (1 i64.load + 1 i64.store
+/// per element) with zero branch mispredictions and zero random `keys[idx]` lookups.
+@inline(always)
+@overflow(wrap)
+priv fn radix_sort_bucket_u64_l1(
+    m: u64,
+    mut buf0: [u64],
+    mut buf1: [u64],
+    mut c0: [u32], mut c1: [u32], mut c2: [u32],
+    a0: bool, a1: bool, a2: bool,
+    mut dst: [u32],
+)
+    requires buf0.len == 1024u64 && buf1.len == 1024u64
+        && c0.len == 256u64 && c1.len == 256u64 && c2.len == 256u64 && dst.len == m && m <= 1024u64
+{
+    if m <= 24u64 {
+        let p: u64 = 1u64
+        while p < m {
+            let v: u64 = buf0[p]
+            let kv: u32 = (v >> 32u64).to_u32()
+            let q: u64 = p
+            while q > 0u64 && (buf0[q - 1u64] >> 32u64).to_u32() > kv {
+                buf0[q] = buf0[q - 1u64]
+                q = q - 1u64
+            }
+            buf0[q] = v
+            p = p + 1u64
+        }
+        let t: u64 = 0u64
+        while t < m {
+            dst[t] = (buf0[t] & 0xFFFF_FFFFu64).to_u32()
+            t = t + 1u64
+        }
+        return
+    }
+
+    if a0 { radix_prefix_sum_256(mut c0) }
+    if a1 { radix_prefix_sum_256(mut c1) }
+    if a2 { radix_prefix_sum_256(mut c2) }
+
+    let in_zero: bool = true
+    if a0 {
+        if !a1 && !a2 {
+            let t: u64 = 0u64
+            while t < m {
+                let v: u64 = buf0[t]
+                let b: u64 = (v >> 32u64) & 255u64
+                let pos: u64 = c0[b].to_u64()
+                c0[b] = (pos + 1u64).to_u32()
+                if pos < m { dst[pos] = v.to_u32() }
+                t = t + 1u64
+            }
+            return
+        }
+        let t: u64 = 0u64
+        while t < m {
+            let v: u64 = buf0[t]
+            let b: u64 = (v >> 32u64) & 255u64
+            let pos: u64 = c0[b].to_u64()
+            c0[b] = (pos + 1u64).to_u32()
+            if pos < 1024u64 { buf1[pos] = v }
+            t = t + 1u64
+        }
+        in_zero = false
+    }
+
+    if a1 {
+        if !a2 {
+            let t: u64 = 0u64
+            if in_zero {
+                while t < m {
+                    let v: u64 = buf0[t]
+                    let b: u64 = (v >> 40u64) & 255u64
+                    let pos: u64 = c1[b].to_u64()
+                    c1[b] = (pos + 1u64).to_u32()
+                    if pos < m { dst[pos] = v.to_u32() }
+                    t = t + 1u64
+                }
+            } else {
+                while t < m {
+                    let v: u64 = buf1[t]
+                    let b: u64 = (v >> 40u64) & 255u64
+                    let pos: u64 = c1[b].to_u64()
+                    c1[b] = (pos + 1u64).to_u32()
+                    if pos < m { dst[pos] = v.to_u32() }
+                    t = t + 1u64
+                }
+            }
+            return
+        }
+        let t: u64 = 0u64
+        if in_zero {
+            while t < m {
+                let v: u64 = buf0[t]
+                let b: u64 = (v >> 40u64) & 255u64
+                let pos: u64 = c1[b].to_u64()
+                c1[b] = (pos + 1u64).to_u32()
+                if pos < 1024u64 { buf1[pos] = v }
+                t = t + 1u64
+            }
+            in_zero = false
+        } else {
+            while t < m {
+                let v: u64 = buf1[t]
+                let b: u64 = (v >> 40u64) & 255u64
+                let pos: u64 = c1[b].to_u64()
+                c1[b] = (pos + 1u64).to_u32()
+                if pos < 1024u64 { buf0[pos] = v }
+                t = t + 1u64
+            }
+            in_zero = true
+        }
+    }
+
+    if a2 {
+        let t: u64 = 0u64
+        if in_zero {
+            while t < m {
+                let v: u64 = buf0[t]
+                let b: u64 = (v >> 48u64) & 255u64
+                let pos: u64 = c2[b].to_u64()
+                c2[b] = (pos + 1u64).to_u32()
+                if pos < m { dst[pos] = v.to_u32() }
+                t = t + 1u64
+            }
+        } else {
+            while t < m {
+                let v: u64 = buf1[t]
+                let b: u64 = (v >> 48u64) & 255u64
+                let pos: u64 = c2[b].to_u64()
+                c2[b] = (pos + 1u64).to_u32()
+                if pos < m { dst[pos] = v.to_u32() }
+                t = t + 1u64
+            }
+        }
+    }
+}
+
+/// Fallback 3-byte fused 8-bit LSD for any skewed bucket with `m > 1024`.
+@inline(never)
+@overflow(wrap)
+priv fn radix_sort_large_sub(
+    ks: [u32],
+    mut order: [u32],
+    mut tmp: [u32],
+    max_passes: u32,
+)
+    requires order.len == tmp.len
+{
+    let m: u64 = order.len()
+    let n: u64 = ks.len()
+    let h0: [u32; 256] = [0u32; 256]
+    let h1: [u32; 256] = [0u32; 256]
+    let h2: [u32; 256] = [0u32; 256]
+    let h3: [u32; 256] = [0u32; 256]
+    let diff: u32 = 0u32
+    let first_idx: u64 = order[0u64].to_u64()
+    let prev: u32 = if first_idx < n { ks[first_idx] } else { 0u32 }
+    let sorted: bool = true
+    let t: u64 = 0u64
+    while t < m {
+        let idx64: u64 = order[t].to_u64()
+        if idx64 < n {
+            let k: u32 = ks[idx64]
+            if k < prev { sorted = false }
+            diff = diff | (k ^ prev)
+            prev = k
+            let b0: u64 = (k & 255u32).to_u64()
+            let b1: u64 = ((k >> 8u32) & 255u32).to_u64()
+            let b2: u64 = ((k >> 16u32) & 255u32).to_u64()
+            h0[b0] = h0[b0] + 1u32
+            h1[b1] = h1[b1] + 1u32
+            h2[b2] = h2[b2] + 1u32
+            if max_passes == 4u32 {
+                let b3: u64 = (k >> 24u32).to_u64()
+                h3[b3] = h3[b3] + 1u32
+            }
+        }
+        t = t + 1u64
+    }
+    if sorted { return }
+
+    let in_order: bool = true
+    let p: u32 = 0u32
+    while p < max_passes {
+        let sh: u32 = p * 8u32
+        if ((diff >> sh) & 255u32) == 0u32 {
+            p = p + 1u32
+            continue
+        }
+        let h: [u32; 256] = if p == 0u32 { h0 } else if p == 1u32 { h1 } else if p == 2u32 { h2 } else { h3 }
+        radix_prefix_sum_256(mut h[0u64..256u64])
+        let j: u64 = 0u64
+        if in_order {
+            while j < m {
+                let idx: u32 = order[j]
+                let idx64: u64 = idx.to_u64()
+                if idx64 < n {
+                    let b: u64 = ((ks[idx64] >> sh) & 255u32).to_u64()
+                    let pos: u64 = h[b].to_u64()
+                    h[b] = (pos + 1u64).to_u32()
+                    if pos < m { tmp[pos] = idx }
+                }
+                j = j + 1u64
+            }
+        } else {
+            while j < m {
+                let idx: u32 = tmp[j]
+                let idx64: u64 = idx.to_u64()
+                if idx64 < n {
+                    let b: u64 = ((ks[idx64] >> sh) & 255u32).to_u64()
+                    let pos: u64 = h[b].to_u64()
+                    h[b] = (pos + 1u64).to_u32()
+                    if pos < m { order[pos] = idx }
+                }
+                j = j + 1u64
+            }
+        }
+        in_order = !in_order
+        p = p + 1u32
+    }
+    if !in_order {
+        let j: u64 = 0u64
+        while j < m {
+            order[j] = tmp[j]
+            j = j + 1u64
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn radix_sort_u32_impl(
     keys: [u32],
@@ -189,109 +453,198 @@ pub fn radix_sort_u32_impl(
         return 0i32
     }
 
-    // Single pass: initialize identity order, check already-sorted, and track active byte masks.
+    let ks: [u32] = keys[0u64..n]
+
+    // Pass 0: single sequential scan to check sorted, track diff_mask, and count top-byte MSD buckets.
+    let h3: [u32; 256] = [0u32; 256]
     let sorted: bool = true
-    let prev: u32 = keys[0u64]
+    let prev: u32 = ks[0u64]
     let diff_mask: u32 = 0u32
-    out_order[0u64] = 0u32
-    let i: u64 = 1u64
-    loop {
-        if i >= n { break }
-        let k: u32 = keys[i]
-        out_order[i] = i.to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        let k: u32 = ks[i]
         if k < prev {
             sorted = false
         }
         diff_mask = diff_mask | (k ^ prev)
         prev = k
+        let b3: u64 = (k >> 24u32).to_u64()
+        h3[b3] = h3[b3] + 1u32
         i = i + 1u64
     }
+
     if sorted {
+        let j: u64 = 0u64
+        if n >= 4u64 {
+            let end4: u64 = n - 4u64
+            let vidx: simd<u32, 4> = std.simd.u32x4.from_array([0u32, 1u32, 2u32, 3u32])
+            let v4: simd<u32, 4> = std.simd.u32x4.splat(4u32)
+            while j <= end4 {
+                std.simd.u32x4.store_slice(vidx, mut out_order, j)
+                vidx = vidx + v4
+                j = j + 4u64
+            }
+        }
+        while j < n {
+            out_order[j] = j.to_u32()
+            j = j + 1u64
+        }
         return 0i32
     }
 
-    // Stack-allocated 256-entry histogram (zero heap allocation).
-    let counts: [u32; 256] = [0u32; 256]
-    let in_out: bool = true // true => current indices live in `out_order`, false => in `scratch`
-    let pass: u32 = 0u32
-    loop {
-        if pass >= 4u32 { break }
-        let shift: u32 = pass * 8u32
-        if ((diff_mask >> shift) & 255u32) == 0u32 {
-            pass = pass + 1u32
-            continue
-        }
-        let b: u64 = 0u64
-        loop {
-            if b >= 256u64 { break }
-            counts[b] = 0u32
-            b = b + 1u64
-        }
-        let j: u64 = 0u64
-        if in_out {
-            loop {
-                if j >= n { break }
-                let idx: u32 = out_order[j]
-                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
-                counts[bucket] = counts[bucket] + 1u32
-                j = j + 1u64
-            }
-        } else {
-            loop {
-                if j >= n { break }
-                let idx: u32 = scratch[j]
-                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
-                counts[bucket] = counts[bucket] + 1u32
-                j = j + 1u64
-            }
-        }
+    let top_active: bool = (diff_mask >> 24u32) != 0u32
+    let low_active: bool = (diff_mask & 0x00FF_FFFFu32) != 0u32
 
-        // Prefix sum
+    if top_active && n >= 256u64 {
+        // Compute bucket start offsets and preserve copies for Pass 2.
+        let starts: [u32; 256] = [0u32; 256]
+        let cursor: [u32; 256] = [0u32; 256]
         let sum: u32 = 0u32
-        b = 0u64
-        loop {
-            if b >= 256u64 { break }
-            let c: u32 = counts[b]
-            counts[b] = sum
+        let b: u64 = 0u64
+        while b < 256u64 {
+            let c: u32 = h3[b]
+            starts[b] = sum
+            cursor[b] = sum
             sum = sum + c
             b = b + 1u64
         }
 
-        // Stable scatter
-        j = 0u64
-        if in_out {
-            loop {
-                if j >= n { break }
-                let idx: u32 = out_order[j]
-                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
-                let pos: u64 = counts[bucket].to_u64()
-                counts[bucket] = (pos + 1u64).to_u32()
-                scratch[pos] = idx
-                j = j + 1u64
+        // Pass 1: sequential MSD-8 scatter (0 random gathers, 100% L1D 256-stream write!)
+        let idx_i: u64 = 0u64
+        while idx_i < n {
+            let b3: u64 = (ks[idx_i] >> 24u32).to_u64()
+            let pos: u64 = cursor[b3].to_u64()
+            cursor[b3] = (pos + 1u64).to_u32()
+            if pos < n {
+                out_order[pos] = idx_i.to_u32()
             }
-        } else {
-            loop {
-                if j >= n { break }
-                let idx: u32 = scratch[j]
-                let bucket: u64 = ((keys[idx.to_u64()] >> shift) & 255u32).to_u64()
-                let pos: u64 = counts[bucket].to_u64()
-                counts[bucket] = (pos + 1u64).to_u32()
-                out_order[pos] = idx
-                j = j + 1u64
-            }
+            idx_i = idx_i + 1u64
         }
-        in_out = !in_out
-        pass = pass + 1u32
+
+        if !low_active {
+            return 1i32
+        }
+
+        // Pass 2: sort each top-byte bucket completely inside L1D using packed u64 (key<<32 | idx)
+        // buffers (16 KB stack) and 4x MLP-unrolled gather (ONLY 1 gather per element total!).
+        let buf0: [u64; 1024] = [0u64; 1024]
+        let buf1: [u64; 1024] = [0u64; 1024]
+        let c0: [u32; 256] = [0u32; 256]
+        let c1: [u32; 256] = [0u32; 256]
+        let c2: [u32; 256] = [0u32; 256]
+        let a0: bool = (diff_mask & 255u32) != 0u32
+        let a1: bool = ((diff_mask >> 8u32) & 255u32) != 0u32
+        let a2: bool = ((diff_mask >> 16u32) & 255u32) != 0u32
+
+        let bk: u64 = 0u64
+        while bk < 256u64 {
+            let st: u64 = starts[bk].to_u64()
+            let en: u64 = cursor[bk].to_u64()
+            let m: u64 = en - st
+            if m > 1u64 && en <= n {
+                if m <= 1024u64 {
+                    if m > 24u64 {
+                        if a0 { radix_zero_256(mut c0[0u64..256u64]) }
+                        if a1 { radix_zero_256(mut c1[0u64..256u64]) }
+                        if a2 { radix_zero_256(mut c2[0u64..256u64]) }
+                        let t: u64 = 0u64
+                        let end4: u64 = m - 4u64
+                        while t <= end4 {
+                            let id0: u32 = out_order[st + t]
+                            let id1: u32 = out_order[st + t + 1u64]
+                            let id2: u32 = out_order[st + t + 2u64]
+                            let id3: u32 = out_order[st + t + 3u64]
+                            let u0: u64 = id0.to_u64()
+                            let u1: u64 = id1.to_u64()
+                            let u2: u64 = id2.to_u64()
+                            let u3: u64 = id3.to_u64()
+                            let k0: u32 = if u0 < n { ks[u0] } else { 0u32 }
+                            let k1: u32 = if u1 < n { ks[u1] } else { 0u32 }
+                            let k2: u32 = if u2 < n { ks[u2] } else { 0u32 }
+                            let k3: u32 = if u3 < n { ks[u3] } else { 0u32 }
+                            buf0[t] = (k0.to_u64() << 32u64) | u0
+                            buf0[t + 1u64] = (k1.to_u64() << 32u64) | u1
+                            buf0[t + 2u64] = (k2.to_u64() << 32u64) | u2
+                            buf0[t + 3u64] = (k3.to_u64() << 32u64) | u3
+                            let d00: u64 = (k0 & 255u32).to_u64()
+                            let d01: u64 = ((k0 >> 8u32) & 255u32).to_u64()
+                            let d02: u64 = ((k0 >> 16u32) & 255u32).to_u64()
+                            c0[d00] = c0[d00] + 1u32
+                            c1[d01] = c1[d01] + 1u32
+                            c2[d02] = c2[d02] + 1u32
+                            let d10: u64 = (k1 & 255u32).to_u64()
+                            let d11: u64 = ((k1 >> 8u32) & 255u32).to_u64()
+                            let d12: u64 = ((k1 >> 16u32) & 255u32).to_u64()
+                            c0[d10] = c0[d10] + 1u32
+                            c1[d11] = c1[d11] + 1u32
+                            c2[d12] = c2[d12] + 1u32
+                            let d20: u64 = (k2 & 255u32).to_u64()
+                            let d21: u64 = ((k2 >> 8u32) & 255u32).to_u64()
+                            let d22: u64 = ((k2 >> 16u32) & 255u32).to_u64()
+                            c0[d20] = c0[d20] + 1u32
+                            c1[d21] = c1[d21] + 1u32
+                            c2[d22] = c2[d22] + 1u32
+                            let d30: u64 = (k3 & 255u32).to_u64()
+                            let d31: u64 = ((k3 >> 8u32) & 255u32).to_u64()
+                            let d32: u64 = ((k3 >> 16u32) & 255u32).to_u64()
+                            c0[d30] = c0[d30] + 1u32
+                            c1[d31] = c1[d31] + 1u32
+                            c2[d32] = c2[d32] + 1u32
+                            t = t + 4u64
+                        }
+                        while t < m {
+                            let id: u32 = out_order[st + t]
+                            let id64: u64 = id.to_u64()
+                            let kv: u32 = if id64 < n { ks[id64] } else { 0u32 }
+                            buf0[t] = (kv.to_u64() << 32u64) | id64
+                            let d0: u64 = (kv & 255u32).to_u64()
+                            let d1: u64 = ((kv >> 8u32) & 255u32).to_u64()
+                            let d2: u64 = ((kv >> 16u32) & 255u32).to_u64()
+                            c0[d0] = c0[d0] + 1u32
+                            c1[d1] = c1[d1] + 1u32
+                            c2[d2] = c2[d2] + 1u32
+                            t = t + 1u64
+                        }
+                        radix_sort_bucket_u64_l1(
+                            m,
+                            mut buf0[0u64..1024u64], mut buf1[0u64..1024u64],
+                            mut c0[0u64..256u64], mut c1[0u64..256u64], mut c2[0u64..256u64],
+                            a0, a1, a2,
+                            mut out_order[st..en],
+                        )
+                    } else {
+                        let t: u64 = 0u64
+                        while t < m {
+                            let id: u32 = out_order[st + t]
+                            let id64: u64 = id.to_u64()
+                            let kv: u32 = if id64 < n { ks[id64] } else { 0u32 }
+                            buf0[t] = (kv.to_u64() << 32u64) | id64
+                            t = t + 1u64
+                        }
+                        radix_sort_bucket_u64_l1(
+                            m,
+                            mut buf0[0u64..1024u64], mut buf1[0u64..1024u64],
+                            mut c0[0u64..256u64], mut c1[0u64..256u64], mut c2[0u64..256u64],
+                            a0, a1, a2,
+                            mut out_order[st..en],
+                        )
+                    }
+                } else {
+                    radix_sort_large_sub(ks, mut out_order[st..en], mut scratch[st..en], 3u32)
+                }
+            }
+            bk = bk + 1u64
+        }
+        return 1i32
     }
 
-    if !in_out {
-        let j: u64 = 0u64
-        loop {
-            if j >= n { break }
-            out_order[j] = scratch[j]
-            j = j + 1u64
-        }
+    // Small N (< 256) or uniform top byte: initialize order and run fused LSD fallback.
+    let j: u64 = 0u64
+    while j < n {
+        out_order[j] = j.to_u32()
+        j = j + 1u64
     }
+    radix_sort_large_sub(ks, mut out_order[0u64..n], mut scratch[0u64..n], if top_active { 4u32 } else { 3u32 })
     1i32
 }
 

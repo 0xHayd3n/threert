@@ -39,12 +39,12 @@ SERIES = [
 ]
 
 WORKLOAD_IDS = [
-    ("frustum_cull", "Frustum Cull (10k × 400)", ["bloodWasm", "rustWasm", "assemblyScript", "rattleWasm", "pureJs", "threeJs"]),
+    ("frustum_cull", "Frustum Cull (10k × 400)", ["bloodWasm", "rustWasm", "rattleWasm", "assemblyScript", "pureJs", "threeJs"]),
     ("mat4_batch", "4×4 Matrix Batch (8k × 100)", ["bloodWasm", "rustWasm", "assemblyScript", "rattleWasm", "threeJs", "pureJs"]),
-    ("skin_palette", "64-Bone Skinning (×4,000)", ["bloodWasm", "rustWasm", "assemblyScript", "pureJs", "threeJs"]),
     ("bc3_decode", "BC3/DXT5 Decode (256² × 80)", ["bloodWasm", "assemblyScript", "rustWasm", "rattleWasm", "pureJs"]),
+    ("f32_to_f16", "Float32 → FP16 (262k × 80)", ["bloodWasm", "assemblyScript", "rustWasm", "threeJs", "pureJs"]),
+    ("radix_sort", "LSD Radix Sort (100k × 20)", ["bloodWasm", "rustWasm", "assemblyScript", "pureJs"]),
     ("particles_soa", "SoA Particles (50k × 200)", ["bloodWasm", "assemblyScript", "rustWasm", "pureJs"]),
-    ("nav_lazy_theta", "2D Lazy Theta* (128² × 80)", ["bloodWasm", "pureJs"]),
 ]
 
 by_id = {w["id"]: w for w in RESULTS["workloads"]}
@@ -102,8 +102,12 @@ def render_frame(frame_idx):
 
     # Header
     d.text((22, 16), "three.rt Head-to-Head Compute Throughput Race", fill=TEXT, font=F_TITLE)
+    top_badge = "Safe Blood WASM (0 unsafe) · 7/7 vs Rust"
+    tbw = int(d.textlength(top_badge, font=F_SMALL)) + 16
+    d.rounded_rectangle([W - 22 - tbw, 16, W - 22, 36], radius=7, fill=(18, 52, 54), outline=(56, 245, 215), width=1)
+    d.text((W - 22 - tbw + 8, 20), top_badge, fill=(130, 255, 236), font=F_SMALL)
     env = RESULTS["environment"]
-    sub = f"{env['cpu']} · Node {env['node']} · {env['rustc'].split('(')[0].strip()} · Three.js {env['three']}  (Speedup vs Pure JS — higher is faster)"
+    sub = f"{env['cpu']} · Node {env['node']} · {env['rustc'].split('(')[0].strip()} · Three.js {env['three']}  (Higher bar = faster)"
     d.text((22, 42), sub, fill=MUTED, font=F_SUB)
 
     # Legend pills
@@ -135,17 +139,26 @@ def render_frame(frame_idx):
         d.rounded_rectangle([cx, cy, cx + card_w, cy + card_h], radius=10, fill=CARD, outline=BORDER, width=1)
         d.text((cx + 12, cy + 8), title, fill=TEXT, font=F_LABEL)
 
-        # Speedup badge for Blood vs Pure JS (or Three.js where present)
+        # Speedup badge for Blood vs Rust WASM and Pure JS / Three.js
         vs_js = js_ms / blood_ms
-        badge = f"Blood {vs_js:.2f}× vs JS"
-        if wid == "frustum_cull" and timings.get("threeJs"):
-            badge = f"Blood {timings['threeJs']/blood_ms:.1f}× vs Three.js"
+        rust_ms = timings.get("rustWasm")
+        if rust_ms:
+            vs_rust = rust_ms / blood_ms
+            if wid == "frustum_cull" and timings.get("threeJs"):
+                badge = f"{vs_rust:.2f}× Rust · {timings['threeJs']/blood_ms:.1f}× Three"
+            else:
+                badge = f"{vs_rust:.2f}× Rust · {vs_js:.1f}× JS"
+        else:
+            badge = f"Blood {vs_js:.2f}× vs JS"
         bw = int(d.textlength(badge, font=F_SMALL)) + 12
         d.rounded_rectangle([cx + card_w - bw - 10, cy + 6, cx + card_w - 10, cy + 22], radius=6, fill=(18, 52, 54), outline=(56, 245, 215), width=1)
         d.text((cx + card_w - bw - 4, cy + 8), badge, fill=(130, 255, 236), font=F_SMALL)
 
         # Compute speedups normalized against pureJs (so Pure JS = 1.0x; bars grow proportional to throughput = 1/ms!)
-        entries = [(k, timings[k]) for k in keys if timings.get(k) is not None]
+        entries = sorted(
+            [(k, timings[k]) for k in keys if timings.get(k) is not None],
+            key=lambda kv: kv[1],
+        )
         max_thr = max(js_ms / ms for _, ms in entries)
 
         bar_top = cy + 28

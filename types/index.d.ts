@@ -3148,6 +3148,7 @@ export interface BloodEngineExports extends EngineMemory {
   blood_skin_eval_batch(worldPtr: number, worldLen: number, invPtr: number, invLen: number, boneCount: number, mapPtr: number, mapLen: number, paletteCount: number, bindPtr: number, bindLen: number, outPtr: number, outLen: number): number;
   blood_decode_bc(fmt: number, blocksPtr: number, blocksLen: number, width: number, height: number, outPtr: number, outLen: number): number;
   blood_mat4_mul_batch(unitsPtr: number, unitsLen: number, localsPtr: number, localsLen: number, jobsPtr: number, jobsLen: number, outPtr: number, outLen: number): number;
+  blood_mat4_mul_contig?(aPtr: number, aLen: number, bPtr: number, bLen: number, count: number, outPtr: number, outLen: number): number;
   blood_alo_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
   blood_alo_deinterleave(rawPtr: number, rawLen: number, nVerts: number, stride: number, flags: number, posPtr: number, posLen: number, nrmPtr: number, nrmLen: number, uvPtr: number, uvLen: number, tanPtr: number, tanLen: number, binPtr: number, binLen: number, colPtr: number, colLen: number, skinIdxPtr: number, skinIdxLen: number, skinWPtr: number, skinWLen: number): number;
   blood_supplied_worlds(planetCount: number, homeIdx: number, depotIdx: number, depotActive: number, availPtr: number, availLen: number, offsetsPtr: number, offsetsLen: number, targetsPtr: number, targetsLen: number, queuePtr: number, queueLen: number, outPtr: number, outLen: number): number;
