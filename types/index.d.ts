@@ -2830,9 +2830,11 @@ export class SoftBodyLattice extends XpbdSolver {
   index(x: number, y: number, z: number): number; syncGeometry(): this; dispose(): void;
 }
 
-/** Only the allocator and memory are required for an injected ABI fixture. */
-export interface EngineMemory {
+export interface WasmMemoryExports {
   memory: WebAssembly.Memory;
+}
+/** Minimal Rattle ABI for injected fixtures. Blood has a separate allocator. */
+export interface EngineMemory extends WasmMemoryExports {
   rattle_alloc(bytes: number): number;
   rattle_free(ptr: number, bytes: number): void;
 }
@@ -3135,48 +3137,67 @@ export class RattleSpatialQuery {
   queryBox(boxesSoa: Float32Array, boxCount: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, outHits: Uint32Array): number;
   dispose(): void;
 }
-export interface BloodEngineExports extends EngineMemory {
+/** Each Blood slice is passed as a byte pointer and an element count. */
+export interface BloodEngineExports extends WasmMemoryExports {
   blood_alloc(bytes: number, align: number): number;
   blood_free(ptr: number, bytes: number): void;
-  __wasm_call_ctors?(): void;
+  __wasm_call_ctors(): void;
+  __blood_last_trap_ptr(): number;
   blood_cull_spheres(planesPtr: number, planesLen: number, spheresPtr: number, spheresLen: number, outPtr: number, outLen: number): number;
   blood_cull_spheres_soa(planesPtr: number, planesLen: number, xsPtr: number, xsLen: number, ysPtr: number, ysLen: number, zsPtr: number, zsLen: number, rsPtr: number, rsLen: number, outPtr: number, outLen: number): number;
-  blood_cull_spheres_f64(planesPtr: number, planesLen: number, spheresPtr: number, spheresLen: number, outPtr: number, outLen: number): number;
+  blood_cull_spheres_f64(planesPtr: number, planesLen: number, spheresSoaPtr: number, spheresSoaLen: number, count: number, outBitsPtr: number, outBitsLen: number): number;
   blood_pack_instances_trs(planesPtr: number, planesLen: number, camPtr: number, camLen: number, trsPtr: number, trsLen: number, count: number, outMatsPtr: number, outMatsLen: number, outIdxPtr: number, outIdxLen: number, outLodPtr: number, outLodLen: number): number;
   blood_radix_sort_u32(keysPtr: number, keysLen: number, count: number, outOrderPtr: number, outOrderLen: number, scratchPtr: number, scratchLen: number): number;
   blood_pack_mat4_masked(srcPtr: number, srcLen: number, maskPtr: number, maskLen: number, count: number, dstPtr: number, dstLen: number, outIdxPtr: number, outIdxLen: number): number;
   blood_skin_eval_batch(worldPtr: number, worldLen: number, invPtr: number, invLen: number, boneCount: number, mapPtr: number, mapLen: number, paletteCount: number, bindPtr: number, bindLen: number, outPtr: number, outLen: number): number;
   blood_decode_bc(fmt: number, blocksPtr: number, blocksLen: number, width: number, height: number, outPtr: number, outLen: number): number;
   blood_mat4_mul_batch(unitsPtr: number, unitsLen: number, localsPtr: number, localsLen: number, jobsPtr: number, jobsLen: number, outPtr: number, outLen: number): number;
-  blood_mat4_mul_contig?(aPtr: number, aLen: number, bPtr: number, bLen: number, count: number, outPtr: number, outLen: number): number;
+  blood_mat4_mul_contig(aPtr: number, aLen: number, bPtr: number, bLen: number, count: number, outPtr: number, outLen: number): number;
   blood_alo_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
   blood_alo_deinterleave(rawPtr: number, rawLen: number, nVerts: number, stride: number, flags: number, posPtr: number, posLen: number, nrmPtr: number, nrmLen: number, uvPtr: number, uvLen: number, tanPtr: number, tanLen: number, binPtr: number, binLen: number, colPtr: number, colLen: number, skinIdxPtr: number, skinIdxLen: number, skinWPtr: number, skinWLen: number): number;
   blood_supplied_worlds(planetCount: number, homeIdx: number, depotIdx: number, depotActive: number, availPtr: number, availLen: number, offsetsPtr: number, offsetsLen: number, targetsPtr: number, targetsLen: number, queuePtr: number, queueLen: number, outPtr: number, outLen: number): number;
-  blood_orbit_step(curPlanet: number, curRecon: number, action: number, targetPlanet: number, flags: number, outPtr: number, outLen: number): number;
-  blood_pose_live(parentsPtr: number, parentsLen: number, localPtr: number, localLen: number, invPtr: number, invLen: number, boneCount: number, outWorldPtr: number, outWorldLen: number, outSkinPtr: number, outSkinLen: number): number;
-  blood_pose_blend(aPtr: number, aLen: number, bPtr: number, bLen: number, t: number, boneCount: number, outPtr: number, outLen: number): number;
-  blood_pose_gather(framesPtr: number, framesLen: number, boneCount: number, frameIdx: number, outPtr: number, outLen: number): number;
-  blood_pose_frame(framesPtr: number, framesLen: number, boneCount: number, f0: number, f1: number, frac: number, outPtr: number, outLen: number): number;
-  blood_grid_los(gridPtr: number, gridLen: number, w: number, h: number, x0: number, y0: number, x1: number, y1: number): number;
-  blood_jps_find_path(gridPtr: number, gridLen: number, w: number, h: number, sx: number, sy: number, gx: number, gy: number, workPtr: number, workLen: number, outPtr: number, outLen: number): number;
-  blood_lazy_theta_find_path(gridPtr: number, gridLen: number, w: number, h: number, sx: number, sy: number, gx: number, gy: number, workPtr: number, workLen: number, outPtr: number, outLen: number): number;
-  blood_f32_to_f16(srcPtr: number, srcLen: number, count: number, dstPtr: number, dstLen: number): number;
-  blood_f32_to_f16_cell(srcPtr: number, srcLen: number, count: number, dstPtr: number, dstLen: number, x: number, y: number, z: number, cell: number): number;
-  blood_particle_step_soa(posPtr: number, posLen: number, velPtr: number, velLen: number, agePtr: number, ageLen: number, paramsPtr: number, paramsLen: number, count: number, dt: number, drag: number, gx: number, gy: number, gz: number, outPtr: number, outLen: number): number;
+  blood_orbit_step(curPlanet: number, curRecon: number, action: number, targetPlanet: number, flags: number, outStatePtr: number, outStateLen: number): number;
+  blood_pose_live(parentsPtr: number, parentsLen: number, restInvPtr: number, restInvLen: number, orderPtr: number, orderLen: number,
+    trsPtr: number, trsLen: number, boneCount: number, outWorldPtr: number, outWorldLen: number, outSkinPtr: number, outSkinLen: number): number;
+  blood_pose_blend(srcAPtr: number, srcALen: number, srcBPtr: number, srcBLen: number, k: number, idxPtr: number, idxLen: number,
+    n: number, flagsPtr: number, flagsLen: number, xsPtr: number, xsLen: number, outPtr: number, outLen: number): number;
+  blood_pose_gather(srcPtr: number, srcLen: number, idxPtr: number, idxLen: number, n: number, outPtr: number, outLen: number): number;
+  blood_pose_frame(parentsPtr: number, parentsLen: number, restPtr: number, restLen: number, restInvPtr: number, restInvLen: number,
+    orderPtr: number, orderLen: number, recI32Ptr: number, recI32Len: number, recF32Ptr: number, recF32Len: number,
+    transU16Ptr: number, transU16Len: number, rotI16Ptr: number, rotI16Len: number, boneCount: number, frame: number,
+    outWorldPtr: number, outWorldLen: number, outSkinPtr: number, outSkinLen: number): number;
+  blood_grid_los(passPtr: number, passLen: number, n: number, cx0: number, cy0: number, cx1: number, cy1: number): number;
+  blood_jps_find_path(passPtr: number, passLen: number, n: number, sx: number, sy: number, gx: number, gy: number, maxExp: number,
+    gScorePtr: number, gScoreLen: number, parentPtr: number, parentLen: number, closedPtr: number, closedLen: number,
+    heapIdPtr: number, heapIdLen: number, heapFPtr: number, heapFLen: number, outXYPtr: number, outXYLen: number, outStatsPtr: number, outStatsLen: number): number;
+  blood_lazy_theta_find_path(passPtr: number, passLen: number, n: number, sx: number, sy: number, gx: number, gy: number, maxExp: number,
+    gScorePtr: number, gScoreLen: number, parentPtr: number, parentLen: number, closedPtr: number, closedLen: number,
+    heapIdPtr: number, heapIdLen: number, heapFPtr: number, heapFLen: number, outXYPtr: number, outXYLen: number, outStatsPtr: number, outStatsLen: number): number;
+  blood_f32_to_f16(srcBitsPtr: number, srcBitsLen: number, dstPtr: number, dstLen: number): number;
+  blood_f32_to_f16_cell(srcPtr: number, srcLen: number, dstPtr: number, dstLen: number): number;
+  blood_particle_step_soa(pxPtr: number, pxLen: number, pyPtr: number, pyLen: number, pzPtr: number, pzLen: number,
+    vxPtr: number, vxLen: number, vyPtr: number, vyLen: number, vzPtr: number, vzLen: number,
+    agePtr: number, ageLen: number, lifePtr: number, lifeLen: number, count: number, dt: number, dragMul: number,
+    gx: number, gy: number, gz: number, outAlivePtr: number, outAliveLen: number): number;
   blood_sky_generate_stars(count: number, seed: number, outPtr: number, outLen: number): number;
   blood_terrain_build_curved_grid(gridRes: number, outerRadius: number, planetRadius: number, altitude: number, vertsPtr: number, vertsLen: number, idxPtr: number, idxLen: number): number;
   blood_clouds_generate_shape_3d(size: number, seed: number, outPtr: number, outLen: number): number;
   blood_clouds_generate_detail_3d(size: number, seed: number, outPtr: number, outLen: number): number;
   blood_clouds_generate_curl_2d(size: number, seed: number, outPtr: number, outLen: number): number;
   blood_clouds_generate_weather_2d(size: number, seed: number, coverageBias: number, anvilBias: number, outPtr: number, outLen: number): number;
-  blood_sort_splats(xyzPtr: number, xyzLen: number, count: number, vx: number, vy: number, vz: number, vw: number, near: number, far: number, outPtr: number, outLen: number, workPtr: number, workLen: number): number;
+  blood_sort_splats(xyzPtr: number, xyzLen: number, count: number, vx: number, vy: number, vz: number, vw: number, near: number, far: number,
+    keysPtr: number, keysLen: number, tempPtr: number, tempLen: number, outOrderPtr: number, outOrderLen: number): number;
   blood_aabb_raycast_batch(boxesPtr: number, boxesLen: number, boxCount: number, raysPtr: number, raysLen: number, rayCount: number, outIdsPtr: number, outIdsLen: number, outTsPtr: number, outTsLen: number): number;
   blood_aabb_query_box(boxesPtr: number, boxesLen: number, boxCount: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, outPtr: number, outLen: number): number;
-  blood_state_hash(valsPtr: number, valsLen: number, count: number): number;
-  blood_lockstep_step(curTurn: number, curMask: number, curResyncs: number, curAuth: number, action: number, arg0: number, arg1: number, maxPlayers: number, outPtr: number, outLen: number): number;
-  blood_conquest_hyperlane_route(planetCount: number, startIdx: number, goalIdx: number, passPtr: number, passLen: number, offPtr: number, offLen: number, tgtPtr: number, tgtLen: number, workPtr: number, workLen: number, outPtr: number, outLen: number): number;
-  blood_conquest_production_step(credits: number, usedPop: number, maxPop: number, qLen: number, maxQ: number, heroMask: number, action: number, cost: number, popCost: number, heroBit: number, outPtr: number, outLen: number): number;
-  blood_conquest_autoresolve(aStr: number, dStr: number, aHull: number, dHull: number, terrainMod: number, outPtr: number, outLen: number): number;
+  blood_state_hash(worldTime: number, rngStatePtr: number, rngStateLen: number, playerCreditsPtr: number, playerCreditsLen: number,
+    playerIdsPtr: number, playerIdsLen: number, projCount: number, unitIdsPtr: number, unitIdsLen: number,
+    unitF64x5Ptr: number, unitF64x5Len: number, unitCount: number, outUnitHashesPtr: number, outUnitHashesLen: number): number;
+  blood_lockstep_step(op: number, arg1: number, arg2: number, statePtr: number, stateLen: number): number;
+  blood_conquest_hyperlane_route(planetCount: number, src: number, dst: number, allowedPtr: number, allowedLen: number,
+    adjOffsetsPtr: number, adjOffsetsLen: number, adjTargetsPtr: number, adjTargetsLen: number, queuePtr: number, queueLen: number,
+    parentPtr: number, parentLen: number, outPathPtr: number, outPathLen: number): number;
+  blood_conquest_production_step(op: number, arg1: number, arg2: number, arg3: number, statePtr: number, stateLen: number): number;
+  blood_conquest_autoresolve(attPower: number, defPower: number, stationBonus: number, seed: number, outResPtr: number, outResLen: number): number;
   blood_ala_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
   blood_ted_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
   blood_meg_inspect(bytesPtr: number, bytesLen: number, statsPtr: number, statsLen: number): number;
@@ -3191,7 +3212,8 @@ export interface BloodEngineExports extends EngineMemory {
   blood_terrain_strike_batch(hPtr: number, hLen: number, w: number, h: number, stride: number, cell: number, segsPtr: number, segsLen: number, count: number, outPtr: number, outLen: number): number;
   blood_bpack_validate(bytesPtr: number, bytesLen: number, outHeaderPtr: number, outHeaderLen: number): number;
   blood_bpack_lookup_path(bytesPtr: number, bytesLen: number, pathPtr: number, pathLen: number, outEntryPtr: number, outEntryLen: number): number;
-  blood_bpack_batch_exists(bytesPtr: number, bytesLen: number, pathsPtr: number, pathsLen: number, count: number, outFlagsPtr: number, outFlagsLen: number): number;
+  blood_bpack_batch_exists(bytesPtr: number, bytesLen: number, pathsPtr: number, pathsLen: number, offsetsPtr: number, offsetsLen: number,
+    lensPtr: number, lensLen: number, count: number, outStatusPtr: number, outStatusLen: number): number;
   blood_alo_strip_positions(aloPtr: number, aloLen: number, outPtr: number, outLen: number): number;
   blood_atmo_generate_luts(planetId: number, paramsPtr: number, paramsLen: number, dimsPtr: number, dimsLen: number, outTransPtr: number, outTransLen: number, outIrrPtr: number, outIrrLen: number, outScatPtr: number, outScatLen: number): number;
   blood_ai_bake_threat_grid(unitsPtr: number, unitsLen: number, count: number, cols: number, rows: number, l1Ptr: number, l1Len: number, l2Ptr: number, l2Len: number, l3Ptr: number, l3Len: number, ltotPtr: number, ltotLen: number): number;
@@ -3200,7 +3222,7 @@ export interface BloodEngineExports extends EngineMemory {
   blood_bolt_build_strand(endpointsPtr: number, endpointsLen: number, dispPtr: number, dispLen: number, seed: number, outPtr: number, outLen: number): number;
   blood_particle_step_emitter_soa(posLifePtr: number, posLifeLen: number, velRotPtr: number, velRotLen: number, auxPtr: number, auxLen: number, paramsPtr: number, paramsLen: number, rotTrackPtr: number, rotTrackLen: number, count: number, cap: number): number;
   blood_space_path_search(pPtr: number, pLen: number, stillF64Ptr: number, stillF64Len: number, stillI32Ptr: number, stillI32Len: number, trackF32Ptr: number, trackF32Len: number, trackF64Ptr: number, trackF64Len: number, trackI32Ptr: number, trackI32Len: number, nodesF64Ptr: number, nodesF64Len: number, nodesI32Ptr: number, nodesI32Len: number, hashI32Ptr: number, hashI32Len: number, hashF64Ptr: number, hashF64Len: number): number;
-  blood_orca_batch(agentsPtr: number, agentsLen: number, count: number, paramsPtr: number, paramsLen: number, outPtr: number, outLen: number): number;
+  blood_orca_batch(agentsPtr: number, agentsLen: number, count: number, paramsPtr: number, paramsLen: number, outVelPtr: number, outVelLen: number): number;
   blood_land_crowd_step(agentsPtr: number, agentsLen: number, count: number, hazardsPtr: number, hazardsLen: number, hazardCount: number, paramsPtr: number, paramsLen: number, outPtr: number, outLen: number): number;
   blood_finish_atlas_filter(pxPtr: number, pxLen: number, size: number, outPtr: number, outLen: number): number;
   blood_surface_relief_sun(hPtr: number, hLen: number, stride: number, width: number, height: number, sunDirPtr: number, sunDirLen: number, outPtr: number, outLen: number): number;
@@ -3218,19 +3240,28 @@ export interface BloodEngineExports extends EngineMemory {
   blood_nav_find_nearest(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, px: number, py: number, pz: number, outPtPtr: number, outPtLen: number): number;
   blood_nav_step_crowd(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, agentsPtr: number, agentsLen: number, agentCount: number, dt: number): number;
 }
-export interface EngineOptions { required?: boolean; blood?: boolean | RequestInfo | URL | WebAssembly.Module | BloodEngineExports | null; bloodOnly?: boolean }
+type BloodSource = RequestInfo | URL | WebAssembly.Module | BloodEngineExports | WebAssembly.Exports;
+export interface EngineOptions {
+  required?: boolean;
+  blood?: boolean | BloodSource | null;
+  bloodOnly?: boolean;
+  mode?: 'blood' | 'auto' | 'compat';
+}
+type BloodMode = EngineOptions & ({ mode: 'blood' } | { bloodOnly: true });
+type RattleMode = EngineOptions & { mode?: 'auto' | 'compat'; bloodOnly?: false };
+type EngineSource = RequestInfo | URL | WebAssembly.Exports | EngineMemory | BloodEngineExports;
 /** null detaches the Blood WASM accelerator. Omit the URL to load the bundled SIMD128 module. */
 export function initBloodEngine(url: null, options?: { required?: boolean }): Promise<null>;
-export function initBloodEngine(mod: WebAssembly.Module, options: { required: true }): Promise<BloodEngineExports>;
-export function initBloodEngine(mod: WebAssembly.Module, options?: { required?: boolean }): Promise<BloodEngineExports | null>;
-export function initBloodEngine<T extends EngineMemory>(exports: T, options: { required: true }): Promise<T>;
-export function initBloodEngine<T extends EngineMemory>(exports: T, options?: { required?: boolean }): Promise<T | null>;
-export function initBloodEngine(url: RequestInfo | URL | undefined, options: { required: true }): Promise<BloodEngineExports>;
-export function initBloodEngine(url?: RequestInfo | URL | null, options?: { required?: boolean }): Promise<BloodEngineExports | null>;
+export function initBloodEngine<T extends BloodEngineExports>(exports: T, options: { required: true }): Promise<T>;
+export function initBloodEngine<T extends BloodEngineExports>(exports: T, options?: { required?: boolean }): Promise<T | null>;
+export function initBloodEngine(source: BloodSource | undefined, options: { required: true }): Promise<BloodEngineExports>;
+export function initBloodEngine(source?: BloodSource | null, options?: { required?: boolean }): Promise<BloodEngineExports | null>;
 /** null detaches the engine. Omit the URL to resolve the bundled binary relative to this module. */
 export function initRattleEngine(url: null, options?: EngineOptions): Promise<null>;
-export function initRattleEngine<T extends EngineMemory>(exports: T, options: { required: true }): Promise<T>;
-export function initRattleEngine<T extends EngineMemory>(exports: T, options?: { required?: boolean; blood?: EngineOptions['blood']; bloodOnly?: boolean }): Promise<T | null>;
-export function initRattleEngine(url: RequestInfo | URL | undefined, options: { required: true; bloodOnly: true; blood?: EngineOptions['blood'] }): Promise<BloodEngineExports | EngineExports>;
-export function initRattleEngine(url: RequestInfo | URL | undefined, options: { required: true; blood?: EngineOptions['blood']; bloodOnly?: false }): Promise<EngineExports>;
-export function initRattleEngine(url?: RequestInfo | URL | null, options?: EngineOptions): Promise<EngineExports | BloodEngineExports | null>;
+export function initRattleEngine(source: EngineSource | undefined, options: BloodMode & { required: true }): Promise<BloodEngineExports>;
+export function initRattleEngine(source: EngineSource | undefined, options: BloodMode): Promise<BloodEngineExports | null>;
+export function initRattleEngine<T extends EngineMemory>(exports: T, options: RattleMode & { required: true }): Promise<T>;
+export function initRattleEngine<T extends EngineMemory>(exports: T, options?: RattleMode): Promise<T | null>;
+export function initRattleEngine(url: RequestInfo | URL | WebAssembly.Exports | undefined, options: RattleMode & { required: true }): Promise<EngineExports>;
+export function initRattleEngine(url?: RequestInfo | URL | WebAssembly.Exports | null, options?: RattleMode): Promise<EngineExports | null>;
+export function initRattleEngine(source?: EngineSource | null, options?: EngineOptions): Promise<EngineExports | BloodEngineExports | null>;

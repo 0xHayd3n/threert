@@ -2,28 +2,32 @@
 // Distance Transform (Felzenszwalb-Huttenlocher) with zero-dependency JS fallbacks (`three-rattle/grid-nav`).
 import { bloodEngine, bloodScratch } from './engine_abi.mjs';
 
+const f32 = Math.fround;
+const distance = (dx, dy) => f32(Math.sqrt(f32(f32(dx * dx) + f32(dy * dy))));
+
+// Match grid_los_impl's sampling and float32 cell-boundary decisions. Ordinary
+// Bresenham can visit different cells, making an otherwise valid path fail LOS.
 function jsGridLos(pass, n, x0, y0, x1, y1) {
-  let cx = x0 | 0, cy = y0 | 0;
-  const tx = x1 | 0, ty = y1 | 0;
-  const dx = Math.abs(tx - cx), dy = Math.abs(ty - cy);
-  const sx = cx < tx ? 1 : -1, sy = cy < ty ? 1 : -1;
-  let err = dx - dy;
-  while (true) {
-    if (cx < 0 || cy < 0 || cx >= n || cy >= n || !pass[cy * n + cx]) return false;
-    if (cx === tx && cy === ty) return true;
-    const e2 = err * 2;
-    const stepX = e2 > -dy;
-    const stepY = e2 < dx;
-    if (stepX && stepY) {
-      if (!pass[cy * n + (cx + sx)] || !pass[(cy + sy) * n + cx]) return false;
-    }
-    if (stepX) { err -= dy; cx += sx; }
-    if (stepY) { err += dx; cy += sy; }
+  const sx = x0 | 0, sy = y0 | 0, tx = x1 | 0, ty = y1 | 0;
+  if (sx < 0 || sy < 0 || tx < 0 || ty < 0 || sx >= n || sy >= n || tx >= n || ty >= n) return false;
+  if (!pass[sy * n + sx]) return false;
+  const dx = tx - sx, dy = ty - sy;
+  const steps = Math.max(2, Math.floor(f32(f32(distance(dx, dy) * 2.25) + f32(0.999999))));
+  const inv = f32(1 / steps);
+  let px = sx, py = sy;
+  for (let i = 1; i <= steps; i++) {
+    const t = f32(i * inv);
+    const x = Math.floor(f32(f32(sx + f32(dx * t)) + 0.5));
+    const y = Math.floor(f32(f32(sy + f32(dy * t)) + 0.5));
+    if (!pass[y * n + x]) return false;
+    if (x !== px && y !== py && (!pass[y * n + px] || !pass[py * n + x])) return false;
+    px = x; py = y;
   }
+  return true;
 }
 
 /**
- * Supercover Bresenham line-of-sight check on an `n x n` passability grid (`passable[i] !== 0`).
+ * Supercover line-of-sight check on an `n x n` passability grid (`passable[i] !== 0`).
  */
 export function hasGridLineOfSight(passable, size, x0, y0, x1, y1) {
   const n = size | 0;
@@ -44,6 +48,7 @@ function jsAStar2D(pass, n, sx, sy, gx, gy, maxExp, anyAngle) {
   if (sx < 0 || sy < 0 || gx < 0 || gy < 0 || sx >= n || sy >= n || gx >= n || gy >= n) return null;
   if (!pass[sy * n + sx] || !pass[gy * n + gx]) return null;
   if (sx === gx && sy === gy) return [{ x: sx, y: sy }];
+  if (anyAngle && jsGridLos(pass, n, sx, sy, gx, gy)) return [{ x: sx, y: sy }, { x: gx, y: gy }];
   const total = n * n;
   const gScore = new Float32Array(total).fill(Infinity);
   const parent = new Int32Array(total).fill(-1);
@@ -53,7 +58,7 @@ function jsAStar2D(pass, n, sx, sy, gx, gy, maxExp, anyAngle) {
   gScore[startId] = 0;
   parent[startId] = startId;
   const heapId = [startId];
-  const heapF = [Math.hypot(gx - sx, gy - sy)];
+  const heapF = [distance(gx - sx, gy - sy)];
   const push = (id, f) => {
     let i = heapId.length;
     heapId.push(id); heapF.push(f);
@@ -71,23 +76,39 @@ function jsAStar2D(pass, n, sx, sy, gx, gy, maxExp, anyAngle) {
     if (heapId.length) {
       let i = 0;
       const len = heapId.length;
-      while (true) {
-        let l = (i << 1) + 1, r = l + 1, sm = i;
-        if (l < len && heapF[l] < heapF[sm]) sm = l;
-        if (r < len && heapF[r] < heapF[sm]) sm = r;
-        if (sm === i) break;
-        heapId[i] = heapId[sm]; heapF[i] = heapF[sm];
-        i = sm;
+      while (i < (len >> 1)) {
+        let child = (i << 1) + 1;
+        if (child + 1 < len && heapF[child + 1] < heapF[child]) child++;
+        if (lastF <= heapF[child]) break;
+        heapId[i] = heapId[child]; heapF[i] = heapF[child];
+        i = child;
       }
       heapId[i] = lastId; heapF[i] = lastF;
     }
     return id;
   };
   const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  const canStep = (x, y, nx, ny) => nx >= 0 && ny >= 0 && nx < n && ny < n && pass[ny * n + nx]
+    && (x === nx || y === ny || (pass[y * n + nx] && pass[ny * n + x]));
   let expanded = 0;
   while (heapId.length && expanded < maxExp) {
     const cur = pop();
     if (closed[cur]) continue;
+    const cx = cur % n, cy = (cur / n) | 0, par = parent[cur];
+    // Lazy Theta* assumes LOS on expansion. Validate that edge when popped,
+    // including at the goal, before any further node can inherit it.
+    if (anyAngle && cur !== startId && !jsGridLos(pass, n, par % n, (par / n) | 0, cx, cy)) {
+      let best = Infinity, bestParent = -1;
+      for (let d = 0; d < 8; d++) {
+        const nx = cx + DIRS[d][0], ny = cy + DIRS[d][1], id = ny * n + nx;
+        if (!closed[id] || !canStep(cx, cy, nx, ny)) continue;
+        const cost = f32(gScore[id] + (d < 4 ? 1 : f32(Math.SQRT2)));
+        if (cost < best) { best = cost; bestParent = id; }
+      }
+      if (bestParent < 0) continue;
+      gScore[cur] = best;
+      parent[cur] = bestParent;
+    }
     closed[cur] = 1;
     expanded++;
     if (cur === goalId) {
@@ -101,23 +122,20 @@ function jsAStar2D(pass, n, sx, sy, gx, gy, maxExp, anyAngle) {
       pts.reverse();
       return pts;
     }
-    const cx = cur % n, cy = (cur / n) | 0;
-    const pCur = parent[cur];
-    const pEff = anyAngle && pCur >= 0 && jsGridLos(pass, n, pCur % n, (pCur / n) | 0, cx, cy) ? pCur : cur;
+    const pEff = anyAngle ? parent[cur] : cur;
     const pex = pEff % n, pey = (pEff / n) | 0;
     const pg = gScore[pEff];
     for (let d = 0; d < 8; d++) {
       const dx = DIRS[d][0], dy = DIRS[d][1];
       const nx = cx + dx, ny = cy + dy;
-      if (nx < 0 || ny < 0 || nx >= n || ny >= n || !pass[ny * n + nx]) continue;
-      if (dx && dy && (!pass[cy * n + nx] || !pass[ny * n + cx])) continue;
+      if (!canStep(cx, cy, nx, ny)) continue;
       const nid = ny * n + nx;
       if (closed[nid]) continue;
-      const ng = anyAngle ? pg + Math.hypot(nx - pex, ny - pey) : gScore[cur] + (dx && dy ? Math.SQRT2 : 1);
-      if (ng + 1e-5 < gScore[nid]) {
+      const ng = f32(pg + distance(nx - pex, ny - pey));
+      if (f32(ng + f32(1e-5)) < gScore[nid]) {
         gScore[nid] = ng;
-        parent[nid] = anyAngle ? pEff : cur;
-        push(nid, ng + Math.hypot(gx - nx, gy - ny));
+        parent[nid] = pEff;
+        push(nid, f32(ng + distance(gx - nx, gy - ny)));
       }
     }
   }

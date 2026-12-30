@@ -1,7 +1,7 @@
 // GPU Compute HDR PMREM Prefilter (GGX importance sampling across cube-face seams)
 // and GPU Compute HDR 6-Face Solid-Angle Irradiance + Brightest-Tile Reduction.
 // Eliminates LDR rgba8unorm clamping and CPU pixel-readback stalls on WebGPU probes.
-import * as THREE from './threejs_shim.mjs';
+import { WebGLRenderTarget, HalfFloatType, LinearFilter } from './render_resources.mjs';
 
 export const PMREM_SAMPLES = 64;
 
@@ -186,9 +186,33 @@ fn main() {
 }
 `;
 
+function probeBackend(renderer) {
+  return renderer?.impl ?? renderer?._backend ?? (typeof renderer?.backend === 'object' ? renderer.backend : renderer);
+}
+
+function probeSource(device, renderer, srcTarget, size) {
+  if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('Expected a positive HDR face size');
+  const backend = probeBackend(renderer);
+  const owner = backend?.device ?? (backend?.createTexture ? backend : null);
+  const targets = backend?.targets;
+  if (backend?.isDisposed || backend?.isContextLost || (owner && owner !== device)) {
+    throw new Error('HDR probe requires the same live WebGPU device as the renderer');
+  }
+  if (!srcTarget || srcTarget.isDisposed) throw new Error('Missing or disposed WebGPU HDR source');
+  // A raw device can consume a native texture, but cannot resolve a renderer's
+  // logical target. Never allocate a second, empty copy of a captured strip.
+  const raw = srcTarget.colors?.[0]?.texture ?? srcTarget.texture?.gpuTexture ?? srcTarget.gpuTexture ?? srcTarget.texture ?? srcTarget;
+  const texture = raw.createView ? raw : targets?.target?.(srcTarget, 0, 0)?.colors?.[0]?.texture;
+  if (typeof texture?.createView !== 'function' || (!targets?.target && !owner)) {
+    throw new Error('HDR probe requires an initialized WebGPU renderer or a GPUDevice and source GPUTexture');
+  }
+  return { targets, srcView: texture.createView({ dimension: '2d', mipLevelCount: 1, arrayLayerCount: 1 }) };
+}
+
 export class GpuHdrProbeSystem {
   constructor(device) {
-    this.device = device;
+    const backend = probeBackend(device);
+    this.device = backend?.device ?? backend;
     this.enabled = false;
     this.disposed = false;
     this.init();
@@ -244,48 +268,50 @@ export class GpuHdrProbeSystem {
     if (!this.enabled || this.disposed) return null;
     const d = this.device;
     const atlasW = size * 6, atlasH = size * 3;
-    const outTarget = new THREE.WebGLRenderTarget(atlasW, atlasH, {
-      depthBuffer: false,
-      generateMipmaps: false,
-      format: 'rgba16float',
-      type: THREE.HalfFloatType,
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter
+    if (!Number.isInteger(samples) || samples < 1 || samples > 0xffffffff) throw new RangeError('Invalid HDR sample count');
+    const { targets, srcView } = probeSource(d, renderer, srcTarget, size);
+    const outTarget = new WebGLRenderTarget(atlasW, atlasH, {
+      depthBuffer: false, generateMipmaps: false, format: 'rgba16float',
+      type: HalfFloatType, minFilter: LinearFilter, magFilter: LinearFilter
     });
-    // Ensure both targets exist on the GPU device via 3RT target cache.
-    const srcGpu = renderer.engine.targets.target(renderer.bridge.target(srcTarget));
-    const dstGpu = renderer.engine.targets.target(renderer.bridge.target(outTarget));
-    const srcView = srcGpu.colors[0].texture.createView();
-    const scratch = d.createTexture({
-      label: 'gpu-pmrem-scratch',
-      size: [atlasW, atlasH, 1],
-      format: 'rgba16float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC
-    });
-    const scratchView = scratch.createView();
-    this.u32[0] = size; this.u32[1] = samples; this.u32[2] = 0; this.u32[3] = 0;
-    d.queue.writeBuffer(this.pmremUniform, 0, this.u32);
-    const bg = d.createBindGroup({
-      layout: this.pmremBGL,
-      entries: [
-        { binding: 0, resource: { buffer: this.pmremUniform } },
-        { binding: 1, resource: srcView },
-        { binding: 2, resource: scratchView }
-      ]
-    });
-    const enc = d.createCommandEncoder({ label: 'gpu-pmrem-enc' });
-    const pass = enc.beginComputePass({ label: 'gpu-pmrem-filter' });
-    pass.setPipeline(this.pmremPipe);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(atlasW / 8), Math.ceil(atlasH / 8));
-    pass.end();
-    enc.copyTextureToTexture({ texture: scratch }, { texture: dstGpu.colors[0].texture }, [atlasW, atlasH, 1]);
-    d.queue.submit([enc.finish()]);
-    scratch.destroy();
-    // Mark the translated output texture initialized so renderer.sampled() binds it immediately.
-    const rtTex = renderer.bridge.target(outTarget).texture;
-    renderer.initialized?.set(rtTex, rtTex.version);
-    return outTarget;
+    let scratch;
+    try {
+      // Resolving through the backend also registers the sampled view for later draws.
+      const dst = targets?.target?.(outTarget, 0, 0)?.colors?.[0]?.texture;
+      if (targets && !dst) throw new Error('WebGPU HDR target has no color attachment');
+      scratch = d.createTexture({
+        label: 'gpu-pmrem-scratch', size: [atlasW, atlasH, 1], format: 'rgba16float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | (dst ? 0 : GPUTextureUsage.TEXTURE_BINDING)
+      });
+      this.u32[0] = size; this.u32[1] = samples; this.u32[2] = 0; this.u32[3] = 0;
+      d.queue.writeBuffer(this.pmremUniform, 0, this.u32);
+      const bg = d.createBindGroup({
+        layout: this.pmremBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.pmremUniform } },
+          { binding: 1, resource: srcView },
+          { binding: 2, resource: scratch.createView() }
+        ]
+      });
+      const enc = d.createCommandEncoder({ label: 'gpu-pmrem-enc' });
+      const pass = enc.beginComputePass({ label: 'gpu-pmrem-filter' });
+      pass.setPipeline(this.pmremPipe);
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(Math.ceil(atlasW / 8), Math.ceil(atlasH / 8));
+      pass.end();
+      if (dst) enc.copyTextureToTexture({ texture: scratch }, { texture: dst }, [atlasW, atlasH, 1]);
+      d.queue.submit([enc.finish()]);
+      if (!dst) {
+        // With a raw device there is no renderer cache. Transfer ownership to the result.
+        const texture = outTarget.texture.gpuTexture = scratch;
+        outTarget.texture.onDispose(d, () => texture.destroy());
+        scratch = null;
+      }
+      return outTarget;
+    } catch (error) {
+      outTarget.dispose();
+      throw error;
+    } finally { scratch?.destroy(); }
   }
 
   // Compute 24-float linear HDR irradiance + brightest-tile probe directly on the GPU
@@ -293,9 +319,7 @@ export class GpuHdrProbeSystem {
   async measureHdrFaces(renderer, srcTarget, size) {
     if (!this.enabled || this.disposed) return null;
     const d = this.device;
-    const srcGpu = renderer.engine.targets.target(renderer.bridge.target(srcTarget));
-    const srcView = srcGpu.colors[0].texture.createView();
-    const readback = d.createBuffer({ label: 'gpu-irrad-read', size: 96, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const { srcView } = probeSource(d, renderer, srcTarget, size);
     this.u32[0] = size; this.u32[1] = Math.max(1, Math.floor(size / 4)); this.u32[2] = 0; this.u32[3] = 0;
     d.queue.writeBuffer(this.irradUniform, 0, this.u32);
     const bg = d.createBindGroup({
@@ -306,6 +330,7 @@ export class GpuHdrProbeSystem {
         { binding: 2, resource: { buffer: this.irradOut } }
       ]
     });
+    const readback = d.createBuffer({ label: 'gpu-irrad-read', size: 96, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     try {
       const enc = d.createCommandEncoder({ label: 'gpu-irrad-enc' });
       const pass = enc.beginComputePass({ label: 'gpu-irrad-reduce' });

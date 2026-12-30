@@ -1002,6 +1002,62 @@ test "phase_c_f16_packers_and_particle_step_zero_alloc" {
     assert px[0u64] == 1.0f32 && py[0u64] == 9.5f32 && px[4u64] == 3.0f32
 }
 
+test "soa_reverse_parent_chain_and_cycle" {
+    let parents: Vec<i32> = [1i32, 2i32, -1i32]
+    let alive: Vec<u8> = [1u8; 3].to_vec()
+    let trs: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32,
+    ]
+    let radii: Vec<f32> = [1.0f32; 3].to_vec()
+    let ids: Vec<u32> = [0u32; 3].to_vec()
+    let colors: Vec<f32> = [1.0f32; 12].to_vec()
+    let planes: Vec<f32> = [0.0f32; 24].to_vec()
+    let world: Vec<f32> = [0.0f32; 48].to_vec()
+    let boxes: Vec<f32> = [0.0f32; 18].to_vec()
+    let vis: Vec<u32> = [0u32; 3].to_vec()
+    let inst: Vec<f32> = [0.0f32; 60].to_vec()
+    let cmds: Vec<u32> = [0u32; 5].to_vec()
+    let counts: Vec<u32> = [0u32; 2].to_vec()
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        // A malformed back edge must terminate, treating the unresolved parent as a root.
+        if pass == 1u64 { parents[2u64] = 0i32 }
+        let rc: i32 = soa_update_and_cull_impl(
+            parents.view_of(), alive.view_of(), alive.view_of(), trs.view_of(), radii.view_of(),
+            ids.view_of(), ids.view_of(), colors.view_of(), 3u32, planes.view_of(), ids.view_of(), 0u32,
+            mut world.slice_mut(0u64, 48u64), mut boxes.slice_mut(0u64, 18u64), mut vis.slice_mut(0u64, 3u64),
+            mut inst.slice_mut(0u64, 60u64), mut cmds.slice_mut(0u64, 5u64), mut counts.slice_mut(0u64, 2u64),
+        )
+        assert rc == 3i32
+        assert world[12u64] == 12.0f32 && world[13u64] == 9.0f32
+        assert boxes[0u64] == 8.0f32 && vis[0u64] == 0u32
+        pass = pass + 1u64
+    }
+}
+
+test "inverted_aabbs_are_empty_in_simd_and_tail" {
+    // Each slot is inverted on at least one axis. The ray crosses the normalized boxes.
+    let boxes: Vec<f32> = [
+         1.0f32, -1.0f32, -1.0f32,  1.0f32, -1.0f32,
+        -1.0f32,  1.0f32, -1.0f32,  1.0f32,  1.0f32,
+        -1.0f32, -1.0f32,  1.0f32,  1.0f32, -1.0f32,
+        -1.0f32,  1.0f32,  1.0f32, -1.0f32,  1.0f32,
+         1.0f32, -1.0f32,  1.0f32, -1.0f32, -1.0f32,
+         1.0f32,  1.0f32, -1.0f32, -1.0f32,  1.0f32,
+    ]
+    let ray: Vec<f32> = [0.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, -1.0f32, 10.0f32]
+    let ids: Vec<i32> = [0i32; 1].to_vec()
+    let ts: Vec<f32> = [0.0f32; 1].to_vec()
+    let hits: Vec<u32> = [0u32; 5].to_vec()
+    assert aabb_raycast_batch_impl(boxes.view_of(), 5u32, ray.view_of(), 1u32,
+        mut ids.slice_mut(0u64, 1u64), mut ts.slice_mut(0u64, 1u64)) == 0i32
+    assert ids[0u64] == -1i32 && ts[0u64] == -1.0f32
+    assert aabb_query_box_impl(boxes.view_of(), 5u32, -2.0f32, -2.0f32, -2.0f32,
+        2.0f32, 2.0f32, 2.0f32, mut hits.slice_mut(0u64, 5u64)) == 0i32
+}
+
 @budget(max_heap_allocs: 0)
 priv fn run_phase_d_spatial_zero_alloc(
     centers: [f32], mut keys: [u32], mut temp: [u32], mut order: [u32],

@@ -140,6 +140,7 @@ export class RattleSoaScene {
       this._instLen = 0;
       this._cmdLen = 0;
       this._qbvhBuilt = false;
+      this._boxCount = 0; // SoA stride of the last update, independent of later spawns.
       this._qbvhHitsLen = 0;
       this._slab = { ptr: 0, bytes: 0, off: null };
       this._planes = new ScratchPool(bw);
@@ -242,6 +243,16 @@ export class RattleSoaScene {
       const alive = new Uint8Array(w.memory.buffer, this._slab.ptr + this._slab.off.alive, this._cap);
       if (!alive[idx]) return false;
       alive[idx] = 0;
+      // Invalidate immediately, even before the next updateAndCull, and detach
+      // children before another entity can reuse this slot.
+      const { ptr, off } = this._slab, buf = w.memory.buffer;
+      if (idx < this._boxCount) {
+        const boxes = new Float32Array(buf, ptr + off.boxesSoa, this._boxCount * 6);
+        boxes[idx] = Infinity;
+        boxes[3 * this._boxCount + idx] = -Infinity;
+      }
+      const parents = new Int32Array(buf, ptr + off.parents, this._count);
+      for (let i = 0; i < parents.length; i++) if (parents[i] === idx) parents[i] = -1;
       this._freeList.push(idx);
       return true;
     }
@@ -253,8 +264,14 @@ export class RattleSoaScene {
       const idx = index >>> 0;
       if (idx >= this._count) return false;
       const buf = w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
-      if (!new Uint8Array(buf, base + off.alive, this._cap)[idx]) return false;
-      new Int32Array(buf, base + off.parents, this._cap)[idx] = parent < 0 ? -1 : parent | 0;
+      const alive = new Uint8Array(buf, base + off.alive, this._count);
+      const parents = new Int32Array(buf, base + off.parents, this._count);
+      if (!alive[idx]) return false;
+      const next = parent < 0 ? -1 : parent | 0;
+      for (let p = next, depth = 0; p >= 0; p = parents[p]) {
+        if (!alive[p] || p === idx || ++depth > this._count) return false;
+      }
+      parents[idx] = next;
       return true;
     }
     const p = parent < 0 ? NO_PARENT : parent >>> 0;
@@ -442,6 +459,7 @@ export class RattleSoaScene {
       );
       if (visible < 0) throw new Error('SoA update and cull failed');
       const counts = new Uint32Array(w.memory.buffer, base + off.outCounts, 2);
+      this._boxCount = n;
       this._visLen = visible;
       this._instLen = counts[0];
       this._cmdLen = counts[1];
@@ -512,13 +530,13 @@ export class RattleSoaScene {
     const [ox, oy, oz] = readVec3(origin);
     const [dx, dy, dz] = readVec3(direction);
     if (this._isBlood) {
-      if (!this._count) return null;
+      if (!this._boxCount) return null;
       const ptr = this._scratch.ensure(48);
       const buf = w.memory.buffer;
       const rArr = new Float32Array(buf, ptr, 7);
       rArr[0] = ox; rArr[1] = oy; rArr[2] = oz; rArr[3] = dx; rArr[4] = dy; rArr[5] = dz; rArr[6] = 0;
       const hits = w.blood_aabb_raycast_batch(
-        this._slab.ptr + this._slab.off.boxesSoa, this._count * 6, this._count,
+        this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
         ptr, 7, 1, ptr + 32, 1, ptr + 36, 1
       );
       if (hits <= 0) return null;
@@ -554,7 +572,7 @@ export class RattleSoaScene {
         dst[di + 6] = 0;
       }
       const hitCount = w.blood_aabb_raycast_batch(
-        this._slab.ptr + this._slab.off.boxesSoa, this._count * 6, this._count,
+        this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
         raysPtr, count * 7, count, idsPtr, count, distPtr, count
       );
       if (hitCount < 0) throw new Error('SoA QBVH batch raycast failed');
@@ -580,9 +598,9 @@ export class RattleSoaScene {
     const [minX, minY, minZ] = readVec3(minOrBox?.min ?? minOrBox);
     const [maxX, maxY, maxZ] = readVec3(max ?? minOrBox?.max);
     if (this._isBlood) {
-      if (!this._count) { this._qbvhHitsLen = 0; return EMPTY_U32; }
+      if (!this._boxCount) { this._qbvhHitsLen = 0; return EMPTY_U32; }
       const count = w.blood_aabb_query_box(
-        this._slab.ptr + this._slab.off.boxesSoa, this._count * 6, this._count,
+        this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
         minX, minY, minZ, maxX, maxY, maxZ,
         this._slab.ptr + this._slab.off.qbvhHits, this._cap
       );
@@ -660,6 +678,7 @@ export class RattleSphereCuller {
       this._resPool?.release();
       this._resPool = new ScratchPool(w);
       this._resEngine = w;
+      this._resSpheresPtr = 0;
       this._resCap = 0;
       this._resBuf = null;
     }
@@ -690,13 +709,14 @@ export class RattleSphereCuller {
   setSpheres(spheres, count = Math.floor(spheres.length / 4)) {
     if (this.isDisposed) throw new Error('RattleSphereCuller is disposed');
     const n = count | 0;
-    this._resCount = n;
-    if (!n) return this;
+    if (!n) { this._resCount = 0; return this; }
+    // _ensureResident may copy the old allocation, so commit the new length last.
     const w = this._ensureResident(n);
     const dst = w ? this._resSpheresView : this._resSpheresJS;
     const len = n * 4;
     if (spheres instanceof Float32Array) dst.set(spheres.length === len ? spheres : spheres.subarray(0, len));
     else for (let i = 0; i < len; i++) dst[i] = spheres[i];
+    this._resCount = n;
     return this;
   }
   updateSphere(index, x, y, z, r) {
@@ -867,9 +887,13 @@ export class RattleMatrixBatch {
   }
   _syncEngine() {
     if (this.isDisposed) throw new Error('RattleMatrixBatch is disposed');
+    this._syncBuffer();
     const w = resolveEngine(this._custom, 'rattle_mat4_mul_batch_simd', 'blood_mat4_mul_batch');
     if (w !== this._w) {
-      const prevLocals = this.localCount > 0 && this._localsView ? this._localsView.subarray(0, this.localCount * 16).slice() : null;
+      // A switch can happen between enqueue and run, even after memory.grow.
+      const prevUnits = this.unitCount ? this._unitsView.slice(0, this.unitCount * 16) : null;
+      const prevLocals = this.localCount ? this._localsView.slice(0, this.localCount * 16) : null;
+      const prevJobs = this.jobCount ? this._jobsView.slice(0, this.jobCount * 3) : null;
       this._releasePools();
       this._w = w;
       if (w) {
@@ -882,9 +906,20 @@ export class RattleMatrixBatch {
         this._ensureLocals(this.localCount);
         this._localsView.set(prevLocals);
       }
+      if (prevUnits) {
+        this._ensureUnits(this.unitCount);
+        this._unitsView.set(prevUnits);
+      }
+      if (prevJobs) {
+        this._ensureJobs(this.jobCount);
+        this._jobsView.set(prevJobs);
+      }
     }
-    if (w && this._buf !== w.memory.buffer) this._refreshViews(w);
     return w;
+  }
+  _syncBuffer() {
+    const w = this._w;
+    if (w && this._buf !== w.memory.buffer) this._refreshViews(w);
   }
   _refreshViews(w) {
     const buf = (this._buf = w.memory.buffer);
@@ -958,16 +993,15 @@ export class RattleMatrixBatch {
   }
   slot() {
     this._syncEngine();
-    const id = this.localCount++;
-    this._ensureLocals(this.localCount);
-    return id;
+    this._ensureLocals(this.localCount + 1);
+    return this.localCount++;
   }
   setLocal(slot, elements) {
     this._syncEngine();
     const idx = slot | 0;
     if (idx < 0) throw new RangeError('Negative local slot');
+    this._ensureLocals(idx + 1);
     if (idx >= this.localCount) this.localCount = idx + 1;
-    this._ensureLocals(this.localCount);
     const dst = this._localsView, o = idx * 16;
     dst[o] = elements[0]; dst[o + 1] = elements[1]; dst[o + 2] = elements[2]; dst[o + 3] = elements[3];
     dst[o + 4] = elements[4]; dst[o + 5] = elements[5]; dst[o + 6] = elements[6]; dst[o + 7] = elements[7];
@@ -975,13 +1009,14 @@ export class RattleMatrixBatch {
     dst[o + 12] = elements[12]; dst[o + 13] = elements[13]; dst[o + 14] = elements[14]; dst[o + 15] = elements[15];
   }
   begin() {
-    this._syncEngine();
     this.unitCount = 0;
     this.jobCount = 0;
+    this._syncEngine();
   }
   addUnit(elements) {
+    this._syncBuffer();
+    this._ensureUnits(this.unitCount + 1);
     const id = this.unitCount++;
-    if (this.unitCount > this._unitCap || !this._unitsView) this._ensureUnits(this.unitCount);
     const dst = this._unitsView, o = id * 16;
     dst[o] = elements[0]; dst[o + 1] = elements[1]; dst[o + 2] = elements[2]; dst[o + 3] = elements[3];
     dst[o + 4] = elements[4]; dst[o + 5] = elements[5]; dst[o + 6] = elements[6]; dst[o + 7] = elements[7];
@@ -990,8 +1025,9 @@ export class RattleMatrixBatch {
     return id;
   }
   add(unitIdx, localSlot, outIdx) {
+    this._syncBuffer();
+    this._ensureJobs(this.jobCount + 1);
     const id = this.jobCount++;
-    if (this.jobCount > this._jobCap || !this._jobsView) this._ensureJobs(this.jobCount);
     const dst = this._jobsView, q = id * 3;
     dst[q] = unitIdx >>> 0;
     dst[q + 1] = localSlot < 0 ? 0xffffffff : localSlot >>> 0;
@@ -1395,6 +1431,24 @@ export class RattleRig {
       this.isDisposed = false;
       this._scratch = new ScratchPool(bw);
       this._rowScratch = null;
+      try {
+        // The first evaluation uses identity binds to obtain rest-world matrices
+        // in the same hierarchy order and precision as all subsequent poses.
+        this.update();
+        if (!invFlat && localFlat) {
+          const rest = this.worldMatricesView(), inverse = new Matrix4();
+          const binds = new Float32Array(bw.memory.buffer, ptr + off.inv, boneCount * 16);
+          for (let i = 0; i < boneCount * 16; i += 16) {
+            inverse.fromArray(rest, i);
+            // Rattle's singular-matrix fallback is identity.
+            if (inverse.determinant() !== 0) inverse.invert().toArray(binds, i);
+          }
+          this.update();
+        }
+      } catch (error) {
+        this.dispose();
+        throw error;
+      }
       return;
     }
 

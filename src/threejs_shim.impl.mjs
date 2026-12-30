@@ -21,19 +21,9 @@ export { ArrayCamera, StereoCamera, LOD, LineLoop, LineDashedMaterial, AxesHelpe
 export { decodeCompressedBlock, initBloodEngine } from './engine_abi.mjs';
 export { generateAtmosphereLuts, generateCloudVolumes, generateStarCatalog, buildCurvedTerrainGrid } from './orbital_wasm.mjs';
 export { RattleSoaScene, RattleSphereCuller, cullSpheresBatch, RattleMatrixBatch, RattleRig, RattleSkinEvaluator, evalSkinBatch, RattleFramePrep, RattleSpatialQuery } from './rattle_runtime.mjs';
-import { AnimationClip, BufferAttribute, BufferGeometry, Group, Mesh, MeshPhysicalMaterial, DoubleSide, Color, DataTexture, SkinnedMesh, Texture } from './scene.impl.mjs';
-import { Source } from './three_core_utils.mjs';
-import { MeshPhongMaterial, MeshToonMaterial, MeshNormalMaterial, MeshDepthMaterial, MeshDistanceMaterial, MeshMatcapMaterial, ShadowMaterial } from './three_materials_ext.mjs';
-import { attachAnimationClipHelpers } from './three_animation.mjs';
-import { Loader, MaterialLoader } from './three_loaders.mjs';
+import { BufferAttribute, BufferGeometry, Group, Mesh, MeshPhysicalMaterial, DoubleSide, Color, DataTexture, SkinnedMesh } from './scene.impl.mjs';
+import { Loader } from './three_loaders.mjs';
 import { GLTFLoaderV2 } from './three_extras.mjs';
-
-Texture.Source = Source;
-attachAnimationClipHelpers(AnimationClip);
-Object.assign(MaterialLoader.MaterialRegistry, {
-  MeshPhongMaterial, MeshToonMaterial, MeshNormalMaterial, MeshDepthMaterial,
-  MeshDistanceMaterial, MeshMatcapMaterial, ShadowMaterial,
-});
 import { previewGeometry } from './fallback_geometry.mjs';
 import { engine, wasm, parse, scratch, initRattleEngine as loadEngine } from './engine_abi.mjs';
 import { parsePLY, parseSTL } from './mesh_formats.mjs';
@@ -304,6 +294,12 @@ export class WebGPURenderer extends RendererSettings {
     return this.stats = this.impl.render(scene,camera,this);
   }
   async renderAsync(scene,camera) { await this.init(); return this.render(scene,camera); }
+  async compileAsync(scene,camera) {
+    if (!scene || !camera) return new Set();
+    if (!this.impl) await this.init();
+    if (this.isDisposed || this.isContextLost) return new Set();
+    return this.impl.compileAsync(scene,camera,this);
+  }
   beginFrame() { this.impl.beginFrame(); return this; }
   endFrame() { this.impl.endFrame(); return this; }
   setRenderTarget(target, face = 0, mip = 0) { super.setRenderTarget(target, face, mip); this.impl?.setRenderTarget(target, face, mip); return this; }

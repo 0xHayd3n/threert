@@ -7,7 +7,7 @@
 [![Package](https://img.shields.io/badge/npm-three--rattle%201.0.0-38f5d7?style=flat-square&labelColor=0d1117)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-58a6ff?style=flat-square&labelColor=0d1117)](LICENSE)
 [![Native RHI](https://img.shields.io/badge/native%20RHI-DX12%20%2B%20Vulkan%201.3%20·%2049%20SM6.6%20shaders-f97583?style=flat-square&labelColor=0d1117)](native/README.md)
-[![Blood WASM](https://img.shields.io/badge/Blood%20WASM-290%20KB%20·%200%20unsafe%20·%207%2F7%20vs%20Rust-ff8a4c?style=flat-square&labelColor=0d1117)](src/ENGINE_WASM_ABI.md)
+[![Blood WASM](https://img.shields.io/badge/Blood%20WASM-295.4%20KB%20·%200%20unsafe%20·%207%2F7%20vs%20Rust-ff8a4c?style=flat-square&labelColor=0d1117)](src/ENGINE_WASM_ABI.md)
 [![Subpaths](https://img.shields.io/badge/modular%20JS%20subpaths-34-a882ff?style=flat-square&labelColor=0d1117)](package.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-3fb950?style=flat-square&labelColor=0d1117)](package.json)
 
@@ -42,7 +42,7 @@
 flowchart LR
   App["App / Game / Simulation"] --> Web["three-rattle (34 JS Subpaths)\nWebGPU + WebGL2 + TSL WGSL/GLSL"]
   App --> Native["3RT Native Workspace (14 Blood Pkgs)\nC-ABI + Pure-Blood ECS, Nav, Assets"]
-  Web --> Wasm["Blood WASM SIMD128 (290 KB · 0 unsafe · 0 imports)\n+ Rattle Core WASM + Pure JS Fallbacks"]
+  Web --> Wasm["Blood WASM SIMD128 (295.4 KB · 0 unsafe · 0 imports)\n+ Rattle Core WASM + Pure JS Fallbacks"]
   Native --> RHI["3RT Native RHI (threert_rhi)\nDX12 Agility SDK + DXR 1.1 + Vulkan 1.3 SPIR-V\n49 Dual-Compiled HLSL SM 6.6 Shaders"]
   Native --> PhysAud["Jolt Physics v5.3.0\nSteam Audio v4.8.1 + miniaudio"]
 ```
@@ -52,7 +52,7 @@ flowchart LR
 2. **WebGPU-First Browser Runtime (`three-rattle`) — familiar ergonomics, zero Three.js dependency.**
    Exposes **626 strictly typed exports** across root, `webgpu`, `webgl2`, and `scene` entries (covering **419/419 Three.js r169 core names**), TSL node shaders compiling to both WGSL and GLSL, `FrameGraph`, `GPURenderBundle` replay, dynamic-offset uniform slabs, and **34 modular JS subpath packages** — spanning Clustered Forward+ lighting, Hi-Z occlusion culling, 3D World SDF GI, Navier-Stokes buoyant & zero-G smoke, GPU meshlets, Karis-Kawase compute bloom, FSR1/Lanczos spatial upscaling, physical water/ice/molten/SPOM optics, weather FX, 2D grid navigation, and cooperative crowd steering.
 3. **Import-Free Blood & Rattle WASM SIMD128 Compute Layer (Sweeps 7/7 vs `unsafe` Rust WASM).**
-   Hot CPU loops — frustum culling, SoA scene-graph traversal, QBVH raycasting, skeletal skinning, BC1–BC5 texture decoding, FP16 packing, radix sorting, particle kinematics, PMREM/BRDF LUT generation, 2D pathfinding, and crowd steering — run inside **`wasm/threert_blood.wasm`** (**289.7 KB raw / 103.0 KB gzip · 83 exports · 0 host imports · zero `unsafe` · 0.39 ms cold init**), beating hand-tuned `unsafe` Rust WASM SIMD128 on **7/7** shared compute kernels (`1.09×–3.84×`) and Pure JS on **10/10** (`1.55×–10.15×`), backed by **`wasm/threert_engine.wasm`** (208 exports, 0 host imports) and automatic pure-JS fallbacks.
+   Hot CPU loops — frustum culling, SoA scene-graph traversal, QBVH raycasting, skeletal skinning, BC1–BC5 texture decoding, FP16 packing, radix sorting, particle kinematics, PMREM/BRDF LUT generation, 2D pathfinding, and crowd steering — run inside **`wasm/threert_blood.wasm`** (**295.4 KB raw / 104.9 KB gzip · 83 exports · 0 host imports · zero `unsafe` · 0.39 ms cold init**), beating hand-tuned `unsafe` Rust WASM SIMD128 on **7/7** shared compute kernels (`1.09×–3.84×`) and Pure JS on **10/10** (`1.55×–10.15×`), backed by **`wasm/threert_engine.wasm`** (208 exports, 0 host imports) and automatic pure-JS fallbacks.
 
 > **Compatibility note:** Name coverage does not imply drop-in behavioral or pixel parity with Three.js. `three.rt` (`3RT` / `three-rattle`) is an independent engine with its own native DX12/Vulkan 1.3 RHI, WebGPU/WebGL2 backends, WASM SoA runtime, and compute subsystems.
 
@@ -180,11 +180,13 @@ Every competitor executes the **exact same deterministic dataset and algorithm**
 
 | Artifact / Runtime | Raw Size | Gzip Size | Host Imports | Exports | Cold Compile + Init |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`three.rt` Blood WASM (`threert_blood.wasm`)** | **289.7 KB** | **103.0 KB** | **0** | 83 | **0.39 ms** |
+| **`three.rt` Blood WASM (`threert_blood.wasm`)** | **295.4 KB** | **104.9 KB** | **0** | 83 | **0.39 ms** |
 | **`three.rt` Rattle WASM (`threert_engine.wasm`)** | 561.2 KB | 189.8 KB | **0** | 208 | 0.95 ms |
-| **`three.rt` Core WebGPU + Shim JS** (39 ES modules, unminified) | 981.1 KB | 285.3 KB | — | 626 | — |
+| **`three.rt` root JS** (47 static ES modules, unminified) | 1,180.5 KB | 347.4 KB | — | 626 | — |
 | **Three.js r182 WebGL** (`core.min` + `module.min`) | 718.8 KB | 181.3 KB | — | 419+ | — |
 | **Three.js r182 WebGPU** (`core.min` + `webgpu.min`) | 973.9 KB | 265.9 KB | — | 419+ | — |
+
+For three.rt, KB = 1,024 bytes. The JS total counts each static import or re-export reachable from `src/threejs_shim.mjs` once, excluding dynamic imports. Gzip sizes use Node `gzipSync` at level 9 per file. Blood WASM is 302,520 bytes raw and 107,405 bytes compressed.
 
 ---
 
@@ -261,8 +263,12 @@ pack.dispose();
 
 ## Quickstart
 
+> **Version note:** Blood WASM and the new subpaths shown below are on `main`, staged for **1.1.0**. The **1.0.0** release on npm predates them. To try these examples now, install from a local checkout of `main`.
+
 ```sh
-npm install three-rattle
+npm install three-rattle       # Published 1.0.0
+# Or, from your app, with a sibling checkout of main:
+npm install ../threert
 ```
 
 Launch the included **Heliostat 07** standalone WebGPU/WebGL2 showcase (Node.js 22+, zero build step):
@@ -277,7 +283,7 @@ Open <http://127.0.0.1:8080/> (use `localhost` or HTTPS for WebGPU).
 
 ### Blood-Native Single-WASM Boot (Recommended)
 
-Pass `{ required: true, bloodOnly: true }` to `initRattleEngine()` to boot exclusively on `threert_blood.wasm` (**290 KB**, zero `threert_engine.wasm` fetch):
+Pass `{ required: true, bloodOnly: true }` to `initRattleEngine()` to boot exclusively on `threert_blood.wasm` (**295.4 KB**, zero `threert_engine.wasm` fetch):
 
 ```ts
 import {
@@ -315,25 +321,30 @@ export async function mountScene(canvas: HTMLCanvasElement, modelUrl: URL) {
 }
 ```
 
-### Zero-Copy Indirect Instancing (`RattleSoaScene` + `drawIndexedIndirect`)
+### Indirect Instancing (`RattleSoaScene` + `drawIndexedIndirect`)
 
 ```ts
 import {
-  InstancedMesh, OctahedronGeometry, MeshStandardMaterial, Frustum, Matrix4,
-  RattleSoaScene, initRattleEngine,
+  BoxGeometry, InstancedMesh, MeshStandardMaterial, Frustum, Matrix4,
+  PerspectiveCamera, RattleSoaScene, initRattleEngine,
 } from 'three-rattle';
 
 await initRattleEngine(undefined, { required: true, bloodOnly: true });
 const soa = new RattleSoaScene({ capacity: 25000 });
-const geo = new OctahedronGeometry(0.6, 0);
+const geo = new BoxGeometry(0.8, 0.8, 0.8);
+if (!geo.index) throw new Error('drawIndexedIndirect requires indexed geometry');
 soa.setMeshes([{ indexCount: geo.index.count, firstIndex: 0, baseVertex: 0 }]);
 
 const inst = new InstancedMesh(geo, new MeshStandardMaterial({ roughness: 0.3, metalness: 0.8 }), 25000);
-// ...spawn entities with soa.spawn() / soa.setTransform() / soa.setMeta()...
+const id = soa.spawn({ meshId: 0, materialId: 0, radius: 0.7 });
+soa.setTransform(id, 0, 0, 0);
+const camera = new PerspectiveCamera(50, 16 / 9, 0.1, 200);
+camera.position.z = 6;
 
-// Per frame: Blood WASM SIMD128 updates transforms, frustum-culls, and emits DrawIndexedIndirect
+// Per frame: update the camera, cull instances and emit indexed draw commands.
+camera.updateMatrixWorld();
 const frustum = new Frustum().setFromProjectionMatrix(
-  new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+  new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.depthClip,
 );
 const visible = soa.updateAndCull(frustum);
 soa.bindIndirectMesh(inst); // feeds pass.drawIndexedIndirect() on WebGPU & drawElementsInstanced() on WebGL2
@@ -341,16 +352,24 @@ soa.bindIndirectMesh(inst); // feeds pass.drawIndexedIndirect() on WebGPU & draw
 
 ### Compile-Once `WebAssembly.Module` Worker Sharing
 
-```ts
-// Main thread
-import { ensureCompiledBloodModule } from 'three-rattle/blood';
-const bloodModule = await ensureCompiledBloodModule();
-worker.postMessage({ type: 'init', bloodModule });
+Build these as two separate ES modules. On the main thread, pass your module worker to `initWorker`:
 
-// Worker thread (instant instantiation, zero extra HTTP fetch)
+```ts
+import { ensureCompiledBloodModule } from 'three-rattle/blood';
+
+export async function initWorker(worker: Worker) {
+  const bloodModule = await ensureCompiledBloodModule();
+  if (bloodModule) worker.postMessage({ type: 'init', bloodModule });
+}
+// Example: await initWorker(new Worker(new URL('./blood-worker.js', import.meta.url), { type: 'module' }));
+```
+
+In `blood-worker.js`, instantiate the shared module without another fetch:
+
+```js
 import { initBloodEngine } from 'three-rattle/blood';
 self.onmessage = async ({ data }) => {
-  if (data.bloodModule) await initBloodEngine(data.bloodModule);
+  if (data.type === 'init' && data.bloodModule) await initBloodEngine(data.bloodModule, { required: true });
 };
 ```
 
@@ -436,8 +455,8 @@ Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript dec
 
 ## Verification, Trust Boundaries & Reproducibility
 
-- **Automated Node & TypeScript Suite:** **286/286 tests** passing across all core, Blood-native, WebGPU render-bundle, bloom compute, performance, photoreal, optics, and WebGPU compute subsystem suites, `626/626` JS↔TS root export parity across all four main entries, and strict `tsc --noEmit` consumer compilation across all **34 JS subpaths**.
-- **Blood WASM Guarantees:** `24/24` Blood unit, randomized property, and `@budget(max_heap_allocs: 0)` verification checks — **zero `unsafe`**, **zero host imports**.
+- **Automated Node & TypeScript Suite:** **313/313 tests** passing across all core, Blood-native, WebGPU render-bundle, bloom compute, performance, photoreal, optics, and WebGPU compute subsystem suites, exact JS↔TS value-export parity and strict consumer compilation across **38 JS entries** (four main entries with 626 values each, plus 34 modular subpaths). The ABI tests compare all 82 Blood and 207 Rattle function arities with the bundled WASM.
+- **Blood WASM Guarantees:** `26/26` Blood unit, randomized property, and `@budget(max_heap_allocs: 0)` verification checks — **zero `unsafe`**, **zero host imports**.
 - **Native RHI & Blood Workspace:** All **49 HLSL SM 6.6 shaders** dual-compile cleanly via DXC (`-WX -O3`) to DXIL and Vulkan 1.3 SPIR-V alongside MSVC C++20 (`threert_rhi.lib` + `threert_jolt.lib`, `0` NVRHI validation warnings), all **14 native Blood packages** pass `blood check`, and automated release hygiene tests verify zero local machine path leaks.
 - **Renderer Hardening:** WebGPU `<= 16 MiB` chunked `writeTexture` slicing for large texture arrays, ref-counted WebGL2 GLSL program deduplication with automatic depth-comparison shadow sampler sync, and zero-leak GPU resource disposal verified across all subsystems.
 - **Live GPU Coverage & Limits:** Verified on Windows 11 · NVIDIA GeForce RTX 3070 (Chrome 159, Brave 159, Edge 159, Firefox 162 on WebGPU & WebGL2, plus native DX12 & Vulkan 1.3 via `threert_rhi`, `0` console/GPU errors, `0` leaked resources). Safari, macOS/Metal, Linux browsers, mobile GPUs, and AMD/Intel GPUs remain untested.
@@ -446,11 +465,11 @@ Every web/WASM subsystem ships under `three-rattle/*` with strict TypeScript dec
 ### Build, Test & Benchmark Locally
 
 ```sh
-npm test              # Full Node test suite (286 tests + release/ABI/hygiene checks)
+npm test              # Full Node test suite, including release/ABI/hygiene checks
 npm run typecheck     # Strict TypeScript check across all 34 modular JS subpaths
 npm run bench         # Reproduce CPU & WASM head-to-head benchmarks
 npm run demo          # Launch Heliostat 07 live WebGPU/WebGL2 showcase at http://127.0.0.1:8080/
-npm run build:blood   # Rebuild wasm/threert_blood.wasm via Blood (native Windows or WSL)
+npm run build:blood   # Rebuild wasm/threert_blood.wasm via native Blood or Windows/WSL
 npm run test:blood    # Run Blood unit, property & zero-alloc budget checks
 npm run build:wasm    # Rebuild wasm/threert_engine.wasm via Rust/rt2rs
 npm pack --dry-run    # Verify lean npm package contents

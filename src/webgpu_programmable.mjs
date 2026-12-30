@@ -704,16 +704,21 @@ export function webgpuProgrammable(renderer,ctx,format) {
       configurePipeline(pipeline,plan,commands.cache); item.pipelines.set(plan.key,pipeline);
     }
     const enc = commands.encoder();
-    const timestampWrites = commands.timestampWrites(label || 'compute');
-    const pass = enc.beginComputePass(timestampWrites ? {timestampWrites} : undefined);
     try {
-      pass.setPipeline(pipeline); bindResources(device,pipeline,pass,item.entries,empty,bindings,resources,null,plan,[]);
-      pass.dispatchWorkgroups(...workgroups);
+      const timestampWrites = commands.timestampWrites(label || 'compute');
+      const pass = enc.beginComputePass(timestampWrites ? {timestampWrites} : undefined);
+      try {
+        pass.setPipeline(pipeline); bindResources(device,pipeline,pass,item.entries,empty,bindings,resources,null,plan,[]);
+        pass.dispatchWorkgroups(...workgroups);
+      } catch (error) {
+        // Close the pass even on a caller-owned frame, preserving the first error.
+        try { pass.end(); } catch { /* already invalid */ }
+        throw error;
+      }
+      pass.end();
     } catch (error) {
-      if (uDirty.hi>uDirty.lo) uSlab.markDirty(uDirty.lo,uDirty.hi);
       commands.abandon(); throw error;
     }
-    finally { pass.end(); }
     commands.submit(enc);
   };
   // Coalesced persistent slabs for Render Bundle uniform/indirect staging and

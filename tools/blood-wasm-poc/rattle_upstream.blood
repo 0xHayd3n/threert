@@ -414,6 +414,7 @@ pub fn trs_to_mat4_batch_impl(trs: [f32], count: u32, mut out_mats: [f32]) -> i3
 }
 
 /// Propagates hierarchical local 4x4 bone matrices into world & skinning matrices (`RattleRig.update`).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn rig_update_impl(
     parents: [i32],
@@ -428,12 +429,16 @@ pub fn rig_update_impl(
         || out_world.len() < bc * 16u64 || out_skin.len() < bc * 16u64 {
         return -1i32
     }
-    let i: u64 = 0u64
-    loop {
-        if i >= bc { break }
+    // Reuse the skin output until all world matrices have been resolved.
+    let k: u64 = 0u64
+    while k < bc { out_skin[k] = 0.0f32; k = k + 1u64 }
+    let ordered: u64 = ru_parent_order(parents, bc, mut out_skin)
+    k = 0u64
+    while k < ordered {
+        let i: u64 = std.f32.to_bits(out_skin[bc + k]).to_u64()
         let mo: u64 = i * 16u64
         let par: i32 = parents[i]
-        if par >= 0i32 && par.to_u64() < i {
+        if par >= 0i32 && par.to_u64() < bc && out_skin[par.to_u64()] == 2.0f32 {
             let po: u64 = par.to_u64() * 16u64
             let col: u64 = 0u64
             loop {
@@ -455,11 +460,17 @@ pub fn rig_update_impl(
                 col = col + 1u64
             }
         } else {
-            let k: u64 = 0u64
-            loop { if k >= 16u64 { break }; out_world[mo + k] = locals[mo + k]; k = k + 1u64 }
+            let j: u64 = 0u64
+            while j < 16u64 { out_world[mo + j] = locals[mo + j]; j = j + 1u64 }
         }
+        out_skin[i] = 2.0f32
+        k = k + 1u64
+    }
+    k = 0u64
+    while k < bc {
+        let mo: u64 = k * 16u64
         ru_mul_mat4(out_world, mo, inv_bind, mo, mut out_skin, mo)
-        i = i + 1u64
+        k = k + 1u64
     }
     bc.to_i32()
 }
@@ -519,8 +530,42 @@ priv fn ru_mul_mat4(a: [f32], ao: u64, b: [f32], bo: u64, mut dst: [f32], doff: 
     }
 }
 
+/// Linear, iterative parent-first traversal. Reuse two lanes of the as-yet unwritten
+/// box or skin output: states [-1 dead, 0 unseen, 1 queued, 2 computed] and u32
+/// indices stored as bits. Each unresolved chain is appended then reversed in place.
+/// Only a computed parent is multiplied, so a cycle's back edge acts as a root.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ru_parent_order(parents: [i32], n: u64, mut work: [f32]) -> u64 {
+    let start: u64 = 0u64
+    let end: u64 = n
+    while start < n {
+        let first: u64 = end
+        let node: u64 = start
+        while node < n && work[node] == 0.0f32 {
+            work[node] = 1.0f32
+            work[end] = std.f32.from_bits(node.to_u32())
+            end = end + 1u64
+            let p: i32 = parents[node]
+            if p < 0i32 { break }
+            node = p.to_u64()
+        }
+        let last: u64 = end
+        while first + 1u64 < last {
+            last = last - 1u64
+            let tmp: f32 = work[first]
+            work[first] = work[last]
+            work[last] = tmp
+            first = first + 1u64
+        }
+        start = start + 1u64
+    }
+    end - n
+}
+
 /// Hierarchical SoA Scene transform propagation + 6-plane frustum culling + indirect draw packing.
 /// Powers Blood-native `RattleSoaScene` with zero Rust WASM dependency!
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn soa_update_and_cull_impl(
     parents: [i32],
@@ -551,11 +596,17 @@ pub fn soa_update_and_cull_impl(
         return -1i32
     }
 
-    // Step 1: Compute local matrices into world_mats, then propagate parent * local
+    // Step 1: Reuse the boxes as scratch until world matrices are complete.
     let local_tmp: [f32; 16] = [0.0f32; 16]
     let i: u64 = 0u64
-    loop {
-        if i >= n { break }
+    while i < n {
+        boxes_soa[i] = if alive[i] != 0u8 { 0.0f32 } else { -1.0f32 }
+        i = i + 1u64
+    }
+    let ordered: u64 = ru_parent_order(parents, n, mut boxes_soa)
+    let cursor: u64 = 0u64
+    while cursor < ordered {
+        i = std.f32.to_bits(boxes_soa[n + cursor]).to_u64()
         if alive[i] != 0u8 {
             let ti: u64 = i * 10u64
             let px: f32 = trs[ti]; let py: f32 = trs[ti + 1u64]; let pz: f32 = trs[ti + 2u64]
@@ -584,7 +635,7 @@ pub fn soa_update_and_cull_impl(
 
             let mo: u64 = i * 16u64
             let par: i32 = parents[i]
-            if par >= 0i32 && par.to_u64() < i && alive[par.to_u64()] != 0u8 {
+            if par >= 0i32 && par.to_u64() < n && boxes_soa[par.to_u64()] == 2.0f32 {
                 let p_off: u64 = par.to_u64() * 16u64
                 let col: u64 = 0u64
                 loop {
@@ -614,7 +665,8 @@ pub fn soa_update_and_cull_impl(
                 }
             }
         }
-        i = i + 1u64
+        boxes_soa[i] = 2.0f32
+        cursor = cursor + 1u64
     }
 
     // Step 2: Update world AABBs (boxes_soa) + frustum sphere cull

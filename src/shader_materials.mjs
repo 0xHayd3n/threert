@@ -1,5 +1,5 @@
 import { FrontSide, Vector2 } from './math_ext.mjs';
-import { Disposable, Texture, NearestFilter } from './render_targets.mjs';
+import { Disposable, Texture, NearestFilter } from './render_resources.mjs';
 export { FrontSide, BackSide, DoubleSide } from './math_ext.mjs';
 
 export const NoBlending = 0, NormalBlending = 1, AdditiveBlending = 2, SubtractiveBlending = 3,

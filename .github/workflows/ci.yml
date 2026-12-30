@@ -15,16 +15,22 @@ permissions:
 
 jobs:
   browser-package:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
         with:
           python-version: '3.12'
       - name: Build the browser engine from source
+        if: runner.os == 'Linux'
         run: |
           rustup target add wasm32-unknown-unknown
           rm -f wasm/threert_engine.wasm
@@ -36,28 +42,65 @@ jobs:
       - name: Type-check the package and consumer
         run: npm exec --yes --package=typescript@5.9.3 -- tsc -p types/tsconfig.json --noEmit --strict
       - name: Pack and import outside the checkout
+        shell: bash
         run: |
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          npm pack --json --ignore-scripts --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/pack.json"
           cd "$RUNNER_TEMP"
-          mkdir -p consumer/node_modules/three-rattle
-          tar -xzf three-rattle-1.0.0.tgz --strip-components=1 -C consumer/node_modules/three-rattle
-          cd consumer
+          tarball=$(node -p "require('./pack.json')[0].filename")
+          mkdir consumer && cd consumer
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install --ignore-scripts --no-audit --no-fund --no-save "../$tarball" esbuild@0.25.12 typescript@5.9.3
+          cp "$GITHUB_WORKSPACE/types/typecheck_consumer.ts" consumer.mts
+          npm exec -- tsc --module NodeNext --target ES2022 --noEmit --strict consumer.mts
           node --input-type=module <<'JS'
           import * as THREE from 'three-rattle';
           import assert from 'node:assert/strict';
+          import { existsSync } from 'node:fs';
           import { readFile } from 'node:fs/promises';
-          assert.equal(Object.keys(THREE).length, 616);
-          for (const sub of ['tsl','splats','meshlet','nav','animgraph','vfx','softbody']) {
-            const api = await import(`three-rattle/${sub}`);
-            assert.ok(Object.keys(api).length);
-            for (const [name, value] of Object.entries(api)) assert.equal(THREE[name], value);
+          import { build } from 'esbuild';
+          const manifest = new URL(import.meta.resolve('three-rattle/package.json'));
+          const pkg = JSON.parse(await readFile(manifest, 'utf8'));
+          assert.equal(pkg.sideEffects, false);
+          assert.equal(Object.keys(THREE).length, 626);
+          assert.ok(existsSync(new URL('examples/standalone/standalone_demo.mjs', manifest)));
+          for (const file of ['types/typecheck_consumer.ts', 'types/tsconfig.json', 'crates', 'tools', 'verify-antt']) {
+            assert.ok(!existsSync(new URL(file, manifest)), `Unexpected packed file: ${file}`);
           }
-          const { instance } = await WebAssembly.instantiate(await readFile(new URL(import.meta.resolve('three-rattle/wasm'))));
-          const engine = await THREE.initRattleEngine(instance.exports, { required: true });
+          const entries = Object.entries(pkg.exports).filter(([, entry]) => entry.import);
+          assert.equal(entries.length, 38);
+          for (const [sub, entry] of entries) {
+            const api = await import(pkg.name + sub.slice(1));
+            assert.ok(Object.keys(api).length, sub);
+            assert.ok(existsSync(new URL(entry.types, manifest)), entry.types);
+            if (entry.types === pkg.types) assert.deepEqual(Object.keys(api), Object.keys(THREE), sub);
+            if (entry.types === pkg.types || /^\.\/(tsl|splats|meshlet|nav|animgraph|vfx|softbody)$/.test(sub)) {
+              for (const [name, value] of Object.entries(api)) assert.equal(THREE[name], value, `${sub}.${name}`);
+            }
+          }
+          async function load(path) {
+            const bytes = await readFile(new URL(import.meta.resolve(`three-rattle/${path}`)));
+            return (await WebAssembly.instantiate(bytes)).instance.exports;
+          }
+          const engine = await THREE.initRattleEngine(await load('wasm'), { required: true });
           for (const test of ['test_v04_parity','test_crates_a','test_crates_b']) assert.equal(engine[test](), 1);
+          const bloodExports = await load('blood-wasm');
+          assert.equal(await THREE.initRattleEngine(bloodExports, { required: true, bloodOnly: true }), bloodExports);
+
+          // One bundle per symbol: another import must not accidentally retain its setup code.
+          async function single(name) {
+            await build({ stdin: { contents: `export { ${name} } from 'three-rattle'`, resolveDir: process.cwd() },
+              bundle: true, treeShaking: true, platform: 'node', format: 'esm', outfile: `${name}.mjs` });
+            return (await import(`./${name}.mjs`))[name];
+          }
+          const AnimationClip = await single('AnimationClip');
+          assert.equal(AnimationClip.parse({ name: 'idle', tracks: [] }).name, 'idle');
+          const Texture = await single('Texture');
+          assert.ok(new Texture().source instanceof Texture.Source);
+          const MaterialLoader = await single('MaterialLoader');
+          assert.ok(new MaterialLoader().parse({ type: 'MeshPhongMaterial' }) instanceof MaterialLoader.MaterialRegistry.MeshPhongMaterial);
+          const CubeCamera = await single('CubeCamera');
+          assert.equal(new CubeCamera().children.length, 6);
           JS
-          cp node_modules/three-rattle/types/typecheck_consumer.ts consumer.mts
-          npm exec --yes --package=typescript@5.9.3 -- tsc --module NodeNext --target ES2022 --noEmit --strict consumer.mts
 
   native:
     runs-on: ubuntu-latest

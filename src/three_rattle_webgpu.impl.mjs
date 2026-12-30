@@ -1,4 +1,4 @@
-import { FRAME_FLOATS, OBJECT_FLOATS, MAX_LIGHTS, MAX_FACES, SHADOW_SIZE, finishFrame, frameFor, geometryData, geometryVersion, objectData, instancesFor, mapsFor, projectionZeroToOne, toneIndex, vogelDisk, GpuMedian, RendererSettings } from './renderer_common.mjs';
+import { FRAME_FLOATS, OBJECT_FLOATS, MAX_LIGHTS, MAX_FACES, SHADOW_SIZE, finishFrame, frameFor, renderRect, geometryData, geometryVersion, objectData, instancesFor, mapsFor, projectionZeroToOne, toneIndex, vogelDisk, GpuMedian, RendererSettings } from './renderer_common.mjs';
 import { Object3D } from './scene.impl.mjs';
 import { environmentData } from './ibl.mjs';
 import { ssaoShader, bilateralShader } from './webgpu_ssao.mjs';
@@ -475,8 +475,7 @@ export async function createWebGPU(options) {
   let adapter, device;
   try {
     adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    // Nonzero firstInstance would be silently skipped without this feature.
-    if (!adapter?.features.has('indirect-first-instance')) return null;
+    if (!adapter) return null;
     const coreFeatures = ['indirect-first-instance','timestamp-query','texture-compression-bc','float32-filterable']
       .filter(f => adapter.features.has(f));
     const optionalFeatures = ['shader-f16','rg11b10ufloat-renderable','depth32float-stencil8','subgroups']
@@ -519,6 +518,8 @@ async function initialize(device,ctx,options,gpu,onError) {
   const renderer = new RendererSettings(options);
   renderer.domElement = options.canvas; renderer.device = device;
   const programmable = webgpuProgrammable(renderer,ctx,format), {commands} = programmable;
+  const {indirectFirstInstance} = renderer.capabilities;
+  renderer.targets = programmable.targets;
   device.lost.then(event => renderer._contextChanged(true,event));
   renderer.stats.gpuTimingSupported = !!timer;
   const B = GPUBufferUsage, T = GPUTextureUsage, V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT;
@@ -573,36 +574,49 @@ async function initialize(device,ctx,options,gpu,onError) {
   updateEnvironment();
   const shadow = device.createTexture({ size:[SHADOW_SIZE,SHADOW_SIZE],format:'depth32float',usage:T.RENDER_ATTACHMENT|T.TEXTURE_BINDING });
   const shadowView = shadow.createView();
-  const pipelines = new Map();
-  function scenePipeline(kind, side, depth, alpha, ssao, target, colored) {
+  const pipelines = new Map(), warming = new Map();
+  function createPipeline(key,desc,asyncCompile) {
+    if (asyncCompile && device.createRenderPipelineAsync) {
+      if (!warming.has(key)) {
+        const promise = device.createRenderPipelineAsync(desc).then(pipeline => {
+          if (!renderer.isDisposed && !pipelines.has(key)) pipelines.set(key,pipeline);
+        }).finally(() => warming.delete(key));
+        warming.set(key,promise);
+      }
+      return warming.get(key);
+    }
+    const pipeline = device.createRenderPipeline(desc);
+    pipelines.set(key,pipeline); return pipeline;
+  }
+  function scenePipeline(kind, side, depth, alpha, ssao, target, colored, asyncCompile = false) {
     const output = target?.format ?? HDR, samples = target?.samples ?? sampleCount;
     const depthFormat = depth ? 'depth32float' : target ? target.depthFormat : 'depth24plus';
     const count = target?.colors?.length ?? 1, frontFace = target?.flipWinding ? 'cw' : 'ccw';
     const key = `${kind}/${side}/${depth}/${alpha}/${ssao}/${output}/${samples}/${depthFormat}/${count}/${frontFace}/${colored}`;
     if (pipelines.has(key)) return pipelines.get(key);
+    if (asyncCompile && warming.has(key)) return warming.get(key);
     const attributes = ['float32x3','float32x3','float32x2','uint16x4','float32x4'].slice(0,kind==='skin'?5:3)
       .map((format,shaderLocation) => ({ format,shaderLocation,offset:[0,12,24,32,40][shaderLocation] }));
     const stride = kind==='skin' ? 56 : 32;
     if (colored && !depth) attributes.push({format:'float32x4',shaderLocation:5,offset:stride});
     const blend = alpha ? { color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'} } : undefined;
-    const pipeline = device.createRenderPipeline({ label: key, layout: depth ? shadowLayout : mainLayout,
+    return createPipeline(key,{ label: key, layout: depth ? shadowLayout : mainLayout,
       vertex:{ module,entryPoint:`${depth?'depth':'surface'}_${kind}${colored && !depth ? '_color' : ''}`,
         buffers:[{arrayStride:stride+(colored ? 16 : 0),attributes}] },
       fragment:depth ? {module,entryPoint:'shadowDepth',targets:[]} : { module,entryPoint:ssao ? 'fsAO' : 'fs',targets:Array.from({length:ssao ? 2 : count},
         (_,i) => ({format:output,blend,writeMask:ssao || !i ? 15 : 0})) },
       primitive:{ frontFace,cullMode:['back','front','none'][side] },multisample:{ count:depth ? 1 : samples },
       depthStencil:depthFormat ? { format:depthFormat,depthWriteEnabled:!alpha,depthCompare:'less-equal',
-        depthBias:depth ? 2 : 0,depthBiasSlopeScale:depth ? 1 : 0 } : undefined });
-    pipelines.set(key,pipeline); return pipeline;
+        depthBias:depth ? 2 : 0,depthBiasSlopeScale:depth ? 1 : 0 } : undefined },asyncCompile);
   }
-  function screenPipeline(entryPoint,output) {
+  function screenPipeline(entryPoint,output,asyncCompile = false) {
     const key = entryPoint+'/'+output;
     const isAO = entryPoint === 'occlusion';
     const bindings = isAO ? aoLayout : ['composite','bright','horizontal','vertical'].includes(entryPoint) ? passes : mips;
-    if (!pipelines.has(key)) pipelines.set(key,device.createRenderPipeline({ label:key,
+    if (pipelines.has(key)) return pipelines.get(key);
+    return createPipeline(key,{ label:key,
       layout:pipelineLayout(bindings),vertex:{module:post,entryPoint:'vs'},
-      fragment:{module:isAO ? ao : post,entryPoint,targets:[{format:output}]} }));
-    return pipelines.get(key);
+      fragment:{module:isAO ? ao : post,entryPoint,targets:[{format:output}]} },asyncCompile);
   }
   function fullscreenPass(encoder,name,output,bind,fmt = HDR,timestampWrites) {
     const pass = encoder.beginRenderPass({ label:name,timestampWrites,colorAttachments:[{view:output,loadOp:'clear',storeOp:'store'}] });
@@ -754,7 +768,7 @@ async function initialize(device,ctx,options,gpu,onError) {
     const maps = mapsFor(material, mapScratch);
     for (let i = 0; i < 13; i++) viewScratch[i] = textureView(maps[i],i===0 || i===3,encoder);
     const cube = material.envMap?.isCubeTexture && !material.envMap.isDisposed ? programmable.targets.image(material.envMap) : env.cube;
-    const background = material.transmission>0 ? capture.view : env.lut;
+    const background = material.transmission>0 && capture ? capture.view : env.lut;
     viewScratch[13] = cube; viewScratch[14] = background;
     let changed = !entry.textures || entry.env !== env;
     if (!changed) for (let i = 0; i < 15; i++) if (viewScratch[i] !== entry.views[i]) { changed = true; break; }
@@ -833,7 +847,7 @@ async function initialize(device,ctx,options,gpu,onError) {
         r.instColVer = mesh.instanceColor.version; r.instCount = mesh.count;
       }
     }
-    if (mesh.indirect) dynamic('commands',mesh.indirect.commands,B.INDIRECT);
+    if (mesh.indirect && indirectFirstInstance) dynamic('commands',mesh.indirect.commands,B.INDIRECT);
     const mv = materialViews(material, encoder);
     r.textures = mv.textures;
     const morphView = r.geo.morph || env.lut;
@@ -863,6 +877,14 @@ async function initialize(device,ctx,options,gpu,onError) {
     }
     return scenePipeline(r.kind,mesh.material.side,depth,alpha,aoFlag,target,!!colored);
   }
+  function mainPass(pass,settings,{width,height}) {
+    // WebGPU attachment coordinates start at the top; the public API uses GL's lower left.
+    const v = renderRect(settings,width,height);
+    pass.setViewport(v.x,height-v.y-v.w,v.z,v.w,0,1);
+    const s = renderRect(settings,width,height,true);
+    if (s) pass.setScissorRect(s.x,height-s.y-s.w,s.z,s.w);
+    return pass;
+  }
   function render(scene,camera,settings = renderer) {
     if (renderer.isDisposed || renderer.isContextLost) return renderer.stats;
     renderFrameId++;
@@ -882,7 +904,7 @@ async function initialize(device,ctx,options,gpu,onError) {
         {texture:c.texture,mipLevel:target.level,origin:[0,0,target.face]};
       enc.copyTextureToTexture(src,{texture:copy.texture},[copy.width,copy.height]);
     }
-    if (f.all.length) upload(frameBuffer,f.data);
+    if (f.all.length || f.updateShadows) upload(frameBuffer,f.data);
     if (!direct && ssao) {
       projZ01Mat ??= camera.projectionMatrix.clone();
       const p = projectionZeroToOne(camera, projZ01Mat).elements;
@@ -937,9 +959,15 @@ async function initialize(device,ctx,options,gpu,onError) {
             if (depth) shadowDraws++;
           }
         } else if (mesh.indirect) {
-          for (let i = 0; i < mesh.indirect.commands.byteLength; i += 20) {
-            encPass.drawIndexedIndirect(r.commands,i);
-            if (depth) shadowDraws++; else indirectDraws++;
+          const cmd = mesh.indirect.commands;
+          // The optional feature only restricts *indirect* firstInstance. The
+          // CPU packet is already available, so preserve all five words directly.
+          const view = !indirectFirstInstance && new DataView(cmd.buffer,cmd.byteOffset,cmd.byteLength);
+          for (let i = 0; i < cmd.byteLength; i += 20) {
+            if (view) encPass.drawIndexed(view.getUint32(i,true),view.getUint32(i+4,true),view.getUint32(i+8,true),
+              view.getInt32(i+12,true),view.getUint32(i+16,true));
+            else encPass.drawIndexedIndirect(r.commands,i);
+            if (depth) shadowDraws++; else if (!view) indirectDraws++;
           }
         } else {
           encPass.drawIndexed(mesh.range?.count ?? r.geo.count,mesh.count ?? 1,mesh.range?.start ?? 0);
@@ -959,7 +987,8 @@ async function initialize(device,ctx,options,gpu,onError) {
       let hit = !!(cache && cache.epoch === bundleEpoch && cache.key === bundleKey && cache.bind0 === bind0 && cache.len === len);
       for (let i = 0; i < len; i++) {
         const m = list[i];
-        if (m.isBatchedMesh) { canUse = false; break; }
+        // Direct fallbacks bake changing packet contents into a bundle.
+        if (m.isBatchedMesh || (m.indirect && !indirectFirstInstance)) { canUse = false; break; }
         const o = m.sourceObject ?? m;
         if (!depth && o.onAfterRender && o.onAfterRender !== defaultAfterRender) hasAfter = true;
         if (hit) {
@@ -1034,13 +1063,13 @@ async function initialize(device,ctx,options,gpu,onError) {
     if (direct) {
       const clear = settings.autoClear;
       target.flipWinding = camera.flipWinding;
-      let pass = programmable.targets.begin(enc,target,clear,clear,clear,f.background);
+      let pass = mainPass(programmable.targets.begin(enc,target,clear,clear,clear,f.background),settings,target);
       try {
         if (f.backdrop) programmable.draw(pass,target,backgroundFrame(f,camera),settings,scene,camera);
         draw(pass,f.opaque,false,false,target);
         if (copy) {
           programmable.draw(pass,target,f.opaquePrograms,settings,scene,camera);
-          pass.end(); captureOpaque(); pass = programmable.targets.begin(enc,target,false,false,false);
+          pass.end(); captureOpaque(); pass = mainPass(programmable.targets.begin(enc,target,false,false,false),settings,target);
           draw(pass,f.transmission,false,false,target);
         }
         draw(pass,f.transparent,false,true,target);
@@ -1056,9 +1085,9 @@ async function initialize(device,ctx,options,gpu,onError) {
         loadOp,clearValue,storeOp:ms && final ? 'discard' : 'store'});
       const colorAttachments = [color(t.hdr,t.msaa,renderer._rgba(f.background))];
       if (ssao) colorAttachments.push(color(t.ambient,t.ambientMS,[0,0,0,0]));
-      return enc.beginRenderPass({ label:alpha ? 'Transparent | back to front' : 'Opaque | HDR',colorAttachments,
+      return mainPass(enc.beginRenderPass({ label:alpha ? 'Transparent | back to front' : 'Opaque | HDR',colorAttachments,
         timestampWrites:!f.updateShadows && !alpha ? timing?.start : undefined,
-        depthStencilAttachment:{view:t.depth,depthLoadOp:loadOp,depthClearValue:1,depthStoreOp:final && !ssao ? 'discard' : 'store'} });
+        depthStencilAttachment:{view:t.depth,depthLoadOp:loadOp,depthClearValue:1,depthStoreOp:final && !ssao ? 'discard' : 'store'} }),settings,t);
     }
     draw(scenePass(false,!copy && !f.transparent.length),f.opaque,false,false);
     if (copy) { captureOpaque(); draw(scenePass(true,!f.transparent.length),f.transmission,false,false); }
@@ -1093,15 +1122,33 @@ async function initialize(device,ctx,options,gpu,onError) {
     opaqueBundle = null; shadowBundles.length = 0;
     ctx.unconfigure(); device.destroy();
   }
-  renderer.pendingPipelines = () => programmable.pendingPipelines();
-  renderer.compileAsync = async (scene,camera) => {
-    if (renderer.isDisposed || !scene || !camera) return new Set();
-    scene.updateMatrixWorld?.(); camera.updateMatrixWorld?.();
-    const f = frameFor(scene,camera,false,-1,renderer,true);
-    const rt = renderer.getRenderTarget();
-    const targetDesc = rt ? {format:rt.format,depthFormat:rt.stencilBuffer ? 'depth24plus-stencil8' : rt.depthTexture?.format==='depth32float' ? 'depth32float' : (rt.depthBuffer || rt.depthTexture) ? 'depth24plus' : null,
-      samples:rt.samples,colors:rt.textures} : {format,depthFormat:'depth24plus-stencil8',samples:1};
-    await programmable.precompileAsync(targetDesc,f,renderer,scene,camera);
+  renderer.pendingPipelines = () => [...warming.keys(),...programmable.pendingPipelines()];
+  renderer.compileAsync = async (scene,camera,settings = renderer) => {
+    if (renderer.isDisposed || renderer.isContextLost || !scene || !camera) return new Set();
+    const f = frameFor(scene,camera,settings.shadowMap.enabled,-1,settings,true);
+    const direct = !!renderer._requiresDirect(f,settings), rt = renderer.getRenderTarget();
+    const target = direct ? {...(rt ? programmable.targets.target(rt) : {format,depthFormat:'depth24plus-stencil8',samples:1}),
+      flipWinding:camera.flipWinding} : null;
+    const jobs = new Set();
+    function warm(mesh,material,shadowOnly = false) {
+      const kind = mesh.isSkinnedMesh ? 'skin' : mesh.isInstancedMesh || mesh.isBatchedMesh ? 'instance' : 'mesh';
+      const colored = !!mesh.geometry.attributes.color;
+      if (!shadowOnly) jobs.add(scenePipeline(kind,material.side,false,!!material.transparent,!direct && settings.ssao,target,colored,true));
+      if (f.faces.length && mesh.castShadow) jobs.add(scenePipeline(kind,material.side,true,false,false,null,colored,true));
+    }
+    for (const mesh of f.all) warm(mesh,mesh.material);
+    for (const {object,material} of f.groupedDraws) warm(object,material);
+    for (const mesh of f.offscreenCasters) warm(mesh,mesh.material,true);
+    if (direct) {
+      jobs.add(programmable.precompileAsync(target,f,settings,scene,camera));
+      if (f.backdrop) jobs.add(programmable.precompileAsync(target,backgroundFrame(f,camera),settings,scene,camera));
+    } else {
+      if (settings.ssao) for (const name of ['occlusion','aoHorizontal','aoVertical']) jobs.add(screenPipeline(name,'rg16float',true));
+      if (settings.bloom) for (const name of ['bright','horizontal','vertical']) jobs.add(screenPipeline(name,HDR,true));
+      jobs.add(screenPipeline('composite',settings.fxaa ? 'rgba8unorm' : format,true));
+      if (settings.fxaa) jobs.add(screenPipeline('fxaa',format,true));
+    }
+    await Promise.all(jobs);
     return new Set();
   };
   return Object.assign(renderer,{backend:'webgpu',device,gpu,sampleCount,render,dispose});

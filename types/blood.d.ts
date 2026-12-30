@@ -1,14 +1,12 @@
-import type { BloodEngineExports } from './index.d.ts';
+import type { BloodEngineExports } from './index.js';
+export type { BloodEngineExports, WasmMemoryExports } from './index.js';
+export { initBloodEngine } from './index.js';
 
 export interface BloodEngineInitOptions {
   required?: boolean;
 }
 
 export declare let bloodEngine: BloodEngineExports | null;
-export declare function initBloodEngine(
-  wasmUrl?: URL | string | WebAssembly.Module | BloodEngineExports | null,
-  options?: BloodEngineInitOptions,
-): Promise<BloodEngineExports | null>;
 export declare function getCompiledBloodModule(): WebAssembly.Module | null;
 export declare function bloodScratch<T>(
   bytes: number,

@@ -977,11 +977,23 @@ const results = {
     if (y % 24 !== 0 && y % 24 !== 1 && y % 24 !== 2) map.setBlocked(42, y, true);
     if ((y + 12) % 28 !== 0 && (y + 12) % 28 !== 1 && (y + 12) % 28 !== 2) map.setBlocked(86, y, true);
   }
+  const checkRoute = backend => {
+    const path = map.findPath(4, 64, 122, 64, { mode: 'theta' });
+    assert.ok(path?.length >= 2, `${backend} Lazy Theta* returned no route`);
+    assert.deepEqual(path[0], { x: 4, y: 64 });
+    assert.deepEqual(path.at(-1), { x: 122, y: 64 });
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i];
+      assert.ok(map.hasLineOfSight(a.x, a.y, b.x, b.y), `${backend} blocked segment ${i}: (${a.x},${a.y}) → (${b.x},${b.y})`);
+    }
+    return path.length;
+  };
   await initBloodEngine(blood.mod, { required: true });
-  const pBlood = map.findPath(4, 64, 122, 64, { mode: 'theta' });
+  assert.equal(typeof blood.w.blood_lazy_theta_find_path, 'function');
+  assert.equal(typeof blood.w.blood_grid_los, 'function');
+  const bloodPoints = checkRoute('Blood');
   await initBloodEngine(null);
-  const pJs = map.findPath(4, 64, 122, 64, { mode: 'theta' });
-  assert.ok(pBlood && pJs && pBlood.length >= 2 && pJs.length >= 2);
+  const jsPoints = checkRoute('JS');
 
   await initBloodEngine(blood.mod, { required: true });
   const [navBloodMs] = benchInterleaved([() => map.findPath(4, 64, 122, 64, { mode: 'theta' })], 10, 80);
@@ -993,7 +1005,7 @@ const results = {
     name: '2D Any-Angle Lazy Theta* (128² maze × 80)',
     unit: 'ms',
     ops: 80,
-    parity: `EXACT endpoints (${pBlood.length} waypoints)`,
+    parity: `EXACT endpoints + all segments LOS-valid (${bloodPoints} Blood / ${jsPoints} JS waypoints)`,
     timings: { bloodWasm: navBloodMs, pureJs: navJsMs },
   });
 
@@ -1041,8 +1053,23 @@ const results = {
   const hazards = [{ x: 0, y: 0, radius: 14 }, { x: 18, y: -12, radius: 10 }];
 
   await initBloodEngine(blood.mod, { required: true });
+  assert.equal(typeof blood.w.blood_land_crowd_step, 'function');
+  // Crowd2D reuses its output array. Snapshot it before switching backends.
+  const fusedBlood = crowd.stepFused(agents, hazards).slice();
   const [crowdBloodMs] = benchInterleaved([() => crowd.stepFused(agents, hazards)], 15, 100);
   await initBloodEngine(null);
+  const fusedJs = crowd.stepFused(agents, hazards);
+  assert.equal(fusedBlood.length, agents.length * 6);
+  assert.equal(fusedJs.length, fusedBlood.length);
+  for (let i = 0; i < agents.length; i++) {
+    const o = i * 6;
+    assert.equal(fusedJs[o + 5], fusedBlood[o + 5], `fused flags for agent ${i}`);
+    assert.equal(fusedJs[o + 2], fusedBlood[o + 2], `ORCA line count for agent ${i}`);
+    for (const k of [0, 1, 3, 4]) {
+      assert.ok(Math.abs(fusedJs[o + k] - fusedBlood[o + k]) < 1e-4,
+        `fused agent ${i} field ${k}: JS ${fusedJs[o + k]} vs Blood ${fusedBlood[o + k]}`);
+    }
+  }
   const [crowdJsMs] = benchInterleaved([() => crowd.stepFused(agents, hazards)], 15, 100);
 
   results.workloads.push({
@@ -1050,7 +1077,7 @@ const results = {
     name: '64-Agent Fused ORCA + Social Force (×100)',
     unit: 'ms',
     ops: 64 * 100,
-    parity: 'Deterministic Blood ↔ JS parity',
+    parity: 'EXACT flags and line counts, < 1e-4 velocities and forces (64 agents)',
     timings: { bloodWasm: crowdBloodMs, pureJs: crowdJsMs },
   });
 }

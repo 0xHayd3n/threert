@@ -100,6 +100,29 @@ test('full GLB: texture, joint palette and sampled clip; no stale slots on legac
 });
 
 const engineURL = new URL('../wasm/threert_engine.wasm',import.meta.url);
+
+test('both WASM binaries match every declared method name and arity, including inherited allocators', async () => {
+  const source = await readFile(new URL('../types/index.d.ts', import.meta.url), 'utf8');
+  function methods(name) {
+    const match = source.match(new RegExp(`export interface ${name}\\b(?: extends (\\w+))?\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `missing interface ${name}`);
+    const [, parent, body] = match;
+    const result = parent ? methods(parent) : {};
+    // ABI parameters are scalars. Allow multiline lists and a trailing comma.
+    for (const [, key, params] of body.matchAll(/(\w+)\??\s*\(([^)]*)\)\s*:/g)) {
+      assert.ok(!Object.hasOwn(result, key), `duplicate ${name}.${key}`);
+      result[key] = params.split(',').filter(param => param.trim()).length;
+    }
+    return result;
+  }
+  for (const [path, name, count] of [['blood-wasm', 'BloodEngineExports', 82], ['wasm', 'EngineExports', 207]]) {
+    const bytes = await readFile(new URL(import.meta.resolve(`three-rattle/${path}`)));
+    const { instance } = await WebAssembly.instantiate(bytes);
+    const functions = Object.entries(instance.exports).filter(([, value]) => typeof value === 'function');
+    assert.equal(functions.length, count, path);
+    assert.deepEqual(methods(name), Object.fromEntries(functions.map(([key, fn]) => [key, fn.length])), name);
+  }
+});
 async function orbitalEngine() {
   const {instance} = await WebAssembly.instantiate(await readFile(engineURL));
   return T.initRattleEngine(instance.exports,{required:true});

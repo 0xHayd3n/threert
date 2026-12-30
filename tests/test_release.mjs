@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as T from 'three-rattle';
 
-const declarations = await readFile(new URL('../types/index.d.ts', import.meta.url), 'utf8');
+const root = new URL('../', import.meta.url);
+const manifest = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
+const declarations = await readFile(new URL('types/index.d.ts', root), 'utf8');
 const modules = {
   tsl: ['NodeMaterial', 84], splats: ['SplatSorter', 3], meshlet: ['MeshletBuilder', 3],
   nav: ['NavMesh', 3], animgraph: ['AnimStateMachine', 9], vfx: ['VfxGraph', 9], softbody: ['XpbdSolver', 2],
@@ -26,19 +30,34 @@ test('seven modular entry points expose the original implementations', async () 
   material.dispose();
 });
 
-test('TypeScript value exports match all four ES module entry points in both directions', async () => {
-  // index.d.ts uses named declarations and explicit alias lists. Interfaces and types erase.
+// The declarations use named values and explicit (re-)export lists. Types erase.
+function declaredValues(source) {
   const names = new Set();
-  for (const [, name] of declarations.matchAll(/^export\s+(?:declare\s+)?(?:class|function|const|let|var|enum)\s+(\w+)/gm)) {
+  for (const [, name] of source.matchAll(/^export\s+(?:declare\s+)?(?:class|function|const|let|var|enum)\s+(\w+)/gm)) {
     names.add(name);
   }
-  for (const [, list] of declarations.matchAll(/^export\s*\{([^}]+)\}/gm)) {
+  for (const [, list] of source.matchAll(/^export\s*\{([^}]+)\}/gm)) {
     for (const spec of list.split(',')) {
       const entry = spec.trim();
       if (entry && !entry.startsWith('type ')) names.add(entry.split(/\s+as\s+/).at(-1));
     }
   }
-  const expected = [...names].sort();
+  return [...names].sort();
+}
+
+test('every JS entry declares exactly its runtime values', async () => {
+  const entries = Object.entries(manifest.exports).filter(([, entry]) => entry.import);
+  assert.equal(entries.length, 38);
+  for (const [path, entry] of entries) {
+    const specifier = manifest.name + path.slice(1);
+    assert.match(entry.types, /\.d\.ts$/, specifier);
+    const source = await readFile(new URL(entry.types, root), 'utf8');
+    assert.deepEqual(declaredValues(source), Object.keys(await import(specifier)).sort(), specifier);
+  }
+});
+
+test('TypeScript value exports match all four ES module entry points in both directions', async () => {
+  const expected = declaredValues(declarations);
   assert.equal(expected.length, 626);
   const literals = [...declarations.matchAll(/^export const (\w+): ('[^']*'|-?\d+);$/gm)];
   assert.equal(literals.length, 218);
@@ -87,7 +106,7 @@ test('TypeScript value exports match all four ES module entry points in both dir
   assert.equal(legacy.type, T.UnsignedByteType);
   assert.equal(T.WebGLRenderer, T.WebGL2Renderer);
   assert.ok(new T.WebGLRenderTarget(1, 1) instanceof T.RenderTarget);
-  console.log('419/419 r169 names, 624/624 declared JS values, 4 matching imports');
+  console.log(`419/419 r169 names, ${expected.length}/${expected.length} declared JS values, 4 matching imports`);
 });
 
 test('default module-relative WASM, exact ABI and real geometry / OBJ / PNG operations', async t => {
@@ -230,29 +249,21 @@ test('public loaders, mixer, reflector, Web Audio and XR objects use shared scen
 });
 
 test('release files including binary contain no local path markers', async () => {
-  const root = new URL('../', import.meta.url);
-  // Ignore checkout metadata and locally installed tooling, never distribution files.
-  const files = [];
-  async function collect(directory) {
-    const normDir = String(directory).replaceAll('\\', '/');
-    const inNativePkgLib = /native\/pkgs\/[^/]+\/lib$/.test(normDir);
-    for (const file of await readdir(directory, { withFileTypes: true })) {
-      if (file.isFile()) {
-        if (inNativePkgLib && /\.(?:lib|dll|pdb|exp|exe)$/i.test(file.name)) continue;
-        files.push(file);
-      } else if (file.isDirectory() && !['.git', 'node_modules', '.blood', 'third_party', 'vendor'].includes(file.name) &&
-          !(file.name === 'out' && /(?:tools\/rt2rs|native)$/.test(normDir)) &&
-          !(file.name === 'build' && /native\/pkgs\/[^/]+$/.test(normDir)) &&
-          !(file.name === 'media' && normDir.endsWith('docs'))) {
-        await collect(`${file.parentPath}/${file.name}`);
-      }
+  // Follow the package's directory/file allowlist, including explicit exclusions.
+  const files = ['package.json'];
+  for (const entry of manifest.files) {
+    if (entry.startsWith('!')) continue;
+    if (!entry.endsWith('/')) { files.push(entry); continue; }
+    const contents = await readdir(new URL(entry, root), { recursive: true, withFileTypes: true });
+    for (const file of contents) {
+      if (file.isFile()) files.push(relative(fileURLToPath(root), join(file.parentPath, file.name)).replaceAll('\\', '/'));
     }
   }
-  await collect(root);
   const paths = /(?<![a-z])[a-z]:[\\/]|[\\/](?:Users|home|tmp|mnt|\.t3|SteamLibrary)[\\/]|file:\/\//i;
   for (const file of files) {
-    const bytes = await readFile(`${file.parentPath}/${file.name}`);
-    assert.equal(paths.test(bytes.toString('latin1')), false, file.name);
+    if (manifest.files.includes('!' + file)) continue;
+    const bytes = await readFile(new URL(file, root));
+    assert.equal(paths.test(bytes.toString('latin1')), false, file);
   }
 });
 
@@ -407,7 +418,6 @@ test('packaged demo serves only its example, runtime and import-free WASM', { sk
   assert.ok(page.ok);
   const html = await page.text();
   assert.match(html, /standalone_demo\.mjs/);
-  const manifest = JSON.parse(await readFile(new URL(import.meta.resolve('three-rattle/package.json')), 'utf8'));
   assert.ok(html.includes(`v${manifest.version}`));
   const script = await fetch(new URL('standalone_demo.mjs', url));
   assert.match(await script.text(), /\.\.\/\.\.\/src\/threejs_shim\.mjs/);

@@ -2,7 +2,7 @@
 
 `threert_engine.wasm` is compiled from our real Rattle `.rt` crates (`threers_math` + `threers_core`) via `rt2rs` (`rustc --target wasm32-unknown-unknown --crate-type cdylib -C opt-level=3 -C target-feature=+simd128 -C lto=fat`) to `wasm/threert_engine.wasm` (served at `/wasm/threert_engine.wasm`).
 
-The module has **206 function exports, 0 imports**. The exported linear `memory` is separate (207 exports in total). The release package names the binary `threert_engine.wasm`.
+The module has **207 function exports, 0 imports**. The exported linear `memory` is separate (208 exports in total). The release package names the binary `threert_engine.wasm`.
 
 ## 1. Memory Management
 - `memory`: `WebAssembly.Memory`

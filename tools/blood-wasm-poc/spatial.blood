@@ -101,11 +101,29 @@ pub fn sort_splats_impl(
     vis.to_i32()
 }
 
+// An inverted axis marks an empty (e.g. despawned) box. Check the original
+// bounds, not the ray parameters, whose ordering depends on ray direction.
+@inline(always)
+@overflow(wrap)
+priv fn sp_valid_boxes4(boxes: [f32], n: u64, i: u64) -> simd<bool, 4> {
+    let x: simd<bool, 4> = std.simd.f32x4.load_slice(boxes, i) <= std.simd.f32x4.load_slice(boxes, 3u64 * n + i)
+    let y: simd<bool, 4> = std.simd.f32x4.load_slice(boxes, n + i) <= std.simd.f32x4.load_slice(boxes, 4u64 * n + i)
+    let z: simd<bool, 4> = std.simd.f32x4.load_slice(boxes, 2u64 * n + i) <= std.simd.f32x4.load_slice(boxes, 5u64 * n + i)
+    (x & y) & z
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sp_valid_box(boxes: [f32], n: u64, i: u64) -> bool {
+    boxes[i] <= boxes[3u64 * n + i] && boxes[n + i] <= boxes[4u64 * n + i] && boxes[2u64 * n + i] <= boxes[5u64 * n + i]
+}
+
 /// 4-wide SIMD128 AABB batch raycaster (`@budget(max_heap_allocs: 0)`).
 /// - `boxes_soa`: `6 * box_count` f32 (`minX[0..n], minY[0..n], minZ[0..n], maxX[0..n], maxY[0..n], maxZ[0..n]`)
 /// - `rays`: `ray_count * 7` f32 (`[ox, oy, oz, dx, dy, dz, max_t]` per ray)
 /// - Writes closest hit box index (`-1` if miss) into `out_ids[r]` and hit distance `t` into `out_ts[r]`.
 /// Returns total number of rays that hit a box (or `-1` on invalid args).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn aabb_raycast_batch_impl(
     boxes_soa: [f32],
@@ -171,7 +189,8 @@ pub fn aabb_raycast_batch_impl(
 
             let t_hit: simd<f32, 4> = std.simd.f32x4.max(tmin, vzero)
             let vbest: simd<f32, 4> = std.simd.f32x4.splat(best_t)
-            let hit_mask: u32 = std.simd.boolx4.bitmask((tmax >= t_hit) & (t_hit < vbest)) & 15u32
+            let valid: simd<bool, 4> = sp_valid_boxes4(boxes_soa, nb, i)
+            let hit_mask: u32 = std.simd.boolx4.bitmask(valid & (tmax >= t_hit) & (t_hit < vbest)) & 15u32
             if hit_mask != 0u32 {
                 let lanes: [f32; 4] = std.simd.f32x4.to_array(t_hit)
                 let k: u64 = 0u64
@@ -188,6 +207,7 @@ pub fn aabb_raycast_batch_impl(
         }
         loop {
             if i >= nb { break }
+            if !sp_valid_box(boxes_soa, nb, i) { i = i + 1u64; continue }
             let tx1: f32 = (boxes_soa[i] - ox) * inv_x
             let tx2: f32 = (boxes_soa[off_maxx + i] - ox) * inv_x
             let tmin: f32 = std.f32.min(tx1, tx2)
@@ -218,6 +238,7 @@ pub fn aabb_raycast_batch_impl(
 
 /// 4-wide SIMD128 AABB box-overlap query (`@budget(max_heap_allocs: 0)`).
 /// Returns number of overlapping box indices written to `out_hits`.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn aabb_query_box_impl(
     boxes_soa: [f32],
@@ -229,6 +250,7 @@ pub fn aabb_query_box_impl(
     let nb: u64 = box_count.to_u64()
     if nb == 0u64 { return 0i32 }
     if boxes_soa.len() < nb * 6u64 || out_hits.len() == 0u64 { return -1i32 }
+    if min_x > max_x || min_y > max_y || min_z > max_z { return 0i32 }
     let off_miny: u64 = nb
     let off_minz: u64 = nb * 2u64
     let off_maxx: u64 = nb * 3u64
@@ -251,7 +273,8 @@ pub fn aabb_query_box_impl(
         let ox: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, i) <= vmaxx) & (std.simd.f32x4.load_slice(boxes_soa, off_maxx + i) >= vminx)
         let oy: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, off_miny + i) <= vmaxy) & (std.simd.f32x4.load_slice(boxes_soa, off_maxy + i) >= vminy)
         let oz: simd<bool, 4> = (std.simd.f32x4.load_slice(boxes_soa, off_minz + i) <= vmaxz) & (std.simd.f32x4.load_slice(boxes_soa, off_maxz + i) >= vminz)
-        let mask: u32 = std.simd.boolx4.bitmask((ox & oy) & oz) & 15u32
+        let valid: simd<bool, 4> = sp_valid_boxes4(boxes_soa, nb, i)
+        let mask: u32 = std.simd.boolx4.bitmask(valid & ox & oy & oz) & 15u32
         if mask != 0u32 {
             if (mask & 1u32) != 0u32 && hits < cap { out_hits[hits] = i.to_u32(); hits = hits + 1u64 }
             if (mask & 2u32) != 0u32 && hits < cap { out_hits[hits] = (i + 1u64).to_u32(); hits = hits + 1u64 }
@@ -262,7 +285,7 @@ pub fn aabb_query_box_impl(
     }
     loop {
         if i >= nb { break }
-        if boxes_soa[i] <= max_x && boxes_soa[off_maxx + i] >= min_x &&
+        if sp_valid_box(boxes_soa, nb, i) && boxes_soa[i] <= max_x && boxes_soa[off_maxx + i] >= min_x &&
            boxes_soa[off_miny + i] <= max_y && boxes_soa[off_maxy + i] >= min_y &&
            boxes_soa[off_minz + i] <= max_z && boxes_soa[off_maxz + i] >= min_z {
             if hits < cap { out_hits[hits] = i.to_u32(); hits = hits + 1u64 }

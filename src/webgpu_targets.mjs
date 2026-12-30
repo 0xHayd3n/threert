@@ -2,6 +2,7 @@ import {NearestFilter, LinearFilter, LinearMipmapLinearFilter, RepeatWrapping, M
 import {NearestMipmapNearestFilter, NearestMipmapLinearFilter, LinearMipmapNearestFilter} from './three_constants.mjs';
 import {pixelBytes, textureLevels, cubeFaces, checkRead, track, releaseCaches} from './programmable_common.mjs';
 import {identify} from './webgpu_bindings.mjs';
+import {DataUtils} from './three_core_utils.mjs';
 
 // WebGPU resolves color automatically, but MSAA depth needs an explicit single-sample pass.
 const resolveDepth = `
@@ -246,8 +247,13 @@ export function webgpuTargets(renderer,ctx,canvasFormat,commands) {
       const bytes = new Uint8Array(buffer.getMappedRange()), dst = new Uint8Array(out.buffer,out.byteOffset,out.byteLength);
       for (let i=0;i<h;i++) {
         const offset = (h-1-i)*bytesPerRow, src = bytes.subarray(offset,offset+row);
-        if (out instanceof Float32Array && fmt.endsWith('16float')) out.set(new Float16Array(src.buffer,offset,row/2),i*row/2);
-        else dst.set(src,i*row);
+        if (out instanceof Float32Array && fmt.endsWith('16float')) {
+          if (typeof Float16Array !== 'undefined') out.set(new Float16Array(src.buffer,offset,row/2),i*row/2);
+          else {
+            const words = new Uint16Array(src.buffer,offset,row/2);
+            for (let j=0;j<words.length;j++) out[i*words.length+j] = DataUtils.fromHalfFloat(words[j]);
+          }
+        } else dst.set(src,i*row);
       }
       return out;
     } finally { buffer.destroy(); }

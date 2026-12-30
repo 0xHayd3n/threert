@@ -131,36 +131,41 @@ export async function initBloodEngine(wasmUrl = undefined, { required = false } 
   if (isDefault) bloodPending = run;
   return run;
 }
-export async function initRattleEngine(wasmUrl = new URL('../wasm/threert_engine.wasm', import.meta.url), { required = false, blood = undefined, bloodOnly = false } = {}) {
+// auto retains the compatibility ABI plus optional Blood acceleration. The two
+// explicit modes never load the other backend, even on initialization failure.
+export async function initRattleEngine(wasmUrl = new URL('../wasm/threert_engine.wasm', import.meta.url), {
+  required = false, blood, bloodOnly = false, mode = 'auto',
+} = {}) {
+  if (bloodOnly) mode = 'blood';
+  if (mode !== 'auto' && mode !== 'blood' && mode !== 'compat') throw new RangeError(`Invalid engine mode: ${mode}`);
   resetBcPool();
-  try {
-    if (!wasmUrl) {
-      engine = null;
-      resetBloodBcPool();
-      bloodEngine = null;
+  if (!wasmUrl) {
+    engine = null;
+    return initBloodEngine(null);
+  }
+  const bloodTarget = blood === true ? undefined : blood;
+  if (mode === 'blood') {
+    engine = null;
+    if (bloodTarget === false || bloodTarget === null) {
+      await initBloodEngine(null);
+      if (required) throw new Error('Blood WASM is required but disabled');
       return null;
     }
-    const isFixture = !!wasmUrl.memory;
-    const wantBlood = blood === false
-      ? false
-      : blood !== undefined && blood !== true
-        ? true
-        : (!isFixture && !bloodAutoDisabled());
-    if (bloodOnly && wantBlood && !isFixture) {
-      engine = null;
-      const bloodTarget = (blood !== undefined && blood !== true) ? blood : undefined;
-      const bw = await initBloodEngine(bloodTarget, { required: false });
-      if (bw) return bw;
+    try {
+      return await initBloodEngine(bloodTarget ?? (wasmUrl.blood_alloc ? wasmUrl : undefined), { required });
+    } catch (error) {
+      if (required) throw new Error(`Blood WASM initialization failed: ${error.message}`, { cause: error });
+      return null;
     }
-    const bloodPromise = !wantBlood
-      ? (resetBloodBcPool(), bloodEngine = null, null)
-      : blood !== undefined && blood !== true
-        ? initBloodEngine(blood, { required: false })
-        : initBloodEngine(undefined, { required: false });
+  }
+  try {
+    const isFixture = !!wasmUrl.memory;
+    const wantBlood = mode === 'auto' && (bloodTarget === undefined ? !isFixture && !bloodAutoDisabled() : !!bloodTarget);
+    const bloodPromise = initBloodEngine(wantBlood ? bloodTarget : null);
     if (isFixture) engine = wasmUrl; // injectable ABI fixture
     else engine = await instantiateWasmUrl(wasmUrl);
     if (!engine.memory || !engine.rattle_alloc || !engine.rattle_free) throw new Error('Missing Rattle allocator or memory');
-    if (bloodPromise) await bloodPromise;
+    await bloodPromise;
     return engine;
   } catch (error) {
     engine = null;

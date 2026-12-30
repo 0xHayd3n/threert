@@ -270,7 +270,7 @@ const _frustum = new THREE.Frustum();
 // Extract 6 normalized frustum planes (nx, ny, nz, d) into a Float32Array (24 floats).
 export function extractFrustumPlanes(camera, out = new Float32Array(24)) {
   _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-  _frustum.setFromProjectionMatrix(_projScreen);
+  _frustum.setFromProjectionMatrix(_projScreen, camera?.depthClip);
   for (let i = 0; i < 6; i++) {
     const p = _frustum.planes[i];
     out[i * 4] = p.normal.x;

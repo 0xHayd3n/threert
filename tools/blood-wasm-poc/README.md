@@ -1,17 +1,21 @@
-# `three-rattle` Blood WASM SIMD128 Proof of Concept (`tools/blood-wasm-poc/`)
+# three-rattle Blood WASM SIMD128 backend
 
-An isolated [Blood `v0.0.19`](https://github.com/anomalyco/blood) → `wasm32-unknown-unknown --emit cdylib` (SIMD128) proof of concept implementing three hot `three-rattle` engine kernels with **zero `unsafe`** and **`@budget(max_heap_allocs: 0)`** verification:
+This package builds [Blood 0.0.22](https://github.com/anomalyco/blood) sources into the import-free [`wasm/threert_blood.wasm`](../../wasm/threert_blood.wasm) used by `three-rattle/blood`. The binary has **82 exported functions** (78 engine kernels listed in [package.blood](package.blood) plus allocation, free, initialization and trap inspection) and one exported memory, **83 exports** in total.
 
-- [cull.blood](cull.blood): `blood_cull_spheres` (AoS 4-wide SIMD128) + `blood_cull_spheres_soa` (contiguous SoA `v128.load`).
-- [skin.blood](skin.blood): `blood_skin_eval_batch` (SIMD128 4×4 column-major skinning with SIMD finiteness pre-validation and identity-bind fast path).
-- [bc_decode.blood](bc_decode.blood): `blood_decode_bc` (zero-allocation BC1/DXT1, BC3/DXT5, BC4/RGTC1, BC5/RGTC2 decoder into caller-owned output slice).
-- [poc_tests.blood](poc_tests.blood): `@budget(max_heap_allocs: 0)` wrappers + 390 `verify.property` randomized parity trials.
-- [bench-vs-rust.mjs](bench-vs-rust.mjs): Head-to-head bit-exact parity + interleaved throughput benchmark against pure JS and `wasm/threert_engine.wasm`.
+The kernels cover culling, transforms, skinning, texture decoding, particle simulation, spatial queries, pathfinding, crowds, asset parsing, atmosphere and lighting. They use caller-owned slices; each slice becomes a byte pointer and an element count in the [TypeScript ABI](../../types/index.d.ts). [poc_tests.blood](poc_tests.blood) includes randomized property checks and `@budget(max_heap_allocs: 0)` checks.
 
-## Build & Benchmark (Windows + WSL2 `Ubuntu-24.04` with `clang-20`/`lld-20`)
+## Test and build from a source checkout
 
-```powershell
-.\tools\blood-wasm-poc\build-wsl.ps1 test
-.\tools\blood-wasm-poc\build-wsl.ps1 build
-.\tools\blood-wasm-poc\build-wsl.ps1 bench
+Run these commands at the repository root with Node.js 22+:
+
+```sh
+npm run test:blood    # Blood unit, property and allocation-budget tests
+npm run build:blood   # Replace wasm/threert_blood.wasm with a release build
+npm run test:abi      # Check both WASM binaries against their declarations
+node tools/blood-wasm-poc/bench-vs-rust.mjs
 ```
+
+- **Linux/macOS:** Put `blood` on `PATH` and provide the WebAssembly linker (`wasm-ld`) for `wasm32-unknown-unknown` builds. The [Node launcher](run-blood.mjs) invokes Blood directly.
+- **Windows:** The launcher uses [build-wsl.ps1](build-wsl.ps1), which prefers native Blood and LLVM (tested toolchain: Blood 0.0.22 and LLVM 23) and falls back to WSL2 `Ubuntu-24.04` with Blood installed.
+
+The npm package includes the compiled binary, not these compiler inputs or development tools.

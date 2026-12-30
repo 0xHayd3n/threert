@@ -3,17 +3,17 @@
 import {BufferAttribute, BufferGeometry, Vector3} from './scene.impl.mjs';
 import {engine as attachedEngine, bloodEngine as attachedBlood} from './engine_abi.mjs';
 
-const sbCleanup = typeof FinalizationRegistry === 'function'
-  ? new FinalizationRegistry(ref => {
-      if (ref.ptr && ref.w) {
-        if (ref.isBlood) ref.w.blood_free?.(ref.ptr, ref.bytes);
-        else ref.w.rattle_free?.(ref.ptr, ref.bytes);
-        ref.ptr = 0; ref.bytes = 0;
-      }
-      if (ref.handle && ref.w && !ref.isBlood) { ref.w.rattle_softbody_destroy?.(ref.handle); ref.handle = 0; }
-      ref.w = null;
-    })
-  : null;
+function releaseSoftBody(ref) {
+  const { w, ptr, bytes, handle, isBlood } = ref;
+  ref.w = null; ref.ptr = ref.bytes = ref.handle = 0; ref.isBlood = false;
+  if (!w) return;
+  if (ptr) {
+    if (isBlood) w.blood_free(ptr, bytes);
+    else w.rattle_free(ptr, bytes);
+  }
+  if (handle && !isBlood) w.rattle_softbody_destroy(handle);
+}
+const sbCleanup = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(releaseSoftBody) : null;
 
 const stencil = [[0,3,5,6],[1,0,3,5],[2,0,3,6],[4,0,5,6],[7,3,5,6]];
 const faces = [[1,2,3],[0,3,2],[0,1,3],[0,2,1]];
@@ -197,21 +197,13 @@ export class SoftBodyLattice extends XpbdSolver {
     const ref = this._wasmRef;
     if (!ref) return;
     sbCleanup?.unregister(ref);
-    if (ref.ptr && ref.w) {
-      if (ref.isBlood) ref.w.blood_free?.(ref.ptr, ref.bytes);
-      else ref.w.rattle_free(ref.ptr, ref.bytes);
-      ref.ptr = 0; ref.bytes = 0;
-    }
-    if (ref.handle && ref.w && !ref.isBlood) { ref.w.rattle_softbody_destroy(ref.handle); ref.handle = 0; }
-    ref.w = null;
-    ref.isBlood = false;
+    releaseSoftBody(ref);
   }
   _stepBlood(bw, dt) {
     const nv = this.positions.length, ne = this.edges.length, nt = this.tets.length, ns = this.spheres.length;
     if (!nv || this.substeps > 256 || this.iterations > 256) return false;
     const ref = this._wasmRef;
-    if (ref.w && !ref.isBlood) this._releaseWasm();
-    if (ref.w && ref.w !== bw) this._releaseWasm();
+    if (ref.w && (!ref.isBlood || ref.w !== bw)) this._releaseWasm();
     const edgeIdxMap = this._edgeIdxMap || (this._edgeIdxMap = new Map(this.edges.map((e, idx) => [e, idx])));
     let off = 0;
     const take = (n, sz) => { off = (off + 15) & ~15; const a = off; off += Math.max(1, n) * sz; return a; };
@@ -221,7 +213,7 @@ export class SoftBodyLattice extends XpbdSolver {
     const sphO = take(ns * 4, 4), prmO = take(12, 4);
     const need = (off + 15) & ~15;
     if (!ref.ptr || need > ref.bytes) {
-      if (ref.ptr) { bw.blood_free(ref.ptr, ref.bytes); ref.ptr = 0; ref.bytes = 0; }
+      if (ref.ptr) this._releaseWasm();
       const alloc = Math.ceil(need / 4096) * 4096 || 4096;
       const ptr = bw.blood_alloc(alloc, 16) >>> 0;
       if (!ptr) return false;
@@ -295,21 +287,20 @@ export class SoftBodyLattice extends XpbdSolver {
   }
   _ensureWasm() {
     const w = this._customEngine === null ? null : (this._customEngine ?? attachedEngine);
-    if (!w || typeof w.rattle_softbody_step !== 'function') {
-      if (this._wasmRef.handle) this._releaseWasm();
-      return null;
-    }
-    if (this._wasmRef.handle && this._wasmRef.w === w) return w;
-    if (this._wasmRef.handle) this._releaseWasm();
+    const ref = this._wasmRef;
+    // A Blood slab has a pointer but no Rattle handle. Release by owner before
+    // assigning a new engine, otherwise its pointer may be reused in another heap.
+    if (ref.w && (ref.isBlood || ref.w !== w)) this._releaseWasm();
+    if (!w || typeof w.rattle_softbody_step !== 'function') return null;
+    if (ref.handle) return w;
     const id = w.rattle_softbody_create_box(
       this.nx, this.ny, this.nz, this.spacing,
       this._origin.x, this._origin.y, this._origin.z,
       this._edgeCompliance, this._volumeCompliance, this._maxStretch,
     );
     if (!id) return null;
-    this._wasmRef.w = w;
-    this._wasmRef.handle = id;
-    sbCleanup?.register(this, this._wasmRef, this._wasmRef);
+    ref.w = w; ref.handle = id; ref.isBlood = false;
+    sbCleanup?.register(this, ref, ref);
     return w;
   }
   _ensureScratch(w, bytes) {

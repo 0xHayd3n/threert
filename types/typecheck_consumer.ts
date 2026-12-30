@@ -48,6 +48,15 @@ import { GpuComputeParticles, GpuSkinBlender } from 'three-rattle/gpu-skin-parti
 import { GPUWeatherField, createSeededWeatherParticles } from 'three-rattle/weather-gpu';
 import { spatialFragment, spatialShader } from 'three-rattle/spatial-upscale';
 import { WebGpuBloomCompute } from 'three-rattle/bloom';
+import * as ColorScience from 'three-rattle/color-science';
+import * as Ibl from 'three-rattle/ibl';
+import * as Lighting from 'three-rattle/lighting';
+import * as Fog from 'three-rattle/volumetrics';
+import * as Sky from 'three-rattle/space-sky';
+import * as Rig from 'three-rattle/anim-rig';
+import * as Energy from 'three-rattle/energy-fx';
+import * as Nebula from 'three-rattle/nebula-fx';
+import { initBloodEngine, type BloodEngineExports } from 'three-rattle/blood';
 import { moltenLavaShader } from 'three-rattle/molten-fx';
 import { spomConfigForTier, spomSurfaceReliefShader } from 'three-rattle/spom-fx';
 import { physicalWaterShader } from 'three-rattle/water-fx';
@@ -572,8 +581,100 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
     fusedOut, pibtOut, hash64, txt, moltenWgsl, spomCfg, spomWgsl, waterWgsl, weatherHelpers };
 }
 
+export async function engineModes(exports: WebAssembly.Exports) {
+  const blood: BloodEngineExports = await initBloodEngine(exports, { required: true });
+  const strict: T.BloodEngineExports = await initRattleEngine(blood, { required: true, bloodOnly: true });
+  const ptr = strict.blood_alloc(64, 16);
+  strict.blood_free(ptr, 64);
+  const primary = await initRattleEngine(undefined, { mode: 'blood', blood, required: true });
+  const compat = await initRattleEngine(undefined, { mode: 'compat', required: true });
+  const auto = await initRattleEngine(compat, { mode: 'auto', blood, required: true });
+  return [primary.blood_f32_to_f16(0, 0, 0, 0), auto.test_crates_a()];
+}
+
+export function lightingExamples(device: T.WebGPUDevice | null, encoder: unknown, depth: unknown, colorView: unknown) {
+  const sunColor = ColorScience.agxEvalCpu(...Sky.blackbodyStarRgb(0.55));
+  const ibl = new Ibl.WebGpuIblSystem(device, { lutSize: Ibl.IBL_BRDF_LUT_SIZE, skyFaceSize: 32 });
+  ibl.ensureBrdfLut(encoder);
+  const skyReady: boolean = ibl.updateProceduralSky(encoder, { sunColor, wetFactor: .2, cloudCover: .6 });
+  ibl.prefilterStrip(encoder, colorView, ibl.skyAtlasView, 32, Ibl.IBL_PMREM_SAMPLES);
+  const vp = new Matrix4().elements;
+  const lighting = new Lighting.WebGpuLightingCompute(device);
+  lighting.resetHistory();
+  const lit: boolean = lighting.dispatch(encoder, depth, colorView, 1280, 720, 4, {
+    invViewProj: vp, viewProj: vp, quality: 'balanced', ssr: true, autoExposure: true,
+  });
+  const blast = Energy.buildEnergyLightSpec(0, 1, 2, 4, ...sunColor, 1.5, { id: 42 });
+  const fog = new Fog.WebGpuVolumetricFog(device, { ...Fog.VOLUMETRIC_DEFAULTS, depth: 16 });
+  fog.setCsmView(depth);
+  fog.setWorldSdf(null);
+  const injected: boolean = fog.dispatch(encoder, vp, vp, [0, 1, 2], {
+    sunColor, blasts: [blast], csmEnabled: true, csmMatrices: [vp, vp, vp], checkerboard: true,
+  });
+  const shaders: string[] = [
+    ColorScience.agxTonemapGLSL(), ColorScience.agxTonemapWGSL({ punchy: false }), ColorScience.PBR_IBL_WGSL,
+    Ibl.BRDF_LUT_WGSL, Ibl.PROCEDURAL_SKY_PMREM_WGSL, Ibl.PMREM_PREFILTER_WGSL,
+    Lighting.gtaoSsgiWGSL(1), Lighting.gtaoDenoiseWGSL(4), Lighting.ssrComputeWGSL(4),
+    Lighting.AUTO_EXPOSURE_HIST_WGSL, Lighting.AUTO_EXPOSURE_ADAPT_WGSL,
+    Fog.VOLUMETRIC_INJECT_WGSL, Fog.VOLUMETRIC_INTEGRATE_WGSL, Sky.spaceSkyHelpersGLSL(), Sky.spaceSkyHelpersWGSL(),
+    Energy.energyPlasmaBoltShader(true), Energy.energyIonPlumeShader(false), Energy.energyShieldArcShader(true),
+    Energy.anamorphicStreakFragment(false), Nebula.volumetricNebulaShader(true), Nebula.photorealPlanetGLSL(),
+  ];
+  ibl.dispose(); lighting.dispose(); fog.dispose();
+  return { skyReady, lit, injected, shaders, lightId: blast.id, bytes: Lighting.LIGHTING_UNIFORM_BYTES + Fog.VOLUMETRIC_UNIFORM_BYTES };
+}
+
+export function rigExample(device: T.WebGPUDevice | null, encoder: unknown, bone: Bone) {
+  const dt = 1 / 60;
+  const power = new Rig.SecondOrderDynamics().impulse(1).step(dt, 0);
+  const foot: Vector3 = new Rig.SecondOrderVec3().step(dt, 0, 1, 0, new Vector3());
+  const pose = Float32Array.of(0, 0, 0, 0, 0, 0, 1);
+  const vel: Float32Array = Rig.computePoseVelocity(pose, pose, dt);
+  const blend = new Rig.PoseInertializer(1);
+  blend.transition(pose, vel, pose, .2);
+  blend.advance(dt); blend.applyToBones([bone]); blend.applyToPoseArray(pose);
+  const ik = {};
+  if (Rig.solveTwoBoneIKAnalytic(0, 2, 0, 0, 1, 0, 0, 0, 0, foot.x, foot.y, foot.z, 1, 0, 0, ik)) {
+    foot.set(ik.ankleX, ik.ankleY, ik.ankleZ);
+  }
+  const walker = new Rig.WalkerDynamicsRig({ heavy: true });
+  walker.onShot(power);
+  const impacts = walker.step(dt, [{ x: 0, y: 0, z: 0, height: foot.y, side: 1 }]).events.map(e => e.impact);
+  const vehicle = new Rig.VehicleSuspensionRig('tracked').reset().step(dt, { turretTarget: .5 });
+  const ship = new Rig.SpaceShipKinematics('FRIGATE', 1).step(dt, { turnRate: vehicle.turretYaw });
+  const gpu = new Rig.WebGpuAnimCompute(device, { maxBones: Rig.WEBGPU_ANIM_MAX_BONES });
+  gpu.uploadSkeleton(Int32Array.of(-1), new Float32Array(16));
+  const ok: boolean = gpu.dispatch(encoder, { instanceCount: 1, boneCount: 1,
+    poseAF32: new Float32Array(8), poseBF32: new Float32Array(8), layersF32: new Float32Array(12) });
+  gpu.dispose();
+  return { ok, impacts, bank: ship.bank, mass: Rig.SPACE_PROFILES.FRIGATE.mass,
+    damping: Rig.SUSPENSION_PROFILES.tracked.pz, shader: Rig.WEBGPU_ANIM_COMPUTE_WGSL };
+}
+
 // Negative checks prevent accidentally widening the public contracts to untyped objects.
-function rejectInvalidInputs(gl: WebGL2Renderer) {
+function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
+  // @ts-expect-error Blood does not expose the Rattle allocator.
+  blood.rattle_alloc(64);
+  // @ts-expect-error Blood does not expose the Rattle deallocator.
+  blood.rattle_free(0, 64);
+  // @ts-expect-error The Blood conversion has two pointer/length pairs, no count argument.
+  blood.blood_f32_to_f16(0, 0, 0, 0, 0);
+  // @ts-expect-error No other engine modes are supported.
+  initRattleEngine(undefined, { mode: 'gpu' });
+  // @ts-expect-error Only the root facades export Scene.
+  type TslScene = typeof import('three-rattle/tsl').Scene;
+  // @ts-expect-error Splats do not export Scene.
+  type SplatsScene = typeof import('three-rattle/splats').Scene;
+  // @ts-expect-error Meshlets do not export Scene.
+  type MeshletScene = typeof import('three-rattle/meshlet').Scene;
+  // @ts-expect-error Navigation does not export Scene.
+  type NavScene = typeof import('three-rattle/nav').Scene;
+  // @ts-expect-error Animation graphs do not export Scene.
+  type AnimScene = typeof import('three-rattle/animgraph').Scene;
+  // @ts-expect-error VFX does not export Scene.
+  type VfxScene = typeof import('three-rattle/vfx').Scene;
+  // @ts-expect-error Soft bodies do not export Scene.
+  type SoftBodyScene = typeof import('three-rattle/softbody').Scene;
   // @ts-expect-error Unsupported rotation order.
   new T.Euler(0, 0, 0, 'XXZ');
   // @ts-expect-error A typed uniform retains the value kind.

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { RendererSettings, frameFor, finishFrame } from '../src/renderer_common.mjs';
+import { prepareGroups } from '../src/programmable_common.mjs';
+import { webgpuProgrammable } from '../src/webgpu_programmable.mjs';
 import * as RT from 'three-rattle';
 import { GPUCuller, CULL_FLAG_FRUSTUM, extractFrustumPlanes, cullSphereCPU, cullSplitLodCPU } from 'three-rattle/gpu-cull';
 import { HiZOcclusionSystem, computeHiZMipDims, hizMip0WGSL, hizMip0QuadWGSL } from 'three-rattle/hiz';
@@ -20,12 +24,19 @@ globalThis.GPUTextureUsage ??= {
   COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16,
 };
 globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+globalThis.GPUMapMode ??= { READ: 1 };
+globalThis.GPUBuffer ??= class GPUBuffer {};
 
 function makeMockGpu() {
   const buffers = [], textures = [], dispatches = [], writes = [];
   const device = {
+    features: new Set(),
+    limits: { minUniformBufferOffsetAlignment: 256, maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
     createBuffer(desc) {
-      const buf = { ...desc, destroyed: false, destroy() { this.destroyed = true; } };
+      const buf = Object.assign(Object.create(GPUBuffer.prototype), desc, {
+        destroyed: false, destroy() { this.destroyed = true; },
+        async mapAsync() {}, unmap() {}, getMappedRange() { return this.data ??= new ArrayBuffer(this.size); },
+      });
       buffers.push(buf);
       return buf;
     },
@@ -40,7 +51,8 @@ function makeMockGpu() {
       return tex;
     },
     createSampler(desc) { return { desc }; },
-    createShaderModule(desc) { return { label: desc.label, code: desc.code }; },
+    createShaderModule(desc) { return { ...desc, async getCompilationInfo() { return { messages: [] }; } }; },
+    createCommandEncoder() { return encoder; },
     createBindGroupLayout(desc) { return { label: desc.label, entries: desc.entries }; },
     createPipelineLayout(desc) { return { label: desc.label, bindGroupLayouts: desc.bindGroupLayouts }; },
     createBindGroup(desc) { return { layout: desc.layout, entries: desc.entries }; },
@@ -64,10 +76,286 @@ function makeMockGpu() {
     },
     copyBufferToBuffer() {},
     copyTextureToTexture() {},
-    clearBuffer() {},
+    clearBuffer() {}, finish() { return {}; },
   };
   return { device, encoder, buffers, textures, dispatches, writes };
 }
+
+// Exercise the public wrapper and real backend, stubbing only browser/GPU APIs.
+async function mockRenderer(t, features = []) {
+  const gpu = makeMockGpu(), { device, encoder } = gpu;
+  const passes = [], pipelines = [], requests = [];
+  Object.assign(device, {
+    features: new Set(features), lost: new Promise(() => {}),
+    addEventListener() {}, removeEventListener() {}, destroy() {},
+    createRenderPipeline(desc) { pipelines.push(desc); return { desc }; },
+    async createRenderPipelineAsync(desc) { return this.createRenderPipeline(desc); },
+  });
+  encoder.beginRenderPass = desc => {
+    const pass = {
+      desc, indexed: [], indirect: [],
+      setViewport(...args) { this.viewport = args; }, setScissorRect(...args) { this.scissor = args; },
+      setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, setIndexBuffer() {}, draw() {}, end() {},
+      drawIndexed(...args) { this.indexed.push(args); }, drawIndexedIndirect(...args) { this.indirect.push(args); },
+    };
+    passes.push(pass);
+    return pass;
+  };
+  const ctx = { configure() {}, unconfigure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const canvas = { width: 160, height: 100, getContext: type => type === 'webgpu' ? ctx : null };
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu: {
+    getPreferredCanvasFormat: () => 'bgra8unorm',
+    requestAdapter: async () => ({ features: device.features, requestDevice: async d => { requests.push(d); return device; } }),
+  } } });
+  t.after(() => { if (prev) Object.defineProperty(globalThis, 'navigator', prev); else delete globalThis.navigator; });
+  const renderer = await new RT.WebGPURenderer({ canvas, dpr: 2 }).init();
+  t.after(() => renderer.dispose());
+  return { ...gpu, renderer, passes, pipelines, requests };
+}
+
+test('HDR filter and irradiance use the wrapper/backend target cache and release temporary resources', async t => {
+  const { renderer, device, textures, buffers, dispatches } = await mockRenderer(t, ['indirect-first-instance']);
+  const probe = new GpuHdrProbeSystem(device);
+  const src = new RT.WebGLRenderTarget(24, 4, { format: 'rgba16float' });
+  for (const owner of [renderer, renderer.impl]) {
+    const atlas = probe.filterHdrAtlas(owner, src, 4);
+    assert.deepEqual([atlas.width, atlas.height, atlas.format], [24, 12, 'rgba16float']);
+    assert.ok(renderer.impl.targets.image(atlas.texture));
+    assert.equal((await probe.measureHdrFaces(owner, src, 4)).length, 24);
+    atlas.dispose();
+  }
+  assert.deepEqual(dispatches.map(d => d.label), ['gpu-pmrem-filter', 'gpu-irrad-reduce', 'gpu-pmrem-filter', 'gpu-irrad-reduce']);
+  const raw = device.createTexture({ size: [24, 4], format: 'rgba16float' });
+  const atlas = probe.filterHdrAtlas(device, raw, 4);
+  assert.equal((await probe.measureHdrFaces(device, raw, 4)).length, 24);
+  atlas.dispose(); raw.destroy();
+  assert.throws(() => probe.filterHdrAtlas({}, src, 4), /WebGPU/);
+  assert.throws(() => probe.filterHdrAtlas({ device: {} }, src, 4), /same live WebGPU device/);
+  device.queue.submit = () => { throw new Error('submission failed'); };
+  assert.throws(() => probe.filterHdrAtlas(renderer, src, 4), /submission failed/);
+  await assert.rejects(probe.measureHdrFaces(renderer, src, 4), /submission failed/);
+  src.dispose(); probe.dispose(); renderer.dispose();
+  assert.ok(textures.every(item => item.destroyed));
+  assert.ok(buffers.every(item => item.destroyed));
+});
+
+test('failed compute preserves the error, ends its pass and releases standalone submissions', () => {
+  const { device, encoder } = makeMockGpu();
+  const renderer = Object.assign(new RendererSettings(), { device });
+  const prog = webgpuProgrammable(renderer, {}, 'rgba8unorm');
+  const job = { wgsl: '@compute @workgroup_size(1) fn main() {}', bindings: {} };
+  const error = new Error('dispatch failed'), begin = encoder.beginComputePass;
+  let ended = 0;
+  encoder.beginComputePass = () => ({ setPipeline() {}, dispatchWorkgroups() { throw error; }, end() { ended++; } });
+  assert.throws(() => renderer.dispatchCompute(job), e => e === error);
+  assert.equal(ended, 1);
+  assert.equal(prog.commands.inSubmission, false);
+  encoder.beginComputePass = () => { throw error; };
+  assert.throws(() => renderer.dispatchCompute(job), e => e === error);
+  assert.equal(prog.commands.inSubmission, false);
+  encoder.beginComputePass = begin;
+  renderer.dispatchCompute(job);
+  assert.equal(prog.commands.inSubmission, false);
+  renderer.beginFrame();
+  renderer.dispatchCompute(job);
+  encoder.beginComputePass = () => ({ setPipeline() { throw error; }, end() { throw new Error('cleanup failed'); } });
+  assert.throws(() => renderer.dispatchCompute(job), e => e === error);
+  assert.equal(prog.commands.inSubmission, true, 'the caller still owns the explicit frame');
+  renderer.endFrame();
+  assert.equal(prog.commands.inSubmission, false);
+  prog.dispose();
+});
+
+for (const supported of [false, true]) test(`WebGPU indirect-first-instance ${supported ? 'supported' : 'unavailable'}: render packet offsets`, async t => {
+  const features = supported ? ['indirect-first-instance'] : [];
+  const { renderer, requests, passes } = await mockRenderer(t, features);
+  assert.deepEqual(requests[0].requiredFeatures, features);
+  assert.equal(renderer.capabilities.indirectFirstInstance, supported);
+  const mesh = new RT.InstancedMesh(new RT.BoxGeometry(), new RT.MeshStandardMaterial(), 3);
+  const words = new Uint32Array([0, 3, 2, 6, -1, 1]);
+  mesh.setIndirect(new Float32Array(3 * 24), words.subarray(1));
+  const scene = new RT.Scene().add(mesh), camera = makeCamera();
+  renderer.render(scene, camera);
+  if (supported) assert.equal(passes[0].indirect.length, 1);
+  else {
+    assert.deepEqual(passes[0].indexed, [[3, 2, 6, -1, 1]]);
+    assert.equal(passes[0].indirect.length, 0);
+  }
+});
+
+test('compileAsync warms WebGPU fixed, shadow and programmable pipelines before the first draw', async t => {
+  const { renderer, pipelines, passes } = await mockRenderer(t, ['indirect-first-instance']);
+  const mesh = new RT.Mesh(new RT.BoxGeometry(), new RT.MeshStandardMaterial());
+  const light = new RT.DirectionalLight();
+  mesh.castShadow = light.castShadow = true;
+  const scene = new RT.Scene().add(mesh, light), camera = makeCamera();
+  const shader = new RT.ShaderMaterial({ vertexEntryPoint: 'vs', fragmentEntryPoint: 'fs', wgsl: `
+    @vertex fn vs(@location(0) position: vec3f) -> @builtin(position) vec4f { return vec4f(position,1.); }
+    @fragment fn fs() -> @location(0) vec4f { return vec4f(1.); }` });
+  scene.add(new RT.Mesh(new RT.BoxGeometry(), shader));
+  const warmup = renderer.compileAsync(scene, camera);
+  assert.ok(renderer.impl.pendingPipelines().length > 0);
+  const [result] = await Promise.all([warmup, renderer.compileAsync(scene, camera)]);
+  assert.ok(result instanceof Set);
+  assert.deepEqual(renderer.impl.pendingPipelines(), []);
+  assert.deepEqual(pipelines.map(p => p.vertex.entryPoint).sort(), ['depth_mesh', 'surface_mesh', 'vs']);
+  assert.equal(passes.length, 0);
+  renderer.render(scene, camera);
+  assert.equal(pipelines.length, 3, 'the first draw reuses the warmed variants');
+  scene.remove(scene.children[2]);
+  await renderer.compileAsync(scene, camera);
+  const postCount = pipelines.length;
+  assert.ok(pipelines.some(p => p.fragment.entryPoint === 'fsAO'));
+  renderer.render(scene, camera);
+  assert.equal(pipelines.length, postCount, 'fixed-only HDR and post variants are also warmed');
+});
+
+test('LOD selection is visible on the first frame and on both distance transitions', () => {
+  const near = new RT.Mesh(new RT.BoxGeometry(), new RT.MeshBasicMaterial());
+  const far = new RT.Mesh(near.geometry, near.material);
+  const scene = new RT.Scene().add(new RT.LOD().addLevel(near, 0).addLevel(far, 10));
+  const camera = new RT.PerspectiveCamera();
+  for (const [z, expected] of [[2, near], [20, far], [2, near]]) {
+    camera.position.z = z;
+    const { opaque } = frameFor(scene, camera, false);
+    assert.equal(opaque.length, 1);
+    assert.equal(opaque[0], expected);
+  }
+});
+
+test('grouped transparent draws sort with regular draws without losing offscreen shadow casters', () => {
+  const renderer = new RendererSettings({ frustumCulling: true }), camera = new RT.PerspectiveCamera();
+  const alpha = new RT.MeshBasicMaterial({ transparent: true });
+  const geo = new RT.BoxGeometry(); geo.clearGroups(); geo.addGroup(0, 3, 0);
+  const far = new RT.Mesh(geo, [alpha]), near = new RT.Mesh(new RT.BoxGeometry(), alpha);
+  const caster = new RT.Mesh(near.geometry, new RT.MeshStandardMaterial()), light = new RT.DirectionalLight();
+  far.position.z = -15; near.position.z = -3; caster.position.x = 100;
+  caster.castShadow = light.castShadow = far.castShadow = true;
+  const scene = new RT.Scene().add(near, far, caster, light);
+  const f = frameFor(scene, camera, true, -1, renderer, true);
+  prepareGroups(f, renderer, scene, camera); finishFrame(f, renderer);
+  assert.equal(f.transparent[0].sourceObject?.id, far.id);
+  assert.equal(f.transparent[1], near);
+  assert.equal(f.casters.length, 2);
+  assert.ok(f.casters.includes(caster) && f.casters.includes(f.transparent[0]));
+  assert.ok(!f.all.includes(caster));
+});
+
+test('WebGPU main passes apply DPR, lower-left viewport/scissor and target mip dimensions', async t => {
+  const { renderer, passes } = await mockRenderer(t, ['indirect-first-instance']);
+  const scene = new RT.Scene().add(new RT.Mesh(new RT.BoxGeometry(), new RT.MeshBasicMaterial({ transparent: true })));
+  const camera = makeCamera();
+  renderer.setSize(100, 60, false);
+  assert.deepEqual(renderer.getViewport().toArray(), [0, 0, 100, 60]);
+  renderer.setViewport(2, 3, 20, 15).setScissor(5, 4, 10, 9).setScissorTest(true);
+  renderer.render(scene, camera);
+  for (const pass of passes.slice(0, 2)) {
+    assert.deepEqual(pass.viewport, [4, 84, 40, 30, 0, 1]);
+    assert.deepEqual(pass.scissor, [10, 94, 20, 18]);
+  }
+  const rt = new RT.WebGLRenderTarget(64, 64);
+  renderer.setRenderTarget(rt, 0, 1);
+  renderer.render(scene, camera);
+  assert.deepEqual(passes.at(-1).viewport, [2, 14, 20, 15, 0, 1]);
+  assert.deepEqual(passes.at(-1).scissor, [5, 19, 10, 9]);
+  renderer.setScissorTest(false);
+  renderer.render(scene, camera);
+  assert.equal(passes.at(-1).scissor, undefined);
+  rt.dispose();
+});
+
+function mockWebGLCanvas() {
+  const calls = { programs: 0, scissorTest: false };
+  const gl = new Proxy({
+    getExtension: () => null, getParameter: () => 1, isContextLost: () => false,
+    getShaderParameter: () => true, getProgramParameter: (_, key) => key === gl.LINK_STATUS ? true : 0,
+    createProgram() { calls.programs++; return {}; },
+    checkFramebufferStatus: () => gl.FRAMEBUFFER_COMPLETE,
+    viewport(...rect) { calls.viewport = rect; }, scissor(...rect) { calls.scissor = rect; },
+    enable(key) { if (key === gl.SCISSOR_TEST) calls.scissorTest = true; },
+    disable(key) { if (key === gl.SCISSOR_TEST) calls.scissorTest = false; },
+    readPixels(_x, _y, _w, _h, _format, _type, data) { data.set([1, -2, 0.5, 0]); },
+  }, {
+    get(target, key) {
+      if (key in target) return target[key];
+      if (/^[A-Z_0-9]+$/.test(key)) return key;
+      return key.startsWith('create') ? () => ({}) : () => {};
+    },
+  });
+  const canvas = { width: 160, height: 100, getContext: () => gl, addEventListener() {}, removeEventListener() {} };
+  return { canvas, calls };
+}
+
+test('WebGL2 fallback compiles material programs and honors wrapper and target viewport/scissor state', async t => {
+  const { canvas, calls } = mockWebGLCanvas();
+  const renderer = new RT.WebGPURenderer({ canvas, backend: 'webgl2', dpr: 2 });
+  t.after(() => renderer.dispose());
+  const camera = makeCamera(), material = new RT.ShaderMaterial({
+    vertexShader: 'void main(){ gl_Position=vec4(position,1.); }', fragmentShader: 'void main(){ gl_FragColor=vec4(1.); }',
+  });
+  const scene = new RT.Scene().add(new RT.Mesh(new RT.BoxGeometry(), material));
+  await renderer.compileAsync(scene, camera);
+  assert.equal(calls.programs, 3, 'fixed, shadow and shader program linked');
+  renderer.setViewport(1, 2, 30, 20).setScissor(2, 3, 20, 15).setScissorTest(true);
+  renderer.render(scene, camera);
+  assert.equal(calls.programs, 3);
+  assert.deepEqual(calls.viewport, [2, 4, 60, 40]);
+  assert.deepEqual(calls.scissor, [4, 6, 40, 30]);
+  assert.equal(calls.scissorTest, true);
+  const rt = new RT.WebGLRenderTarget(64, 64);
+  rt.viewport.set(4, 6, 20, 18); rt.scissor.set(8, 10, 16, 14); rt.scissorTest = true;
+  renderer.setScissorTest(false).setRenderTarget(rt, 0, 1);
+  renderer.render(scene, camera);
+  assert.deepEqual(calls.viewport, [2, 3, 10, 9]);
+  assert.deepEqual(calls.scissor, [4, 5, 8, 7]);
+  assert.equal(calls.scissorTest, true);
+  renderer.setRenderTarget(null); renderer.render(scene, camera);
+  assert.equal(calls.scissorTest, false);
+  rt.dispose();
+});
+
+test('half float readback without Float16Array preserves binary16 words on GL and decodes them on WebGPU', async t => {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'Float16Array');
+  Object.defineProperty(globalThis, 'Float16Array', { configurable: true, value: undefined });
+  t.after(() => { if (prev) Object.defineProperty(globalThis, 'Float16Array', prev); else delete globalThis.Float16Array; });
+  const { renderer, encoder } = await mockRenderer(t);
+  const gl = new RT.WebGL2Renderer(mockWebGLCanvas());
+  t.after(() => gl.dispose());
+  const rt = new RT.WebGLRenderTarget(1, 1, { format: 'rgba16float' });
+  const half = gl.readRenderTargetPixels(rt, 0, 0, 1, 1);
+  assert.deepEqual(half, new Uint16Array([0x3c00, 0xc000, 0x3800, 0]));
+  encoder.copyTextureToBuffer = (_, { buffer }) => new Uint16Array(buffer.getMappedRange()).set(half);
+  const out = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 1, 1, new Float32Array(4));
+  assert.deepEqual(out, new Float32Array([1, -2, 0.5, 0]));
+  rt.dispose();
+});
+
+test('WebGPU zero-to-one near plane rejects objects between the eye and near plane', () => {
+  const camera = new RT.PerspectiveCamera(60, 1, 1, 100);
+  for (const clip of ['zero-to-one', 'negative-one-to-one']) {
+    camera.depthClip = clip; camera.updateProjectionMatrix();
+    const planes = extractFrustumPlanes(camera);
+    assert.equal(cullSphereCPU(planes, 0, 0, -0.75, 0.01), false);
+    assert.equal(cullSphereCPU(planes, 0, 0, -1.25, 0.01), true);
+  }
+});
+
+// Fresh module graphs: importing the root in this test file must not mask missing initialization.
+for (const [name, file, check] of [
+  ['AnimationClip', 'scene.impl', `const clip = AnimationClip.parse({ name:'clip', fps:2,
+    tracks:[{ name:'.amount', type:'number', times:[0, 4], values:[0, 1] }] });
+    assert.equal(clip.duration, 2); assert.ok(clip.clone().validate()); assert.equal(clip.toJSON().name, 'clip');`],
+  ['Texture', 'render_targets', `const texture = new Texture({src:'photo'});
+    assert.ok(texture.source instanceof Texture.Source); assert.equal(texture.source.toJSON().url, 'photo');`],
+  ['MaterialLoader', 'three_loaders', `const ctor = MaterialLoader.MaterialRegistry.MeshPhongMaterial;
+    assert.equal(typeof ctor, 'function'); assert.ok(new MaterialLoader().parse({type:'MeshPhongMaterial'}) instanceof ctor);`],
+  ['CubeCamera', 'render_targets', `const rig = new CubeCamera(.1, 10, {});
+    assert.equal(rig.children.length, 6); assert.ok(rig.children.every(c => c.isPerspectiveCamera && c.parent === rig));`],
+]) test(`${name} works when imported directly without shim side effects`, () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `import assert from 'node:assert/strict';
+    import { ${name} } from './src/${file}.mjs'; ${check}`], { cwd: new URL('../', import.meta.url), stdio: 'pipe' });
+});
 
 function makeCamera() {
   const cam = new RT.PerspectiveCamera(60, 16 / 9, 0.5, 500);

@@ -2,10 +2,251 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import * as RT from '../src/threejs_shim.mjs';
-import { engine, bloodEngine, initBloodEngine, getCompiledBloodModule } from '../src/engine_abi.mjs';
+import { engine, bloodEngine, initRattleEngine, initBloodEngine, getCompiledBloodModule } from '../src/engine_abi.mjs';
 
 const BLOOD_WASM_PATH = new URL('../wasm/threert_blood.wasm', import.meta.url);
 const bloodBytes = fs.readFileSync(BLOOD_WASM_PATH);
+const compiledBlood = new WebAssembly.Module(bloodBytes);
+const compiledCompat = new WebAssembly.Module(fs.readFileSync(new URL('../wasm/threert_engine.wasm', import.meta.url)));
+
+async function attachBlood(t) {
+  t.after(() => RT.initRattleEngine(null));
+  return initBloodEngine(compiledBlood, { required: true });
+}
+
+test('strict Blood failures never request the compatibility WASM, even when optional', async t => {
+  await initBloodEngine(null);
+  t.after(() => RT.initRattleEngine(null));
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    requests.push(String(url));
+    return new Response(null, { status: 404 });
+  });
+  for (const opts of [{ bloodOnly: true }, { mode: 'blood' }]) {
+    await assert.rejects(RT.initRattleEngine(undefined, { ...opts, required: true }), /Blood.*404/i);
+    assert.equal(await RT.initRattleEngine(undefined, opts), null);
+    assert.equal(engine, null);
+    assert.equal(bloodEngine, null);
+  }
+  assert.equal(requests.length, 4);
+  for (const url of requests) assert.match(url, /threert_blood\.wasm$/);
+  const compat = new WebAssembly.Instance(compiledCompat).exports;
+  assert.equal(await RT.initRattleEngine(compat, { bloodOnly: true, blood: false }), null);
+  await assert.rejects(RT.initRattleEngine(compat, { mode: 'blood', blood: false, required: true }), /Blood.*disabled/);
+  assert.equal(engine, null);
+  const bw = await RT.initRattleEngine(undefined, { mode: 'blood', blood: compiledBlood, required: true });
+  assert.equal(bw, bloodEngine);
+  assert.equal(engine, null);
+  assert.equal(await RT.initRattleEngine(compat, { mode: 'compat', required: true }), compat);
+  assert.equal(bloodEngine, null);
+  assert.equal(await RT.initRattleEngine(compat, { mode: 'auto', blood: compiledBlood, required: true }), compat);
+  assert.ok(bloodEngine?.blood_alloc);
+  assert.equal(requests.length, 4);
+});
+
+test('fast half conversion matches Blood words for small, offset and full random bit arrays', async t => {
+  const { float32ToFloat16Fast } = await import('three-rattle/blood');
+  const bw = await attachBlood(t);
+  assert.equal(typeof bw.blood_f32_to_f16, 'function');
+  const words = new Uint32Array(514);
+  let seed = 0x87654321;
+  for (let i = 0; i < words.length; i++) words[i] = seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+  words.set([0, 0x80000000, 1, 0x337fffff, 0x33800000, 0x387fffff, 0x38800000,
+    0x3f801fff, 0x477fe000, 0x47800000, 0xff7fffff, 0x7f800000, 0xff800000,
+    0x7fc00000, 0xffa34567, 0x7f800001, 0x80000001], 1);
+  const src = new Float32Array(words.buffer, 4, 512);
+  const expected = float32ToFloat16Fast(src);
+  assert.deepEqual([...expected.slice(0, 13)], [0, 32768, 0, 0, 1, 1023, 1024, 0x3c00, 0x7bff, 0x7bff, 0xfbff, 0x7c00, 0xfc00]);
+  for (const n of [1, 17, 31]) {
+    const start = n === 1 ? 7 : 0;
+    assert.deepEqual(float32ToFloat16Fast(src.subarray(start, start + n)), expected.slice(start, start + n));
+  }
+  await initBloodEngine(null);
+  for (const n of [17, 512]) {
+    const input = src.subarray(0, n);
+    assert.deepEqual(float32ToFloat16Fast(input), expected.slice(0, n));
+  }
+  assert.deepEqual(float32ToFloat16Fast(src.subarray(32, 49)), expected.slice(32, 49));
+});
+
+test('Lazy Theta* repairs blocked parents before closing nodes, including the goal', async t => {
+  const { GridNavMap } = await import('three-rattle/grid-nav');
+  const map = new GridNavMap(128);
+  for (let y = 10; y < 118; y++) {
+    if (y % 24 >= 3) map.setBlocked(42, y, true);
+    if ((y + 12) % 28 >= 3) map.setBlocked(86, y, true);
+  }
+  const route = () => {
+    const path = map.findPath(4, 64, 122, 64, { mode: 'theta', maxExpansions: 4096 });
+    assert.deepEqual(path?.[0], { x: 4, y: 64 });
+    assert.deepEqual(path.at(-1), { x: 122, y: 64 });
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i];
+      assert.ok(map.hasLineOfSight(a.x, a.y, b.x, b.y), `blocked segment ${i}`);
+    }
+    return path;
+  };
+  const bw = await attachBlood(t);
+  assert.equal(typeof bw.blood_lazy_theta_find_path, 'function');
+  const expected = route();
+  await initBloodEngine(null);
+  assert.deepEqual(route(), expected);
+  const corner = new GridNavMap(5);
+  corner.setBlocked(1, 0, true);
+  corner.setBlocked(0, 1, true);
+  assert.equal(corner.findPath(0, 0, 4, 4, { mode: 'theta' }), null);
+});
+
+test('64-agent fused crowd matches Blood for the benchmark ring and mixed classes, teams and steering flags', async t => {
+  const { Crowd2D } = await import('three-rattle/crowd2d');
+  const crowd = new Crowd2D();
+  const ring = Array.from({ length: 64 }, (_, i) => {
+    const a = i * Math.PI / 32, x = Math.cos(a), y = Math.sin(a);
+    return { id: i + 1, x: 45 * x, y: 45 * y, vx: -14 * x, vy: -14 * y,
+      prefVx: -14 * x, prefVy: -14 * y, radius: 3.5, maxSpeed: 16, cls: 5, team: i & 1 };
+  });
+  const mixed = ring.map((a, i) => ({ ...a, x: (i % 8) * 4, y: (i >> 3) * 4,
+    cls: i % 5 ? 5 : 8, team: i % 7 ? i & 1 : -1, moving: i % 4 !== 0, wantSteer: i % 11 !== 0,
+    radius: i % 5 ? 3.5 : 18, heading: 0.4, vx: i % 4 ? a.vx : 0, vy: i % 4 ? a.vy : 0 }));
+  const hazards = [{ x: 0, y: 0, radius: 14 }, { x: 18, y: -12, radius: 10 }];
+  for (const agents of [ring, mixed]) {
+    const opts = agents === ring ? {} : { horizonInf: 0.85, horizonVeh: 1.8, maxForce: 4 };
+    const bw = await attachBlood(t);
+    assert.equal(typeof bw.blood_land_crowd_step, 'function');
+    const expected = crowd.stepFused(agents, hazards, opts).slice();
+    await initBloodEngine(null);
+    const actual = crowd.stepFused(agents, hazards, opts);
+    assert.equal(actual.length, 64 * 6);
+    for (let i = 0; i < actual.length; i += 6) {
+      assert.equal(actual[i + 5], expected[i + 5], `agent ${i / 6} flags`);
+      assert.equal(actual[i + 2], expected[i + 2], `agent ${i / 6} ORCA lines`);
+      for (const k of [0, 1, 3, 4]) assert.ok(Math.abs(actual[i + k] - expected[i + k]) < 1e-4,
+        `agent ${i / 6} field ${k}: ${actual[i + k]} vs ${expected[i + k]}`);
+    }
+  }
+});
+
+test('SoA resolves reversed parent chains, rejects cycles and detaches recycled parents', async t => {
+  const scene = new RT.RattleSoaScene({ engine: await attachBlood(t) });
+  t.after(() => scene.dispose());
+  const child = scene.spawn(), mid = scene.spawn(), root = scene.spawn();
+  assert.ok(scene.setParent(child, mid));
+  assert.ok(scene.setParent(mid, root));
+  scene.setTransform(root, 10, 0, 0, 0, 0, 0, 1, 2, 3, 4);
+  scene.setTransform(mid, 0, 3, 0);
+  scene.setTransform(child, 1, 0, 2);
+  scene.updateAndCull(new Float32Array(24));
+  assert.deepEqual([...scene.worldMatricesView().slice(12, 15)], [12, 9, 8]);
+  assert.equal(scene.setParent(root, child), false);
+  assert.equal(scene.setParent(root, root), false);
+  scene.despawn(mid);
+  assert.equal(scene.spawn(), mid);
+  scene.setTransform(mid, 20, 20, 20);
+  scene.updateAndCull(new Float32Array(24));
+  assert.deepEqual([...scene.worldMatricesView().slice(12, 15)], [1, 0, 2]);
+});
+
+test('despawned SoA slots never hit ray, ray batch or box queries (SIMD and scalar tail)', async t => {
+  const scene = new RT.RattleSoaScene({ engine: await attachBlood(t) });
+  t.after(() => scene.dispose());
+  for (let i = 0; i < 5; i++) scene.setTransform(scene.spawn(), i * 10, 0, 0);
+  const planes = new Float32Array(24);
+  scene.updateAndCull(planes);
+  scene.buildQbvh();
+  for (const i of [0, 4]) assert.ok(scene.despawn(i));
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass) scene.updateAndCull(planes);
+    assert.equal(scene.buildQbvh(), 3);
+    assert.equal(scene.raycast([0, 0, 5], [0, 0, -1]), null);
+    assert.deepEqual([...scene.raycastBatch([40, 0, 5, 0, 0, -1, 20, 0, 5, 0, 0, -1]).ids], [-1, 2]);
+    assert.deepEqual([...scene.queryBox([-1e31, -1e31, -1e31], [1e31, 1e31, 1e31])], [1, 2, 3]);
+  }
+});
+
+test('Blood rig derives omitted inverse binds from rest-world matrices and retains them across poses', async t => {
+  const bw = await attachBlood(t), compat = new WebAssembly.Instance(compiledCompat).exports;
+  for (const parents of [[-1, 0, 1], [1, 2, -1]]) {
+    const localMatrices = [new RT.Matrix4().makeTranslation(3, -1, 0),
+      new RT.Matrix4().makeScale(2, 4, 1), new RT.Matrix4().makeTranslation(-6, 3, 5)];
+    const rigs = [bw, compat].map(engine => new RT.RattleRig(parents, { engine, localMatrices }));
+    t.after(() => rigs.forEach(r => r.dispose()));
+    for (const rig of rigs) rig.update();
+    const check = () => {
+      for (const view of ['worldMatricesView', 'paletteView']) {
+        const a = rigs[0][view](), b = rigs[1][view]();
+        assert.equal(a.length, 48);
+        for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-5, `${view}[${i}]: ${a[i]} vs ${b[i]}`);
+      }
+    };
+    check();
+    for (const rig of rigs) rig.setLocals([new RT.Matrix4().makeTranslation(1, 2, 3)], 1).update();
+    check();
+  }
+});
+
+test('matrix batches preserve writes across memory.grow between unit, job and run calls', async t => {
+  const bw = await attachBlood(t);
+  const batch = new RT.RattleMatrixBatch();
+  t.after(() => batch.dispose());
+  const slot = batch.slot();
+  batch.setLocal(slot, new RT.Matrix4().makeTranslation(0, 7, 0).elements);
+  batch.begin();
+  batch.add(batch.addUnit(new RT.Matrix4().elements), -1, 0);
+  bw.memory.grow(1);
+  const second = batch.addUnit(new RT.Matrix4().makeTranslation(5, 0, 0).elements);
+  bw.memory.grow(1);
+  batch.add(second, slot, 1);
+  bw.memory.grow(1);
+  assert.deepEqual([...batch.run().slice(28, 31)], [5, 7, 0]);
+  // A backend change after growth also requires fresh views when migrating jobs.
+  bw.memory.grow(1);
+  await initBloodEngine(null);
+  assert.deepEqual([...batch.run().slice(28, 31)], [5, 7, 0]);
+  await initBloodEngine(bw, { required: true });
+  assert.deepEqual([...batch.run().slice(28, 31)], [5, 7, 0]);
+});
+
+test('resident sphere replacement can grow beyond the previous WASM memory size', async t => {
+  const bw = await attachBlood(t);
+  const culler = new RT.RattleSphereCuller(bw);
+  t.after(() => culler.dispose());
+  culler.setSpheres([1, 0, 0, 1]);
+  bw.memory.grow(1);
+  const count = bw.memory.buffer.byteLength / 16 + 1;
+  const spheres = new Float32Array(count * 4);
+  spheres[(count - 1) * 4] = -5;
+  culler.setSpheres(spheres);
+  const planes = new Float32Array(24);
+  planes[0] = 1;
+  const { visibleCount, mask } = culler.cullResident(planes);
+  assert.equal(visibleCount, count - 1);
+  assert.equal(mask.at(-1), 0);
+});
+
+test('soft body frees each slab and Rattle handle via its owner exactly once on switches', async t => {
+  const compat = new WebAssembly.Instance(compiledCompat).exports;
+  const bw = await attachBlood(t);
+  const releases = [];
+  function track(w, names) {
+    const wrapped = { ...w };
+    for (const name of names) wrapped[name] = (...args) => { releases.push(name); return w[name](...args); };
+    return wrapped;
+  }
+  const blood = track(bw, ['blood_free']);
+  const rattle = track(compat, ['rattle_free', 'rattle_softbody_destroy']);
+  await initRattleEngine(rattle, { blood, required: true });
+  const lattice = RT.SoftBodyLattice.buildTetBox(2, 2, 2, 1, { origin: new RT.Vector3(0, 2, 0) });
+  t.after(() => lattice.dispose());
+  lattice.step(1 / 60);
+  await initBloodEngine(null);
+  lattice.step(1 / 60);
+  assert.deepEqual(releases, ['blood_free']);
+  await initBloodEngine(blood, { required: true });
+  lattice.step(1 / 60);
+  assert.ok(lattice.positions[0].y < 2);
+  lattice.dispose();
+  assert.deepEqual(releases, ['blood_free', 'rattle_free', 'rattle_softbody_destroy', 'blood_free']);
+});
 
 test('three-rattle 100% Blood-native upstream mode: zero threert_engine.wasm across SoaScene, Rig, IBL, RGBE, SoftBody, Nav, Easing/Oklab', async t => {
   const mod = new WebAssembly.Module(bloodBytes);

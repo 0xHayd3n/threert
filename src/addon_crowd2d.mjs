@@ -18,62 +18,82 @@ function orcaResp(aCls, aMov, bCls, bMov) {
   return 0.5;
 }
 
-function jsOrcaSingle(a, agents, horizon) {
-  const invH = 1 / horizon;
+const f32 = Math.fround;
+const lengthSq32 = (x, y) => f32(f32(x * x) + f32(y * y));
+const length32 = (x, y) => f32(Math.sqrt(lengthSq32(x, y)));
+const ORCA_CAP = 16;
+
+function orcaLines() {
+  return { lx: new Float64Array(ORCA_CAP), ly: new Float64Array(ORCA_CAP),
+    dx: new Float64Array(ORCA_CAP), dy: new Float64Array(ORCA_CAP), count: 0 };
+}
+
+function jsOrcaSingle(a, agents, horizon, lines) {
   const pvx = Number.isFinite(a.prefVx) ? a.prefVx : (a.vx || 0);
   const pvy = Number.isFinite(a.prefVy) ? a.prefVy : (a.vy || 0);
   const avx = Number.isFinite(a.vx) ? a.vx : pvx;
   const avy = Number.isFinite(a.vy) ? a.vy : pvy;
   const maxSpeed = Math.max(1, a.maxSpeed || Math.hypot(pvx, pvy) || 30);
   const rA = Math.max(2, a.radius || 5);
-  const lx = [], ly = [], dx = [], dy = [];
-  for (let i = 0; i < agents.length && lx.length < 16; i++) {
+  lines.count = 0;
+  for (let i = 0; i < agents.length && lines.count < ORCA_CAP; i++) {
     const b = agents[i];
     if (!b || b === a) continue;
     const rx = (b.x || 0) - (a.x || 0), ry = (b.y || 0) - (a.y || 0);
-    const d2 = rx * rx + ry * ry;
     const cr = rA + Math.max(2, b.radius || 5);
     const bvx = Number.isFinite(b.vx) ? b.vx : 0, bvy = Number.isFinite(b.vy) ? b.vy : 0;
-    const reach = cr + (maxSpeed + Math.hypot(bvx, bvy)) * horizon;
-    if (d2 > reach * reach) continue;
-    const rvx = avx - bvx, rvy = avy - bvy;
-    let ux = 0, uy = 0, dirX = 0, dirY = 0;
-    if (d2 > cr * cr) {
-      const wx = rvx - invH * rx, wy = rvy - invH * ry;
-      const w2 = wx * wx + wy * wy, dp = wx * rx + wy * ry;
-      if (dp < 0 && dp * dp > cr * cr * w2) {
-        const wl = Math.sqrt(w2) || EPS;
-        dirX = wy / wl; dirY = -wx / wl;
-        const push = cr * invH - wl;
-        ux = push * (wx / wl); uy = push * (wy / wl);
-      } else {
-        const leg = Math.sqrt(Math.max(0, d2 - cr * cr));
-        let cross = det2(rx, ry, wx, wy);
-        if (Math.abs(cross) < 1e-4) cross = -1;
-        if (cross > 0) { dirX = (rx * leg - ry * cr) / d2; dirY = (rx * cr + ry * leg) / d2; }
-        else { dirX = -(rx * leg + ry * cr) / d2; dirY = -(-rx * cr + ry * leg) / d2; }
-        const proj = rvx * dirX + rvy * dirY;
-        ux = proj * dirX - rvx; uy = proj * dirY - rvy;
-      }
-    } else {
-      const invS = 1 / 0.35;
-      const wx = rvx - invS * rx, wy = rvy - invS * ry;
-      let wl = Math.hypot(wx, wy), uwx, uwy;
-      if (wl < EPS) {
-        const ang = ((((a.id || 0) * 2654435761) >>> 0) % 360) * (Math.PI / 180);
-        uwx = Math.cos(ang); uwy = Math.sin(ang); wl = 0;
-      } else { uwx = wx / wl; uwy = wy / wl; }
-      dirX = uwy; dirY = -uwx;
-      const push = cr * invS - wl;
-      ux = push * uwx; uy = push * uwy;
-    }
-    const resp = orcaResp(a.cls || 5, a.moving !== false, b.cls || 5, b.moving !== false);
-    lx.push(avx + resp * ux); ly.push(avy + resp * uy); dx.push(dirX); dy.push(dirY);
+    const resp = orcaResp(a.cls ?? 5, a.moving !== false, b.cls ?? 5, b.moving !== false);
+    addOrcaLine(lines, rx, ry, avx, avy, bvx, bvy, cr, maxSpeed, horizon, resp, a.id);
   }
-  const n = lx.length;
+  return solveOrca(lines, maxSpeed, pvx, pvy);
+}
+
+// Both kernels construct and solve the half-planes in f64, after the fused
+// kernel has applied its own f32 neighbor/radius rules.
+function addOrcaLine(lines, rx, ry, avx, avy, bvx, bvy, cr, maxSpeed, horizon, resp, id) {
+  const d2 = rx * rx + ry * ry;
+  const reach = cr + (maxSpeed + Math.sqrt(bvx * bvx + bvy * bvy)) * horizon;
+  if (d2 > reach * reach) return;
+  const invH = 1 / horizon, rvx = avx - bvx, rvy = avy - bvy;
+  let ux, uy, dirX, dirY;
+  if (d2 > cr * cr) {
+    const wx = rvx - invH * rx, wy = rvy - invH * ry;
+    const w2 = wx * wx + wy * wy, dp = wx * rx + wy * ry;
+    if (dp < 0 && dp * dp > cr * cr * w2) {
+      const wl = Math.sqrt(w2) || EPS;
+      dirX = wy / wl; dirY = -wx / wl;
+      const push = cr * invH - wl;
+      ux = push * (wx / wl); uy = push * (wy / wl);
+    } else {
+      const leg = Math.sqrt(Math.max(0, d2 - cr * cr));
+      let cross = det2(rx, ry, wx, wy);
+      if (Math.abs(cross) < 1e-4) cross = -1;
+      if (cross > 0) { dirX = (rx * leg - ry * cr) / d2; dirY = (rx * cr + ry * leg) / d2; }
+      else { dirX = -(rx * leg + ry * cr) / d2; dirY = -(-rx * cr + ry * leg) / d2; }
+      const proj = rvx * dirX + rvy * dirY;
+      ux = proj * dirX - rvx; uy = proj * dirY - rvy;
+    }
+  } else {
+    const invS = 1 / 0.35;
+    const wx = rvx - invS * rx, wy = rvy - invS * ry;
+    let wl = Math.sqrt(wx * wx + wy * wy), uwx, uwy;
+    if (wl < EPS) {
+      const ang = ((Math.imul(id, 2654435761) >>> 0) % 360) * (Math.PI / 180);
+      uwx = Math.cos(ang); uwy = Math.sin(ang); wl = 0;
+    } else { uwx = wx / wl; uwy = wy / wl; }
+    dirX = uwy; dirY = -uwx;
+    const push = cr * invS - wl;
+    ux = push * uwx; uy = push * uwy;
+  }
+  const k = lines.count++;
+  lines.lx[k] = avx + resp * ux; lines.ly[k] = avy + resp * uy;
+  lines.dx[k] = dirX; lines.dy[k] = dirY;
+}
+
+function solveOrca({ lx, ly, dx, dy, count: n }, maxSpeed, pvx, pvy) {
   if (!n) return [pvx, pvy, 0];
   let vx = pvx, vy = pvy;
-  const pm = Math.hypot(vx, vy);
+  const pm = Math.sqrt(vx * vx + vy * vy);
   if (pm > maxSpeed && pm > EPS) { vx *= maxSpeed / pm; vy *= maxSpeed / pm; }
   for (let i = 0; i < n; i++) {
     if (det2(dx[i], dy[i], vx - lx[i], vy - ly[i]) >= -EPS) continue;
@@ -102,7 +122,7 @@ function jsOrcaSingle(a, agents, horizon) {
       vx = lx[i] + tc * dx[i]; vy = ly[i] + tc * dy[i];
     }
   }
-  const fm = Math.hypot(vx, vy);
+  const fm = Math.sqrt(vx * vx + vy * vy);
   if (fm > maxSpeed && fm > EPS) { vx *= maxSpeed / fm; vy *= maxSpeed / fm; }
   return [vx, vy, n];
 }
@@ -141,8 +161,9 @@ export function stepOrcaBatch(agents, opts = null, out = null) {
     });
     if (ok) return dst;
   }
+  const scratch = orcaLines();
   for (let i = 0; i < n; i++) {
-    const [vx, vy, lines] = jsOrcaSingle(agents[i], agents, horizon);
+    const [vx, vy, lines] = jsOrcaSingle(agents[i], agents, horizon, scratch);
     dst[i * 3] = vx; dst[i * 3 + 1] = vy; dst[i * 3 + 2] = lines;
   }
   return dst;
@@ -229,66 +250,146 @@ export function stepSocialForceBatch(agents, hazards = null, opts = null, out = 
   return dst;
 }
 
+// Match sim_exp_f32 (atmo_attenuate) including its range reduction and final
+// rounding. Rounding only the summed forces can change the capped direction.
+function crowdExp(x) {
+  if (x <= -88.7) return 0;
+  const k = Math.trunc(x * Math.LOG2E + (x < 0 ? -0.5 : 0.5));
+  const r = (x - k * 0.6931471803691238) - k * 1.9082149292705877e-10;
+  const p = 1 + r * (1 + r * (0.5 + r * (1 / 6 + r * (1 / 24 + r * (1 / 120 + r * (1 / 720 + r / 5040))))));
+  return f32(p * 2 ** k);
+}
+
+// land_crowd.blood uses f32 for spatial tests and social forces, but f64 for
+// ORCA. In particular, an exhausted line budget must not stop the force pass.
+function jsFusedCrowd(agents, hazards, params, dst) {
+  const [lambda, strength, range, maxForce, horizonInf, horizonVeh] = params;
+  const lines = orcaLines();
+  for (let a = 0, o = 0; a < agents.length; a += 13, o += 6) {
+    const aFlags = agents[a + 10];
+    if (!(aFlags & 2)) { dst.fill(0, o, o + 6); continue; }
+    const ax = agents[a], ay = agents[a + 1], avx = agents[a + 2], avy = agents[a + 3];
+    const heading = agents[a + 6], radius = agents[a + 7], maxSpeed = Math.max(1, agents[a + 8]);
+    const cls = agents[a + 9], team = agents[a + 12] | 0, light = cls <= 6;
+    const horizon = light ? horizonInf : horizonVeh, pad = light ? 44 : 70;
+    const orcaRadius = Math.max(2, f32(radius * f32(1.05))), ra = Math.max(3, radius);
+    const speed = length32(avx, avy);
+    const fwdX = speed > 1 ? f32(avx / speed) : f32(Math.cos(heading));
+    const fwdY = speed > 1 ? f32(avy / speed) : f32(Math.cos(f32(heading - f32(Math.PI / 2))));
+    let fx = 0, fy = 0, flags = 0;
+    lines.count = 0;
+    for (let b = 0; b < agents.length; b += 13) {
+      if (a === b) continue;
+      const bCls = agents[b + 9], bTeam = agents[b + 12] | 0;
+      if (!(team >= 0 && team === bTeam) && !(light && bCls <= 6)) continue;
+      const rx = agents[b] - ax, ry = agents[b + 1] - ay;
+      const dx = f32(rx), dy = f32(ry), d2 = lengthSq32(dx, dy);
+      const bRadius = agents[b + 7], sum = f32(radius + bRadius);
+      const interact = f32(sum + (bCls >= 7 ? 74 : pad));
+      if (d2 > f32(interact * interact)) continue;
+      flags |= 1;
+      const close = f32(sum + (bCls >= 7 ? 46 : 22)), jam = f32(sum * f32(1.28));
+      if (d2 <= f32(close * close)) flags |= 2;
+      if (d2 <= f32(jam * jam)) flags |= 4;
+      const bvx = agents[b + 2], bvy = agents[b + 3], inflated = f32(bRadius * f32(1.05));
+      if (lines.count < ORCA_CAP) {
+        const resp = orcaResp(cls, aFlags & 1, bCls, agents[b + 10] & 1);
+        addOrcaLine(lines, rx, ry, avx, avy, bvx, bvy, orcaRadius + Math.max(2, inflated),
+          maxSpeed, horizon, resp, agents[a + 11]);
+      }
+      if (!light || d2 <= f32(1e-10)) continue;
+      const rb = Math.max(3, inflated), walker = bCls > 6 || rb >= 20;
+      const cutoff = f32(f32(ra + rb) + (walker ? 48 : 26));
+      if (d2 > f32(cutoff * cutoff)) continue;
+      const dist = f32(Math.sqrt(d2)), nx = f32(-dx / dist), ny = f32(-dy / dist);
+      const cos = f32(f32(fwdX * -nx) + f32(fwdY * -ny));
+      const weight = f32(lambda + f32(f32(1 - lambda) * f32(1 + cos) * 0.5));
+      const scale = walker ? f32(range * f32(1.65)) : range;
+      const power = walker ? f32(strength * f32(2.15)) : strength;
+      const arg = f32(f32(f32(ra + rb) - dist) / scale);
+      const mag = f32(f32(power * crowdExp(Math.min(f32(2.2), arg))) * weight);
+      fx = f32(fx + f32(nx * mag)); fy = f32(fy + f32(ny * mag));
+      if (walker) {
+        flags |= 8;
+        const speedB = length32(bvx, bvy);
+        if (speedB > 2) {
+          const bx = f32(bvx / speedB), by = f32(bvy / speedB);
+          const side = f32(f32(dx * by) - f32(dy * bx)) >= 0 ? 1 : -1;
+          const push = f32(f32(0.85) * Math.max(0, f32(1 - f32(dist / cutoff))));
+          fx = f32(fx + f32(-by * side * push)); fy = f32(fy + f32(bx * side * push));
+        }
+      }
+    }
+    if (light) {
+      for (let h = 0; h < hazards.length; h += 3) {
+        const dx = f32(ax - hazards[h]), dy = f32(ay - hazards[h + 1]);
+        const rad = Math.max(24, hazards[h + 2]), limit = f32(rad * f32(1.45));
+        const d2 = lengthSq32(dx, dy);
+        if (d2 > f32(limit * limit)) continue;
+        const dist = f32(Math.sqrt(d2));
+        const nx = dist > f32(1e-5) ? f32(dx / dist) : 1, ny = dist > f32(1e-5) ? f32(dy / dist) : 0;
+        const arg = f32(f32(rad - dist) / Math.max(12, f32(rad * f32(0.45))));
+        const urgency = f32(crowdExp(Math.min(2, arg)) * f32(1.9));
+        fx = f32(fx + f32(nx * urgency)); fy = f32(fy + f32(ny * urgency));
+        flags |= 16;
+      }
+    }
+    const force = length32(fx, fy);
+    if (force > maxForce) {
+      const s = f32(maxForce / force);
+      fx = f32(fx * s); fy = f32(fy * s);
+    }
+    const [vx, vy, count] = solveOrca(lines, maxSpeed, agents[a + 4], agents[a + 5]);
+    dst[o] = vx; dst[o + 1] = vy; dst[o + 2] = count;
+    dst[o + 3] = fx; dst[o + 4] = fy; dst[o + 5] = flags;
+  }
+  return dst;
+}
+
 /** Fused single-pass crowd steering (`[orcaVx, orcaVy, orcaLines, sfFx, sfFy, flags]` per agent). */
 export function stepFusedCrowdBatch(agents, hazards = null, opts = null, out = null) {
   const n = agents?.length || 0;
   const dst = out && out.length >= n * 6 ? out : new Float32Array(n * 6);
   if (!n) return dst;
   const nh = hazards?.length || 0;
-  const bw = bloodEngine;
-  if (bw?.blood_land_crowd_step) {
-    const aBytes = ((n * 13 * 4 + 15) & ~15);
-    const hBytes = ((Math.max(1, nh) * 3 * 4 + 15) & ~15);
-    const pBytes = 32;
-    const oBytes = n * 6 * 4;
-    const ok = bloodScratch(aBytes + hBytes + pBytes + oBytes, (ptr, w) => {
-      const buf = w.memory.buffer;
-      const aArr = new Float32Array(buf, ptr, n * 13);
-      for (let i = 0; i < n; i++) {
-        const a = agents[i], b = i * 13;
-        const pvx = Number.isFinite(a.prefVx) ? a.prefVx : (a.vx || 0);
-        const pvy = Number.isFinite(a.prefVy) ? a.prefVy : (a.vy || 0);
-        aArr[b] = a.x || 0; aArr[b + 1] = a.y || 0;
-        aArr[b + 2] = Number.isFinite(a.vx) ? a.vx : pvx;
-        aArr[b + 3] = Number.isFinite(a.vy) ? a.vy : pvy;
-        aArr[b + 4] = pvx; aArr[b + 5] = pvy;
-        aArr[b + 6] = Number.isFinite(a.heading) ? a.heading : 0;
-        aArr[b + 7] = a.radius || 5; aArr[b + 8] = a.maxSpeed || 30;
-        aArr[b + 9] = a.cls ?? 5;
-        aArr[b + 10] = (a.moving === false ? 0 : 1) | (a.wantSteer === false ? 0 : 2);
-        aArr[b + 11] = (a.id ?? i) >>> 0;
-        aArr[b + 12] = a.team ?? 0;
-      }
-      if (nh > 0) {
-        const hArr = new Float32Array(buf, ptr + aBytes, nh * 3);
-        for (let i = 0; i < nh; i++) {
-          hArr[i * 3] = hazards[i].x || 0; hArr[i * 3 + 1] = hazards[i].y || 0; hArr[i * 3 + 2] = hazards[i].radius || 24;
-        }
-      }
-      const pArr = new Float32Array(buf, ptr + aBytes + hBytes, 6);
-      pArr[0] = opts?.lambda ?? 0.35; pArr[1] = opts?.socialStrength ?? 1.4;
-      pArr[2] = opts?.socialRange ?? 14.0; pArr[3] = opts?.maxForce ?? 2.6;
-      pArr[4] = opts?.horizonInf ?? 1.35; pArr[5] = opts?.horizonVeh ?? 1.6;
-      const rc = w.blood_land_crowd_step(
-        ptr, n * 13, n >>> 0,
-        ptr + aBytes, Math.max(3, nh * 3), nh >>> 0,
-        ptr + aBytes + hBytes, 6,
-        ptr + aBytes + hBytes + pBytes, n * 6
-      );
-      if (rc !== n) return false;
-      dst.set(new Float32Array(w.memory.buffer, ptr + aBytes + hBytes + pBytes, n * 6), 0);
-      return true;
-    });
-    if (ok) return dst;
-  }
-  const orca = stepOrcaBatch(agents, { horizon: opts?.horizonInf ?? 1.35 });
-  const sf = stepSocialForceBatch(agents, hazards, opts);
-  for (let i = 0; i < n; i++) {
-    dst[i * 6] = orca[i * 3]; dst[i * 6 + 1] = orca[i * 3 + 1]; dst[i * 6 + 2] = orca[i * 3 + 2];
-    dst[i * 6 + 3] = sf[i * 3]; dst[i * 6 + 4] = sf[i * 3 + 1];
-    dst[i * 6 + 5] = (orca[i * 3 + 2] > 0 ? 1 : 0) | ((sf[i * 3 + 2] & 1) ? 8 : 0) | ((sf[i * 3 + 2] & 2) ? 16 : 0);
-  }
-  return dst;
+  const aBytes = (n * 13 * 4 + 15) & ~15;
+  const hBytes = (Math.max(1, nh) * 3 * 4 + 15) & ~15;
+  const inputBytes = aBytes + hBytes + 32;
+  // Pack exactly once for either backend so defaults and f32 inputs agree.
+  const run = (ptr, w) => {
+    const buf = w ? w.memory.buffer : new ArrayBuffer(inputBytes);
+    const aArr = new Float32Array(buf, ptr, n * 13);
+    for (let i = 0; i < n; i++) {
+      const a = agents[i], b = i * 13;
+      const pvx = Number.isFinite(a.prefVx) ? a.prefVx : (a.vx || 0);
+      const pvy = Number.isFinite(a.prefVy) ? a.prefVy : (a.vy || 0);
+      aArr[b] = a.x || 0; aArr[b + 1] = a.y || 0;
+      aArr[b + 2] = Number.isFinite(a.vx) ? a.vx : pvx;
+      aArr[b + 3] = Number.isFinite(a.vy) ? a.vy : pvy;
+      aArr[b + 4] = pvx; aArr[b + 5] = pvy;
+      aArr[b + 6] = Number.isFinite(a.heading) ? a.heading : 0;
+      aArr[b + 7] = a.radius || 5; aArr[b + 8] = a.maxSpeed || 30;
+      aArr[b + 9] = a.cls ?? 5;
+      aArr[b + 10] = (a.moving === false ? 0 : 1) | (a.wantSteer === false ? 0 : 2);
+      aArr[b + 11] = (a.id ?? i) >>> 0;
+      aArr[b + 12] = a.team ?? 0;
+    }
+    const hArr = new Float32Array(buf, ptr + aBytes, nh * 3);
+    for (let i = 0; i < nh; i++) {
+      hArr[i * 3] = hazards[i].x || 0; hArr[i * 3 + 1] = hazards[i].y || 0; hArr[i * 3 + 2] = hazards[i].radius || 24;
+    }
+    const pArr = new Float32Array(buf, ptr + aBytes + hBytes, 6);
+    pArr[0] = opts?.lambda ?? 0.35; pArr[1] = opts?.socialStrength ?? 1.4;
+    pArr[2] = opts?.socialRange ?? 14.0; pArr[3] = opts?.maxForce ?? 2.6;
+    pArr[4] = opts?.horizonInf ?? 1.35; pArr[5] = opts?.horizonVeh ?? 1.6;
+    if (w && w.blood_land_crowd_step(ptr, n * 13, n, ptr + aBytes, Math.max(3, nh * 3), nh,
+      ptr + aBytes + hBytes, 6, ptr + inputBytes, n * 6) === n) {
+      dst.set(new Float32Array(w.memory.buffer, ptr + inputBytes, n * 6));
+      return dst;
+    }
+    return jsFusedCrowd(aArr, hArr, pArr, dst);
+  };
+  return bloodEngine?.blood_land_crowd_step ? bloodScratch(inputBytes + n * 24, run) : run(0, null);
 }
 
 /** Deterministic PIBT cooperative grid unjamming (`[nextX, nextY, inherited]` per agent). */

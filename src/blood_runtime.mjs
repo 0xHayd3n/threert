@@ -1,7 +1,6 @@
 // Blood WASM primary runtime helpers, compile-once WebAssembly.Module worker sharing,
 // and high-throughput SIMD128 data packers (`three-rattle/blood`).
 import { bloodEngine, initBloodEngine, getCompiledBloodModule, bloodScratch } from './engine_abi.mjs';
-import { DataUtils } from './three_core_utils.mjs';
 
 export { bloodEngine, initBloodEngine, getCompiledBloodModule, bloodScratch };
 
@@ -21,10 +20,20 @@ export async function ensureCompiledBloodModule(wasmUrl = undefined) {
   return getCompiledBloodModule();
 }
 
-/**
- * Converts a `Float32Array` to IEEE-754 binary16 `Uint16Array` words using Blood WASM
- * `blood_f32_to_f16` when attached, with exact JS fallback.
- */
+// Match particles.blood's f32_bits_to_f16_clamped, not DataUtils' ties-to-even
+// conversion. Reading raw words also preserves NaN sign and payload bits.
+function f32BitsToF16Clamped(bits) {
+  const sign = (bits >>> 16) & 0x8000;
+  const mag = bits & 0x7fffffff;
+  const exp = (mag >>> 23) - 127;
+  if (exp >= -14 && exp <= 15) return sign | ((mag - 0x38000000) >>> 13);
+  if (exp < -24) return sign;
+  const mant = mag & 0x7fffff;
+  if (exp < -14) return sign | ((0x800000 | mant) >>> (-exp - 1));
+  return sign | (exp === 128 ? 0x7c00 | (mant >>> 13) : 0x7bff);
+}
+
+/** Convert to binary16 words with truncation and finite overflow clamping. */
 export function float32ToFloat16Fast(src, out = null) {
   const n = src?.length || 0;
   const dst = out && out.length >= n ? out : new Uint16Array(n);
@@ -42,7 +51,10 @@ export function float32ToFloat16Fast(src, out = null) {
     });
     if (ok) return dst;
   }
-  for (let i = 0; i < n; i++) dst[i] = DataUtils.toHalfFloat(src[i]);
+  const floats = src instanceof Float32Array ? src : Float32Array.from(src);
+  let bits = new Uint32Array(floats.buffer, floats.byteOffset, n);
+  if (dst.buffer === bits.buffer && dst.byteOffset > bits.byteOffset) bits = bits.slice();
+  for (let i = 0; i < n; i++) dst[i] = f32BitsToF16Clamped(bits[i]);
   return dst;
 }
 

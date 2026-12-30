@@ -4,6 +4,15 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Runtime, Parity, TypeScript, Bundler & CI Hardening (Sprint 1):**
+  - Fixed `GpuHdrProbeSystem` (`filterHdrAtlas` / `measureHdrFaces` renderer hookup), `webgpu_programmable.mjs` compute error cleanup (`uDirty` `ReferenceError` & `inSubmission` reset), WebGPU optional `indirect-first-instance` feature gating, `WebGPURenderer.compileAsync` forwarding, `Float16Array` readback fallback, `LOD` 1-frame-late update, grouped transparent sorting, active `viewport`/`scissor` application, and `GPUCuller` `camera.depthClip` frustum extraction.
+  - Eliminated `"sideEffects": false` bundler regressions (`AnimationClip.parse`, `Texture.Source`, `MaterialLoader.MaterialRegistry`, `CubeCamera`) with zero static import cycles (`src/render_resources.mjs`), verified with isolated single-symbol `esbuild` bundles.
+  - Fixed strict `bloodOnly: true` / `mode: 'blood' | 'auto' | 'compat'` initialization (never fetches `threert_engine.wasm` on Blood failure), bit-exact `float32ToFloat16Fast` Blood↔JS parity, JS Lazy Theta\* min-heap & lazy LOS repair, JS `stepFused` Crowd2D parity, Blood `RattleSoaScene` arbitrary `parent > child` ordering & despawn no-ghost-hit AABB rejection, Blood `RattleRig` omitted inverse-bind matrix inversion, `RattleMatrixBatch` / `RattleSphereCuller` `memory.grow` safety, and `SoftBodyLattice` backend-switch cleanup.
+  - Fixed all **15 broken subpath `.d.ts` mappings** (added dedicated declarations for `tsl`, `splats`, `meshlet`, `nav`, `animgraph`, `vfx`, `softbody`, `color-science`, `ibl`, `lighting`, `volumetrics`, `space-sky`, `anim-rig`, `energy-fx`, `nebula-fx`) and all **18 Blood WASM ABI arity signatures** in `types/index.d.ts`, backed by automated `38/38` JS subpath & `82/82` Blood + `207/207` Rattle WASM arity checks (`313/313` Node tests + `26/26` Blood tests).
+  - Slimmed npm runtime package `files` by **36.8%** unpacked (`4.74 MB → 2.99 MB`, `252 → 123` files), added cross-platform `tools/blood-wasm-poc/run-blood.mjs`, fixed `.github/workflows/ci.yml` (`626` exports, dynamic tarball, all 38 subpaths, `esbuild` tree-shaking & Windows+Ubuntu matrix), and fixed Quickstart/ABI documentation defects.
+
 ### Added
 
 - **Blood WASM SIMD128 Overhaul — 7/7 Clean Sweep Over `unsafe` Rust WASM & AssemblyScript (`wasm/threert_blood.wasm`, `tools/blood-wasm-poc/`):**

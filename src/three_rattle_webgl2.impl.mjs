@@ -403,6 +403,15 @@ export class WebGL2Renderer extends RendererSettings {
     const post = hdr && createPost(gl,link,toneMap,samples.includes(this.sampleCount) ? this.sampleCount : 1);
     const renderer = this, programmable = webglProgrammable(this,link,aniso,timer), {memory} = this.info;
     this._bindTarget = programmable.bind;
+    // The two fixed programs are already linked above. Warm the material cache
+    // using the same family selection and shader hooks as the first draw.
+    this.compileAsync = async (scene,camera,settings = this) => {
+      if (this.isDisposed || this.isContextLost || !scene || !camera) return new Set();
+      const f = frameFor(scene,camera,false,-1,settings,true);
+      if (f.backdrop) programmable.precompile(backgroundFrame(f,camera),settings,scene,camera);
+      programmable.precompile(f,settings,scene,camera);
+      return new Set();
+    };
     let capture;
     function releaseCopy() {
       if (capture) { gl.deleteTexture(capture.texture); gl.deleteFramebuffer(capture.fbo); capture = null; }
@@ -600,6 +609,7 @@ export class WebGL2Renderer extends RendererSettings {
       }
       timer?.begin();
       if (f.updateShadows) {
+        gl.disable(gl.SCISSOR_TEST);
         gl.bindFramebuffer(gl.FRAMEBUFFER,fbo); gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT);
         gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1,2); gl.useProgram(depth.p); gl.uniform1i(depth.depth,1);
         for (const face of f.faces) {
@@ -612,9 +622,8 @@ export class WebGL2Renderer extends RendererSettings {
       const copy = f.hasTransmission;
       const usePost = !direct && !!post && (settings.ssao || settings.bloom || settings.fxaa || copy);
       let target;
-      if (usePost) post.begin(canvas.width,canvas.height,settings);
-      else { if (!direct) post?.release(); target = programmable.bind(); }
-      if (usePost) gl.viewport(0,0,canvas.width,canvas.height);
+      if (usePost) { post.begin(canvas.width,canvas.height,settings); programmable.viewport(settings,canvas); }
+      else { if (!direct) post?.release(); target = programmable.bind(settings); }
       if (settings.autoClear) programmable.clear(true,true,true,usePost || direct ? f.background : f.background?.map(x => x**(1/2.2)));
       if (f.backdrop) programmable.draw(backgroundFrame(f,camera),settings,scene,camera);
       const bindMain = () => {
@@ -636,7 +645,7 @@ export class WebGL2Renderer extends RendererSettings {
       }
       try {
         if (direct) { programmable.draw(f.transparentPrograms ?? f,settings,scene,camera); programmable.finish(); }
-        if (usePost) post.end(settings,camera);
+        if (usePost) { gl.disable(gl.SCISSOR_TEST); post.end(settings,camera); }
       } finally { info.gpuMs = timer?.end() ?? null; }
       return this._record(Object.assign(info,{pmrem,ssao:usePost && settings.ssao,bloom:usePost && settings.bloom,
         fxaa:usePost && settings.fxaa,gpuTimingSupported:!!timer}));

@@ -1,6 +1,7 @@
 import {BC1Format,BC3Format,BC4Format,BC5Format,BC7Format,NearestFilter,LinearFilter,LinearMipmapLinearFilter,RepeatWrapping,MirroredRepeatWrapping} from './scene.impl.mjs';
 import {NearestMipmapNearestFilter,NearestMipmapLinearFilter,LinearMipmapNearestFilter} from './three_constants.mjs';
-import {createCapabilities} from './renderer_common.mjs';
+import {createCapabilities,renderRect} from './renderer_common.mjs';
+import {DataUtils} from './three_core_utils.mjs';
 import {emptyVolume,textureLevels,cubeFaces,checkRead,track,releaseCaches,attributesFor,unwrap,components,
   shaderFamily,standardNames,standardUniforms,uniformScratch,programmableDraws} from './programmable_common.mjs';
 
@@ -240,9 +241,16 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     }
     return sub;
   }
-  function bind() {
+  function viewport(settings,{width,height}) {
+    const v = renderRect(settings,width,height);
+    gl.viewport(v.x,v.y,v.z,v.w);
+    const s = renderRect(settings,width,height,true);
+    if (s) { gl.enable(gl.SCISSOR_TEST); gl.scissor(s.x,s.y,s.z,s.w); }
+    else gl.disable(gl.SCISSOR_TEST);
+  }
+  function bind(settings = renderer) {
     const t = target(renderer.getRenderTarget());
-    gl.bindFramebuffer(fb,t.draw); gl.viewport(0,0,t.width,t.height); return t;
+    gl.bindFramebuffer(fb,t.draw); viewport(settings,t); return t;
   }
   function finish() {
     const rt = renderer.getRenderTarget(); if (!rt) return;
@@ -282,8 +290,13 @@ export function webglProgrammable(renderer,link,aniso,timer) {
     try { gl.readPixels(x,y,w,h,gl.RGBA,float ? gl.FLOAT : gl.UNSIGNED_BYTE,data); }
     finally { gl.readBuffer(gl.COLOR_ATTACHMENT0); bind(); }
     const half = float && !(out instanceof Float32Array);
-    const dest = half ? new Float16Array(out.buffer,out.byteOffset,w*h*n) : out;
-    for (let i=0;i<w*h;i++) for (let j=0;j<n;j++) dest[n*i+j] = data[4*i+j];
+    const Half = typeof Float16Array !== 'undefined' ? Float16Array : Uint16Array;
+    const dest = half ? new Half(out.buffer,out.byteOffset,w*h*n) : out;
+    const encode = half && Half===Uint16Array;
+    for (let i=0;i<w*h;i++) for (let j=0;j<n;j++) {
+      const value = data[4*i+j];
+      dest[n*i+j] = encode ? DataUtils.toHalfFloat(value) : value;
+    }
     return out;
   };
   renderer.readRenderTargetPixelsAsync = async (...args) => renderer.readRenderTargetPixels(...args);
@@ -558,5 +571,8 @@ export function webglProgrammable(renderer,link,aniso,timer) {
       gl.colorMask(true,true,true,true); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
     }
   }
-  return {bind,clear,finish,image,draw,dispose:() => releaseCaches(programs,geometries,targets,images,depths)};
+  function precompile(f,settings,scene,camera) {
+    programmableDraws(f,settings,scene,camera,d => program(d.material,d.geometry),{});
+  }
+  return {bind,viewport,clear,finish,image,draw,precompile,dispose:() => releaseCaches(programs,geometries,targets,images,depths)};
 }

@@ -1,4 +1,6 @@
-import { Color, Matrix3, Plane, Vector2, Vector3 } from './scene.impl.mjs';
+import { Color } from './shader_materials.mjs';
+import { Matrix3, Plane, Vector2, Vector3 } from './math_ext.mjs';
+import { Texture } from './render_resources.mjs';
 import { LinearSRGBColorSpace, SRGBColorSpace, LinearDisplayP3ColorSpace, DisplayP3ColorSpace,
   NoColorSpace, LinearTransfer, SRGBTransfer, Rec709Primaries, P3Primaries, StaticDrawUsage } from './three_constants.mjs';
 
@@ -153,33 +155,7 @@ export const DataUtils = {
   }
 };
 
-function imageJSON(image) {
-  if (image?.isDataTexture) image = image.image;
-  if (image?.data && ArrayBuffer.isView(image.data)) return {
-    data:Array.from(image.data), width:image.width, height:image.height, type:image.data.constructor.name
-  };
-  return image?.toDataURL?.() ?? image?.src ?? image ?? '';
-}
-export class Source {
-  isSource = true; dataReady = true; version = 0;
-  constructor(data = null) { this.data = data; }
-  get uuid() {
-    const value = generateUUID();
-    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
-    return value;
-  }
-  set uuid(value) {
-    Object.defineProperty(this,'uuid',{value,writable:true,enumerable:true,configurable:true});
-  }
-  set needsUpdate(value) { if (value) this.version++; }
-  toJSON(meta) {
-    const images = meta && typeof meta === 'object' ? (meta.images ??= {}) : null;
-    if (images?.[this.uuid]) return images[this.uuid];
-    const result = {uuid:this.uuid,url:Array.isArray(this.data) ? this.data.map(imageJSON) : imageJSON(this.data)};
-    if (images) images[this.uuid] = result;
-    return result;
-  }
-}
+export const Source = Texture.Source;
 
 function cloneValue(value) {
   if (!value || typeof value !== 'object') return value;

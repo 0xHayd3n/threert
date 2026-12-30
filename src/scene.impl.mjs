@@ -1,9 +1,10 @@
 import { engine, bloodEngine, scratch, bloodScratch } from './engine_abi.mjs';
 import { Box3, Layers, Matrix3, Quaternion, Sphere, Vector2, Vector3 } from './math_ext.mjs';
 import { Color, Material } from './shader_materials.mjs';
-import { CubeCamera, Disposable, Texture } from './render_targets.mjs';
+import { Disposable, RenderTarget, Texture } from './render_resources.mjs';
+import { attachAnimationClipHelpers } from './three_animation.mjs';
 export * from './math_ext.mjs';
-export * from './render_targets.mjs';
+export * from './render_resources.mjs';
 export * from './shader_materials.mjs';
 export * from './three_constants.mjs';
 
@@ -1113,12 +1114,6 @@ export class DataTexture extends Texture {
     super({data:data ?? null,width:width ?? 1,height:height ?? 1},format,type);
   }
 }
-export class CubeTexture extends Texture {
-  isCubeTexture = true; flipY = false; mapping = 301;
-  constructor(images = []) { super(images); }
-  get images() { return this.image; }
-  set images(images) { this.image = images; }
-}
 export class MeshBasicMaterial extends Material { isMeshBasicMaterial = true; }
 export class MeshLambertMaterial extends Material { isMeshLambertMaterial = true; }
 export class MeshStandardMaterial extends Material { isMeshStandardMaterial = true; }
@@ -1239,6 +1234,7 @@ export class InstancedMesh extends Mesh {
   }
 }
 export class AnimationClip {
+  static { attachAnimationClipHelpers(this); }
   constructor(name = '',duration = -1,tracks = []) {
     this.name = name; this.tracks = tracks;
     this.duration = duration < 0 ? tracks.reduce((d,t) => Math.max(d,t.times.at(-1) ?? 0),0) : duration;
@@ -1282,4 +1278,66 @@ export class SkinnedMesh extends Mesh {
     this.skeleton.update(this.bindMatrix, this.bindMatrixInverse); return this.skeleton.boneMatrices;
   }
 }
-CubeCamera.register({ Object3D, PerspectiveCamera, Scene, CubeTexture });
+
+function withTargetRestored(r,fn) {
+  const target = r.getRenderTarget(), face = r.getActiveCubeFace?.() ?? 0, level = r.getActiveMipmapLevel?.() ?? 0;
+  try { fn(); } finally { r.setRenderTarget(target,face,level); }
+}
+export class WebGLCubeRenderTarget extends RenderTarget {
+  isWebGLCubeRenderTarget = true;
+  constructor(size = 1,options = {}) { super(size,size,{...options,kind:'cube',count:1}); }
+  setSize(size) { return super.setSize(size,size); }
+  clear(renderer,color = true,depth = true,stencil = true) {
+    withTargetRestored(renderer,() => {
+      for (let i=0;i<6;i++) { renderer.setRenderTarget(this,i); renderer.clear(color,depth,stencil); }
+    });
+    return this;
+  }
+  fromEquirectangularTexture(renderer,texture) {
+    const scene = new Scene(), mapping = texture.mapping;
+    scene.background = texture;
+    try {
+      texture.mapping = 303;
+      new CubeCamera(.1,10,this).update(renderer,scene);
+    } finally { texture.mapping = mapping; scene.background = null; }
+    return this;
+  }
+}
+
+const directions = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+export class CubeCamera extends Object3D {
+  constructor(near,far,renderTarget) {
+    super();
+    Object.assign(this,{isCubeCamera:true,near,far,renderTarget,coordinateSystem:null,activeMipmapLevel:0});
+    for (let i=0;i<6;i++) {
+      const camera = new PerspectiveCamera(-90,1,near,far);
+      camera.layers = this.layers; this.add(camera);
+    }
+    this.updateCoordinateSystem();
+  }
+  updateCoordinateSystem() {
+    // Native cube layers always use +X,-X,+Y,-Y,+Z,-Z. WebGPU starts at
+    // the top row, so invert the up axes and compensate horizontal winding.
+    const gpu = this.coordinateSystem===2001, sign = gpu ? -1 : 1;
+    for (const [i,dir] of directions.entries()) {
+      const c = this.children[i];
+      c.up.set(0,dir[1] ? 0 : sign,-dir[1]*sign);
+      c.aspect = sign; c.updateProjectionMatrix(); c.flipWinding = gpu;
+      // Orient in the rig's local frame, even when its parent is transformed.
+      const axis = c.position.clone().set(...dir);
+      c.quaternion.setFromRotationMatrix(c.matrix.clone().lookAt(c.position,axis,c.up));
+    }
+  }
+  update(renderer,scene) {
+    const system = renderer.coordinateSystem ?? (renderer.backend==='webgpu' ? 2001 : 2000);
+    if (system!==this.coordinateSystem) { this.coordinateSystem = system; this.updateCoordinateSystem(); }
+    this.updateWorldMatrix(true,true);
+    withTargetRestored(renderer,() => {
+      for (let i=0;i<6;i++) {
+        renderer.setRenderTarget(this.renderTarget,i,this.activeMipmapLevel);
+        renderer.render(scene,this.children[i]);
+      }
+    });
+    this.renderTarget.texture.needsPMREMUpdate = true;
+  }
+}

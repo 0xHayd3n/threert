@@ -3,7 +3,6 @@ import * as G from './three_geometry_ext.mjs';
 import { Fog, FogExp2, MathUtils, Source, SphericalHarmonics3 } from './three_core_utils.mjs';
 import { LOD, LineLoop, LineDashedMaterial } from './three_helpers.mjs';
 import { previewGeometry } from './fallback_geometry.mjs';
-import { attachAnimationClipHelpers } from './three_animation.mjs';
 import * as Materials from './three_materials_ext.mjs';
 import { AudioContext } from './three_audio.mjs';
 
@@ -351,7 +350,12 @@ function uniform({type,value},textures) {
   }
 }
 export class MaterialLoader extends JSONLoader {
-  static MaterialRegistry = {};
+  static MaterialRegistry = {
+    MeshPhongMaterial:Materials.MeshPhongMaterial, MeshToonMaterial:Materials.MeshToonMaterial,
+    MeshNormalMaterial:Materials.MeshNormalMaterial, MeshDepthMaterial:Materials.MeshDepthMaterial,
+    MeshDistanceMaterial:Materials.MeshDistanceMaterial, MeshMatcapMaterial:Materials.MeshMatcapMaterial,
+    ShadowMaterial:Materials.ShadowMaterial,
+  };
   textures = {};
   constructor(manager,registry = MaterialLoader.MaterialRegistry) { super(manager); this.registry = registry; }
   setTextures(textures) { this.textures = textures; return this; }
@@ -380,7 +384,6 @@ export class MaterialLoader extends JSONLoader {
 
 export class AnimationLoader extends JSONLoader {
   parse(json) {
-    if (!T.AnimationClip.parse) attachAnimationClipHelpers(T.AnimationClip);
     return json.map(clip => T.AnimationClip.parse(clip));
   }
 }

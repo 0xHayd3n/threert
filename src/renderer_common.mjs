@@ -1,7 +1,5 @@
-import { BufferGeometry, DataTexture, Vector2, Vector3, Vector4, Matrix4, Color, ShaderFamilyRegistry, CubeCamera, Object3D, PerspectiveCamera, Scene, CubeTexture } from './scene.impl.mjs';
+import { BufferGeometry, DataTexture, Vector2, Vector3, Vector4, Matrix4, Color, ShaderFamilyRegistry, Object3D, PerspectiveCamera } from './scene.impl.mjs';
 import { WebXRManager } from './three_xr.mjs';
-
-CubeCamera.register({Object3D,PerspectiveCamera,Scene,CubeTexture});
 
 export function createRendererInfo() {
   const render = {frame:0,calls:0,triangles:0,points:0,lines:0};
@@ -76,8 +74,11 @@ export class RendererSettings {
     this.clippingPlanes = options.clippingPlanes ?? [];
     this.localClippingEnabled = options.localClippingEnabled ?? false;
     this._clear = {color:null,alpha:this.alpha ? 0 : 1,depth:1,stencil:0};
-    this._viewport = new Vector4(0,0,options.width ?? 300,options.height ?? 150);
-    this._scissor = new Vector4(0,0,options.width ?? 300,options.height ?? 150);
+    const width = options.width ?? (options.canvas?.width ?? 300)/this.pixelRatio;
+    const height = options.height ?? (options.canvas?.height ?? 150)/this.pixelRatio;
+    this._viewport = new Vector4(0,0,width,height);
+    this._scissor = this._viewport.clone();
+    this._customViewport = this._customScissor = false;
     this._scissorTest = false;
     this.shaderFamilies = new ShaderFamilyRegistry();
     this.xr = new WebXRManager(this);
@@ -122,6 +123,8 @@ export class RendererSettings {
     if (this.isDisposed) return;
     if (![width,height].every(n => Number.isFinite(n) && n >= 0)) throw new RangeError('Invalid renderer dimensions');
     this.width = width; this.height = height;
+    if (!this._customViewport) this._viewport.set(0,0,width,height);
+    if (!this._customScissor) this._scissor.set(0,0,width,height);
     const c = this.domElement, w = Math.max(1,Math.floor(width*this.pixelRatio)), h = Math.max(1,Math.floor(height*this.pixelRatio));
     if (c.width !== w || c.height !== h) {
       this._releaseTargets?.();
@@ -183,12 +186,14 @@ export class RendererSettings {
   setViewport(x,y,width,height) {
     if (x && typeof x === 'object') this._viewport.copy(x);
     else this._viewport.set(x,y,width,height);
+    this._customViewport = true;
     return this;
   }
   getViewport(target = new Vector4()) { return target.copy(this._viewport); }
   setScissor(x,y,width,height) {
     if (x && typeof x === 'object') this._scissor.copy(x);
     else this._scissor.set(x,y,width,height);
+    this._customScissor = true;
     return this;
   }
   getScissor(target = new Vector4()) { return target.copy(this._scissor); }
@@ -223,6 +228,22 @@ export class RendererSettings {
     if (options.toneMappingExposure !== undefined) this.toneMappingExposure = options.toneMappingExposure;
     return this;
   }
+}
+// Rectangles use a lower-left origin. Only the canvas is measured in logical
+// pixels; a target's own viewport/scissor is relative to its base mip.
+export function renderRect(settings,width,height,scissor = false) {
+  const rt = settings.getRenderTarget();
+  if (scissor && !settings._scissorTest && !rt?.scissorTest) return null;
+  const custom = scissor ? settings._customScissor : settings._customViewport;
+  const local = scissor ? rt?.scissor : rt?.viewport;
+  const useLocal = local && (local.x || local.y || local.z!==rt.width || local.w!==rt.height);
+  const out = settings._pixelRect ??= new Vector4();
+  if (!useLocal && !custom) return out.set(0,0,width,height);
+  const v = useLocal ? local : scissor ? settings._scissor : settings._viewport;
+  const scale = useLocal ? 2**-settings.getActiveMipmapLevel() : rt ? 1 : settings.pixelRatio;
+  const x = Math.min(width,Math.max(0,Math.floor(v.x*scale))), y = Math.min(height,Math.max(0,Math.floor(v.y*scale)));
+  const right = Math.min(width,Math.floor((v.x+v.z)*scale)), top = Math.min(height,Math.floor((v.y+v.w)*scale));
+  return out.set(x,y,Math.max(0,right-x),Math.max(0,top-y));
 }
 export function checkLayer(rt,face,mip = 0) {
   const max = Math.floor(Math.log2(Math.max(rt.width,rt.height,rt.isWebGL3DRenderTarget ? rt.depth : 1)));
@@ -487,7 +508,11 @@ export function finishFrame(f,settings) {
       if (hasFaces && o.castShadow) casters.push(o);
       if (o.material.transmission > 0) hasTrans = true;
     }
+    if (hasFaces) for (const o of f.offscreenCasters) casters.push(o);
     f.casters = casters;
+    // prepareGroups appends range proxies after the initial traversal sort.
+    if (f.transparent.length>1) f.transparent.sort(byDepth);
+    if (f.opaque.length>1) f.opaque.sort(byOrder);
   }
   f.info.shadows = !!casters.length; f.data[35] = +f.info.shadows;
   f.updateShadows = f.info.shadows && (shadowMap.autoUpdate!==false || shadowMap.needsUpdate);
@@ -586,9 +611,9 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
   if (scene.visible !== false) traverseStack.push(scene);
   while (traverseStack.length) {
     const o = traverseStack.pop();
+    if (o.isLOD && o.autoUpdate!==false && typeof o.update==='function') o.update(camera);
     const ch = o.children;
     for (let ci = ch.length - 1; ci >= 0; ci--) if (ch[ci].visible !== false) traverseStack.push(ch[ci]);
-    if (o.isLOD && o.autoUpdate!==false && typeof o.update==='function') o.update(camera);
     if (o.layers && (o.layers.mask & camMask) === 0) continue;
     if (o.isMesh || o.isPoints || o.isLine || o.isLineLoop || o.isSprite) {
       const {material,geometry} = o;
@@ -619,6 +644,9 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
             continue;
           }
         }
+        // Range proxies inherit the source's depth. The WebGPU fast path may
+        // skip modelViewMatrix updates, so use the same world position as regular draws.
+        if (!material.isShaderMaterial) o._depth = -posScratch.setFromMatrixPosition(o.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z;
         for (const draw of geometry.drawGroups(material)) {
           if (!deferHooks) o.onBeforeRender?.(renderer,scene,camera,geometry,draw.material,draw.group);
           const list = draw.material.isShaderMaterial ? shaderDraws : groupedDraws;
