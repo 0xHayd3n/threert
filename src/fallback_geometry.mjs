@@ -122,14 +122,41 @@ export function previewGeometry(g,kind,...args) {
   }
   if (kind === 8) {
     const h = (1+Math.sqrt(5))/2;
-    for (const i of [-1,1]) for (const j of [-h,h]) pos.push(0,i,j, i,j,0, j,0,i);
-    const vertices = Array.from({length:12}, (_,i) => new Vector3().fromArray(pos,3*i));
+    const raw = [];
+    for (const i of [-1,1]) for (const j of [-h,h]) raw.push(0,i,j, i,j,0, j,0,i);
+    const verts = Array.from({length:12}, (_,i) => new Vector3().fromArray(raw,3*i).normalize());
+    let tris = [];
     for (let i = 0; i < 12; i++) for (let j = i+1; j < 12; j++) for (let k = j+1; k < 12; k++) {
-      const x = vertices[i], y = vertices[j], z = vertices[k];
-      if (Math.max(x.distanceTo(y), x.distanceTo(z), y.distanceTo(z)) > 2.01) continue;
-      if (x.dot(y.clone().cross(z)) > 0) indices.push(i,j,k); else indices.push(i,k,j);
+      const x = verts[i], y = verts[j], z = verts[k];
+      if (Math.max(x.distanceTo(y), x.distanceTo(z), y.distanceTo(z)) > 1.06) continue;
+      if (x.dot(y.clone().cross(z)) > 0) tris.push(i,j,k); else tris.push(i,k,j);
     }
-    vertices.forEach((v,i) => { v.normalize().multiplyScalar(a).toArray(pos,i*3); uv.push(0,0); });
+    const detail = Math.max(0, Math.min(5, Math.floor(b || 0)));
+    for (let d = 0; d < detail; d++) {
+      const midCache = new Map();
+      const mid = (i0, i1) => {
+        const key = i0 < i1 ? `${i0}_${i1}` : `${i1}_${i0}`;
+        let m = midCache.get(key);
+        if (m !== undefined) return m;
+        m = verts.length;
+        verts.push(verts[i0].clone().add(verts[i1]).normalize());
+        midCache.set(key, m);
+        return m;
+      };
+      const next = [];
+      for (let t = 0; t < tris.length; t += 3) {
+        const i0 = tris[t], i1 = tris[t+1], i2 = tris[t+2];
+        const m01 = mid(i0, i1), m12 = mid(i1, i2), m20 = mid(i2, i0);
+        next.push(i0, m01, m20, i1, m12, m01, i2, m20, m12, m01, m12, m20);
+      }
+      tris = next;
+    }
+    for (let i = 0; i < verts.length; i++) {
+      const v = verts[i];
+      pos.push(v.x * a, v.y * a, v.z * a);
+      uv.push(Math.atan2(v.z, v.x) / tau + 0.5, Math.asin(Math.max(-1, Math.min(1, v.y))) / Math.PI + 0.5);
+    }
+    for (let i = 0; i < tris.length; i++) indices.push(tris[i]);
   }
   return g.setAttribute('position',new BufferAttribute(new Float32Array(pos),3))
     .setAttribute('uv',new BufferAttribute(new Float32Array(uv),2)).setIndex(indices).computeVertexNormals();

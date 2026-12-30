@@ -48,6 +48,10 @@ import { GpuComputeParticles, GpuSkinBlender } from 'three-rattle/gpu-skin-parti
 import { GPUWeatherField, createSeededWeatherParticles } from 'three-rattle/weather-gpu';
 import { spatialFragment, spatialShader } from 'three-rattle/spatial-upscale';
 import { WebGpuBloomCompute } from 'three-rattle/bloom';
+import { moltenLavaShader } from 'three-rattle/molten-fx';
+import { spomConfigForTier, spomSurfaceReliefShader } from 'three-rattle/spom-fx';
+import { physicalWaterShader } from 'three-rattle/water-fx';
+import { weatherCloudShadowHelper, weatherOpticalHelpers, weatherPuddleRippleShader, weatherWetFilmHelper, weatherWindBendHelper } from 'three-rattle/weather-fx';
 
 // Value-level equivalence in both directions, independent of erased interfaces.
 const entries: [typeof T, typeof GPU, typeof GL, typeof Graph] = [GPU, GL, Graph, T];
@@ -534,6 +538,17 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   const weatherPts: Float32Array = createSeededWeatherParticles(64, 100, 100, 50);
   const weatherField = new GPUWeatherField(null); weatherField.dispose();
   const bloomComp = new WebGpuBloomCompute(null); bloomComp.dispose();
+  const moltenWgsl: string = moltenLavaShader(true);
+  const spomCfg = spomConfigForTier('ultra');
+  const spomWgsl: string = spomSurfaceReliefShader(true);
+  const waterWgsl: string = physicalWaterShader(true);
+  const weatherHelpers: string[] = [
+    weatherOpticalHelpers(true),
+    weatherPuddleRippleShader(true),
+    weatherCloudShadowHelper(true),
+    weatherWindBendHelper(true),
+    weatherWetFilmHelper(true),
+  ];
   const easuWgsl: string = spatialShader('wgsl', 'easu');
   const rcasFrag: string = spatialFragment('rcas');
   const gridMap = new GridNavMap(8, { cellSize: 2 }).setBlocked(4, 4, true);
@@ -554,7 +569,7 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
     volume: solver.volume, soaVis, qbvhCount, rayHit, batchHits, boxHits, culled, batchCulled, evalOut,
     bloodModPromise, bloodOn, halfFast, trsMats, sortedOrder, mulMats, pStep, cullHit, hizDims, decal, sdfSample,
     smokeShaders, meshletMeta, weatherPts, easuWgsl, rcasFrag, jpsPts, thetaPts, edt, crowd2, orcaOut, sfOut,
-    fusedOut, pibtOut, hash64, txt };
+    fusedOut, pibtOut, hash64, txt, moltenWgsl, spomCfg, spomWgsl, waterWgsl, weatherHelpers };
 }
 
 // Negative checks prevent accidentally widening the public contracts to untyped objects.

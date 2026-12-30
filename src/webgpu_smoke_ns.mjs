@@ -78,33 +78,46 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let rSrc = max(u.srcRad.w, h * 1.5);
   let emitMask = exp(-(rDist * rDist) / max(rSrc * rSrc * 0.6, 0.01)) * u.params.y;
 
-  // Inject hot rising plume + subtle swirling fire-core turbulence
+  // Inject hot rising plume (terrestrial) or radial zero-G helical swirling smoke (when abs(buoyancy) < 0.1)
+  let zeroG = abs(u.params.w) < 0.1;
   if (emitMask > 0.002) {
+    let dir3 = rel / max(rDist, 0.25);
     let swirl = vec3f(-rel.y, rel.x, 0.0) * (0.45 / max(rSrc, 1.0));
-    let jetZ = (14.0 + 4.5 * sin(t * 5.2 + p.x * 0.3)) * emitMask;
-    vel += (vec3f(swirl.x, swirl.y, jetZ) + ambWind * 0.35) * dt * 3.0;
-    den.x = clamp(den.x + emitMask * 2.2 * dt, 0.0, 2.5);
-    den.y = clamp(den.y + emitMask * 2.8 * dt, 0.0, 2.5);
-    den.z = clamp(den.z + emitMask * u.colorTmp.w * 2.4 * dt, 0.0, 2.0);
+    if (zeroG) {
+      let helix = vec3f(-dir3.y + dir3.z * 0.35, dir3.x - dir3.z * 0.25, sin(t * 2.7 + p.x * 0.08) * 0.45);
+      let burst = (dir3 * 12.5 + helix * 8.5) * emitMask;
+      vel += (burst + ambWind * 0.5) * dt * 2.6;
+    } else {
+      let jetZ = (14.0 + 4.5 * sin(t * 5.2 + p.x * 0.3)) * emitMask;
+      vel += (vec3f(swirl.x, swirl.y, jetZ) + ambWind * 0.35) * dt * 3.0;
+    }
+    den.x = clamp(den.x + emitMask * 2.35 * dt, 0.0, 2.5);
+    den.y = clamp(den.y + emitMask * 2.85 * dt, 0.0, 2.5);
+    den.z = clamp(den.z + emitMask * u.colorTmp.w * 2.55 * dt, 0.0, 2.2);
   }
 
-  // Boussinesq thermal buoyancy (+Z up) & ambient crosswind entrainment
-  let buoy = u.params.w * (den.y * 1.35 - den.x * 0.14);
-  vel.z += buoy * dt;
-  let entrain = clamp(dt * 0.75 * (1.0 - clamp(den.x * 0.45, 0.0, 0.7)), 0.0, 0.35);
-  vel = mix(vel, ambWind, entrain);
+  // Boussinesq thermal buoyancy (+Z up on terrestrial scenes; radial curl dispersion in zero-G)
+  if (!zeroG) {
+    let buoy = u.params.w * (den.y * 1.35 - den.x * 0.14);
+    vel.z += buoy * dt;
+    let entrain = clamp(dt * 0.75 * (1.0 - clamp(den.x * 0.45, 0.0, 0.7)), 0.0, 0.35);
+    vel = mix(vel, ambWind, entrain);
+  } else {
+    vel *= exp(-0.42 * dt);
+    vel += ambWind * (0.35 * dt);
+  }
 
   // Soft dissipation & ember cooling
   let damp = exp(-u.dimsPad.w * dt);
   den.x *= damp;
   den.y *= exp(-u.dimsPad.w * 1.35 * dt);
-  den.z *= exp(-2.4 * dt);
+  den.z *= exp(-2.2 * dt);
 
   // Zero-out outer top/side sponge margin so plumes leave cleanly without reflection
-  if (c.x == 0 || c.x == DIM.x - 1 || c.y == 0 || c.y == DIM.y - 1 || c.z == DIM.z - 1) {
+  if (c.x == 0 || c.x == DIM.x - 1 || c.y == 0 || c.y == DIM.y - 1 || c.z == DIM.z - 1 || (zeroG && c.z == 0)) {
     den *= 0.25;
   }
-  if (c.z == 0) {
+  if (!zeroG && c.z == 0) {
     vel.z = max(vel.z, 0.0);
   }
 
@@ -297,6 +310,8 @@ struct SmokeRenderU {
   sunCol: vec4f,
   ambCol: vec4f,
   albedoSigma: vec4f,
+  blastPosRad: vec4f,
+  blastColInt: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> R: SmokeRenderU;
@@ -364,8 +379,18 @@ fn emberBlackbody(heat: f32) -> vec3f {
       }
       let sunTrans = exp(-tauSun);
       let multiScat = 0.35 + 0.65 * exp(-tauSun * 0.28);
-      let scatter = R.albedoSigma.rgb * (R.sunCol.rgb * sunTrans * (0.45 + 1.25 * phase) + R.ambCol.rgb * multiScat);
-      let emit = emberBlackbody(sampleVal.z) * 1.4;
+      var localLight = vec3f(0.0);
+      if (R.blastColInt.w > 0.005 && R.blastPosRad.w > 1.0) {
+        let toB = R.blastPosRad.xyz - p;
+        let bd = length(toB);
+        if (bd < R.blastPosRad.w) {
+          let att = 1.0 - bd / R.blastPosRad.w;
+          let bPhase = 0.55 + 0.95 * hg(dot(rd, toB / max(bd, 0.01)), 0.42);
+          localLight = R.blastColInt.rgb * (R.blastColInt.w * att * att * bPhase);
+        }
+      }
+      let scatter = R.albedoSigma.rgb * (R.sunCol.rgb * sunTrans * (0.45 + 1.25 * phase) + R.ambCol.rgb * multiScat + localLight);
+      let emit = emberBlackbody(sampleVal.z) * 1.65;
       let stepExt = den * sigmaT * dt;
       let stepT = exp(-stepExt);
       accum += trans * (scatter + emit) * (1.0 - stepT);
@@ -606,6 +631,7 @@ export class NavierStokesSmokePlume {
     g = 0.62,
     origin = null,
     cellSize = null,
+    blastLight = null,
     flipY = true
   } = {}) {
     if (!this.enabled || this.disposed || !this.densityView || !camera) return false;
@@ -648,8 +674,15 @@ export class NavierStokesSmokePlume {
     u[32] = sunColor[0]; u[33] = sunColor[1]; u[34] = sunColor[2]; u[35] = 1;
     u[36] = ambientColor[0]; u[37] = ambientColor[1]; u[38] = ambientColor[2]; u[39] = 1;
     u[40] = albedo[0]; u[41] = albedo[1]; u[42] = albedo[2]; u[43] = sigmaT;
+    if (blastLight && blastLight.intensity > 0.005 && blastLight.radius > 1) {
+      u[44] = blastLight.x || 0; u[45] = blastLight.y || 0; u[46] = blastLight.z || 0; u[47] = blastLight.radius;
+      u[48] = blastLight.r ?? 1.0; u[49] = blastLight.g ?? 0.55; u[50] = blastLight.b ?? 0.18; u[51] = blastLight.intensity;
+    } else {
+      u[44] = 0; u[45] = 0; u[46] = 0; u[47] = 0;
+      u[48] = 0; u[49] = 0; u[50] = 0; u[51] = 0;
+    }
     const slot = ((this.drawSlot = (this.drawSlot || 0) + 1) & 3) * 256;
-    this.device.queue.writeBuffer(this.renderUniformBuf, slot, u, 0, 44);
+    this.device.queue.writeBuffer(this.renderUniformBuf, slot, u, 0, 52);
     pass.setPipeline(pipe);
     pass.setBindGroup(0, this.renderBG, [slot]);
     pass.draw(3);

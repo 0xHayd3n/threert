@@ -177,17 +177,23 @@ test('three-rattle/world-sdf: heightfield + obstacle SDF bake, crater carving, C
   assert.ok(textures.every(t => t.destroyed));
 });
 
-test('three-rattle/smoke-ns: 3D Navier-Stokes solver shaders and full multi-pass step + zero-leak dispose', () => {
+test('three-rattle/smoke-ns: 3D Navier-Stokes solver shaders, zero-G helical mode, blast light & zero-leak dispose', () => {
   const shaders = buildSmokeShaders({ nx: 16, ny: 16, nz: 16 });
   assert.ok(shaders.inject && shaders.curl && shaders.advect && shaders.divergence && shaders.jacobi && shaders.project);
+  assert.match(shaders.inject, /zeroG/);
   assert.match(SMOKE_RAYMARCH_WGSL, /@fragment/);
+  assert.match(SMOKE_RAYMARCH_WGSL, /blastPosRad/);
 
   const { device, encoder, buffers, textures, dispatches } = makeMockGpu();
   const plume = new NavierStokesSmokePlume(device, { nx: 16, ny: 16, nz: 16, jacobiIters: 4 });
   assert.equal(plume.enabled, true);
-  assert.equal(plume.step(encoder, { dt: 0.016, source: [0, 0, 0], intensity: 1.0 }), true);
+  assert.equal(plume.step(encoder, { dt: 0.016, source: [0, 0, 0], intensity: 1.0, buoyancy: 0.0 }), true);
   // inject + curl + advect + div + 4 jacobi + project = 9 compute passes
   assert.equal(dispatches.length, 9);
+  const drawPass = { setPipeline() {}, setBindGroup() {}, draw() {} };
+  assert.equal(plume.draw(drawPass, makeCamera(), {
+    blastLight: { x: 4, y: 2, z: 6, radius: 30, r: 1, g: 0.5, b: 0.1, intensity: 2.0 },
+  }), true);
   plume.dispose();
   assert.ok(buffers.every(b => b.destroyed));
   assert.ok(textures.every(t => t.destroyed));

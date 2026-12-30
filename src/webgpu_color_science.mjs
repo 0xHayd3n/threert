@@ -178,7 +178,7 @@ fn deriveLegacyPbrMicro(worldPos: vec3f, baseAlbedo: vec3f, legacyGloss: f32) ->
   let peak = max(baseAlbedo.r, max(baseAlbedo.g, baseAlbedo.b));
   let mn = min(baseAlbedo.r, min(baseAlbedo.g, baseAlbedo.b));
   let sat = (peak - mn) / max(peak, 0.001);
-  // High-gloss low-saturation pixels on vehicles/hulls infer subtle bare/painted durasteel metallicness.
+  // High-gloss low-saturation pixels on vehicles/hulls infer subtle bare/painted metal metallicness.
   let inferredMetal = clamp((1.0 - smoothstep(0.14, 0.36, sat)) * smoothstep(0.42, 0.84, legacyGloss) * smoothstep(0.08, 0.42, luma) * 0.64, 0.0, 0.68);
   let inferredRough = clamp(mix(0.82, 0.22, legacyGloss), 0.12, 0.96);
   let panelHash = fract(sin(dot(floor(worldPos * 0.65), vec3f(12.9898, 78.233, 37.719))) * 43758.5453);
@@ -186,8 +186,8 @@ fn deriveLegacyPbrMicro(worldPos: vec3f, baseAlbedo: vec3f, legacyGloss: f32) ->
   return vec3f(microRough, inferredMetal, 0.92 + 0.08 * panelHash);
 }
 
-// Physically distinguishes glossy molded ABS plastoid / painted composite armor (e.g., Stormtrooper
-// helmets & breastplates) from matte cloth, leather, fur, and skin on skinned infantry meshes.
+// Physically distinguishes glossy molded ABS / painted composite armor from matte cloth,
+// leather, fur, and skin on skinned character meshes.
 // Returns vec3f(roughness, f0Scalar, specIblBoost).
 fn deriveArmoredInfantryPbr(baseAlbedo: vec3f, legacyGloss: f32) -> vec3f {
   let luma = dot(baseAlbedo, vec3f(0.2126, 0.7152, 0.0722));

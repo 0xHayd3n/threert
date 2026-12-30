@@ -1,8 +1,7 @@
 // 4x MSAA Virtualized Meshlet Cluster Engine (WebGPU 1.0 Core, VGM3-compatible cluster DAG).
-// Inspired by open-scenes web/vgm_cluster_engine.js: omits 1-spp VisBuffer software rasterization
-// so ultra-high-detail hero hulls (hero spacecraft, vehicles) and remastered biome props render
-// natively inside renderer.js's 4x MSAA forward pass with per-cluster frustum + screen-space
-// LOD error culling via workgroup shared-memory compaction into DrawIndexedIndirect.
+// Omits 1-spp VisBuffer software rasterization so ultra-high-detail hero hulls, vehicles,
+// and biome props render natively inside a 4x MSAA forward pass with per-cluster frustum
+// + screen-space LOD error culling via workgroup shared-memory compaction into DrawIndexedIndirect.
 import { extractFrustumPlanes } from './webgpu_cull.mjs';
 
 export const VGM_MAGIC = 0x334d4756; // "VGM3"
