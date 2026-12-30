@@ -1210,10 +1210,14 @@ export class InstancedMesh extends Mesh {
   setColorAt(i, c) { c.toArray(this.instanceColor.array, 3*i); this.instanceColor.needsUpdate = true; }
   getMatrixAt(i,m) {
     const data = this.indirect?.instances;
-    if (data) return m.fromArray(new Float32Array(data.buffer,data.byteOffset+96*i,16));
+    if (data) return m.fromArray(new Float32Array(data.buffer,data.byteOffset+this.indirect.stride*i,16));
     return m.fromArray(this.instanceMatrix.array,16*i);
   }
-  getColorAt(i,c) { return c.fromArray(this.instanceColor.array,3*i); }
+  getColorAt(i,c) {
+    const data = this.indirect?.instances;
+    if (data) return c.fromArray(new Float32Array(data.buffer,data.byteOffset+this.indirect.stride*i+64,3));
+    return c.fromArray(this.instanceColor.array,3*i);
+  }
   _bounds(key) {
     const result = this[key].makeEmpty(), m = new Matrix4(), local = this.geometry[key], transformed = local.clone();
     for (let i=0;i<this.count;i++) result.union(transformed.copy(local).applyMatrix4(this.getMatrixAt(i,m)));
@@ -1226,11 +1230,15 @@ export class InstancedMesh extends Mesh {
     if (!this.geometry.boundingSphere) this.geometry.computeBoundingSphere();
     this.boundingSphere ??= new Sphere(); this._bounds('boundingSphere');
   }
-  dispose() { this._packed = null; this.dispatchEvent({type:'dispose'}); }
-  // Zero-copy frame packet: the caller refreshes these views after any WASM memory growth.
-  setIndirect(instances, commands) {
-    if (instances.byteLength % 96 || commands.byteLength % 20) throw new Error('Invalid Rattle indirect packet');
-    this.count = instances.byteLength / 96; this.indirect = { instances, commands }; return this;
+  dispose() {
+    this._packed = this._packedView = this._packedMat = this._packedCol = this.indirect = null;
+    this.dispatchEvent({type:'dispose'});
+  }
+  // Zero-copy matrix + RGBA, optionally followed by 16 bytes of metadata.
+  // The caller refreshes these views after any WASM memory growth.
+  setIndirect(instances, commands, stride = 96) {
+    if ((stride !== 80 && stride !== 96) || instances.byteLength % stride || commands.byteLength % 20) throw new Error('Invalid Rattle indirect packet');
+    this.count = instances.byteLength / stride; this.indirect = { instances, commands, stride }; return this;
   }
 }
 export class AnimationClip {

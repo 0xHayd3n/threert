@@ -198,8 +198,9 @@ async function boot() {
         const sc = 0.55 + rng() * 1.15;
         const h = band === 0 ? 0.53 + rng() * 0.08 : band === 1 ? 0.07 + rng() * 0.05 : 0.60 + rng() * 0.12;
         tmpColor.setHSL(h, 0.72, 0.52 + rng() * 0.18);
-        const id = soa.spawn({ meshId: 0, radius: sc * 0.85 });
-        soa.setMeta(id, { visible: true, meshId: 0, radius: sc * 0.85, color: [tmpColor.r, tmpColor.g, tmpColor.b, 1] });
+        // The SoA culler applies world scale to the local bounding sphere.
+        const id = soa.spawn({ meshId: 0, radius: 0.85 });
+        soa.setMeta(id, { visible: true, meshId: 0, radius: 0.85, color: [tmpColor.r, tmpColor.g, tmpColor.b, 1] });
         soa.setTransform(id, Math.cos(ang) * rad, y, Math.sin(ang) * rad, 0, Math.sin(ang * 0.5), 0, Math.cos(ang * 0.5), sc, sc, sc);
       }
       scene.add(inst);
@@ -233,7 +234,7 @@ async function boot() {
         tmpColor.setHSL(h, 0.72, 0.52 + rng() * 0.18);
         inst.setColorAt(i, tmpColor);
       }
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      const colors = inst.instanceColor.clone(); // Stable source order across culling passes.
       scene.add(inst);
       const pos = new T.Vector3(), quat = new T.Quaternion(), scl = new T.Vector3(), mat4 = new T.Matrix4(), sph = new T.Sphere();
       stepScene = (t) => {
@@ -252,6 +253,7 @@ async function boot() {
           sph.radius = trs[b + 6];
           if (!frustum.intersectsSphere(sph)) continue;
           pos.set(trs[b], trs[b + 1], trs[b + 2]);
+          inst.instanceColor.copyAt(vis, colors, i);
           quat.set(0, trs[b + 3], 0, trs[b + 4]);
           const sc = trs[b + 5];
           scl.set(sc, sc, sc);
@@ -259,7 +261,7 @@ async function boot() {
           inst.setMatrixAt(vis++, mat4);
         }
         inst.count = vis;
-        inst.instanceMatrix.needsUpdate = true;
+        inst.instanceMatrix.needsUpdate = inst.instanceColor.needsUpdate = true;
         return vis;
       };
     }
@@ -287,7 +289,7 @@ async function boot() {
       tmpColor.setHSL(h, 0.72, 0.52 + rng() * 0.18);
       inst.setColorAt(i, tmpColor);
     }
-    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    const colors = inst.instanceColor.clone();
     scene.add(inst);
 
     const frustum = new T.Frustum();
@@ -301,6 +303,7 @@ async function boot() {
       const pMats = bloodWasm.blood_alloc(count * 64, 16) >>> 0;
       const pIdx = bloodWasm.blood_alloc(count * 4, 16) >>> 0;
       const pLod = bloodWasm.blood_alloc(count, 16) >>> 0;
+      const indices = new Uint32Array(bloodWasm.memory.buffer, pIdx, count);
       const trsBuf = new Float32Array(bloodWasm.memory.buffer, pTrs, count * 12);
       const planesBuf = new Float32Array(bloodWasm.memory.buffer, pPlanes, 24);
       const camBuf = new Float32Array(bloodWasm.memory.buffer, pCam, 6);
@@ -342,8 +345,9 @@ async function boot() {
         );
         const outMats = new Float32Array(bloodWasm.memory.buffer, pMats, vis * 16);
         inst.instanceMatrix.array.set(outMats, 0);
+        for (let i = 0; i < vis; i++) inst.instanceColor.copyAt(i, colors, indices[i]);
         inst.count = vis;
-        inst.instanceMatrix.needsUpdate = true;
+        inst.instanceMatrix.needsUpdate = inst.instanceColor.needsUpdate = true;
         return vis;
       };
     } else {
@@ -375,6 +379,7 @@ async function boot() {
           sph.radius = sc * 0.8;
           if (!frustum.intersectsSphere(sph)) continue;
           pos.set(x, y, z);
+          inst.instanceColor.copyAt(vis, colors, i);
           const half = a * 0.5;
           quat.set(0, Math.sin(half), 0, Math.cos(half));
           scl.set(sc, sc, sc);
@@ -382,7 +387,7 @@ async function boot() {
           inst.setMatrixAt(vis++, mat4);
         }
         inst.count = vis;
-        inst.instanceMatrix.needsUpdate = true;
+        inst.instanceMatrix.needsUpdate = inst.instanceColor.needsUpdate = true;
         return vis;
       };
     }

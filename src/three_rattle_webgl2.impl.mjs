@@ -1,6 +1,6 @@
 import { MAX_LIGHTS, MAX_FACES, SHADOW_SIZE, finishFrame, FRAME_FLOATS, OBJECT_FLOATS, frameFor, geometryData, geometryVersion, objectData, mapsFor, instancesFor, toneIndex, vogelDisk, GpuMedian, RendererSettings } from './renderer_common.mjs';
 import { environmentData } from './ibl.mjs';
-import { instanceStream, INSTANCE_STRIDE } from './webgl_stream.mjs';
+import { instanceStream } from './webgl_stream.mjs';
 import { createPost } from './webgl_post.mjs';
 import { webglProgrammable, effectsGLSL } from './webgl_programmable.mjs';
 import { prepareGroups, afterFixed, textureFormat, backgroundFrame } from './programmable_common.mjs';
@@ -75,7 +75,12 @@ uniform highp sampler2D uBase, uAlpha;
 in vec3 vWorld;
 in vec2 vUV;
 void main() {
-  if (maps.w>0. && base.a*texture(uBase,vUV).a*texture(uAlpha,vUV).g<maps.w) discard;
+  if (maps.w>0.) {
+    int mask = int(fx[3].z); float alpha = base.a;
+    if ((mask & 1)!=0) alpha *= texture(uBase,vUV).a;
+    if ((mask & 128)!=0) alpha *= texture(uAlpha,vUV).g;
+    if (alpha<maps.w) discard;
+  }
   fogVisibility(vWorld);
   Light light = lights[uLightIndex];
   gl_FragDepth = light.posKind.w==1. ? clamp((distance(vWorld,light.posKind.xyz)-light.shadow.x)/(light.shadow.y-light.shadow.x),0.,1.) : gl_FragCoord.z;
@@ -109,9 +114,13 @@ vec3 perturb(vec3 n) {
   vec2 du = dFdx(vUV), dv = dFdy(vUV);
   vec3 t = a*du.x+b*dv.x, s = a*du.y+b*dv.y;
   float scale = inversesqrt(max(max(dot(t,t),dot(s,s)),1e-16));
-  vec3 m = texture(uNormal,vUV).rgb*2.-1.;
-  float det = dot(dx,a), height = texture(uBump,vUV).r*maps.z;
-  vec3 bump = (a*dFdx(height)+b*dFdy(height))*sign(det)/max(abs(det),1e-12);
+  float det = dot(dx,a);
+  vec3 m = vec3(0.,0.,1.), bump = vec3(0.);
+  if (uvNormal.z!=0. || uvNormal.w!=0.) m = texture(uNormal,vUV).rgb*2.-1.;
+  if (maps.z!=0.) {
+    float height = texture(uBump,vUV).r*maps.z;
+    bump = (a*dFdx(height)+b*dFdy(height))*sign(det)/max(abs(det),1e-12);
+  }
   return normalize(n*max(m.z,.01)+(t*m.x*uvNormal.z+s*m.y*uvNormal.w)*scale*sign(det)-bump);
 }
 int cubeFace(vec3 d) {
@@ -202,24 +211,39 @@ float anisotropic(vec3 l,vec3 v,vec3 h,vec3 n,vec3 t,float rough) {
   return .5*INV_PI/(ax*a*dot(u,u)*dot(u,u)*max(nl*length(vv)+nv*length(vl),1e-6));
 }
 void main() {
-  vec4 albedo = base*vTint*texture(uBase,vUV); float alpha = albedo.a*texture(uAlpha,vUV).g;
-  vec3 orm = texture(uOrm,vUV).rgb, emission = texture(uEmissive,vUV).rgb*glowRough.rgb;
-  float rough = clamp(orm.g*glowRough.w*texture(uRoughness,vUV).g,.065,1.), metal = orm.b*lobes.x*texture(uMetalness,vUV).b;
-  float ao = mix(1.,orm.r*texture(uAO,vUV).r,maps.x);
-  vec3 lightMap = texture(uLight,vUV).rgb*maps.y, specMap = texture(uAux,vUV).rgb;
+  // Uniform map-presence bits match mapNames. Missing maps contribute identity.
+  int mask = int(fx[3].z); float mode = effects.w;
+  vec4 albedo = base*vTint;
+  if ((mask & 1)!=0) albedo *= texture(uBase,vUV);
+  float alpha = albedo.a;
+  if ((mask & 128)!=0) alpha *= texture(uAlpha,vUV).g;
+  vec3 orm = vec3(1.), emission = glowRough.rgb, lightMap = vec3(0.), specMap = vec3(1.);
+  bool useRoughness = mode==0. || options.z>0.;
+  if ((mask & 4)!=0 && (useRoughness || maps.x!=0. || lobes.x!=0.)) orm = texture(uOrm,vUV).rgb;
+  if ((mask & 8)!=0 && any(notEqual(emission,vec3(0.)))) emission *= texture(uEmissive,vUV).rgb;
+  float rough = orm.g*glowRough.w, metal = orm.b*lobes.x, ao = 1.;
+  if ((mask & 16)!=0 && useRoughness) rough *= texture(uRoughness,vUV).g;
+  rough = clamp(rough,.065,1.);
+  if ((mask & 32)!=0 && lobes.x!=0. && mode!=1.) metal *= texture(uMetalness,vUV).b;
+  if (maps.x!=0. && (mask & 68)!=0) {
+    if ((mask & 64)!=0) orm.r *= texture(uAO,vUV).r;
+    ao = mix(1.,orm.r,maps.x);
+  }
+  if (maps.y!=0.) lightMap = texture(uLight,vUV).rgb*maps.y;
+  if (mode==3. && surface.w>0.) specMap = texture(uAux,vUV).rgb;
   vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
   vec3 geom = normalize(surface.x>0. ? cross(dx,dy) : vNormal*(gl_FrontFacing ? 1. : -1.));
   vec3 n = (uvNormal.z!=0. || uvNormal.w!=0. || maps.z!=0.) ? perturb(geom) : geom;
   vec3 v = normalize(atlas.w>0. ? vec3(view[0].z,view[1].z,view[2].z) : eyeShadow.xyz-vWorld);
   vec3 rotated = vec3(0.);
-  if (velvet.w>0.) {
+  if (mode==0. && velvet.w>0.) {
     vec3 tu = dx*dFdy(vUV.y)-dy*dFdx(vUV.y), tangent = tu-n*dot(n,tu);
     vec3 fallback = cross(n,abs(n.y)>.99 ? vec3(1,0,0) : vec3(0,1,0));
     vec3 t = normalize(dot(tangent,tangent)<1e-16 ? fallback : tangent);
     rotated = cos(extra.x)*t+sin(extra.x)*cross(n,t);
   }
   if (alpha<maps.w) discard;
-  float visible = fogVisibility(vWorld), mode = effects.w;
+  float visible = fogVisibility(vWorld);
   if (mode==1.) {
     vec3 color = albedo.rgb*(vec3(1.)+lightMap)*ao;
     if (options.z>0.) {
@@ -244,8 +268,12 @@ void main() {
   vec3 color = diffuse*(mix(ground.rgb,skyCount.rgb,.5+.5*n.y)+probe(n)+lightMap)*ao;
   if (mode==0. && ground.w>=0. && options.z==0.) {
     vec3 ibl = specularIBL(refl,nv,rough,f0);
-    vec3 top = specularIBL(refl,nv,max(.065,lobes.z),vec3(.04));
-    color = (color+ao*(ibl+lobes.w*velvet.rgb*rim))*(1.-lobes.y*(.04+.96*rim)) + ao*lobes.y*top;
+    if (lobes.w>0.) ibl += lobes.w*velvet.rgb*rim;
+    color += ao*ibl;
+    if (lobes.y>0.) {
+      vec3 top = specularIBL(refl,nv,max(.065,lobes.z),vec3(.04));
+      color = color*(1.-lobes.y*(.04+.96*rim)) + ao*lobes.y*top;
+    }
   }
   float shadow = 1.;
   for (int j=0; j<int(skyCount.w); j++) {
@@ -264,10 +292,18 @@ void main() {
     vec3 h = normalize(l+v); float nh = clamp(dot(n,h),0.,1.), fh = pow(1.-clamp(dot(v,h),0.,1.),5.);
     vec3 direct = diffuse*nl;
     if (mode==0.) {
-      vec3 fresnel = f0+(1.-f0)*fh; float fc = lobes.y*(.04+.96*fh);
+      vec3 fresnel = f0+(1.-f0)*fh;
       float highlight = velvet.w>0. ? anisotropic(l,v,h,n,rotated,rough) : ggx(nl,nv,nh,rough);
-      float inv = 1./max(.07,absorb.w), sheen = (2.+inv)*pow(max(1.-nh*nh,0.),.5*inv)*.5*INV_PI;
-      direct = (((1.-fresnel)*diffuse+fresnel*highlight)*(1.-fc)+fc*ggx(nl,nv,nh,max(.065,lobes.z))+lobes.w*velvet.rgb*sheen)*nl;
+      direct = (1.-fresnel)*diffuse+fresnel*highlight;
+      if (lobes.y>0.) {
+        float fc = lobes.y*(.04+.96*fh);
+        direct = direct*(1.-fc)+fc*ggx(nl,nv,nh,max(.065,lobes.z));
+      }
+      if (lobes.w>0.) {
+        float inv = 1./max(.07,absorb.w), sheen = (2.+inv)*pow(max(1.-nh*nh,0.),.5*inv)*.5*INV_PI;
+        direct += lobes.w*velvet.rgb*sheen;
+      }
+      direct *= nl;
     } else if (mode==3.) {
       direct += spec.rgb*specMap*pow(nh,max(.0001,spec.a));
     } else if (mode==4.) {
@@ -280,19 +316,20 @@ void main() {
     }
     color += direct*light.rgbRange.rgb*atten*lit;
   }
-  if (mode==1.) color = albedo.rgb*(vec3(1.)+lightMap)*ao;
   if (mode==8.) {
-    vec3 vv = mat3(view)*v, x = normalize(vec3(vv.z,0.,-vv.x)), y = cross(vv,x);
-    vec2 tc = vec2(dot(x,viewN),dot(y,viewN))*.495+.5;
-    vec2 inset = .5/vec2(textureSize(uAux,0));
-    color = albedo.rgb*textureLod(uAux,clamp(tc,inset,1.-inset),0.).rgb;
+    color = albedo.rgb;
+    if (surface.w>0.) {
+      vec3 vv = mat3(view)*v, x = normalize(vec3(vv.z,0.,-vv.x)), y = cross(vv,x);
+      vec2 tc = vec2(dot(x,viewN),dot(y,viewN))*.495+.5;
+      vec2 inset = .5/vec2(textureSize(uAux,0));
+      color *= textureLod(uAux,clamp(tc,inset,1.-inset),0.).rgb;
+    }
   }
   if (mode==9.) { color = albedo.rgb; alpha *= 1.-shadow; }
   if (options.z>0.) {
     vec2 tc = vec2(atan(refl.z,refl.x)*.159154943,asin(clamp(refl.y,-1.,1.))*INV_PI)+.5;
     vec3 radiance = (options.z==2. ? textureLod(uPmrem,refl,rough*4.).rgb : textureLod(uEnv,tc,rough*4.).rgb)*options.w;
-    if (mode==1.) color *= radiance;
-    else if (mode==3.) color += specMap*radiance;
+    if (mode==3.) color += specMap*radiance;
     else color += radiance*ao*(f0+(1.-f0)*rim+lobes.y*.04);
   }
   if (effects.x>0.) {
@@ -337,6 +374,53 @@ function createTimer(gl) {
       for (const q of [...pending,...available]) gl.deleteQuery(q);
     }
   };
+}
+
+// Slots follow the current visible list, then off-screen shadow casters. Each
+// shadow face and the color pass bind the same bytes, regardless of draw order.
+function objectUniforms(gl) {
+  const buffer = gl.createBuffer(), target = gl.UNIFORM_BUFFER, bytes = 4*OBJECT_FLOATS;
+  const params = new Float32Array(OBJECT_FLOATS);
+  if (typeof gl.bindBufferRange !== 'function') {
+    gl.bindBuffer(target,buffer); gl.bufferData(target,bytes,gl.DYNAMIC_DRAW);
+    gl.bindBufferBase(target,1,buffer);
+    return {buffer,prepare() {},bind(mesh,settings,scene,camera) {
+      gl.bindBuffer(target,buffer); gl.bufferSubData(target,0,objectData(mesh,params,settings,scene,camera));
+    }};
+  }
+  const alignment = Number(gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT)) || 256;
+  const stride = Math.ceil(bytes/alignment)*alignment/4;
+  const offsets = new WeakMap(), packed = new Uint32Array(params.buffer);
+  let slab = new Float32Array(0), words;
+  function prepare(f,settings,scene,camera) {
+    const visible = f.all.length, count = visible + (f.updateShadows ? f.offscreenCasters.length : 0);
+    if (!count) return;
+    const grow = count*stride > slab.length;
+    if (grow) {
+      let capacity = 16;
+      while (capacity < count) capacity *= 2;
+      slab = new Float32Array(capacity*stride); words = new Uint32Array(slab.buffer);
+      gl.bindBuffer(target,buffer); gl.bufferData(target,slab.byteLength,gl.DYNAMIC_DRAW);
+    }
+    let first = Infinity, end = 0;
+    for (let i = 0; i < count; i++) {
+      const mesh = i < visible ? f.all[i] : f.offscreenCasters[i-visible], start = i*stride;
+      offsets.set(mesh,start*4);
+      objectData(mesh,params,settings,scene,camera);
+      if (!grow) {
+        let j = 0;
+        while (j < OBJECT_FLOATS && words[start+j] === packed[j]) j++;
+        if (j === OBJECT_FLOATS) continue;
+      }
+      words.set(packed,start);
+      if (start < first) first = start;
+      end = start+OBJECT_FLOATS;
+    }
+    if (first < end) {
+      gl.bindBuffer(target,buffer); gl.bufferSubData(target,first*4,slab.subarray(first,end));
+    }
+  }
+  return {buffer,prepare,bind(mesh) { gl.bindBufferRange(target,1,buffer,offsets.get(mesh),bytes); }};
 }
 
 export class WebGL2Renderer extends RendererSettings {
@@ -402,7 +486,54 @@ export class WebGL2Renderer extends RendererSettings {
     const samples = hdr && gl.getInternalformatParameter(gl.RENDERBUFFER,gl.RGBA16F,gl.SAMPLES);
     const post = hdr && createPost(gl,link,toneMap,samples.includes(this.sampleCount) ? this.sampleCount : 1);
     const renderer = this, programmable = webglProgrammable(this,link,aniso,timer), {memory} = this.info;
-    this._bindTarget = programmable.bind;
+    // The fixed programs agree on the target of every sampler unit (5 is the
+    // only cube). Other passes own their GL state, so forget it at handoff.
+    const mapScratch = [];
+    const units = Array.from({length:18},() => {
+      const unit = {texture:null,source:null};
+      unit.forget = () => {
+        if (!unit.texture) unit.source?.removeEventListener('dispose',unit.forget);
+        unit.source = unit.texture = null;
+      };
+      return unit;
+    });
+    let activeUnit = -1, activeVAO = null, cullSide = -1;
+    function invalidate() {
+      for (const unit of units) unit.forget();
+      mapScratch.length = 0;
+      activeUnit = cullSide = -1; activeVAO = null;
+    }
+    function activate(i) {
+      if (activeUnit !== i) { gl.activeTexture(gl.TEXTURE0+i); activeUnit = i; }
+    }
+    function bindTexture(i,texture) {
+      const unit = units[i];
+      if (unit.texture === texture) return;
+      unit.forget();
+      activate(i); gl.bindTexture(i===5 ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D,texture);
+      unit.texture = texture;
+    }
+    function deleteTexture(texture) {
+      for (const unit of units) if (unit.texture === texture) unit.forget();
+      gl.deleteTexture(texture);
+    }
+    function bindVAO(vao) {
+      if (activeVAO !== vao) { gl.bindVertexArray(vao); activeVAO = vao; }
+    }
+    function cull(side) {
+      if (cullSide === side) return;
+      if (side === 2) gl.disable(gl.CULL_FACE);
+      else {
+        if (cullSide === 2 || cullSide === -1) gl.enable(gl.CULL_FACE);
+        gl.cullFace(side === 1 ? gl.FRONT : gl.BACK);
+      }
+      cullSide = side;
+    }
+    this._bindTarget = () => { invalidate(); return programmable.bind(); };
+    for (const name of ['clear','readRenderTargetPixels']) {
+      const fn = this[name];
+      this[name] = (...args) => { invalidate(); return fn(...args); };
+    }
     // The two fixed programs are already linked above. Warm the material cache
     // using the same family selection and shader hooks as the first draw.
     this.compileAsync = async (scene,camera,settings = this) => {
@@ -414,32 +545,28 @@ export class WebGL2Renderer extends RendererSettings {
     };
     let capture;
     function releaseCopy() {
-      if (capture) { gl.deleteTexture(capture.texture); gl.deleteFramebuffer(capture.fbo); capture = null; }
+      if (capture) { deleteTexture(capture.texture); gl.deleteFramebuffer(capture.fbo); capture = null; }
     }
-    this._releaseTargets = () => { post?.release(); releaseCopy(); };
+    this._releaseTargets = () => { invalidate(); post?.release(); releaseCopy(); };
     function captureOpaque(width,height,format) {
       const dst = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
-      gl.activeTexture(gl.TEXTURE15);
       if (capture?.width!==width || capture.height!==height || capture.format!==format) {
         releaseCopy();
         capture = {texture:gl.createTexture(),fbo:gl.createFramebuffer(),width,height,format};
-        gl.bindTexture(gl.TEXTURE_2D,capture.texture); gl.texStorage2D(gl.TEXTURE_2D,1,format,width,height);
+        bindTexture(15,capture.texture); gl.texStorage2D(gl.TEXTURE_2D,1,format,width,height);
         param(gl.TEXTURE_MIN_FILTER,gl.LINEAR); param(gl.TEXTURE_MAG_FILTER,gl.LINEAR);
         param(gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); param(gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,capture.fbo);
         gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,capture.texture,0);
       } else gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,capture.fbo);
       gl.blitFramebuffer(0,0,width,height,0,0,width,height,gl.COLOR_BUFFER_BIT,gl.NEAREST);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,dst); gl.bindTexture(gl.TEXTURE_2D,capture.texture);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,dst); bindTexture(15,capture.texture);
     }
-    const ubo = (index,size) => {
-      const b = gl.createBuffer(); gl.bindBuffer(gl.UNIFORM_BUFFER,b); gl.bufferData(gl.UNIFORM_BUFFER,size*4,gl.DYNAMIC_DRAW);
-      gl.bindBufferBase(gl.UNIFORM_BUFFER,index,b); return b;
-    };
-    const frame = ubo(0,FRAME_FLOATS), object = ubo(1,OBJECT_FLOATS), params = new Float32Array(OBJECT_FLOATS);
-    const upload = (b,data) => { gl.bindBuffer(gl.UNIFORM_BUFFER,b); gl.bufferSubData(gl.UNIFORM_BUFFER,0,data); };
+    const frame = gl.createBuffer(), objects = objectUniforms(gl);
+    gl.bindBuffer(gl.UNIFORM_BUFFER,frame); gl.bufferData(gl.UNIFORM_BUFFER,FRAME_FLOATS*4,gl.DYNAMIC_DRAW);
+    gl.bindBufferBase(gl.UNIFORM_BUFFER,0,frame);
     const shadow = gl.createTexture(), fbo = gl.createFramebuffer();
-    gl.bindTexture(gl.TEXTURE_2D,shadow); gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT24,SHADOW_SIZE,SHADOW_SIZE);
+    bindTexture(4,shadow); gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT24,SHADOW_SIZE,SHADOW_SIZE);
     const param = (key,value) => gl.texParameteri(gl.TEXTURE_2D,key,value);
     param(gl.TEXTURE_MIN_FILTER,gl.NEAREST); param(gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     param(gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); param(gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
@@ -450,15 +577,14 @@ export class WebGL2Renderer extends RendererSettings {
     const cube = gl.createTexture(), lut = gl.createTexture();
     let env;
     function bindEnvironment() {
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_CUBE_MAP,cube);
-      gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D,lut);
+      bindTexture(5,cube); bindTexture(6,lut);
       const data = environmentData();
       if (env === data) return;
-      env = data;
+      env = data; activate(6);
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,data.size,data.size,0,gl.RGBA,gl.UNSIGNED_BYTE,data.lut);
       param(gl.TEXTURE_MIN_FILTER,gl.LINEAR); param(gl.TEXTURE_MAG_FILTER,gl.LINEAR);
       param(gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); param(gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-      gl.activeTexture(gl.TEXTURE5);
+      activate(5);
       for (const [level,{size,faces}] of data.levels.entries()) for (const [face,pixels] of faces.entries()) {
         gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X+face,level,gl.RGBA8,size,size,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
       }
@@ -470,28 +596,45 @@ export class WebGL2Renderer extends RendererSettings {
     const geometries = new Map(), images = new Map(), streams = new Map();
     function bindImage(t,i) {
       if (t.isData3DTexture) throw new TypeError('Use a sampler3D shader binding for volume data, not a 2D material map');
-      if (t.isRenderTargetTexture || t.isCompressedTexture || t.isDepthTexture || textureFormat(t)!=='rgba8unorm') return programmable.image(t,i);
-      gl.activeTexture(gl.TEXTURE0+i);
+      const unit = units[i];
+      if (unit.source === t && unit.version === t.version && (unit.texture || (!t.layerUpdates?.size &&
+          unit.wrapS===t.wrapS && unit.wrapT===t.wrapT && unit.wrapR===t.wrapR && unit.min===t.minFilter &&
+          unit.mag===t.magFilter && unit.aniso===t.anisotropy))) return;
+      if (t.isCubeTexture || t.isRenderTargetTexture || t.isCompressedTexture || t.isDepthTexture || textureFormat(t)!=='rgba8unorm') {
+        // The programmable uploader owns these handles and their sampling parameters.
+        unit.forget();
+        programmable.image(t,i); activeUnit = i;
+        unit.source = t; unit.version = t.version;
+        t.addEventListener('dispose',unit.forget);
+        unit.wrapS = t.wrapS; unit.wrapT = t.wrapT; unit.wrapR = t.wrapR;
+        unit.min = t.minFilter; unit.mag = t.magFilter; unit.aniso = t.anisotropy;
+        return;
+      }
       const srgb = i===0 || i===3;
       let pair = images.get(t);
       if (!pair) {
         pair = new Map(); images.set(t,pair);
         pair.dispose = () => {
-          for (const r of pair.values()) gl.deleteTexture(r.texture);
+          for (const r of pair.values()) deleteTexture(r.texture);
           memory.textures -= pair.size; images.delete(t); t._cleanup.delete(pair.dispose);
         };
         t.onDispose(renderer,pair.dispose);
       }
       let r = pair.get(srgb);
       if (!r) { r = {texture:gl.createTexture()}; pair.set(srgb,r); memory.textures++; }
-      gl.bindTexture(gl.TEXTURE_2D,r.texture);
-      if (r.version === t.version) return;
+      const dirty = r.version !== t.version;
+      bindTexture(i,r.texture);
+      unit.source = t; unit.version = r.version;
+      if (!dirty) return;
+      // A version-only update still needs the right active unit, not a rebind.
+      activate(i);
       const image = t.image, format = srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8;
       if (image.data) gl.texImage2D(gl.TEXTURE_2D,0,format,image.width,image.height,0,gl.RGBA,gl.UNSIGNED_BYTE,image.data);
       else gl.texImage2D(gl.TEXTURE_2D,0,format,gl.RGBA,gl.UNSIGNED_BYTE,image);
       param(gl.TEXTURE_MIN_FILTER,t.generateMipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
       if (aniso) gl.texParameterf(gl.TEXTURE_2D,aniso.TEXTURE_MAX_ANISOTROPY_EXT,Math.min(8,gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
-      if (t.generateMipmaps) gl.generateMipmap(gl.TEXTURE_2D); r.version = t.version;
+      if (t.generateMipmaps) gl.generateMipmap(gl.TEXTURE_2D);
+      unit.version = r.version = t.version;
     }
     function geometry(g) {
       let r = geometries.get(g);
@@ -500,17 +643,18 @@ export class WebGL2Renderer extends RendererSettings {
       const {vertices,indices,stride,version,morph} = geometryData(g);
       let morphTexture;
       if (morph) {
-        morphTexture = gl.createTexture(); gl.activeTexture(gl.TEXTURE17); gl.bindTexture(gl.TEXTURE_2D,morphTexture);
+        morphTexture = gl.createTexture(); bindTexture(17,morphTexture);
         gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,morph.width,morph.height,0,gl.RGBA,gl.FLOAT,morph.data);
         param(gl.TEXTURE_MIN_FILTER,gl.NEAREST); param(gl.TEXTURE_MAG_FILTER,gl.NEAREST); memory.textures++;
       }
       const vbo = gl.createBuffer(), ibo = gl.createBuffer(), vao = gl.createVertexArray();
-      gl.bindVertexArray(vao);
+      bindVAO(vao);
       gl.bindBuffer(gl.ARRAY_BUFFER,vbo); gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
       memory.geometries++; memory.buffers += 2;
       const dispose = () => {
-        if (morphTexture) { gl.deleteTexture(morphTexture); memory.textures--; }
+        if (morphTexture) { deleteTexture(morphTexture); memory.textures--; }
+        if (activeVAO === vao) activeVAO = null;
         gl.deleteVertexArray(vao); gl.deleteBuffer(vbo); gl.deleteBuffer(ibo);
         memory.geometries--; memory.buffers -= 2;
         geometries.delete(g); g._cleanup.delete(dispose);
@@ -522,7 +666,7 @@ export class WebGL2Renderer extends RendererSettings {
     }
     // GL has neither baseVertex nor firstInstance in core. Shift input offsets rather than touching WASM packets.
     function bindVertices(r,mesh,baseVertex=0,firstInstance=0) {
-      gl.bindVertexArray(r.vao);
+      bindVAO(r.vao);
       if (r.baseVertex !== baseVertex || r.skin !== !!mesh.isSkinnedMesh) {
         const stride = r.stride, start = baseVertex*stride;
         gl.bindBuffer(gl.ARRAY_BUFFER,r.vbo);
@@ -537,11 +681,11 @@ export class WebGL2Renderer extends RendererSettings {
         r.baseVertex = baseVertex; r.skin = !!mesh.isSkinnedMesh;
       }
       if (mesh.material.vertexColors && !mesh.geometry.attributes.color) gl.vertexAttrib4f(10,1,1,1,1);
-      const buffer = (mesh.isInstancedMesh || mesh.isBatchedMesh) && streams.get(mesh).buffer;
-      if (buffer && (r.buffer !== buffer || r.first !== firstInstance)) {
-        gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
-        for (let i=0;i<5;i++) attr(5+i,4,INSTANCE_STRIDE,firstInstance*INSTANCE_STRIDE+16*i,1);
-        r.first = firstInstance;
+      const item = (mesh.isInstancedMesh || mesh.isBatchedMesh) && streams.get(mesh);
+      const buffer = item && item.buffer;
+      if (buffer && (r.buffer !== buffer || r.first !== firstInstance || r.instanceStride !== item.stream.stride)) {
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffer); item.stream.bindAttributes(firstInstance);
+        r.first = firstInstance; r.instanceStride = item.stream.stride; r.stream = item.stream;
       } else if (!buffer && r.buffer) for (let i=5;i<10;i++) gl.disableVertexAttribArray(i);
       r.buffer = buffer;
     }
@@ -553,39 +697,52 @@ export class WebGL2Renderer extends RendererSettings {
       const f = frameFor(scene,camera,settings.shadowMap.enabled,pmrem ? env.maxMip : -1,settings,true), {info} = f;
       prepareGroups(f,settings,scene,camera); finishFrame(f,settings);
       const direct = !!this._requiresDirect(f,settings);
-      upload(frame,f.data);
+      gl.bindBuffer(gl.UNIFORM_BUFFER,frame); gl.bufferSubData(gl.UNIFORM_BUFFER,0,f.data);
+      objects.prepare(f,settings,scene,camera);
       for (const mesh of f.all) if (mesh.isInstancedMesh || mesh.isBatchedMesh) {
         const {geometry:source,material} = mesh;
         let item = streams.get(mesh);
         if (item && (item.source !== source || item.material !== material)) { item.dispose(); item = null; }
         if (!item) {
-          const stream = instanceStream(gl); memory.buffers += 3;
+          const stream = instanceStream(gl), owner = mesh.isInstancedMesh ? mesh.sourceObject ?? mesh : null;
+          memory.buffers += 3;
           const dispose = () => {
-            memory.buffers -= 3; stream.dispose(); streams.delete(mesh); source._cleanup.delete(dispose); material._cleanup.delete(dispose);
+            if (streams.get(mesh) !== item) return;
+            owner?.removeEventListener('dispose',dispose);
+            // Unbound VAOs retain deleted buffers, even for disabled attributes.
+            const geo = geometries.get(source), previous = activeVAO;
+            if (geo?.stream === stream) {
+              bindVAO(geo.vao);
+              for (let i=5; i<10; i++) gl.disableVertexAttribArray(i);
+              geo.stream = geo.buffer = null;
+            }
+            stream.dispose(); bindVAO(previous);
+            memory.buffers -= 3; streams.delete(mesh); source._cleanup.delete(dispose); material._cleanup.delete(dispose);
           };
           item = {source,material,stream,dispose}; streams.set(mesh,item);
+          owner?.addEventListener('dispose',dispose);
           source.onDispose(renderer,dispose); material.onDispose(renderer,dispose);
         }
-        item.buffer = item.stream.upload(instancesFor(mesh));
+        item.buffer = item.stream.upload(instancesFor(mesh),mesh.indirect?.stride);
       }
       function draw(list,p) {
         for (const mesh of list) {
           const m = mesh.material, r = geometry(mesh.geometry);
-          if (m.side === 2) gl.disable(gl.CULL_FACE); else { gl.enable(gl.CULL_FACE); gl.cullFace(m.side === 1 ? gl.FRONT : gl.BACK); }
-          upload(object,objectData(mesh,params,settings,scene,camera));
+          cull(m.side);
+          objects.bind(mesh,settings,scene,camera);
           gl.uniform1i(p.kind,mesh.isSkinnedMesh ? 2 : mesh.isInstancedMesh || mesh.isBatchedMesh ? 1 : 0);
           if (mesh.isSkinnedMesh) {
             const palette = mesh.getPalette(); if (palette.length > 56*16) throw new Error('WebGL2 palette exceeds 56 bones');
             gl.uniformMatrix4fv(p.palette,false,palette);
           }
-          const maps = mapsFor(m);
-          maps.forEach((tex,i) => {
-            if (p===main || i===0 || i===7 || i===12) bindImage(tex,i<4 ? i : i===12 ? 16 : i+3);
-          });
-          gl.activeTexture(gl.TEXTURE17); gl.bindTexture(gl.TEXTURE_2D,r.morphTexture ?? lut);
+          const maps = mapsFor(m,mapScratch);
+          for (let i=0; i<maps.length; i++) {
+            if (p===main || i===0 || i===7 || i===12) bindImage(maps[i],i<4 ? i : i===12 ? 16 : i+3);
+          }
+          bindTexture(17,r.morphTexture ?? lut);
           if (p===main) {
-            if (m.envMap?.isCubeTexture && !m.envMap.isDisposed) programmable.image(m.envMap,5);
-            else { gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_CUBE_MAP,cube); }
+            if (m.envMap?.isCubeTexture && !m.envMap.isDisposed) bindImage(m.envMap,5);
+            else bindTexture(5,cube);
           }
           if (mesh.isBatchedMesh) {
             for (const range of mesh.batchRanges) {
@@ -622,19 +779,24 @@ export class WebGL2Renderer extends RendererSettings {
       const copy = f.hasTransmission;
       const usePost = !direct && !!post && (settings.ssao || settings.bloom || settings.fxaa || copy);
       let target;
+      if (usePost || this._target) invalidate();
       if (usePost) { post.begin(canvas.width,canvas.height,settings); programmable.viewport(settings,canvas); }
       else { if (!direct) post?.release(); target = programmable.bind(settings); }
       if (settings.autoClear) programmable.clear(true,true,true,usePost || direct ? f.background : f.background?.map(x => x**(1/2.2)));
-      if (f.backdrop) programmable.draw(backgroundFrame(f,camera),settings,scene,camera);
+      function drawPrograms(list) {
+        invalidate();
+        programmable.draw(list,settings,scene,camera);
+      }
+      if (f.backdrop) drawPrograms(backgroundFrame(f,camera));
       const bindMain = () => {
         if (this._target?.count>1) gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
         gl.useProgram(main.p); gl.uniform1i(main.hdr,usePost || !!this._target); gl.uniform1i(main.depth,0); gl.uniform1i(main.tone,toneIndex(settings.toneMapping));
-        gl.uniform1f(main.exposure,settings.toneMappingExposure); gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D,shadow);
-        bindEnvironment(); gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D,lut);
+        gl.uniform1f(main.exposure,settings.toneMappingExposure); bindTexture(4,shadow);
+        bindEnvironment(); bindTexture(15,lut);
       };
       bindMain(); draw(f.opaque,main);
       if (copy) {
-        if (direct) { programmable.draw(f.opaquePrograms,settings,scene,camera); bindMain(); }
+        if (direct) { drawPrograms(f.opaquePrograms); bindMain(); }
         const formats = {rgba8unorm:gl.RGBA8,rgba16float:gl.RGBA16F,rgba32float:gl.RGBA32F,r8unorm:gl.R8,r16float:gl.R16F,rg16float:gl.RG16F};
         captureOpaque(target?.width ?? canvas.width,target?.height ?? canvas.height,usePost ? gl.RGBA16F : formats[this._target?.format] ?? gl.RGBA8);
         draw(f.transmission,main);
@@ -644,17 +806,17 @@ export class WebGL2Renderer extends RendererSettings {
         gl.depthMask(false); draw(f.transparent,main); gl.depthMask(true); gl.disable(gl.BLEND);
       }
       try {
-        if (direct) { programmable.draw(f.transparentPrograms ?? f,settings,scene,camera); programmable.finish(); }
-        if (usePost) { gl.disable(gl.SCISSOR_TEST); post.end(settings,camera); }
+        if (direct) { drawPrograms(f.transparentPrograms ?? f); programmable.finish(); }
+        if (usePost) { invalidate(); gl.disable(gl.SCISSOR_TEST); post.end(settings,camera); }
       } finally { info.gpuMs = timer?.end() ?? null; }
       return this._record(Object.assign(info,{pmrem,ssao:usePost && settings.ssao,bloom:usePost && settings.bloom,
         fxaa:usePost && settings.fxaa,gpuTimingSupported:!!timer}));
     };
     this._release = () => {
-      gl.useProgram(null); gl.bindVertexArray(null);
+      invalidate(); gl.useProgram(null); gl.bindVertexArray(null);
       programmable.dispose(); timer?.dispose(); post?.dispose(); releaseCopy(); gl.deleteTexture(cube); gl.deleteTexture(lut);
       for (const cache of [streams,images,geometries]) for (const item of cache.values()) item.dispose();
-      gl.deleteTexture(shadow); gl.deleteFramebuffer(fbo); gl.deleteBuffer(frame); gl.deleteBuffer(object);
+      gl.deleteTexture(shadow); gl.deleteFramebuffer(fbo); gl.deleteBuffer(frame); gl.deleteBuffer(objects.buffer);
       gl.deleteProgram(main.p); gl.deleteProgram(depth.p);
       this._release = this._draw = this._releaseTargets = this._bindTarget = null;
     };

@@ -598,6 +598,7 @@ priv fn edt_1d(
 /// `blocked[i] != 0` marks impassable cells; outputs `out_dist[i] = sqrt(d_sq) * cell`.
 /// Scratch requirements: `work_grid >= n*n`, `work_f >= n`, `work_d >= n`, `work_v >= n`, `work_z >= n+1`.
 /// Returns `1` if any obstacles were present, `0` if open (all cells filled with `10000.0`), `-1` on error.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn edt_2d_impl(
     blocked: [u8],
@@ -618,16 +619,19 @@ pub fn edt_2d_impl(
        work_v.len() < n || work_z.len() < n + 1u64 {
         return -1i32
     }
-    let inf: f64 = 1.0e12f64
+    // Pass 1: propagate vertical distance in row order. Saturate an empty
+    // column at sqrt(1e12), the sentinel used by the horizontal envelope.
+    let far: f64 = 1.0e6f64
     let any_blocked: bool = false
     let idx: u64 = 0u64
-    loop {
-        if idx >= total { break }
+    while idx < total {
         if blocked[idx] != 0u8 {
             work_grid[idx] = 0.0f64
             any_blocked = true
+        } else if idx < n {
+            work_grid[idx] = far
         } else {
-            work_grid[idx] = inf
+            work_grid[idx] = work_grid[idx - n] + 1.0f64
         }
         idx = idx + 1u64
     }
@@ -640,24 +644,18 @@ pub fn edt_2d_impl(
         }
         return 0i32
     }
-    // Pass 1: transform along columns (Y)
-    let ix: u64 = 0u64
-    loop {
-        if ix >= n { break }
-        let iy: u64 = 0u64
-        loop {
-            if iy >= n { break }
-            work_f[iy] = work_grid[iy * n + ix]
-            iy = iy + 1u64
+    // work_d holds only the row below, so we can square in place immediately.
+    let x: u64 = 0u64
+    while x < n { work_d[x] = far; x = x + 1u64 }
+    while idx > 0u64 {
+        idx = idx - n
+        x = 0u64
+        while x < n {
+            let dist: f64 = std.f64.min(work_grid[idx + x], work_d[x])
+            work_d[x] = std.f64.min(dist + 1.0f64, far)
+            work_grid[idx + x] = dist * dist
+            x = x + 1u64
         }
-        edt_1d(work_f, mut work_d, n, mut work_v, mut work_z)
-        iy = 0u64
-        loop {
-            if iy >= n { break }
-            work_grid[iy * n + ix] = work_d[iy]
-            iy = iy + 1u64
-        }
-        ix = ix + 1u64
     }
     // Pass 2: transform along rows (X) and convert to world-unit Euclidean distance
     let cell_f64: f64 = cell.to_f64()
@@ -665,14 +663,8 @@ pub fn edt_2d_impl(
     loop {
         if iy2 >= n { break }
         let row: u64 = iy2 * n
+        edt_1d(work_grid[row..row + n], mut work_d, n, mut work_v, mut work_z)
         let j: u64 = 0u64
-        loop {
-            if j >= n { break }
-            work_f[j] = work_grid[row + j]
-            j = j + 1u64
-        }
-        edt_1d(work_f, mut work_d, n, mut work_v, mut work_z)
-        j = 0u64
         loop {
             if j >= n { break }
             let dv: f64 = work_d[j]

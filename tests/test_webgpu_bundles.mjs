@@ -4,6 +4,8 @@ import * as T from '../src/scene.mjs';
 import { RendererSettings, frameFor, flatProgrammableFrame, createFlatFramePool } from '../src/renderer_common.mjs';
 import { webgpuProgrammable } from '../src/webgpu_programmable.mjs';
 import { webgpuTargets } from '../src/webgpu_targets.mjs';
+import { createWebGPU } from '../src/three_rattle_webgpu.impl.mjs';
+import { MeshStandardNodeMaterial } from '../src/three_tsl.mjs';
 
 function makeMockWebGPU() {
   const prev = {
@@ -102,6 +104,125 @@ function makeMockWebGPU() {
   };
   return { device, buffers, bundles, bindGroups, pipelines, log, makePass, restore, MockGPUBuffer };
 }
+
+async function mockFixedRenderer(t) {
+  const gpu = makeMockWebGPU(), { device } = gpu, textures = [], passes = [], writes = [];
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const { createTexture } = device, { writeBuffer } = device.queue;
+  Object.assign(device, {
+    features: new Set(['indirect-first-instance']), lost: new Promise(() => {}),
+    addEventListener() {}, removeEventListener() {}, destroy() {},
+    createShaderModule: d => ({ ...d, async getCompilationInfo() { return { messages: [] }; } }),
+    createTexture(d) {
+      const tex = createTexture(d);
+      tex.createView = () => ({ texture: tex });
+      tex.destroy = () => { tex.destroyed = true; };
+      textures.push(tex);
+      return tex;
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass(desc) {
+        const pass = Object.assign(gpu.makePass(), { desc, setViewport() {}, end() {} });
+        passes.push(pass); return pass;
+      },
+      finish: () => ({}),
+    }),
+  });
+  device.queue.writeBuffer = (buffer, at, data, ...rest) => {
+    writes.push({ buffer, data }); writeBuffer(buffer, at, data, ...rest);
+  };
+  const ctx = { configure() {}, unconfigure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const canvas = { width: 320, height: 200, getContext: () => ctx };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu: {
+    getPreferredCanvasFormat: () => 'bgra8unorm',
+    requestAdapter: async () => ({ features: device.features, requestDevice: async () => device }),
+  } } });
+  t.after(() => {
+    gpu.restore();
+    if (prev) Object.defineProperty(globalThis, 'navigator', prev); else delete globalThis.navigator;
+  });
+  const renderer = await createWebGPU({ canvas, antialias: false, shadows: false, ssao: false, bloom: false, fxaa: false });
+  t.after(() => renderer.dispose());
+  return { ...gpu, renderer, textures, passes, writes };
+}
+
+test('WebGPU directly uploads both packet strides and disposes instance and indirect buffers independently of shared inputs', async t => {
+  const { renderer, pipelines, writes, bindGroups, passes } = await mockFixedRenderer(t);
+  const geo = new T.BoxGeometry(), mat = new T.MeshStandardMaterial();
+  const mesh = new T.InstancedMesh(geo, mat, 2), other = new T.InstancedMesh(geo, mat, 1);
+  const scene = new T.Scene().add(mesh, other), camera = new T.PerspectiveCamera();
+  const cmd = new Uint32Array([36, 1, 0, 0, 1]);
+  let stream;
+  for (const stride of [96, 80]) {
+    const bytes = new Uint8Array(2 * stride);
+    mesh.setIndirect(bytes, cmd, stride);
+    renderer.render(scene, camera);
+    assert.equal(passes.at(-2).calls.drawIndexedIndirect, 1);
+    const upload = writes.find(w => w.data === bytes);
+    assert.ok(upload, 'native stream passed unchanged to queue.writeBuffer');
+    stream = upload.buffer;
+    const group = bindGroups.find(g => g.entries[1]?.resource.buffer === stream);
+    const slab = new Float32Array(group.entries[0].resource.buffer.data.buffer);
+    assert.equal(slab[51], stride / 16, 'instance stride is stored in fx[3].w');
+  }
+  assert.equal(pipelines.filter(p => p.vertex.entryPoint === 'surface_instance').length, 1);
+  const commands = writes.find(w => w.data === cmd).buffer;
+  const before = renderer.info.memory.buffers;
+  scene.remove(mesh); mesh.dispose(); mesh.dispose();
+  assert.ok(stream.destroyed && commands.destroyed);
+  assert.equal(renderer.info.memory.buffers, before - 2);
+  assert.equal(renderer.render(scene, camera).drawCalls, 1);
+});
+
+test('WebGPU bloom allocates only for positive enabled strength, reuses targets, and releases them on resize/dispose', async t => {
+  const { renderer, textures, passes, bindGroups } = await mockFixedRenderer(t);
+  const scene = new T.Scene().add(new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial()));
+  const camera = new T.PerspectiveCamera();
+  const half = () => textures.filter(tex => tex.format === 'rgba16float' && tex.width === renderer.domElement.width / 2 && tex.height === renderer.domElement.height / 2);
+  renderer.render(scene, camera);
+  assert.equal(half().length, 0);
+  const plain = bindGroups.find(g => g.entries.length === 6 && g.entries[0].resource.texture?.format === 'rgba16float');
+  assert.equal(plain.entries[2].resource.texture.width, 1);
+  renderer.bloom = true; renderer.bloomStrength = 0;
+  assert.equal(renderer.render(scene, camera).bloom, false);
+  assert.equal(half().length, 0);
+  assert.ok(!passes.some(p => p.desc.label === 'bright'));
+  renderer.bloomStrength = 0.5;
+  assert.equal(renderer.render(scene, camera).bloom, true);
+  renderer.render(scene, camera);
+  const allocated = half();
+  assert.equal(allocated.length, 2);
+  renderer.setSize(400, 240, false);
+  assert.ok(allocated.every(tex => tex.destroyed));
+  renderer.render(scene, camera);
+  assert.equal(half().length, 2);
+  renderer.dispose();
+  assert.ok(half().every(tex => tex.destroyed));
+});
+
+test('WebGPU lit TSL draws collect lights once per scene/camera/frame, including shared materials', async t => {
+  const { renderer } = await mockFixedRenderer(t);
+  const light = new T.AmbientLight(0xffffff, 1), scene = new T.Scene().add(light), camera = new T.PerspectiveCamera();
+  const box = new T.BoxGeometry(), mats = [new MeshStandardNodeMaterial(), new MeshStandardNodeMaterial()];
+  for (let i = 0; i < 100; i++) scene.add(new T.Mesh(box, mats[i % 2]));
+  let walks = 0;
+  const traverse = scene.traverseVisible;
+  scene.traverseVisible = function(fn) { walks++; return traverse.call(this, fn); };
+  const draws = renderer.render(scene, camera).drawCalls;
+  t.diagnostic(`100 lit boxes, ${draws} draws: light walks = ${walks}`);
+  assert.equal(draws, 100 * box.groups.length);
+  assert.equal(walks, 1);
+  const pack = camera => mats[0].packUniforms(null, { entry: { name: 'frame' }, renderer, scene, camera });
+  assert.equal(pack(camera)[0], 1);
+  light.intensity = 2;
+  renderer.render(scene, camera);
+  assert.equal(pack(camera)[0], 2);
+  assert.equal(walks, 2);
+  const second = new T.PerspectiveCamera(); second.layers.set(1);
+  assert.equal(pack(second)[0], 0);
+  assert.equal(pack(camera)[0], 2);
+  assert.equal(walks, 3);
+});
 
 test('webgpuProgrammable GPURenderBundle caches, replays dynamic uniforms, survives in-place VB edits, and handles Phase-B aborts & disposal', () => {
   const gpu = makeMockWebGPU();

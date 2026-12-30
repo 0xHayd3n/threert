@@ -1037,6 +1037,69 @@ test "soa_reverse_parent_chain_and_cycle" {
     }
 }
 
+test "cached_soa_stable_scatter_128_meshes_zero_alloc" {
+    let alive: Vec<u8> = [1u8; 4].to_vec()
+    let parents: Vec<i32> = [-1i32; 4].to_vec()
+    let trs: Vec<f32> = [0.0f32; 40].to_vec()
+    let radii: Vec<f32> = [1.0f32; 4].to_vec()
+    let ids: Vec<u32> = [127u32, 0u32, 127u32, 128u32]
+    let colors: Vec<f32> = [1.0f32; 16].to_vec()
+    let planes: Vec<f32> = [0.0f32; 24].to_vec()
+    let meshes: Vec<u32> = [0u32; 384].to_vec()
+    meshes[0u64] = 3u32; meshes[381u64] = 6u32
+    let world: Vec<f32> = [0.0f32; 64].to_vec()
+    let boxes: Vec<f32> = [0.0f32; 28].to_vec()
+    let vis: Vec<u32> = [0u32; 4].to_vec()
+    let inst: Vec<f32> = [0.0f32; 80].to_vec()
+    let cmds: Vec<u32> = [0u32; 640].to_vec()
+    let counts: Vec<u32> = [0u32; 2].to_vec()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        trs[i * 10u64] = i.to_f32()
+        trs[i * 10u64 + 6u64] = 1.0f32
+        trs[i * 10u64 + 8u64] = 3.0f32
+        i = i + 1u64
+    }
+    assert soa_update_and_cull_impl(parents.view_of(), alive.view_of(), alive.view_of(), trs.view_of(), radii.view_of(),
+        ids.view_of(), ids.view_of(), colors.view_of(), 4u32, planes.view_of(), meshes.view_of(), 128u32,
+        mut world.slice_mut(0u64, 64u64), mut boxes.slice_mut(0u64, 28u64), mut vis.slice_mut(0u64, 4u64),
+        mut inst.slice_mut(0u64, 80u64), mut cmds.slice_mut(0u64, 640u64), mut counts.slice_mut(0u64, 2u64)) == 4i32
+    assert counts[0u64] == 3u32 && counts[1u64] == 2u32
+    assert inst[12u64] == 1.0f32 && inst[32u64] == 0.0f32 && inst[52u64] == 2.0f32
+    assert cmds[5u64] == 6u32 && cmds[6u64] == 2u32 && cmds[9u64] == 1u32
+    planes[0u64] = 1.0f32; planes[3u64] = -4.0f32
+    assert blood_soa_cull_cached(alive.view_of(), alive.view_of(), ids.view_of(), colors.view_of(),
+        4u32, planes.view_of(), meshes.view_of(), 128u32, world.view_of(), mut boxes.slice_mut(0u64, 28u64),
+        mut vis.slice_mut(0u64, 4u64), mut inst.slice_mut(0u64, 80u64), mut cmds.slice_mut(0u64, 640u64),
+        mut counts.slice_mut(0u64, 2u64)) == 3i32
+    assert counts[0u64] == 2u32 && vis[0u64] == 1u32 && boxes[24u64] == 3.0f32
+    assert inst[32u64] == 2.0f32 && cmds[6u64] == 1u32
+}
+
+test "qbvh_simd_leaf_ties_inverted_and_partial_node_zero_alloc" {
+    let boxes: Vec<f32> = [-1.0f32; 42].to_vec()
+    let i: u64 = 21u64
+    while i < 42u64 { boxes[i] = 1.0f32; i = i + 1u64 }
+    boxes[0u64] = 3.0f32
+    boxes[6u64] = 9.0f32; boxes[27u64] = 11.0f32
+    let nodes: Vec<f32> = [0.0f32; 84].to_vec()
+    let keys: Vec<u32> = [0u32; 7].to_vec()
+    let order: Vec<u32> = [0u32; 7].to_vec()
+    let tmp: Vec<u32> = [0u32; 7].to_vec()
+    let hits: Vec<u32> = [0u32; 7].to_vec()
+    let ids: Vec<i32> = [0i32; 2].to_vec()
+    let ts: Vec<f32> = [0.0f32; 2].to_vec()
+    let rays: Vec<f32> = [1.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32,
+        10.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, -1.0f32, 4.0f32]
+    assert blood_qbvh_build(boxes.view_of(), 7u32, mut nodes.slice_mut(0u64, 84u64), mut keys.slice_mut(0u64, 7u64),
+        mut order.slice_mut(0u64, 7u64), mut tmp.slice_mut(0u64, 7u64)) == 3i32
+    assert blood_qbvh_raycast_batch(nodes.view_of(), 3u32, rays.view_of(), 2u32,
+        mut ids.slice_mut(0u64, 2u64), mut ts.slice_mut(0u64, 2u64)) == 1i32
+    assert ids[0u64] == 1i32 && ts[0u64] == 4.0f32 && ids[1u64] == -1i32
+    assert blood_qbvh_query_box(nodes.view_of(), 3u32, 11.0f32, 0.0f32, 0.0f32, 12.0f32, 1.0f32, 1.0f32,
+        mut hits.slice_mut(0u64, 7u64)) == 1i32 && hits[0u64] == 6u32
+}
+
 test "inverted_aabbs_are_empty_in_simd_and_tail" {
     // Each slot is inverted on at least one axis. The ray crosses the normalized boxes.
     let boxes: Vec<f32> = [
@@ -1529,6 +1592,28 @@ test "cpu_overhaul_edt_2d_exact_and_zero_alloc" {
     }
 }
 
+test "edt_vertical_forward_backward_and_empty_columns_zero_alloc" {
+    let blocked: Vec<u8> = [0u8; 256].to_vec()
+    let wg: Vec<f64> = [0.0f64; 256].to_vec()
+    let wf: Vec<f64> = [0.0f64; 16].to_vec()
+    let wd: Vec<f64> = [0.0f64; 16].to_vec()
+    let wv: Vec<i32> = [0i32; 16].to_vec()
+    let wz: Vec<f64> = [0.0f64; 17].to_vec()
+    let out: Vec<f32> = [0.0f32; 256].to_vec()
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let rc: i32 = run_edt_zero_alloc(blocked.view_of(), mut wg.slice_mut(0u64, 256u64),
+            mut wf.slice_mut(0u64, 16u64), mut wd.slice_mut(0u64, 16u64), mut wv.slice_mut(0u64, 16u64),
+            mut wz.slice_mut(0u64, 17u64), mut out.slice_mut(0u64, 256u64))
+        assert rc == pass.to_i32()
+        if pass == 0u64 { assert out[255u64] == 10000.0f32 }
+        blocked[0u64] = 1u8; blocked[240u64] = 1u8
+        pass = pass + 1u64
+    }
+    assert wg[112u64] == 49.0f64 && wg[128u64] == 49.0f64 && wg[129u64] == 1.0e12f64
+    assert out[195u64] == (std.f64.sqrt(18.0f64) * 20.0f64).to_f32()
+}
+
 test "cpu_overhaul_pibt_zero_collision_zero_swap_property" {
     let pass: Vec<u8> = [1u8; 64].to_vec()
     let occ_now: Vec<i32> = [-1i32; 64].to_vec()
@@ -1976,6 +2061,30 @@ priv fn run_crowd_bakes_and_upstream_zero_alloc(
     } else {
         0i32
     }
+}
+
+test "crowd_grid_bitset_preserves_orca_order_and_flags_zero_alloc" {
+    let agents: Vec<f32> = [0.0f32; 1248].to_vec()
+    let params: Vec<f32> = [0.35f32, 1.4f32, 14.0f32, 2.6f32, 1.35f32, 1.6f32]
+    let hazards: Vec<f32> = [0.0f32; 3].to_vec()
+    let out: Vec<f32> = [0.0f32; 576].to_vec()
+    let i: u64 = 0u64
+    while i < 96u64 {
+        let a: u64 = i * 13u64
+        agents[a] = if i == 95u64 { 10000.0f32 } else { (i % 20u64).to_f32() * 2.0f32 }
+        agents[a + 1u64] = (i / 20u64).to_f32() * 100.0f32
+        agents[a + 7u64] = 3.0f32; agents[a + 8u64] = 30.0f32
+        agents[a + 9u64] = 5.0f32; agents[a + 10u64] = 3.0f32
+        i = i + 1u64
+    }
+    let reference: Vec<f32> = [0.0f32; 570].to_vec()
+    assert land_crowd_step_impl(agents.view_of(), 95u32, hazards.view_of(), 0u32, params.view_of(),
+        mut reference.slice_mut(0u64, 570u64)) == 95i32
+    assert land_crowd_step_impl(agents.view_of(), 96u32, hazards.view_of(), 0u32, params.view_of(),
+        mut out.slice_mut(0u64, 576u64)) == 96i32
+    i = 0u64
+    while i < 570u64 { assert reference[i] == out[i]; i = i + 1u64 }
+    assert out[2u64] == 16.0f32 && out[5u64] == 7.0f32 && out[575u64] == 0.0f32
 }
 
 test "upgrade5_land_crowd_bakes_and_rattle_upstream_zero_alloc" {

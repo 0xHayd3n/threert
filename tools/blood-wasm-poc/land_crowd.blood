@@ -150,7 +150,7 @@ priv fn lc_solve_lp(
 priv fn lc_add_orca_line(
     ax: f64, ay: f64, avx: f64, avy: f64, ra: f64, max_speed: f64, a_cls: f64, a_moving: bool, a_id: u32,
     bx: f64, by: f64, bvx: f64, bvy: f64, rb: f64, b_cls: f64, b_moving: bool,
-    horizon: f64,
+    horizon: f64, b_spd: f64,
     mut lx: [f64; 16], mut ly: [f64; 16], mut dx: [f64; 16], mut dy: [f64; 16],
     line_count: u64,
 ) -> u64 {
@@ -160,7 +160,6 @@ priv fn lc_add_orca_line(
     let dist_sq: f64 = rel_x * rel_x + rel_y * rel_y
     let combined_r: f64 = ra + rb
     let combined_r_sq: f64 = combined_r * combined_r
-    let b_spd: f64 = std.f64.sqrt(bvx * bvx + bvy * bvy)
     let reach: f64 = combined_r + (max_speed + b_spd) * horizon
     if dist_sq > reach * reach { return line_count }
 
@@ -282,12 +281,13 @@ pub fn orca_batch_impl(
             if j != i {
                 let bb: u64 = j * 11u64
                 let rb: f64 = lc_max(2.0f64, agents[bb + 6u64].to_f64())
+                let bvx: f64 = agents[bb + 2u64].to_f64()
+                let bvy: f64 = agents[bb + 3u64].to_f64()
                 lines = lc_add_orca_line(
                     ax, ay, avx, avy, ra, max_speed, a_cls, a_moving, a_id,
                     agents[bb].to_f64(), agents[bb + 1u64].to_f64(),
-                    agents[bb + 2u64].to_f64(), agents[bb + 3u64].to_f64(),
-                    rb, agents[bb + 8u64].to_f64(), agents[bb + 9u64] != 0.0f32,
-                    horizon,
+                    bvx, bvy, rb, agents[bb + 8u64].to_f64(), agents[bb + 9u64] != 0.0f32,
+                    horizon, std.f64.sqrt(bvx * bvx + bvy * bvy),
                     mut lx, mut ly, mut dx, mut dy, lines,
                 )
             }
@@ -310,6 +310,17 @@ pub fn orca_batch_impl(
     n.to_i32()
 }
 
+// Two guard cells let us dilate each agent into its three neighboring bins
+// per axis. Intersecting the X/Y bitsets gives exactly the 3x3 neighborhood.
+@inline(always)
+@overflow(wrap)
+priv fn lc_bin(x: f32, origin: f64, scale: f64) -> u64 {
+    let cell: f64 = (x.to_f64() - origin) * scale
+    if !(cell > 0.0f64) { return 1u64 }
+    if cell >= 31.0f64 { return 32u64 }
+    cell.to_u64() + 1u64
+}
+
 /// Fused Land Crowd Steering step (`landcollide.js`): neighbor compatibility filter +
 /// RVO2 2D ORCA + Helbing Social Force + giant walker parting + blast hazard scatter.
 /// `agents`: 13 floats per unit `[x, y, vx, vy, prefVx, prefVy, heading, radius, maxSpeed, cls, flags, id, team]`
@@ -318,6 +329,7 @@ pub fn orca_batch_impl(
 /// `params`: 6 floats `[lambda, socialStrength, socialRange, maxForce, horizonInf, horizonVeh]`.
 /// `out_steer`: 6 floats per unit `[orcaVx, orcaVy, orcaLines, sfFx, sfFy, flags]`
 ///   (`flags`: bit 0 = hasNeighbors, bit 1 = hasCloseCrowd, bit 2 = hasTightJam, bit 3 = walkerParting, bit 4 = scatterActive).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn land_crowd_step_impl(
     agents: [f32],
@@ -338,6 +350,61 @@ pub fn land_crowd_step_impl(
     let max_force: f32 = params[3u64]
     let hor_inf: f64 = params[4u64].to_f64()
     let hor_veh: f64 = params[5u64].to_f64()
+
+    // Retain the two precision domains: ORCA measures speed in f64 while
+    // social force normalizes the rounded f32 speed. The bounded cache covers
+    // the first 4096 agents; any excess is still visited in input order.
+    let cached: u64 = if n < 4096u64 { n } else { 4096u64 }
+    let speed: [f64; 4096] = [0.0f64; 4096]
+    let speed32: [f32; 4096] = [0.0f32; 4096]
+    let forward_x: [f32; 4096] = [0.0f32; 4096]
+    let forward_y: [f32; 4096] = [0.0f32; 4096]
+    let inflated: [f32; 4096] = [0.0f32; 4096]
+    let left: f64 = std.f64.INFINITY; let right: f64 = -left
+    let bottom: f64 = left; let top: f64 = right
+    let max_rad: f64 = 0.0f64
+    let pad: f64 = 44.0f64
+    let k: u64 = 0u64
+    while k < cached {
+        let a: u64 = k * 13u64
+        let x: f64 = agents[a].to_f64(); let y: f64 = agents[a + 1u64].to_f64()
+        left = lc_min(left, x); right = lc_max(right, x)
+        bottom = lc_min(bottom, y); top = lc_max(top, y)
+        max_rad = lc_max(max_rad, lc_abs(agents[a + 7u64].to_f64()))
+        if agents[a + 9u64] > 6.0f32 { pad = 74.0f64 }
+        let vx: f32 = agents[a + 2u64]; let vy: f32 = agents[a + 3u64]
+        let len: f32 = std.f32.sqrt(vx * vx + vy * vy)
+        speed[k] = std.f64.sqrt(vx.to_f64() * vx.to_f64() + vy.to_f64() * vy.to_f64())
+        speed32[k] = len
+        if len > 1.0f32 { forward_x[k] = vx / len; forward_y[k] = vy / len }
+        inflated[k] = agents[a + 7u64] * 1.05f32
+        k = k + 1u64
+    }
+    // Round outward past f32 distance/sum rounding; at squared-radius
+    // overflow use the exact scan. Width can grow to cover a sparse map.
+    let reach: f64 = (max_rad * 2.0f64 + pad) * 1.000001f64
+    let grid: bool = n >= 96u64 && reach < 1.0e19f64
+    let scale_x: f64 = 1.0f64 / lc_max(reach, (right - left) / 32.0f64)
+    let scale_y: f64 = 1.0f64 / lc_max(reach, (top - bottom) / 32.0f64)
+    let words: u64 = (cached + 31u64) / 32u64
+    let cols: [u32; 4352] = [0u32; 4352]
+    let rows: [u32; 4352] = [0u32; 4352]
+    if grid {
+        k = 0u64
+        while k < cached {
+            let word: u64 = k / 32u64
+            let bit: u32 = 1u32 << (k % 32u64).to_u32()
+            let col: u64 = lc_bin(agents[k * 13u64], left, scale_x) * words + word
+            let row: u64 = lc_bin(agents[k * 13u64 + 1u64], bottom, scale_y) * words + word
+            cols[col - words] = cols[col - words] | bit
+            cols[col] = cols[col] | bit
+            cols[col + words] = cols[col + words] | bit
+            rows[row - words] = rows[row - words] | bit
+            rows[row] = rows[row] | bit
+            rows[row + words] = rows[row + words] | bit
+            k = k + 1u64
+        }
+    }
 
     let lx: [f64; 16] = [0.0f64; 16]
     let ly: [f64; 16] = [0.0f64; 16]
@@ -375,15 +442,19 @@ pub fn land_crowd_step_impl(
         let a_id: u32 = agents[ba + 11u64].to_u32()
         let a_team: i32 = agents[ba + 12u64].to_i32()
 
-        let ra_orca: f64 = lc_max(2.0f64, (a_rad * 1.05f32).to_f64())
+        let a_inflated: f32 = if i < cached { inflated[i] } else { a_rad * 1.05f32 }
+        let ra_orca: f64 = lc_max(2.0f64, a_inflated.to_f64())
         let ra_sf: f32 = if a_rad > 3.0f32 { a_rad } else { 3.0f32 }
         let base_pad: f32 = if a_cls <= 6.0f32 { 44.0f32 } else { 70.0f32 }
         let horizon: f64 = if a_cls <= 6.0f32 { hor_inf } else { hor_veh }
 
         let fwd_x: f32 = 1.0f32
         let fwd_y: f32 = 0.0f32
-        let v_mag: f32 = std.f32.sqrt(avx * avx + avy * avy)
-        if v_mag > 1.0f32 {
+        let v_mag: f32 = if i < cached { speed32[i] } else { std.f32.sqrt(avx * avx + avy * avy) }
+        if v_mag > 1.0f32 && i < cached {
+            fwd_x = forward_x[i]
+            fwd_y = forward_y[i]
+        } else if v_mag > 1.0f32 {
             fwd_x = avx / v_mag
             fwd_y = avy / v_mag
         } else if ahead == ahead {
@@ -396,9 +467,23 @@ pub fn land_crowd_step_impl(
         let fy: f32 = 0.0f32
         let out_flags: u32 = 0u32
 
+        // Pop bits from least significant to most significant. The 16-line
+        // cap and f32 force sums therefore see the original scan order.
+        let col: u64 = lc_bin(ax, left, scale_x) * words
+        let row: u64 = lc_bin(ay, bottom, scale_y) * words
+        let word: u64 = 0u64
+        let bits: u32 = 0u32
         let j: u64 = 0u64
-        loop {
-            if j >= n { break }
+        while j < n {
+            if grid && i < cached && j < cached {
+                while bits == 0u32 && word < words {
+                    bits = cols[col + word] & rows[row + word]
+                    word = word + 1u64
+                }
+                if bits == 0u32 { j = cached; continue }
+                j = (word - 1u64) * 32u64 + std.u32.trailing_zeros(bits).to_u64()
+                bits = bits & (bits - 1u32)
+            }
             if j != i {
                 let bb: u64 = j * 13u64
                 let b_cls: f32 = agents[bb + 9u64]
@@ -423,20 +508,23 @@ pub fn land_crowd_step_impl(
                         let bvx: f32 = agents[bb + 2u64]
                         let bvy: f32 = agents[bb + 3u64]
                         let b_moving: bool = (agents[bb + 10u64].to_u32() & 1u32) != 0u32
-                        let rb_orca: f64 = lc_max(2.0f64, (b_rad * 1.05f32).to_f64())
-                        lines = lc_add_orca_line(
-                            ax.to_f64(), ay.to_f64(), avx.to_f64(), avy.to_f64(),
-                            ra_orca, max_speed, a_cls.to_f64(), a_moving, a_id,
-                            bx.to_f64(), by.to_f64(), bvx.to_f64(), bvy.to_f64(),
-                            rb_orca, b_cls.to_f64(), b_moving,
-                            horizon,
-                            mut lx, mut ly, mut dx, mut dy, lines,
-                        )
+                        let rb: f32 = if j < cached { inflated[j] } else { b_rad * 1.05f32 }
+                        if lines < 16u64 {
+                            let b_speed: f64 = if j < cached { speed[j] } else {
+                                std.f64.sqrt(bvx.to_f64() * bvx.to_f64() + bvy.to_f64() * bvy.to_f64())
+                            }
+                            lines = lc_add_orca_line(
+                                ax.to_f64(), ay.to_f64(), avx.to_f64(), avy.to_f64(),
+                                ra_orca, max_speed, a_cls.to_f64(), a_moving, a_id,
+                                bx.to_f64(), by.to_f64(), bvx.to_f64(), bvy.to_f64(),
+                                lc_max(2.0f64, rb.to_f64()), b_cls.to_f64(), b_moving,
+                                horizon, b_speed, mut lx, mut ly, mut dx, mut dy, lines,
+                            )
+                        }
 
                         // Helbing Social Force accumulation for infantry/light vehicles
                         if a_cls <= 6.0f32 && d2 > 1e-10f32 {
-                            let rb_sf_raw: f32 = b_rad * 1.05f32
-                            let rb_sf: f32 = if rb_sf_raw > 3.0f32 { rb_sf_raw } else { 3.0f32 }
+                            let rb_sf: f32 = if rb > 3.0f32 { rb } else { 3.0f32 }
                             let is_walker: bool = b_cls > 6.0f32 || rb_sf >= 20.0f32
                             let cutoff: f32 = ra_sf + rb_sf + (if is_walker { 48.0f32 } else { 26.0f32 })
                             if d2 <= cutoff * cutoff {
@@ -455,10 +543,10 @@ pub fn land_crowd_step_impl(
                                 fy = fy + ny * mag
                                 if is_walker {
                                     out_flags = out_flags | 8u32
-                                    let b_spd: f32 = std.f32.sqrt(bvx * bvx + bvy * bvy)
+                                    let b_spd: f32 = if j < cached { speed32[j] } else { std.f32.sqrt(bvx * bvx + bvy * bvy) }
                                     if b_spd > 2.0f32 {
-                                        let bdx: f32 = bvx / b_spd
-                                        let bdy: f32 = bvy / b_spd
+                                        let bdx: f32 = if j < cached { forward_x[j] } else { bvx / b_spd }
+                                        let bdy: f32 = if j < cached { forward_y[j] } else { bvy / b_spd }
                                         let s_dx: f32 = ax - bx
                                         let s_dy: f32 = ay - by
                                         let side: f32 = if s_dx * (-bdy) + s_dy * bdx >= 0.0f32 { 1.0f32 } else { -1.0f32 }

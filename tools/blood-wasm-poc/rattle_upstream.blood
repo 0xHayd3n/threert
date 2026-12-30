@@ -588,7 +588,6 @@ pub fn soa_update_and_cull_impl(
     mut out_counts: [u32],
 ) -> i32 {
     let n: u64 = count.to_u64()
-    let mc: u64 = mesh_count.to_u64()
     if planes.len() < 24u64 || parents.len() < n || alive.len() < n || vis_flag.len() < n
         || trs.len() < n * 10u64 || radii.len() < n || mesh_ids.len() < n || mat_ids.len() < n
         || colors.len() < n * 4u64 || world_mats.len() < n * 16u64 || boxes_soa.len() < n * 6u64
@@ -669,9 +668,21 @@ pub fn soa_update_and_cull_impl(
         cursor = cursor + 1u64
     }
 
-    // Step 2: Update world AABBs (boxes_soa) + frustum sphere cull
+    ru_cull_pack(alive, vis_flag, radii, mesh_ids, colors, n, planes, meshes, mesh_count.to_u64(),
+        world_mats, mut boxes_soa, false, mut out_vis, mut out_inst, mut out_cmds, mut out_counts)
+}
+
+// A seventh, optional SoA column retains the exact radius. Recovering it from
+// rounded box endpoints would change grazing-plane tests at large coordinates.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ru_cull_pack(
+    alive: [u8], vis_flag: [u8], radii: [f32], mesh_ids: [u32], colors: [f32], n: u64,
+    planes: [f32], meshes: [u32], mc: u64, world_mats: [f32], mut boxes_soa: [f32], cached: bool,
+    mut out_vis: [u32], mut out_inst: [f32], mut out_cmds: [u32], mut out_counts: [u32],
+) -> i32 {
     let vis_n: u64 = 0u64
-    i = 0u64
+    let i: u64 = 0u64
     loop {
         if i >= n { break }
         if alive[i] != 0u8 {
@@ -679,17 +690,22 @@ pub fn soa_update_and_cull_impl(
             let cx: f32 = world_mats[mo + 12u64]
             let cy: f32 = world_mats[mo + 13u64]
             let cz: f32 = world_mats[mo + 14u64]
-            let sx: f32 = std.f32.sqrt(world_mats[mo] * world_mats[mo] + world_mats[mo + 1u64] * world_mats[mo + 1u64] + world_mats[mo + 2u64] * world_mats[mo + 2u64])
-            let sy: f32 = std.f32.sqrt(world_mats[mo + 4u64] * world_mats[mo + 4u64] + world_mats[mo + 5u64] * world_mats[mo + 5u64] + world_mats[mo + 6u64] * world_mats[mo + 6u64])
-            let sz: f32 = std.f32.sqrt(world_mats[mo + 8u64] * world_mats[mo + 8u64] + world_mats[mo + 9u64] * world_mats[mo + 9u64] + world_mats[mo + 10u64] * world_mats[mo + 10u64])
-            let max_s: f32 = if sx > sy { (if sx > sz { sx } else { sz }) } else { (if sy > sz { sy } else { sz }) }
-            let wr: f32 = radii[i] * max_s
-            boxes_soa[i] = cx - wr
-            boxes_soa[n + i] = cy - wr
-            boxes_soa[n * 2u64 + i] = cz - wr
-            boxes_soa[n * 3u64 + i] = cx + wr
-            boxes_soa[n * 4u64 + i] = cy + wr
-            boxes_soa[n * 5u64 + i] = cz + wr
+            let wr: f32 = 0.0f32
+            if cached {
+                wr = boxes_soa[n * 6u64 + i]
+            } else {
+                let sx2: f32 = world_mats[mo] * world_mats[mo] + world_mats[mo + 1u64] * world_mats[mo + 1u64] + world_mats[mo + 2u64] * world_mats[mo + 2u64]
+                let sy2: f32 = world_mats[mo + 4u64] * world_mats[mo + 4u64] + world_mats[mo + 5u64] * world_mats[mo + 5u64] + world_mats[mo + 6u64] * world_mats[mo + 6u64]
+                let sz2: f32 = world_mats[mo + 8u64] * world_mats[mo + 8u64] + world_mats[mo + 9u64] * world_mats[mo + 9u64] + world_mats[mo + 10u64] * world_mats[mo + 10u64]
+                wr = radii[i] * std.f32.sqrt(std.f32.max(sx2, std.f32.max(sy2, sz2)))
+                boxes_soa[i] = cx - wr
+                boxes_soa[n + i] = cy - wr
+                boxes_soa[n * 2u64 + i] = cz - wr
+                boxes_soa[n * 3u64 + i] = cx + wr
+                boxes_soa[n * 4u64 + i] = cy + wr
+                boxes_soa[n * 5u64 + i] = cz + wr
+                if boxes_soa.len() >= n * 7u64 { boxes_soa[n * 6u64 + i] = wr }
+            }
 
             if vis_flag[i] != 0u8 {
                 let inside: bool = true
@@ -708,7 +724,7 @@ pub fn soa_update_and_cull_impl(
                     vis_n = vis_n + 1u64
                 }
             }
-        } else {
+        } else if !cached {
             boxes_soa[i] = 1.0e30f32
             boxes_soa[n + i] = 1.0e30f32
             boxes_soa[n * 2u64 + i] = 1.0e30f32
@@ -722,30 +738,53 @@ pub fn soa_update_and_cull_impl(
     // Step 3: Pack visible instances (80 bytes = 20 floats each) grouped by meshId + indirect draw commands (5 u32 each)
     let inst_n: u64 = 0u64
     let cmd_n: u64 = 0u64
-    if mc > 0u64 && meshes.len() >= mc * 3u64 && out_cmds.len() >= mc * 5u64 {
-        let m: u64 = 0u64
-        loop {
-            if m >= mc { break }
-            let first_inst: u64 = inst_n
-            let vi: u64 = 0u64
-            loop {
-                if vi >= vis_n { break }
-                let id: u64 = out_vis[vi].to_u64()
-                if mesh_ids[id].to_u64() == m {
-                    let mo: u64 = id * 16u64
-                    let co: u64 = id * 4u64
-                    let io: u64 = inst_n * 20u64
-                    let k: u64 = 0u64
-                    loop { if k >= 16u64 { break }; out_inst[io + k] = world_mats[mo + k]; k = k + 1u64 }
-                    out_inst[io + 16u64] = colors[co]
-                    out_inst[io + 17u64] = colors[co + 1u64]
-                    out_inst[io + 18u64] = colors[co + 2u64]
-                    out_inst[io + 19u64] = colors[co + 3u64]
-                    inst_n = inst_n + 1u64
-                }
-                vi = vi + 1u64
-            }
-            let cnt: u64 = inst_n - first_inst
+    let grouped: bool = mc > 0u64 && meshes.len() >= mc * 3u64 && out_cmds.len() >= mc * 5u64
+    let m: u64 = 0u64
+    let vi: u64 = 0u64
+    if grouped {
+        // Use the first word of each unfilled command as histogram then cursor.
+        // No stack-size limit on the number of archetypes.
+        while m < mc { out_cmds[m * 5u64] = 0u32; m = m + 1u64 }
+        while vi < vis_n {
+            m = mesh_ids[out_vis[vi].to_u64()].to_u64()
+            if m < mc { out_cmds[m * 5u64] = out_cmds[m * 5u64] + 1u32 }
+            vi = vi + 1u64
+        }
+        m = 0u64
+        while m < mc {
+            let cnt: u32 = out_cmds[m * 5u64]
+            out_cmds[m * 5u64] = inst_n.to_u32()
+            inst_n = inst_n + cnt.to_u64()
+            m = m + 1u64
+        }
+    } else { inst_n = vis_n }
+
+    vi = 0u64
+    while vi < vis_n {
+        let id: u64 = out_vis[vi].to_u64()
+        let dst: u64 = vi
+        vi = vi + 1u64
+        if grouped {
+            m = mesh_ids[id].to_u64()
+            if m >= mc { continue }
+            dst = out_cmds[m * 5u64].to_u64()
+            out_cmds[m * 5u64] = (dst + 1u64).to_u32()
+        }
+        let mo: u64 = id * 16u64
+        let io: u64 = dst * 20u64
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(world_mats, mo), mut out_inst, io)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(world_mats, mo + 4u64), mut out_inst, io + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(world_mats, mo + 8u64), mut out_inst, io + 8u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(world_mats, mo + 12u64), mut out_inst, io + 12u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(colors, id * 4u64), mut out_inst, io + 16u64)
+    }
+    if grouped {
+        // End cursors now delimit the buckets; compacting forward never clobbers
+        // an unread cursor because cmd_n <= m.
+        let first_inst: u64 = 0u64
+        m = 0u64
+        while m < mc {
+            let cnt: u64 = out_cmds[m * 5u64].to_u64() - first_inst
             if cnt > 0u64 {
                 let cmd_o: u64 = cmd_n * 5u64
                 let m_o: u64 = m * 3u64
@@ -755,26 +794,9 @@ pub fn soa_update_and_cull_impl(
                 out_cmds[cmd_o + 3u64] = meshes[m_o + 2u64]
                 out_cmds[cmd_o + 4u64] = first_inst.to_u32()
                 cmd_n = cmd_n + 1u64
+                first_inst = first_inst + cnt
             }
             m = m + 1u64
-        }
-    } else {
-        // Pack all visible instances directly even if no mesh archetypes registered
-        let vi: u64 = 0u64
-        loop {
-            if vi >= vis_n { break }
-            let id: u64 = out_vis[vi].to_u64()
-            let mo: u64 = id * 16u64
-            let co: u64 = id * 4u64
-            let io: u64 = inst_n * 20u64
-            let k: u64 = 0u64
-            loop { if k >= 16u64 { break }; out_inst[io + k] = world_mats[mo + k]; k = k + 1u64 }
-            out_inst[io + 16u64] = colors[co]
-            out_inst[io + 17u64] = colors[co + 1u64]
-            out_inst[io + 18u64] = colors[co + 2u64]
-            out_inst[io + 19u64] = colors[co + 3u64]
-            inst_n = inst_n + 1u64
-            vi = vi + 1u64
         }
     }
 
@@ -1301,6 +1323,24 @@ pub fn blood_soa_update_and_cull(
         planes, meshes, mesh_count,
         mut world_mats, mut boxes_soa, mut out_vis, mut out_inst, mut out_cmds, mut out_counts,
     )
+}
+
+/// Requires the seven-column box buffer from a full update of the same scene.
+@export("blood_soa_cull_cached")
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn blood_soa_cull_cached(
+    alive: [u8], vis_flag: [u8], mesh_ids: [u32], colors: [f32], count: u32,
+    planes: [f32], meshes: [u32], mesh_count: u32, world_mats: [f32], mut boxes_soa: [f32],
+    mut out_vis: [u32], mut out_inst: [f32], mut out_cmds: [u32], mut out_counts: [u32],
+) -> i32 {
+    let n: u64 = count.to_u64()
+    if planes.len() < 24u64 || alive.len() < n || vis_flag.len() < n || mesh_ids.len() < n
+        || colors.len() < n * 4u64 || world_mats.len() < n * 16u64 || boxes_soa.len() < n * 7u64
+        || out_vis.len() < n || out_inst.len() < n * 20u64 || out_counts.len() < 2u64 { return -1i32 }
+    let no_local_radii: [f32] = colors[0u64..0u64]
+    ru_cull_pack(alive, vis_flag, no_local_radii, mesh_ids, colors, n, planes, meshes, mesh_count.to_u64(),
+        world_mats, mut boxes_soa, true, mut out_vis, mut out_inst, mut out_cmds, mut out_counts)
 }
 
 @export("blood_softbody_step_xpbd")

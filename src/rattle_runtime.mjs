@@ -1,5 +1,5 @@
 import { engine as attachedEngine, bloodEngine as attachedBlood, wasm } from './engine_abi.mjs';
-import { Matrix4 } from './scene.impl.mjs';
+import { InstancedMesh, Matrix4 } from './scene.impl.mjs';
 
 const NO_PARENT = 0xffffffff;
 const EMPTY_U8 = new Uint8Array(0);
@@ -139,7 +139,10 @@ export class RattleSoaScene {
       this._visLen = 0;
       this._instLen = 0;
       this._cmdLen = 0;
+      this._transformsDirty = true;
       this._qbvhBuilt = false;
+      this._qbvh = new ScratchPool(bw);
+      this._nodeCount = 0;
       this._boxCount = 0; // SoA stride of the last update, independent of later spawns.
       this._qbvhHitsLen = 0;
       this._slab = { ptr: 0, bytes: 0, off: null };
@@ -172,7 +175,7 @@ export class RattleSoaScene {
       matIds: take(cap, 4),
       colors: take(cap * 4, 4),
       worldMats: take(cap * 16, 4),
-      boxesSoa: take(cap * 6, 4),
+      boxesSoa: take(cap * 7, 4), // six bounds columns + exact world radii for cached culling
       outVis: take(cap, 4),
       outInst: take(cap * 20, 4),
       outCmds: take(Math.max(16, this._meshes.length) * 5, 4),
@@ -198,7 +201,8 @@ export class RattleSoaScene {
       copy('matIds', oldCap * 4);
       copy('colors', oldCap * 16);
       copy('worldMats', oldCap * 64);
-      copy('boxesSoa', oldCap * 24);
+      copy('boxesSoa', oldCap * 28);
+      if (this._qbvhHitsLen) copy('qbvhHits', this._qbvhHitsLen * 4);
       bw.blood_free(prev.ptr, prev.bytes);
     }
     this._slab = { ptr, bytes: need, off };
@@ -208,9 +212,14 @@ export class RattleSoaScene {
     if (this.isDisposed || !this.handle) throw new Error('RattleSoaScene is disposed');
     return this._w;
   }
+  _invalidateTransforms() {
+    this._transformsDirty = true;
+    this._qbvhBuilt = false;
+  }
   spawn({ parent = -1, meshId = 0, materialId = 0, radius = 1 } = {}) {
     const w = this._live();
     if (this._isBlood) {
+      this._invalidateTransforms();
       const id = this._freeList.length ? this._freeList.pop() : this._count++;
       if (id >= this._cap) this._allocBloodSlab(this._cap * 2);
       const buf = w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
@@ -242,6 +251,7 @@ export class RattleSoaScene {
       if (idx >= this._count) return false;
       const alive = new Uint8Array(w.memory.buffer, this._slab.ptr + this._slab.off.alive, this._cap);
       if (!alive[idx]) return false;
+      this._invalidateTransforms();
       alive[idx] = 0;
       // Invalidate immediately, even before the next updateAndCull, and detach
       // children before another entity can reuse this slot.
@@ -271,6 +281,7 @@ export class RattleSoaScene {
       for (let p = next, depth = 0; p >= 0; p = parents[p]) {
         if (!alive[p] || p === idx || ++depth > this._count) return false;
       }
+      this._invalidateTransforms();
       parents[idx] = next;
       return true;
     }
@@ -285,6 +296,7 @@ export class RattleSoaScene {
       if (idx >= this._count || !new Uint8Array(buf, base + off.alive, this._cap)[idx]) {
         throw new Error(`Invalid SoA transform update for entity ${index}`);
       }
+      this._invalidateTransforms();
       const trs = new Float32Array(buf, base + off.trs, this._cap * 10);
       const t = idx * 10;
       trs[t] = px; trs[t + 1] = py; trs[t + 2] = pz;
@@ -308,6 +320,7 @@ export class RattleSoaScene {
       if (idx >= this._count || !new Uint8Array(buf, base + off.alive, this._cap)[idx]) {
         throw new Error(`Invalid SoA metadata update for entity ${index}`);
       }
+      this._invalidateTransforms();
       new Uint8Array(buf, base + off.visFlag, this._cap)[idx] = visible ? 1 : 0;
       new Uint32Array(buf, base + off.meshIds, this._cap)[idx] = meshId >>> 0;
       new Uint32Array(buf, base + off.matIds, this._cap)[idx] = materialId >>> 0;
@@ -348,6 +361,7 @@ export class RattleSoaScene {
   applyDeltas(deltas, count) {
     const w = this._live();
     if (this._isBlood) {
+      this._invalidateTransforms();
       const buf = w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
       const alive = new Uint8Array(buf, base + off.alive, this._cap);
       const vis = new Uint8Array(buf, base + off.visFlag, this._cap);
@@ -440,7 +454,15 @@ export class RattleSoaScene {
         }
       }
       const base = this._slab.ptr, off = this._slab.off, cap = this._cap;
-      const visible = w.blood_soa_update_and_cull(
+      const cached = !this._transformsDirty && typeof w.blood_soa_cull_cached === 'function';
+      const visible = cached ? w.blood_soa_cull_cached(
+        base + off.alive, cap, base + off.visFlag, cap,
+        base + off.meshIds, cap, base + off.colors, cap * 4,
+        n, ptr, 24, mPtr, mLen, mc,
+        base + off.worldMats, cap * 16, base + off.boxesSoa, cap * 7,
+        base + off.outVis, cap, base + off.outInst, cap * 20,
+        base + off.outCmds, Math.max(16, mc) * 5, base + off.outCounts, 4
+      ) : w.blood_soa_update_and_cull(
         base + off.parents, cap,
         base + off.alive, cap,
         base + off.visFlag, cap,
@@ -451,7 +473,7 @@ export class RattleSoaScene {
         base + off.colors, cap * 4,
         n, ptr, 24, mPtr, mLen, mc,
         base + off.worldMats, cap * 16,
-        base + off.boxesSoa, cap * 6,
+        base + off.boxesSoa, cap * 7,
         base + off.outVis, cap,
         base + off.outInst, cap * 20,
         base + off.outCmds, Math.max(16, mc) * 5,
@@ -459,6 +481,8 @@ export class RattleSoaScene {
       );
       if (visible < 0) throw new Error('SoA update and cull failed');
       const counts = new Uint32Array(w.memory.buffer, base + off.outCounts, 2);
+      if (!cached) this._qbvhBuilt = false;
+      this._transformsDirty = false;
       this._boxCount = n;
       this._visLen = visible;
       this._instLen = counts[0];
@@ -497,6 +521,12 @@ export class RattleSoaScene {
     const cmds = this.commandsBytesView();
     if (!this._isBlood) return mesh.setIndirect(this.instancesBytesView(), cmds);
     const n = this._instLen;
+    // A defaulted stride still reports length 2 on the built-in mesh. Don't
+    // feed 80B data to old consumers (six records are also divisible by 96).
+    if (mesh.setIndirect.length >= 3 || mesh.setIndirect === InstancedMesh.prototype.setIndirect) {
+      try { return mesh.setIndirect(this.instancesBytesView(), cmds, 80); }
+      catch { /* compatibility backend only accepts the padded layout */ }
+    }
     if (!n) return mesh.setIndirect(EMPTY_U8, cmds);
     const w = this._live();
     const src = new Float32Array(w.memory.buffer, this._slab.ptr + this._slab.off.outInst, n * 20);
@@ -515,15 +545,33 @@ export class RattleSoaScene {
   buildQbvh() {
     const w = this._live();
     if (this._isBlood) {
-      this._qbvhBuilt = true;
-      const alive = new Uint8Array(w.memory.buffer, this._slab.ptr + this._slab.off.alive, this._count);
-      let live = 0;
-      for (let i = 0; i < this._count; i++) if (alive[i]) live++;
+      const live = this._count - this._freeList.length;
+      if (this._qbvhBuilt || live < 64 || this._transformsDirty || !w.blood_qbvh_build ||
+          !w.blood_qbvh_raycast_batch || !w.blood_qbvh_query_box) return live;
+      const n = this._boxCount;
+      // Each level packs four children per node, including the partial tail.
+      let nodes = 0;
+      for (let width = n; width > 1;) { width = Math.ceil(width / 4); nodes += width; }
+      const nodePtr = this._qbvh.ensure(nodes * 112);
+      const work = this._scratch.ensure(n * 12);
+      const built = w.blood_qbvh_build(this._slab.ptr + this._slab.off.boxesSoa, n * 6, n,
+        nodePtr, nodes * 28, work, n, work + n * 4, n, work + n * 8, n);
+      if (built < 0) throw new Error('Failed to build Blood QBVH');
+      this._nodeCount = built;
+      this._qbvhBuilt = built > 0;
       return live;
     }
     const count = w.rattle_soa_qbvh_build(this.handle);
     if (count < 0) throw new Error('Failed to build SoA QBVH');
     return count;
+  }
+  _bloodRaycast(rays, n, ids, distances) {
+    const w = this._w;
+    return this._qbvhBuilt
+      ? w.blood_qbvh_raycast_batch(this._qbvh.ptr, this._nodeCount * 28, this._nodeCount,
+          rays, n * 7, n, ids, n, distances, n)
+      : w.blood_aabb_raycast_batch(this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
+          rays, n * 7, n, ids, n, distances, n);
   }
   raycast(origin, direction) {
     const w = this._live();
@@ -535,10 +583,7 @@ export class RattleSoaScene {
       const buf = w.memory.buffer;
       const rArr = new Float32Array(buf, ptr, 7);
       rArr[0] = ox; rArr[1] = oy; rArr[2] = oz; rArr[3] = dx; rArr[4] = dy; rArr[5] = dz; rArr[6] = 0;
-      const hits = w.blood_aabb_raycast_batch(
-        this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
-        ptr, 7, 1, ptr + 32, 1, ptr + 36, 1
-      );
+      const hits = this._bloodRaycast(ptr, 1, ptr + 32, ptr + 36);
       if (hits <= 0) return null;
       const id = new Int32Array(w.memory.buffer, ptr + 32, 1)[0];
       if (id < 0) return null;
@@ -571,10 +616,7 @@ export class RattleSoaScene {
         dst[di + 3] = rays[si + 3]; dst[di + 4] = rays[si + 4]; dst[di + 5] = rays[si + 5];
         dst[di + 6] = 0;
       }
-      const hitCount = w.blood_aabb_raycast_batch(
-        this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
-        raysPtr, count * 7, count, idsPtr, count, distPtr, count
-      );
+      const hitCount = this._bloodRaycast(raysPtr, count, idsPtr, distPtr);
       if (hitCount < 0) throw new Error('SoA QBVH batch raycast failed');
       ids.set(new Int32Array(w.memory.buffer, idsPtr, count));
       if (distances) distances.set(new Float32Array(w.memory.buffer, distPtr, count));
@@ -599,14 +641,16 @@ export class RattleSoaScene {
     const [maxX, maxY, maxZ] = readVec3(max ?? minOrBox?.max);
     if (this._isBlood) {
       if (!this._boxCount) { this._qbvhHitsLen = 0; return EMPTY_U32; }
-      const count = w.blood_aabb_query_box(
-        this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
-        minX, minY, minZ, maxX, maxY, maxZ,
-        this._slab.ptr + this._slab.off.qbvhHits, this._cap
-      );
+      const out = this._slab.ptr + this._slab.off.qbvhHits;
+      const count = this._qbvhBuilt
+        ? w.blood_qbvh_query_box(this._qbvh.ptr, this._nodeCount * 28, this._nodeCount,
+            minX, minY, minZ, maxX, maxY, maxZ, out, this._cap)
+        : w.blood_aabb_query_box(this._slab.ptr + this._slab.off.boxesSoa, this._boxCount * 6, this._boxCount,
+            minX, minY, minZ, maxX, maxY, maxZ, out, this._cap);
       if (count < 0) throw new Error('SoA QBVH box query failed');
       this._qbvhHitsLen = count;
-      return count ? new Uint32Array(w.memory.buffer, this._slab.ptr + this._slab.off.qbvhHits, count) : EMPTY_U32;
+      const hits = count ? new Uint32Array(w.memory.buffer, out, count) : EMPTY_U32;
+      return this._qbvhBuilt && count > 1 ? hits.sort() : hits;
     }
     const count = w.rattle_soa_qbvh_query_box(this.handle, minX, minY, minZ, maxX, maxY, maxZ);
     if (count < 0) throw new Error('SoA QBVH box query failed');
@@ -624,6 +668,7 @@ export class RattleSoaScene {
     this._planes.release();
     this._scratch.release();
     if (this._isBlood) {
+      this._qbvh.release();
       if (this._slab?.ptr) {
         this._w.blood_free(this._slab.ptr, this._slab.bytes);
         this._slab = null;

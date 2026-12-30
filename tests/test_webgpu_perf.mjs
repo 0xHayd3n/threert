@@ -194,3 +194,150 @@ test('renderer_common: normalMap repeat/offset packing and opt-in frustumCulling
   assert.equal(fCulled.casters.length, 2, 'off-screen shadow caster must still be kept in shadow casters');
   assert.deepEqual(fCulled.offscreenCasters, [behindCam]);
 });
+
+function mockGL(t, ranges = true) {
+  const calls = { active: 0, binds: 0, vaos: 0, culls: 0, images: 0, uploads: [], ranges: [], attributes: [], deleted: [] };
+  const gl = new Proxy({
+    TEXTURE0: 33984,
+    isContextLost: () => false, getExtension: () => null,
+    getParameter: key => key === gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT ? 512 : 1,
+    getShaderParameter: () => true, getProgramParameter: (_, key) => key === gl.LINK_STATUS,
+    checkFramebufferStatus: () => gl.FRAMEBUFFER_COMPLETE,
+    activeTexture() { calls.active++; }, bindTexture() { calls.binds++; }, texImage2D() { calls.images++; },
+    bindVertexArray() { calls.vaos++; }, cullFace() { calls.culls++; },
+    bindBufferRange: ranges ? (target, index, buffer, offset, size) => calls.ranges.push({ index, buffer, offset, size }) : undefined,
+    bufferSubData(target, offset, data) { calls.uploads.push({ target, offset, data }); },
+    vertexAttribPointer(index, n, type, normalized, stride, offset) { calls.attributes.push({ index, stride, offset }); },
+    deleteBuffer(b) { calls.deleted.push(b); },
+  }, { get(obj, key) {
+    if (key in obj) return obj[key];
+    if (/^[A-Z_0-9]+$/.test(key)) return key;
+    return key.startsWith('create') ? () => ({}) : () => {};
+  } });
+  const events = {};
+  const canvas = { width: 160, height: 100, getContext: () => gl,
+    addEventListener(name, fn) { events[name] = fn; }, removeEventListener(name) { delete events[name]; } };
+  const renderer = new T.WebGL2Renderer({ canvas, shadows: false, ssao: false, bloom: false, fxaa: false });
+  t.after(() => renderer.dispose());
+  function reset() {
+    calls.active = calls.binds = calls.vaos = calls.culls = calls.images = 0;
+    calls.uploads.length = calls.ranges.length = calls.attributes.length = calls.deleted.length = 0;
+  }
+  reset();
+  return { renderer, calls, reset, events };
+}
+
+test('WebGL2 fixed draws cache textures, VAO and cull state and batch aligned object ranges', t => {
+  const { renderer, calls, reset } = mockGL(t);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(), box = new T.BoxGeometry();
+  const palette = Array.from({ length: 6 }, (_, i) => new T.MeshStandardMaterial({ color: i + 1 }));
+  for (let i = 0; i < 2500; i++) {
+    const mesh = new T.Mesh(box, palette[i % 6]);
+    mesh.position.x = i;
+    scene.add(mesh);
+  }
+  // Two animated foreground objects, as in the GPU benchmark.
+  const a = new T.Mesh(box, palette[0]), b = new T.Mesh(box, palette[1]);
+  scene.add(a, b);
+  renderer.render(scene, camera);
+  reset();
+  a.position.x = 4; b.position.x = 9;
+  assert.equal(renderer.render(scene, camera).drawCalls, 2502);
+  t.diagnostic(`2502 draws: ${calls.active} activeTexture, ${calls.binds} bindTexture, ${calls.vaos} VAO binds, ${calls.culls} cullFace, ${calls.uploads.length} bufferSubData`);
+  assert.equal(calls.active, 0); assert.equal(calls.binds, 0);
+  assert.equal(calls.vaos, 0); assert.equal(calls.culls, 0);
+  assert.equal(calls.ranges.length, 2502);
+  assert.ok(calls.ranges.every(({ index, buffer, offset, size }, i) => index === 1 && buffer === calls.ranges[0].buffer && offset === i * 1024 && size === 528));
+  assert.equal(calls.uploads.length, 2, 'one Frame and one dirty ObjectData upload');
+  const dirty = calls.uploads[1];
+  assert.equal(dirty.offset, 2500 * 1024);
+  assert.equal(dirty.data.byteLength, 1024 + 528);
+  assert.equal(dirty.data[12], 4); assert.equal(dirty.data[256 + 12], 9);
+  reset(); renderer.render(scene, camera);
+  assert.equal(calls.uploads.length, 1, 'unchanged object slab must not upload');
+});
+
+test('WebGL2 updates a still-bound map, forgets disposed images and retains minimal GL fallback', t => {
+  const { renderer, calls, reset } = mockGL(t, false);
+  const map = new T.DataTexture(new Uint8Array([10, 20, 30, 255]), 1, 1);
+  const mesh = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial({ map }));
+  const scene = new T.Scene().add(mesh), camera = new T.PerspectiveCamera();
+  mesh.normalMatrix.getNormalMatrix = () => assert.fail('ordinary fixed mesh computed a CPU normal matrix');
+  renderer.render(scene, camera);
+  reset(); map.needsUpdate = true; renderer.render(scene, camera);
+  assert.equal(calls.images, 1); assert.equal(calls.binds, 0);
+  assert.equal(calls.uploads[1].data.byteLength, 528);
+  reset(); map.dispose(); renderer.render(scene, camera);
+  assert.ok(calls.binds > 0, 'fallback image must replace disposed map');
+  let updates = 0;
+  mesh.normalMatrix.getNormalMatrix = () => updates++;
+  mesh.onBeforeRender = () => assert.equal(updates, 1);
+  renderer.render(scene, camera);
+});
+
+test('WebGL2 restores fixed state after target switches, programmable passes and context restoration', t => {
+  const { renderer, calls, reset, events } = mockGL(t);
+  const geo = new T.BoxGeometry(), mesh = new T.Mesh(geo, new T.MeshBasicMaterial());
+  const scene = new T.Scene().add(mesh), camera = new T.PerspectiveCamera();
+  function checkRebind() {
+    reset(); renderer.render(scene, camera);
+    assert.ok(calls.binds > 0 && calls.vaos > 0 && calls.culls > 0);
+    reset(); renderer.render(scene, camera);
+    assert.equal(calls.binds + calls.vaos + calls.culls, 0);
+  }
+  renderer.render(scene, camera);
+  const target = new T.WebGLRenderTarget(16, 16);
+  renderer.setRenderTarget(target); renderer.setRenderTarget(null); target.dispose();
+  checkRebind();
+  const shader = new T.Mesh(geo, new T.ShaderMaterial({
+    vertexShader: 'void main(){ gl_Position=vec4(position,1.); }', fragmentShader: 'void main(){ gl_FragColor=vec4(1.); }',
+  }));
+  scene.add(shader); renderer.render(scene, camera); scene.remove(shader);
+  checkRebind();
+  events.webglcontextlost({ preventDefault() {} }); events.webglcontextrestored({});
+  checkRebind();
+});
+
+test('WebGL2 shares the object slab across shadow faces and includes shadow-only casters', t => {
+  const { renderer, calls } = mockGL(t);
+  renderer.shadows = renderer.frustumCulling = true;
+  const light = new T.PointLight(), geo = new T.BoxGeometry(), mat = new T.MeshStandardMaterial();
+  const front = new T.Mesh(geo, mat), behind = new T.Mesh(geo, mat);
+  front.position.z = -4; behind.position.z = 4;
+  light.castShadow = front.castShadow = behind.castShadow = true;
+  const scene = new T.Scene().add(front, behind, light);
+  const stats = renderer.render(scene, new T.PerspectiveCamera());
+  assert.equal(stats.shadowDraws, 12); assert.equal(stats.drawCalls, 1);
+  assert.equal(calls.uploads.length, 2);
+  assert.deepEqual(calls.ranges.map(r => r.offset), [0, 1024, 0, 1024, 0, 1024, 0, 1024, 0, 1024, 0, 1024, 0]);
+});
+
+test('WebGL2 reads 80/96-byte packets in place, offsets firstInstance and releases only mesh-owned streams', t => {
+  const { renderer, calls, reset } = mockGL(t);
+  const geo = new T.BoxGeometry(), mat = new T.MeshBasicMaterial();
+  const mesh = new T.InstancedMesh(geo, mat, 2), other = new T.InstancedMesh(geo, mat, 1);
+  const scene = new T.Scene().add(other, mesh), camera = new T.PerspectiveCamera();
+  const cmd = new Uint32Array([36, 1, 0, 0, 1]);
+  renderer.render(scene, camera);
+  assert.ok(mesh._packedView);
+  assert.throws(() => mesh.setIndirect(new Uint8Array(72), cmd, 72), /Invalid Rattle/);
+  assert.throws(() => mesh.setIndirect(new Uint8Array(96), cmd, 80), /Invalid Rattle/);
+  for (const stride of [80, 96]) {
+    const bytes = new Uint8Array(2 * stride + 16).subarray(16);
+    const data = new Float32Array(bytes.buffer, bytes.byteOffset);
+    data[stride / 4 + 12] = 17; data[stride / 4 + 17] = 0.5;
+    mesh.setIndirect(bytes, cmd, stride);
+    assert.equal(mesh.count, 2);
+    assert.equal(mesh.getMatrixAt(1, new T.Matrix4()).elements[12], 17);
+    assert.equal(mesh.getColorAt(1, new T.Color()).g, 0.5);
+    reset(); renderer.render(scene, camera);
+    assert.ok(calls.uploads.some(u => u.data === bytes));
+    assert.deepEqual(calls.attributes.slice(-5), Array.from({ length: 5 }, (_, i) => ({ index: 5 + i, stride, offset: stride + 16 * i })));
+  }
+  const before = renderer.info.memory.buffers;
+  scene.remove(mesh); mesh.dispose(); mesh.dispose();
+  assert.equal(mesh._packed, null); assert.equal(mesh._packedView, null); assert.equal(mesh.indirect, null);
+  assert.equal(calls.deleted.length, 3);
+  assert.equal(renderer.info.memory.buffers, before - 3);
+  assert.equal(renderer.render(scene, camera).drawCalls, 1);
+});

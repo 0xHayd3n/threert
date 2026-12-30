@@ -36,6 +36,36 @@ export declare function mulMat4Batch(
   count?: number,
   out?: Float32Array | null,
 ): Float32Array;
+/** Resident WASM columns. Reacquire borrowed views after memory growth. */
+export declare class BloodParticleBuffer {
+  constructor(capacity: number, engine?: BloodEngineExports);
+  readonly capacity: number;
+  readonly isDisposed: boolean;
+  readonly px: Float32Array;
+  readonly py: Float32Array;
+  readonly pz: Float32Array;
+  readonly vx: Float32Array;
+  readonly vy: Float32Array;
+  readonly vz: Float32Array;
+  readonly age: Float32Array;
+  readonly life: Float32Array;
+  readonly alive: Uint32Array;
+  /** Returns the number of valid indices in alive. */
+  step(count: number, dt: number, dragMul: number, gx: number, gy: number, gz: number): number;
+  dispose(): void;
+}
+/** Resident column-major 4x4 matrices. Reacquire views after memory growth. */
+export declare class BloodMatrixBatch {
+  constructor(capacity: number, engine?: BloodEngineExports);
+  readonly capacity: number;
+  readonly isDisposed: boolean;
+  readonly a: Float32Array;
+  readonly b: Float32Array;
+  readonly out: Float32Array;
+  /** Multiplies a by b and returns a borrowed view of the written matrices. */
+  mul(count?: number): Float32Array;
+  dispose(): void;
+}
 export interface ParticleSoaStepResult {
   aliveCount: number;
   aliveIndices: Uint32Array;

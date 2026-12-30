@@ -4,6 +4,13 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 
 ## [Unreleased]
 
+### Changed
+
+- **WebGL2, WebGPU, TSL & Blood WASM Performance Overhaul (Sprint 3):**
+  - **WebGL2 state-storm elimination (`src/three_rattle_webgl2.impl.mjs`, `src/renderer_common.mjs`):** Cached bound GL texture units, VAOs, and cullFace state (cutting **37,536 → 0** redundant `activeTexture`/`bindTexture` calls and **2,502 → 0** redundant `cullFace` calls per steady-state 2,500-mesh frame), batched dynamic-offset UBO slab uploads (**2,503 → 2** `bufferSubData` calls/frame), skipped unused CPU `modelViewMatrix`/`normalMatrix` calculations for fixed GL draws, and gated GLSL map fetches before sampling.
+  - **True zero-copy 80-byte Blood instance streams & GPU polish (`src/scene.impl.mjs`, `src/three_rattle_webgpu.impl.mjs`, `src/webgl_stream.mjs`, `src/three_tsl.mjs`):** Added native 80-byte instance stride support alongside 96-byte on both WebGPU and WebGL2 (eliminating JS 80→96-byte expansion and 16.7% PCIe upload overhead), fixed `InstancedMesh.dispose()` buffer ownership leaks, lazily allocated half-res bloom textures only when bloom is enabled, cached TSL scene lights once per frame (**600 → 1** scene walk for 100 boxes), and fixed double-scaled radius & color compaction parity in `benchmarks/gpu-bench-page.html`.
+  - **Blood WASM spatial, scene & workspace acceleration (`wasm/threert_blood.wasm`, `tools/blood-wasm-poc/`, `src/rattle_runtime.mjs`, `src/blood_runtime.mjs`):** Added `blood_soa_cull_cached` static-transform split + linear `O(visible + meshes)` histogram indirect bucketing, real 4-wide SIMD128 Blood QBVH (`blood_qbvh_build`, `blood_qbvh_raycast_batch`, `blood_qbvh_query_box` — 25k rays against 25k entities in `6.43 ms`), persistent zero-copy resident workspaces (`BloodParticleBuffer` `0.056 ms` / 50k particles, `BloodMatrixBatch` `0.073 ms` / 10k mat4s), row-major vertical-propagation EDT (`1.13 ms` per `256²`), and deterministic uniform-grid Crowd2D broad-phase (`0.72 ms` for 1,024 agents, exact parity through 4,099 agents; **328/328** Node tests + **30/30** Blood tests).
+
 ### Fixed
 
 - **Runtime, Parity, TypeScript, Bundler & CI Hardening (Sprint 1):**

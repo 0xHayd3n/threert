@@ -115,9 +115,10 @@ test('both WASM binaries match every declared method name and arity, including i
     }
     return result;
   }
-  for (const [path, name, count] of [['blood-wasm', 'BloodEngineExports', 82], ['wasm', 'EngineExports', 207]]) {
+  for (const [path, name, count] of [['blood-wasm', 'BloodEngineExports', 86], ['wasm', 'EngineExports', 207]]) {
     const bytes = await readFile(new URL(import.meta.resolve(`three-rattle/${path}`)));
-    const { instance } = await WebAssembly.instantiate(bytes);
+    const { instance, module } = await WebAssembly.instantiate(bytes);
+    if (path === 'blood-wasm') assert.deepEqual(WebAssembly.Module.imports(module), []);
     const functions = Object.entries(instance.exports).filter(([, value]) => typeof value === 'function');
     assert.equal(functions.length, count, path);
     assert.deepEqual(methods(name), Object.fromEntries(functions.map(([key, fn]) => [key, fn.length])), name);

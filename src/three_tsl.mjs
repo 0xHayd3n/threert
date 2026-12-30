@@ -283,6 +283,21 @@ const gpuFrame = `struct TslLight { direction:vec4f, radiance:vec4f }
 struct TslFrame { sky:vec4f, ground:vec4f, lights:array<TslLight,${MAX_LIGHTS}> }
 @group(0) @binding(1) var<uniform> frame:TslFrame;`;
 // The programmable WebGPU pass provides the scene via packUniforms, not a frame binding.
+// Grouped draws and different node materials share one snapshot per camera and frame.
+const lightCaches = new WeakMap();
+function frameLights(scene,camera,renderer) {
+  const render = renderer?.info?.render;
+  if (render?.frame == null) return packLights(scene,camera);
+  let scenes = lightCaches.get(render);
+  if (!scenes) lightCaches.set(render,scenes = new WeakMap());
+  let cameras = scenes.get(scene);
+  if (!cameras) scenes.set(scene,cameras = new WeakMap());
+  const mask = camera.layers.mask, cached = cameras.get(camera);
+  if (cached?.frame === render.frame && cached.mask === mask) return cached.data;
+  const data = packLights(scene,camera);
+  cameras.set(camera,{frame:render.frame,mask,data});
+  return data;
+}
 // Mirror the renderer's visibility, layer, light limit, target and intensity conventions.
 function packLights(scene,camera) {
   const data = new Float32Array(8+8*MAX_LIGHTS), dir = new Vector3(), target = new Vector3();
@@ -481,9 +496,9 @@ export class NodeMaterial extends ShaderMaterial {
     }
     return this;
   }
-  packUniforms(_uniforms,{entry,scene,camera}) {
+  packUniforms(_uniforms,{entry,scene,camera,renderer}) {
     // All remaining bindings use the renderer's reflected WGSL packing.
-    if (entry.name === 'frame') return packLights(scene,camera);
+    if (entry.name === 'frame') return frameLights(scene,camera,renderer);
   }
 }
 export class MeshBasicNodeMaterial extends NodeMaterial { isMeshBasicNodeMaterial = true; }

@@ -413,6 +413,13 @@ export function objectData(mesh, data = new Float32Array(OBJECT_FLOATS), rendere
   data[32] = uvTex ? uvTex.repeat.x : 1; data[33] = uvTex ? uvTex.repeat.y : 1;
   data[34] = hasNorm ? m.normalScale.x : 0; data[35] = hasNorm ? m.normalScale.y : 0;
   effectData(m,renderer,scene,camera,data,36);
+  // fx[3].zw were padding: GL map-presence bits (indexed by mapNames) and
+  // the storage-buffer stride in vec4s. Keep ObjectData at 528 bytes.
+  if (renderer?.backend !== 'webgpu') {
+    data[50] = (live(m.map) ? 1 : 0) | (live(m.ormMap) ? 4 : 0) | (live(m.emissiveMap) ? 8 : 0) |
+      (live(m.roughnessMap) ? 16 : 0) | (live(m.metalnessMap) ? 32 : 0) | (live(m.aoMap) ? 64 : 0) | (live(m.alphaMap) ? 128 : 0);
+  }
+  data[51] = (mesh.indirect?.stride ?? 96) / 16;
   // Each row is one vec4, in ObjectData order on both backends.
   const disp = live(m.displacementMap), env = live(m.envMap) && m.envMap;
   writeRgb(data,kind===3 ? m.specular : m.specularColor,kind===3 ? m.shininess : m.specularIntensity ?? 1,76);
@@ -548,6 +555,8 @@ export function orderedDraws(list,copy=false) {
   return list;
 }
 const vpScratch = new Matrix4(), posScratch = new Vector3(), defaultBeforeRender = Object3D.prototype.onBeforeRender;
+const defaultAfterRender = Object3D.prototype.onAfterRender;
+const customUniforms = m => m?.isShaderMaterial || m?.uniforms || m?.packUniforms;
 const traverseStack = [], frustumPlanes = new Float32Array(24);
 function extractZ01Frustum(m, out) {
   const setP = (idx, a, b, c, d) => {
@@ -605,7 +614,6 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
     camera.matrixWorldInverse.toArray(data,16);
     posScratch.setFromMatrixPosition(camera.matrixWorld).toArray(data,32);
   }
-  const isWebGPU = renderer?.backend === 'webgpu';
   const camMask = camera.layers.mask;
   traverseStack.length = 0;
   if (scene.visible !== false) traverseStack.push(scene);
@@ -626,7 +634,9 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
         continue;
       }
       const hasBefore = o.onBeforeRender && o.onBeforeRender !== defaultBeforeRender;
-      if (!programmableOnly && (!isWebGPU || hasBefore || material.isShaderMaterial || Array.isArray(material))) {
+      // Fixed vertex shaders derive both transforms from model on the GPU.
+      if (!programmableOnly && (hasBefore || o.onAfterRender !== defaultAfterRender || !o.isMesh ||
+          (Array.isArray(material) ? material.some(customUniforms) : customUniforms(material)))) {
         o.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse,o.matrixWorld);
         o.normalMatrix.getNormalMatrix(o.modelViewMatrix);
       }
@@ -644,7 +654,7 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
             continue;
           }
         }
-        // Range proxies inherit the source's depth. The WebGPU fast path may
+        // Range proxies inherit the source's depth. The fixed path may
         // skip modelViewMatrix updates, so use the same world position as regular draws.
         if (!material.isShaderMaterial) o._depth = -posScratch.setFromMatrixPosition(o.matrixWorld).applyMatrix4(camera.matrixWorldInverse).z;
         for (const draw of geometry.drawGroups(material)) {

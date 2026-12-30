@@ -163,6 +163,277 @@ test('despawned SoA slots never hit ray, ray batch or box queries (SIMD and scal
   }
 });
 
+test('cached SoA culls fresh planes, retains precise radii and invalidates every transform edit', async t => {
+  const bw = await attachBlood(t);
+  let full = 0, cached = 0;
+  const scene = new RT.RattleSoaScene({ engine: { ...bw,
+    blood_soa_update_and_cull(...args) { full++; return bw.blood_soa_update_and_cull(...args); },
+    blood_soa_cull_cached(...args) { cached++; return bw.blood_soa_cull_cached(...args); },
+  } });
+  t.after(() => scene.dispose());
+  const p = new Float32Array(24);
+  const a = scene.spawn({ radius: 0.125 }), b = scene.spawn();
+  scene.setTransform(a, 1e8, 1e8, 1e8);
+  scene.setTransform(b, 5, 0, 0);
+  assert.equal(scene.updateAndCull(p), 2);
+  const worlds = scene.worldMatricesView().slice(), instances = scene.instancesBytesView().slice();
+  assert.equal(scene.updateAndCull(p), 2);
+  assert.deepEqual(scene.instancesBytesView(), instances);
+  // All three AABB extents round to zero here. The sphere is still tangent.
+  p.set([1, -1, 0, -0.125]);
+  assert.equal(scene.updateAndCull(p), 2);
+  p[3] = -0.25;
+  assert.equal(scene.updateAndCull(p), 1);
+  assert.deepEqual([...scene.visibleIndicesView()], [b]);
+  assert.deepEqual(scene.worldMatricesView(), worlds);
+  assert.deepEqual([full, cached], [1, 3]);
+  p.fill(0);
+  for (const change of [() => scene.setParent(b, a), () => scene.setTransform(a, 1, 2, 3),
+    () => scene.applyDeltas([{ index: a, px: 7, py: 8, pz: 9 }]),
+    () => scene.setMeta(a, { visible: false }), () => scene.despawn(a), () => scene.spawn()]) {
+    const before = [full, cached];
+    change();
+    const n = scene.updateAndCull(p);
+    const ids = scene.visibleIndicesView().slice(), data = scene.instancesBytesView().slice();
+    assert.equal(scene.updateAndCull(p), n);
+    assert.deepEqual(scene.visibleIndicesView(), ids);
+    assert.deepEqual(scene.instancesBytesView(), data);
+    assert.deepEqual([full, cached], [before[0] + 1, before[1] + 1]);
+  }
+});
+
+test('linear SoA bucketing preserves stable 80B packets, sparse commands and legacy mesh binding', async t => {
+  const bw = await attachBlood(t);
+  for (const mc of [128, 301]) {
+    const scene = new RT.RattleSoaScene({ engine: bw });
+    t.after(() => scene.dispose());
+    const meshes = Array.from({ length: mc }, (_, i) => ({ indexCount: i + 3, firstIndex: i * 3, baseVertex: -i }));
+    scene.setMeshes(meshes);
+    const buckets = meshes.map(() => []), visible = [];
+    for (let i = 0; i < 1031; ++i) {
+      const meshId = i % 13 === 0 ? mc : ((i * 17) % mc) & (mc === 128 ? -1 : ~1);
+      const id = scene.spawn({ meshId });
+      scene.setTransform(id, i, -i, i % 7);
+      scene.setMeta(id, { meshId, visible: i % 7 !== 0, color: [i / 2, 1, 2, 3] });
+      if (i % 7) { visible.push(id); buckets[meshId]?.push(i); }
+    }
+    const commands = [], order = [];
+    for (const [i, bucket] of buckets.entries()) {
+      if (!bucket.length) continue;
+      commands.push(i + 3, bucket.length, i * 3, -i >>> 0, order.length);
+      order.push(...bucket);
+    }
+    for (let pass = 0; pass < 2; ++pass) {
+      assert.equal(scene.updateAndCull(new Float32Array(24)), visible.length);
+      assert.deepEqual([...scene.visibleIndicesView()], visible);
+      const cmds = scene.commandsBytesView(), inst = scene.instancesBytesView();
+      assert.deepEqual([...new Uint32Array(cmds.buffer, cmds.byteOffset, cmds.byteLength / 4)], commands);
+      assert.equal(inst.byteLength, order.length * 80);
+      const f = new Float32Array(inst.buffer, inst.byteOffset, order.length * 20);
+      for (const [k, id] of order.entries()) {
+        assert.equal(f[k * 20 + 12], id);
+        assert.equal(f[k * 20 + 16], id / 2);
+      }
+    }
+    const legacy = { setIndirect(data, cmds) { return [data, cmds]; } };
+    const rejects = { setIndirect(data, cmds, stride) { if (stride === 80) throw Error('96 only'); return [data, cmds]; } };
+    for (const mesh of [legacy, rejects]) {
+      const [bytes, cmd] = scene.bindIndirectMesh(mesh);
+      assert.equal(bytes.length, order.length * 96);
+      assert.deepEqual(bytes.slice(96, 176), scene.instancesBytesView().slice(80, 160));
+      assert.deepEqual(cmd, scene.commandsBytesView());
+    }
+  }
+});
+
+function bruteRay(boxes, ray) {
+  let index = -1, distance = Infinity;
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i];
+    if (!box) continue;
+    let lo = 0, hi = Infinity;
+    for (let k = 0; k < 3; k++) {
+      const o = ray[k], d = ray[k + 3];
+      if (!d) { if (o < box[k] || o > box[k + 3]) hi = -Infinity; continue; }
+      const t0 = (box[k] - o) / d, t1 = (box[k + 3] - o) / d;
+      lo = Math.max(lo, Math.min(t0, t1)); hi = Math.min(hi, Math.max(t0, t1));
+    }
+    if (hi >= lo && lo < distance) { index = i; distance = lo; }
+  }
+  return index < 0 ? null : { index, distance };
+}
+
+test('Blood 4-wide QBVH and flat paths agree with brute force, including ties, tails, reuse and stale trees', async t => {
+  const bw = await attachBlood(t);
+  let builds = 0, casts = 0, queries = 0;
+  const scene = new RT.RattleSoaScene({ engine: { ...bw,
+    blood_qbvh_build(...args) { builds++; return bw.blood_qbvh_build(...args); },
+    blood_qbvh_raycast_batch(...args) { casts++; return bw.blood_qbvh_raycast_batch(...args); },
+    blood_qbvh_query_box(...args) { queries++; return bw.blood_qbvh_query_box(...args); },
+  } });
+  t.after(() => scene.dispose());
+  const p = new Float32Array(24), boxes = [], rays = [];
+  for (let i = 0; i < 1103; ++i) {
+    const j = i === 1 ? 0 : i;
+    const x = (j * 13) % 101, y = (j * 31) % 83, z = (j * 7) % 47, r = 0.5 + (j % 4) / 4;
+    scene.setTransform(scene.spawn({ radius: r }), x, y, z);
+    boxes.push([x - r, y - r, z - r, x + r, y + r, z + r]);
+    if (i % 5 === 0) rays.push([x, y, -10, 0, 0, 1], [100, 0, 60, x - 100, y, z - 60]);
+  }
+  for (let i = 36; i < boxes.length; i += 37) { scene.despawn(i); boxes[i] = null; }
+  rays.push([0.5, 0, -2, 0, 0, 1], [0, 0, 0, 1, 0, 0], [101, 100, 0, 1, 0, 0]);
+  scene.updateAndCull(p);
+  const expected = rays.map(ray => bruteRay(boxes, ray));
+  for (let pass = 0; pass < 2; ++pass) {
+    if (pass) {
+      assert.equal(scene.buildQbvh(), boxes.filter(Boolean).length);
+      bw.memory.grow(1);
+      scene.updateAndCull(p);
+    }
+    const result = scene.raycastBatch(rays.flat());
+    assert.equal(result.hitCount, expected.filter(Boolean).length);
+    for (const [i, hit] of expected.entries()) {
+      assert.equal(result.ids[i], hit?.index ?? -1, `ray ${i}`);
+      assert.ok(Math.abs(result.distances[i] - (hit?.distance ?? -1)) < 1e-4, `t ${i}`);
+    }
+    assert.deepEqual(scene.raycast([0, 0, -2], [0, 0, 1]), { index: 0, distance: 1.5 });
+    for (const [min, max] of [[[-1, -1, -1], [120, 90, 50]], [[20, 15, 5], [60, 25, 10]],
+      [[0.5, 0, 0], [0.5, 0, 0]], [[200, 200, 200], [201, 201, 201]]]) {
+      const ids = boxes.flatMap((b, i) => b && min.every((v, k) => b[k + 3] >= v && b[k] <= max[k]) ? [i] : []);
+      assert.deepEqual([...scene.queryBox(min, max)], ids);
+      assert.deepEqual([...scene.qbvhHitsView()], ids);
+    }
+  }
+  assert.deepEqual([builds, casts, queries], [1, 2, 4]);
+  scene.despawn(0);
+  assert.equal(scene.raycast([0, 0, -2], [0, 0, 1]).index, 1);
+  assert.equal(casts, 2);
+  scene.setTransform(scene.spawn(), 200, 100, 0);
+  scene.updateAndCull(p); scene.buildQbvh();
+  assert.equal(scene.raycast([200, 100, -2], [0, 0, 1]).index, 0);
+  scene.setTransform(0, 300, 100, 0); scene.updateAndCull(p);
+  assert.equal(scene.raycast([200, 100, -2], [0, 0, 1]), null);
+  assert.deepEqual([builds, casts], [2, 3]);
+});
+
+test('Blood resident workspaces keep borrowed columns, owner and results across memory growth and disposal', async t => {
+  const { BloodParticleBuffer, BloodMatrixBatch, mulMat4Batch, stepParticlesSoA } = await import('three-rattle/blood');
+  const bw = await attachBlood(t);
+  let freed = 0, allocated = 0;
+  const owner = { ...bw, blood_alloc(...args) { allocated++; return bw.blood_alloc(...args); },
+    blood_free(...args) { freed++; bw.blood_free(...args); } };
+  const n = 19, particles = new BloodParticleBuffer(n, owner), matrices = new BloodMatrixBatch(n, owner);
+  t.after(() => { particles.dispose(); matrices.dispose(); });
+  const keys = ['px', 'py', 'pz', 'vx', 'vy', 'vz', 'age', 'life'];
+  const arrays = keys.map((name, k) => {
+    const src = Float32Array.from({ length: n }, (_, i) => k === 7 ? i % 3 : i / 20 + k / 8);
+    particles[name].set(src);
+    return src;
+  });
+  const a = Float32Array.from({ length: n * 16 }, (_, i) => i / 12);
+  const b = Float32Array.from(a, v => v / 2 + 3);
+  matrices.a.set(a); matrices.b.set(b);
+  const old = [matrices.a, particles.px, particles.alive];
+  const ref = mulMat4Batch(a, b);
+  const { aliveCount, aliveIndices } = stepParticlesSoA(...arrays, n, 0.25, 0.9, -1, 3, -5);
+  bw.memory.grow(1);
+  await initBloodEngine(null);
+  assert.equal(particles.step(n, 0.25, 0.9, -1, 3, -5), aliveCount);
+  assert.deepEqual(particles.alive.slice(0, aliveCount), aliveIndices.slice(0, aliveCount));
+  for (const [i, key] of keys.entries()) assert.deepEqual(particles[key], arrays[i]);
+  assert.deepEqual(matrices.mul(n), ref);
+  assert.deepEqual(matrices.mul(3), ref.slice(0, 48));
+  assert.equal(matrices.mul(), matrices.out);
+  assert.equal(particles.px, particles.px);
+  for (const [i, view] of [matrices.a, particles.px, particles.alive].entries()) {
+    assert.notEqual(view, old[i]); assert.equal(view.buffer, bw.memory.buffer);
+  }
+  assert.throws(() => particles.step(20, 0, 1, 0, 0, 0), RangeError);
+  assert.throws(() => matrices.mul(-1), RangeError);
+  assert.throws(() => new BloodMatrixBatch(-1, owner), RangeError);
+  assert.equal(allocated, 2);
+  particles.dispose(); particles.dispose(); matrices.dispose(); matrices.dispose();
+  assert.equal(freed, 2);
+  assert.throws(() => particles.px, /disposed/);
+  assert.throws(() => matrices.mul(), /disposed/);
+});
+
+const mixedCrowd = n => Array.from({ length: n }, (_, i) => ({ id: i, x: (i % 32 - 16) * 9,
+  y: ((i >> 5) - 16) * 9, vx: i % 4 ? i % 13 - 6 : 0, vy: i % 7 - 3,
+  radius: i % 23 ? 3 : 16, cls: i % 23 ? 5 : 8, team: i % 7 ? i & 1 : -1,
+  wantSteer: i % 11 !== 0, moving: i % 4 !== 0 }));
+
+test('512-agent Blood grid preserves exact JS order, capped ORCA, walker, jam and scatter results', async t => {
+  const { Crowd2D } = await import('three-rattle/crowd2d');
+  const agents = mixedCrowd(512), hazards = [{ x: 0, y: -20, radius: 25 }], crowd = new Crowd2D();
+  const bw = await attachBlood(t);
+  let calls = 0;
+  await initBloodEngine({ ...bw, blood_land_crowd_step(...args) {
+    calls++; const n = bw.blood_land_crowd_step(...args); assert.equal(n, 512); return n;
+  } }, { required: true });
+  const actual = crowd.stepFused(agents, hazards).slice();
+  assert.equal(calls, 1);
+  await initBloodEngine(null);
+  assert.deepEqual(actual, crowd.stepFused(agents, hazards));
+  assert.ok(actual.some((v, i) => i % 6 === 2 && v === 16));
+  assert.equal(actual.reduce((bits, v, i) => i % 6 === 5 ? bits | v : bits, 0), 31);
+});
+
+test('row-major Blood EDT matches an independent Euclidean oracle, including empty columns', async t => {
+  const { computeDistanceField2D } = await import('three-rattle/grid-nav');
+  await attachBlood(t);
+  const n = 53, cell = 1.25, blocked = new Uint8Array(n * n);
+  for (const sites of [[], [[0, 0], [n - 1, n - 1], [3, 19], [3, 33], [41, 2], [13, 27]]]) {
+    for (const [x, y] of sites) blocked[x + y * n] = 1;
+    const expected = Float32Array.from(blocked, (_, i) => sites.length ? cell * Math.sqrt(Math.min(...sites.map(
+      ([x, y]) => (x - i % n) ** 2 + (y - Math.floor(i / n)) ** 2))) : 10000);
+    assert.deepEqual(computeDistanceField2D(blocked, n, cell), expected);
+  }
+});
+
+test('Blood throughput probe: 25k QBVH, 50k cached cull, 128 meshes and resident kernels', async t => {
+  const bw = await attachBlood(t);
+  const { BloodParticleBuffer, BloodMatrixBatch } = await import('three-rattle/blood');
+  const { computeDistanceField2D } = await import('three-rattle/grid-nav');
+  const { Crowd2D } = await import('three-rattle/crowd2d');
+  // Report medians, not fragile machine-dependent pass/fail time thresholds.
+  function probe(label, fn) {
+    for (let i = 0; i < 3; i++) fn();
+    const samples = Array.from({ length: 7 }, () => { const start = performance.now(); fn(); return performance.now() - start; });
+    t.diagnostic(`${label}: ${samples.sort((a, b) => a - b)[3].toFixed(3)} ms`);
+  }
+  const scene = new RT.RattleSoaScene({ engine: bw, capacity: 50000 });
+  t.after(() => scene.dispose());
+  const p = new Float32Array(24), rays = new Float32Array(25000 * 6);
+  for (let i = 0; i < 25000; ++i) {
+    const x = i % 200 * 4, y = Math.floor(i / 200) * 4;
+    scene.setTransform(scene.spawn({ meshId: i % 128 }), x, y, 0);
+    rays.set([x, y, 10, 0, 0, -1], i * 6);
+  }
+  scene.updateAndCull(p);
+  assert.equal(scene.buildQbvh(), 25000);
+  const result = scene.raycastBatch(rays);
+  assert.equal(result.hitCount, 25000);
+  assert.ok(result.ids.every((id, i) => id === i));
+  probe('25k entities / 25k QBVH rays', () => scene.raycastBatch(rays, result.ids, result.distances));
+  for (let i = 25000; i < 50000; ++i) scene.setTransform(scene.spawn({ meshId: i % 128 }), i, 0, 0);
+  assert.equal(scene.updateAndCull(p), 50000);
+  probe('50k static / ungrouped', () => scene.updateAndCull(p));
+  scene.setMeshes(Array.from({ length: 128 }, () => ({ indexCount: 36 })));
+  probe('50k static / 128 meshes', () => scene.updateAndCull(p));
+  assert.equal(scene.commandsBytesView().length, 128 * 20);
+  const particles = new BloodParticleBuffer(50000), matrices = new BloodMatrixBatch(10000);
+  t.after(() => { particles.dispose(); matrices.dispose(); });
+  particles.life.fill(10); matrices.a.fill(1); matrices.b.fill(2);
+  probe('50k resident particles', () => particles.step(50000, 1 / 60, 0.99, 0, -9.8, 0));
+  probe('10k resident mat4', () => matrices.mul());
+  const map = Uint8Array.from({ length: 256 * 256 }, (_, i) => +(i % 37 === 0));
+  probe('256x256 EDT', () => computeDistanceField2D(map, 256, 1));
+  const crowd = new Crowd2D(), agents = mixedCrowd(1024);
+  for (const a of agents) { a.x *= 4; a.y *= 4; }
+  probe('1024 agents, 36-unit spacing', () => crowd.stepFused(agents));
+});
+
 test('Blood rig derives omitted inverse binds from rest-world matrices and retains them across poses', async t => {
   const bw = await attachBlood(t), compat = new WebAssembly.Instance(compiledCompat).exports;
   for (const parents of [[-1, 0, 1], [1, 2, -1]]) {
@@ -347,7 +618,10 @@ test('three-rattle 100% Blood-native upstream mode: zero threert_engine.wasm acr
   const indirectMesh = new RT.InstancedMesh(new RT.BoxGeometry(), new RT.MeshStandardMaterial(), 8);
   soa.bindIndirectMesh(indirectMesh);
   assert.equal(indirectMesh.count, 2);
-  assert.equal(indirectMesh.indirect.instances.byteLength, 192);
+  assert.equal(indirectMesh.indirect.stride, 80);
+  assert.equal(indirectMesh.indirect.instances.byteLength, 160);
+  assert.equal(indirectMesh.indirect.instances.buffer, bloodEngine.memory.buffer);
+  assert.equal(indirectMesh.indirect.instances.byteOffset, soa.instancesBytesView().byteOffset);
   assert.equal(soa.buildQbvh(), 3);
   const hit = soa.raycast([10, 5, 10], [0, 0, -1]);
   assert.equal(hit?.index, child);

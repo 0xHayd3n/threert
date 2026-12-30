@@ -1557,12 +1557,12 @@ export class InstancedMesh<G extends BufferGeometry = BufferGeometry, M extends 
   count: number;
   instanceMatrix: BufferAttribute<Float32Array>;
   instanceColor: BufferAttribute<Float32Array>;
-  indirect?: { instances: ArrayBufferView; commands: ArrayBufferView };
+  indirect?: { instances: ArrayBufferView; commands: ArrayBufferView; stride: 80 | 96 };
   setMatrixAt(index: number, matrix: Matrix4): void;
   setColorAt(index: number, color: Color): void;
   getMatrixAt(index: number, out: Matrix4): Matrix4;
-  /** 96 bytes per instance, 20 bytes per command. Refresh both views after WASM memory growth. */
-  setIndirect(instances: ArrayBufferView, commands: ArrayBufferView): this;
+  /** 80 (Blood) or 96 (default) bytes per instance, 20 bytes per command. Refresh views after WASM growth. */
+  setIndirect(instances: ArrayBufferView, commands: ArrayBufferView, stride?: 80 | 96): this;
 }
 export interface BatchedGeometryRange extends DrawRange {
   vertexStart: number; vertexCount: number; indexStart: number; indexCount: number;
@@ -3008,7 +3008,7 @@ export interface EngineExports extends EngineMemory {
 }
 export interface SoaRaycastHit { index: number; distance: number }
 export interface SoaRaycastBatchResult { hitCount: number; ids: Int32Array; distances: Float32Array | null }
-export interface SoaSceneOptions { capacity?: number; engine?: EngineExports }
+export interface SoaSceneOptions { capacity?: number; engine?: EngineExports | BloodEngineExports }
 export interface SoaSpawnOptions { parent?: number; meshId?: number; materialId?: number; radius?: number }
 export interface SoaMetaOptions {
   visible?: boolean; meshId?: number; materialId?: number; radius?: number;
@@ -3187,6 +3187,10 @@ export interface BloodEngineExports extends WasmMemoryExports {
   blood_clouds_generate_weather_2d(size: number, seed: number, coverageBias: number, anvilBias: number, outPtr: number, outLen: number): number;
   blood_sort_splats(xyzPtr: number, xyzLen: number, count: number, vx: number, vy: number, vz: number, vw: number, near: number, far: number,
     keysPtr: number, keysLen: number, tempPtr: number, tempLen: number, outOrderPtr: number, outOrderLen: number): number;
+  /** Returns the node count. Nodes have 28 words each; keys/order/temp each require boxCount words. */
+  blood_qbvh_build(boxesPtr: number, boxesLen: number, boxCount: number, nodesPtr: number, nodesLen: number, keysPtr: number, keysLen: number, orderPtr: number, orderLen: number, tempPtr: number, tempLen: number): number;
+  blood_qbvh_raycast_batch(nodesPtr: number, nodesLen: number, nodeCount: number, raysPtr: number, raysLen: number, rayCount: number, outIdsPtr: number, outIdsLen: number, outTsPtr: number, outTsLen: number): number;
+  blood_qbvh_query_box(nodesPtr: number, nodesLen: number, nodeCount: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, outPtr: number, outLen: number): number;
   blood_aabb_raycast_batch(boxesPtr: number, boxesLen: number, boxCount: number, raysPtr: number, raysLen: number, rayCount: number, outIdsPtr: number, outIdsLen: number, outTsPtr: number, outTsLen: number): number;
   blood_aabb_query_box(boxesPtr: number, boxesLen: number, boxCount: number, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, outPtr: number, outLen: number): number;
   blood_state_hash(worldTime: number, rngStatePtr: number, rngStateLen: number, playerCreditsPtr: number, playerCreditsLen: number,
@@ -3235,6 +3239,8 @@ export interface BloodEngineExports extends WasmMemoryExports {
   blood_trs_to_mat4_batch(trsPtr: number, trsLen: number, count: number, outPtr: number, outLen: number): number;
   blood_rig_update(parentsPtr: number, parentsLen: number, localsPtr: number, localsLen: number, invPtr: number, invLen: number, boneCount: number, outWorldPtr: number, outWorldLen: number, outSkinPtr: number, outSkinLen: number): number;
   blood_rig_pack_palette(skinPtr: number, skinLen: number, boneCount: number, mapPtr: number, mapLen: number, count: number, outPtr: number, outLen: number): number;
+  /** Reuses an unchanged full update's world matrices and seven-column boxes buffer (bounds plus world radii). */
+  blood_soa_cull_cached(alivePtr: number, aliveLen: number, visPtr: number, visLen: number, meshIdsPtr: number, meshIdsLen: number, colorsPtr: number, colorsLen: number, count: number, planesPtr: number, planesLen: number, meshesPtr: number, meshesLen: number, meshCount: number, worldPtr: number, worldLen: number, boxesPtr: number, boxesLen: number, outVisPtr: number, outVisLen: number, outInstPtr: number, outInstLen: number, outCmdsPtr: number, outCmdsLen: number, outCountsPtr: number, outCountsLen: number): number;
   blood_soa_update_and_cull(parentsPtr: number, parentsLen: number, alivePtr: number, aliveLen: number, visPtr: number, visLen: number, trsPtr: number, trsLen: number, radiiPtr: number, radiiLen: number, meshIdsPtr: number, meshIdsLen: number, matIdsPtr: number, matIdsLen: number, colorsPtr: number, colorsLen: number, count: number, planesPtr: number, planesLen: number, meshesPtr: number, meshesLen: number, meshCount: number, worldPtr: number, worldLen: number, boxesPtr: number, boxesLen: number, outVisPtr: number, outVisLen: number, outInstPtr: number, outInstLen: number, outCmdsPtr: number, outCmdsLen: number, outCountsPtr: number, outCountsLen: number): number;
   blood_softbody_step_xpbd(posPtr: number, posLen: number, prevPtr: number, prevLen: number, velPtr: number, velLen: number, invPtr: number, invLen: number, vertCount: number, edgeIdsPtr: number, edgeIdsLen: number, edgeRestPtr: number, edgeRestLen: number, edgeLamPtr: number, edgeLamLen: number, edgeTornPtr: number, edgeTornLen: number, edgeCount: number, tetIdsPtr: number, tetIdsLen: number, tetEdgesPtr: number, tetEdgesLen: number, tetRestPtr: number, tetRestLen: number, tetLamPtr: number, tetLamLen: number, tetTornPtr: number, tetTornLen: number, tetCount: number, sphPtr: number, sphLen: number, sphCount: number, paramsPtr: number, paramsLen: number): number;
   blood_nav_find_nearest(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, px: number, py: number, pz: number, outPtPtr: number, outPtLen: number): number;

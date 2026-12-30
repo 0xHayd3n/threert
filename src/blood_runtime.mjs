@@ -20,6 +20,96 @@ export async function ensureCompiledBloodModule(wasmUrl = undefined) {
   return getCompiledBloodModule();
 }
 
+// A resident slab belongs to the instance that allocated it, even if a later
+// initBloodEngine call switches backends. Reacquire borrowed views after growth.
+class ResidentSlab {
+  constructor(engine, kernel, capacity, width, columns) {
+    if (!engine?.[kernel] || !engine.memory || !engine.blood_alloc || !engine.blood_free) {
+      throw new Error(`Blood WASM ${kernel} is unavailable`);
+    }
+    const stride = Math.max(16, Math.ceil(capacity * width / 4) * 16);
+    const bytes = stride * columns;
+    if (!Number.isSafeInteger(capacity) || capacity < 0 || bytes > 0x7fffffff) {
+      throw new RangeError('Invalid Blood workspace capacity');
+    }
+    const ptr = engine.blood_alloc(bytes, 16) >>> 0;
+    if (!ptr) throw new Error(`Cannot allocate ${bytes} Blood workspace bytes`);
+    this._engine = engine;
+    this._ptr = ptr;
+    this._bytes = bytes;
+    this._stride = stride;
+    this._length = capacity * width;
+    this._views = [];
+    this._capacity = capacity;
+    new Uint8Array(engine.memory.buffer, ptr, bytes).fill(0);
+  }
+  get capacity() { return this._capacity; }
+  get isDisposed() { return !this._ptr; }
+  _column(i, Type = Float32Array) {
+    if (!this._ptr) throw new Error('Blood workspace is disposed');
+    const buffer = this._engine.memory.buffer;
+    if (this._views[i]?.buffer !== buffer) {
+      this._views[i] = new Type(buffer, this._ptr + i * this._stride, this._length);
+    }
+    return this._views[i];
+  }
+  _check(count) {
+    if (!this._ptr) throw new Error('Blood workspace is disposed');
+    if (!Number.isInteger(count) || count < 0 || count > this.capacity) throw new RangeError('Invalid Blood workspace count');
+  }
+  dispose() {
+    if (!this._ptr) return;
+    this._engine.blood_free(this._ptr, this._bytes);
+    this._ptr = 0;
+    this._views.length = 0;
+    this._engine = null;
+  }
+}
+
+/** Persistent particle columns. step returns the number of valid entries in alive. */
+export class BloodParticleBuffer extends ResidentSlab {
+  constructor(capacity, engine = bloodEngine) {
+    super(engine, 'blood_particle_step_soa', capacity, 1, 9);
+  }
+  get px() { return this._column(0); }
+  get py() { return this._column(1); }
+  get pz() { return this._column(2); }
+  get vx() { return this._column(3); }
+  get vy() { return this._column(4); }
+  get vz() { return this._column(5); }
+  get age() { return this._column(6); }
+  get life() { return this._column(7); }
+  get alive() { return this._column(8, Uint32Array); }
+  step(count, dt, dragMul, gx, gy, gz) {
+    this._check(count);
+    const p = this._ptr, s = this._stride;
+    const alive = this._engine.blood_particle_step_soa(
+      p, count, p + s, count, p + 2 * s, count, p + 3 * s, count,
+      p + 4 * s, count, p + 5 * s, count, p + 6 * s, count, p + 7 * s, count,
+      count, dt, dragMul, gx, gy, gz, p + 8 * s, count);
+    if (alive < 0) throw new Error('Blood particle step failed');
+    return alive;
+  }
+}
+
+/** Persistent column-major matrix arrays. mul returns a borrowed output view. */
+export class BloodMatrixBatch extends ResidentSlab {
+  constructor(capacity, engine = bloodEngine) {
+    super(engine, 'blood_mat4_mul_contig', capacity, 16, 3);
+  }
+  get a() { return this._column(0); }
+  get b() { return this._column(1); }
+  get out() { return this._column(2); }
+  mul(count = this.capacity) {
+    this._check(count);
+    const p = this._ptr, s = this._stride, len = count * 16;
+    if (this._engine.blood_mat4_mul_contig(p, len, p + s, len, count, p + 2 * s, len) !== count) {
+      throw new Error('Blood matrix multiplication failed');
+    }
+    return count === this.capacity ? this.out : this.out.subarray(0, len);
+  }
+}
+
 // Match particles.blood's f32_bits_to_f16_clamped, not DataUtils' ties-to-even
 // conversion. Reading raw words also preserves NaN sign and payload bits.
 function f32BitsToF16Clamped(bits) {
