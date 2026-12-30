@@ -35,9 +35,9 @@ cbuffer CullCB : register(b1) {
     float4 planes[6];
     float4 hiz_params; // x=hiz_w, y=hiz_h, z=hiz_mips, w=use_hiz (0 or 1)
     uint   max_meshes;
-    uint   pass_index; // 0 = Pass 1 (prev Hi-Z), 1 = Pass 2 (re-test occluded against curr Hi-Z)
-    uint   pad0;
-    uint   pad1;
+    uint   pass_static;            // bit0 = pass_index (0/1), bits[1..31] = static_instance_count
+    float  icon_cutoff_px;         // Phase 16: >0 culls small dynamic 3D entities below px diameter
+    float  icon_cutoff_max_radius; // Phase 16: max world bound_radius eligible for strategic icon cutoff
 };
 
 StructuredBuffer<InstanceData>   instances         : register(t0);
@@ -152,6 +152,21 @@ void cs_cull_indirect(uint3 gid : SV_DispatchThreadID) {
         }
     }
     if (!vis) return;
+
+    // Phase 16: Strategic-Zoom Icon Cutoff — skip 3D mesh submission for tiny distant dynamic units
+    // when their projected pixel diameter falls below `icon_cutoff_px` (rendered as GPU SDF icons in Pass 6c2).
+    const uint static_count = (pass_static >> 1u);
+    if (icon_cutoff_px > 0.5 && idx >= static_count && radius <= icon_cutoff_max_radius) {
+        float4 clip_c = mul_col(scene.unjittered_vp, float4(center, 1.0));
+        if (clip_c.w > 0.15) {
+            float proj_y = max(length(float3(scene.unjittered_vp.c0.y, scene.unjittered_vp.c1.y, scene.unjittered_vp.c2.y)), 0.25);
+            float vp_h = max(scene.viewport_params.w, scene.viewport_params.y);
+            float px_diam = (radius * proj_y * vp_h) / clip_c.w;
+            if (px_diam < icon_cutoff_px) {
+                return;
+            }
+        }
+    }
 
     // Conservative Hi-Z test against previous frame's depth pyramid using prev_unjittered_vp (if enabled)
     if (test_hiz_occluded(center, radius, true)) {

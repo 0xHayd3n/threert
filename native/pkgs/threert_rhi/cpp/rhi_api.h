@@ -34,7 +34,8 @@ extern "C" {
 #define TR_RHI_SURFACE_HWND  1u
 #define TR_RHI_SURFACE_DCOMP 2u
 
-// Scene renderer resource capacities (Phase 2 uncapped via SM 6.6 bindless + mega-buffers)
+// Scene renderer resource capacities (Phase 2 uncapped via SM 6.6 bindless + mega-buffers; Phase 15 65,536 instance scale)
+#define TR_RHI_MAX_INSTANCES         65536u
 #define TR_RHI_MAX_MESHES            16384u
 #define TR_RHI_MAX_BINDLESS_TEXTURES 16384u
 #define TR_RHI_BINDLESS_WHITE        0u
@@ -51,7 +52,7 @@ extern "C" {
 #define TR_RHI_PBR_BANK_NORMAL       1u
 #define TR_RHI_PBR_BANK_AUX          2u
 #define TR_RHI_MAX_LIGHTS            4096u
-#define TR_RHI_MAX_VFX               4096u
+#define TR_RHI_MAX_VFX               16384u
 #define TR_RHI_MAX_ALPHA_VERTS       131072u
 #define TR_RHI_MAX_STATIC_ALPHA_VERTS 262144u
 #define TR_RHI_MAX_LINE_VERTS        65536u
@@ -116,6 +117,9 @@ extern "C" {
 #define TR_RHI_PBR_FLAG_GLOSS_IN_NORM_A  131072u
 #define TR_RHI_PBR_FLAG_HULL_DETAIL      262144u
 #define TR_RHI_PBR_FLAG_SPECGLOW         524288u
+#define TR_RHI_PBR_FLAG_ALPHA_BLEND      1048576u
+#define TR_RHI_PBR_FLAG_ADDITIVE         2097152u
+#define TR_RHI_PBR_FLAG_TRIPLANAR_ORGANIC 4194304u
 
 // VFX primitive kinds in TrRhiVfxInstance.p1_kind[3]
 #define TR_RHI_VFX_BEAM          0u
@@ -160,6 +164,7 @@ extern "C" {
 #define TR_RHI_FEAT_RESTIR_GI      67108864u
 #define TR_RHI_FEAT_VOL_CLOUDS     134217728u
 #define TR_RHI_FEAT_PATHTRACE      268435456u
+#define TR_RHI_FEAT_GPU_BOLT_LIGHTS 536870912u
 
 // Phase 3 Upscaler Backend IDs
 #define TR_RHI_UPSCALER_OFF   0u
@@ -1092,10 +1097,16 @@ uint32_t tr_rhi_reflex_marker(uint64_t handle, uint32_t marker_kind);
 // Phase 4 Next-Gen Visuals ABI — DLSS RR/FG, RT Water, Reactive Foliage Stamps & Multi-Fluid
 // ============================================================================
 
-#define TR_RHI_FG_OFF    0u
-#define TR_RHI_FG_AUTO   1u
-#define TR_RHI_FG_DLSS_G 2u
-#define TR_RHI_FG_FSR3   3u
+#define TR_RHI_FG_OFF     0u
+#define TR_RHI_FG_AUTO    1u
+#define TR_RHI_FG_DLSS_G  2u
+#define TR_RHI_FG_FSR3    3u
+#define TR_RHI_FG_XESS_FG 4u
+
+#define TR_RHI_FG_PROXY_RAW        0u
+#define TR_RHI_FG_PROXY_STREAMLINE 1u
+#define TR_RHI_FG_PROXY_FSR3       2u
+#define TR_RHI_FG_PROXY_XESS_FG    3u
 
 #define TR_RHI_MAX_FOLIAGE_STAMPS 256u
 #define TR_RHI_MAX_SMOKE_DOMAINS  4u
@@ -1439,13 +1450,15 @@ uint32_t tr_rhi_split_mesh_by_plane(
 // ============================================================================
 // Phase 9: Native 2D Analytic SDF Vector UI Primitive Overlay Pass
 // ============================================================================
-#define TR_RHI_MAX_UI_PRIMS           8192u
+#define TR_RHI_MAX_UI_PRIMS           16384u
+#define TR_RHI_MAX_HOST_UI_PRIMS      4096u
 
 #define TR_RHI_UI_PRIM_ROUNDED_RECT   0u
 #define TR_RHI_UI_PRIM_BEVEL_RECT     1u
 #define TR_RHI_UI_PRIM_CAPSULE_LINE   2u
 #define TR_RHI_UI_PRIM_CIRCLE_RING    3u
 #define TR_RHI_UI_PRIM_GRADIENT_RECT  4u
+#define TR_RHI_UI_PRIM_SPARKLINE_COL  5u
 
 #define TR_RHI_UI_FLAG_TOP_HIGHLIGHT  (1u << 0)
 #define TR_RHI_UI_FLAG_SOFT_GLOW      (1u << 1)
@@ -1631,6 +1644,586 @@ uint32_t tr_rhi_set_gpu_skin_evals(
 uint32_t tr_rhi_clear_gpu_skin_assets(uint64_t handle);
 uint32_t tr_rhi_configure_phase12(uint64_t handle, const TrRhiPhase12Config *cfg);
 uint32_t tr_rhi_phase12_stats(uint64_t handle, TrRhiPhase12Stats *stats_out);
+
+// ============================================================================
+// Phase 14: Free-Running Async Presentation, GPU Pose Interpolation,
+//           GPU TLAS Build/Refit & GPU Bolt Point Lights
+// ============================================================================
+
+#define TR_RHI_MAX_POSE_INSTANCES  65536u
+#define TR_RHI_MAX_GPU_BOLT_LIGHTS 512u
+
+// Exact 64-byte compact TRS pose snapshot per dynamic instance (`@repr(C, nopad)`).
+typedef struct TrRhiPoseSample {
+    float    pos[3];        // 12B world position (Y-up)
+    uint32_t mesh_slot;     // 4B  resident mesh slot
+    float    quat[4];       // 16B unit rotation quaternion (x, y, z, w)
+    float    scale[3];      // 12B world scale (sx, sy, sz)
+    uint32_t flags_skin;    // 4B  packed mat_meta.w (skin_slot << 10 | tex_flags)
+    uint32_t color_rgba8;   // 4B  packed RGBA8 tint (r|g<<8|b<<16|a<<24)
+    float    emissive;      // 4B  emissive scalar
+    float    metallic;      // 4B  metallic override
+    float    roughness;     // 4B  roughness override
+} TrRhiPoseSample;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPoseSample) == 64u, "TrRhiPoseSample ABI size mismatch");
+
+// Optional per-free-frame camera override (e.g. direct high-Hz raw input camera delta).
+typedef struct TrRhiCameraOverride {
+    uint32_t active;             // 1 = override cached camera view_proj/inv_view_proj/cam_pos/frustum
+    uint32_t pad[3];
+    float    view_proj[16];      // Unjittered column-major view-projection matrix
+    float    inv_view_proj[16];  // Column-major inverse view-projection matrix
+    float    cam_pos[4];         // xyz = camera world pos, w = sun tint pack (0 = keep cached)
+    float    frustum_planes[24]; // 6 frustum planes (nx, ny, nz, d)
+} TrRhiCameraOverride;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiCameraOverride) == 256u, "TrRhiCameraOverride ABI size mismatch");
+
+// Exact 32-byte Phase 14 runtime configuration (`@repr(C, nopad)`).
+typedef struct TrRhiPhase14Config {
+    uint32_t free_run_enabled;        // 1 = allow AsyncRenderThread free-running presentation (default 1)
+    uint32_t gpu_interp_enabled;      // 1 = enable GPU TRS pose interpolation (`cs_interp_instances`, default 1)
+    uint32_t gpu_tlas_enabled;        // 1 = enable GPU TLAS descriptor build + PerformUpdate refit (default 1)
+    uint32_t gpu_bolt_lights_enabled; // 1 = emit clustered point lights from GPU VFX buffer (default 1)
+    uint32_t direct_bridge_enabled;   // 1 = Direct Flat Transform Bridge enabled (default 1)
+    uint32_t max_bolt_lights;         // Cap on GPU-emitted bolt point lights (default 512)
+    uint32_t tlas_refit_interval;     // Full TLAS rebuild cadence in frames (default 32)
+    uint32_t reserved;
+} TrRhiPhase14Config;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase14Config) == 32u, "TrRhiPhase14Config ABI size mismatch");
+
+// Exact 64-byte Phase 14 telemetry report (`@repr(C, nopad)`).
+typedef struct TrRhiPhase14Stats {
+    uint32_t free_run_active;
+    uint32_t free_run_frames;
+    uint32_t gpu_interp_active;
+    uint32_t gpu_interp_instances;
+    float    gpu_interp_alpha;
+    uint32_t gpu_tlas_active;
+    uint32_t gpu_tlas_refits;
+    uint32_t gpu_tlas_rebuilds;
+    uint32_t gpu_bolt_lights_active;
+    uint32_t gpu_bolt_lights_emitted;
+    uint32_t meta_cache_hits;
+    uint32_t gpu_indirect_resets;
+    uint32_t cpu_encode_us;
+    uint32_t direct_bridge_active;
+    uint32_t direct_bridge_instances;
+    uint32_t reserved;
+} TrRhiPhase14Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase14Stats) == 64u, "TrRhiPhase14Stats ABI size mismatch");
+
+uint32_t tr_rhi_configure_phase14(uint64_t handle, const TrRhiPhase14Config *cfg);
+uint32_t tr_rhi_phase14_stats(uint64_t handle, TrRhiPhase14Stats *stats_out);
+uint32_t tr_rhi_set_sim_pose_snapshots(
+    uint64_t handle,
+    const TrRhiPoseSample *prev_poses,
+    const TrRhiPoseSample *curr_poses,
+    size_t count,
+    const uint32_t *mesh_offsets,
+    const uint32_t *mesh_counts,
+    size_t bucket_count,
+    float sim_dt_sec
+);
+uint32_t tr_rhi_clear_sim_pose_snapshots(uint64_t handle);
+uint32_t tr_rhi_render_free_frame(
+    uint64_t handle,
+    float alpha,
+    float time_sec,
+    const TrRhiCameraOverride *cam_override,
+    TrRhiFrameStats *stats_out
+);
+
+// ============================================================================
+// Phase 15: 65,536-Instance Mega-Scale, Host-Owned Analytic Vector Overlay &
+//           Zero-Copy Direct-Feed Telemetry
+// ============================================================================
+
+// Exact 64-byte Phase 15 capacity & host overlay telemetry (`@repr(C, nopad)`).
+typedef struct TrRhiPhase15Stats {
+    uint32_t instance_cap;          // Active scene instance buffer capacity (up to TR_RHI_MAX_INSTANCES = 65536)
+    uint32_t max_pose_instances;    // GPU pose snapshot capacity (TR_RHI_MAX_POSE_INSTANCES = 65536)
+    uint32_t max_vfx;               // GPU VFX capacity (TR_RHI_MAX_VFX = 16384)
+    uint32_t max_ui_prims;          // Scene vector UI primitive capacity (TR_RHI_MAX_UI_PRIMS = 16384)
+    uint32_t max_host_ui_prims;     // Independent host overlay primitive capacity (TR_RHI_MAX_HOST_UI_PRIMS = 4096)
+    uint32_t host_ui_active;        // 1 = host vector overlay rendered this frame
+    uint32_t host_ui_prims_count;   // Active host vector primitives submitted
+    uint32_t host_ui_draw_calls;    // Draw calls spent on host vector overlay (0 or 1)
+    uint32_t direct_feed_frames;    // Cumulative host-driven direct-feed simulation frames
+    uint32_t direct_feed_poses;     // Most recent direct-feed pose snapshot count
+    uint32_t direct_feed_vfx;       // Most recent direct-feed VFX record count
+    uint32_t mega_scale_tlas_active;// 1 = mega-scale (>12k instances) TLAS distance-pruning profile active
+    uint32_t reserved[4];
+} TrRhiPhase15Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase15Stats) == 64u, "TrRhiPhase15Stats ABI size mismatch");
+
+// Upload independent host-owned 2D analytic SDF vector primitives rendered after scene UI primitives.
+// Always composited at full swapchain rate (including free-running presentation frames).
+uint32_t tr_rhi_set_host_ui_primitives(uint64_t handle, const TrRhiUiPrim *prims, uint32_t count);
+// Record a host-driven direct-feed simulation upload for telemetry.
+uint32_t tr_rhi_mark_direct_feed_frame(uint64_t handle, uint32_t pose_count, uint32_t vfx_count);
+// Query live Phase 15 capacity, host overlay, and direct-feed telemetry.
+uint32_t tr_rhi_phase15_stats(uint64_t handle, TrRhiPhase15Stats *stats_out);
+
+// ============================================================================
+// Phase 16: Anti-Hitch DX12 Core (64 MiB Placed Texture Heap Pool, <=1ms
+//           Deferred Release Graveyard, rdtsc Exclusive Hitch Profiler) &
+//           Persistent GPU Entity State SSBO (Zero-CPU HUD, Ground AO Plates
+//           & Strategic-Zoom Analytic SDF Icon Cutoff)
+// ============================================================================
+
+#define TR_RHI_MAX_ENTITY_HUD               16384u
+
+#define TR_RHI_ENTITY_HUD_ACTIVE            (1u << 0)
+#define TR_RHI_ENTITY_HUD_SELECTED          (1u << 1)
+#define TR_RHI_ENTITY_HUD_SHOW_BARS         (1u << 2)
+#define TR_RHI_ENTITY_HUD_SHOW_RING         (1u << 3)
+#define TR_RHI_ENTITY_HUD_SHOW_GROUND_AO    (1u << 4)
+#define TR_RHI_ENTITY_HUD_ALLOW_ICON_CUTOFF (1u << 5)
+#define TR_RHI_ENTITY_HUD_DAMAGED           (1u << 6)
+
+#define TR_RHI_ENTITY_ICON_CHEVRON          0u
+#define TR_RHI_ENTITY_ICON_DIAMOND          1u
+#define TR_RHI_ENTITY_ICON_SQUARE           2u
+#define TR_RHI_ENTITY_ICON_TRIANGLE         3u
+#define TR_RHI_ENTITY_ICON_HEX              4u
+
+// Exact 64-byte persistent GPU entity overlay state (`@repr(C, nopad)`).
+// Synced via dirty-span ring updates (0 B/frame when idle) and projected on GPU.
+typedef struct TrRhiEntityHudState {
+    float    pos[3];         // World position (Y-up)
+    float    radius;         // Bounding sphere radius
+    float    vel[3];         // World velocity for smooth free-frame extrapolation
+    float    bar_height_off; // Vertical offset above `pos.y` for overhead bar anchor
+    float    hp_frac;        // [0..1] hull / health fraction
+    float    shield_frac;    // <0 = no shield bar, [0..1] shield fraction
+    uint32_t color_rgba;     // Packed RGBA8 tint (r | g<<8 | b<<16 | a<<24)
+    uint32_t flags;          // TR_RHI_ENTITY_HUD_* | (rank_pips << 8) | (icon_shape << 12)
+    float    ao_alpha;       // Contact ground AO plate opacity [0..1]
+    float    icon_scale;     // Strategic-zoom icon scale multiplier (default 1.0)
+    float    sim_time_base;  // Simulation timestamp (sec) when `pos` was sampled
+    uint32_t entity_id;      // Stable caller-assigned entity ID (>0)
+} TrRhiEntityHudState;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiEntityHudState) == 64u, "TrRhiEntityHudState ABI size mismatch");
+
+// Exact 48-byte Phase 16 runtime configuration (`@repr(C, nopad)`).
+typedef struct TrRhiPhase16Config {
+    uint32_t placed_tex_pool_enabled;    // 1 = 64 MiB ID3D12Heap placed texture pool (default 1)
+    uint32_t deferred_release_budget_us; // CPU budget/frame for graveyard frees (default 1000 us)
+    uint32_t hitch_profiler_enabled;     // 1 = rdtsc exclusive hitch-bucket profiler (default 1)
+    uint32_t hitch_log_stderr;           // 1 = log frames exceeding hitch_threshold_ms to stderr (default 0)
+    float    hitch_threshold_ms;         // Threshold for hitch stderr logging (default 16.0 ms)
+    uint32_t entity_hud_enabled;         // 1 = GPU-projected entity HUD SSBO pass (default 1)
+    uint32_t ground_ao_enabled;          // 1 = GPU world-space contact ground AO plates (default 1)
+    float    ground_ao_strength;         // Global ground AO opacity multiplier [0..1] (default 0.85)
+    float    icon_cutoff_px;             // >0: strategic-zoom icon cutoff diameter in px (default 0 = off)
+    float    icon_cutoff_max_radius;     // Max entity bound_radius eligible for 3D icon cull (default 18.0)
+    uint32_t reserved[2];
+} TrRhiPhase16Config;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase16Config) == 48u, "TrRhiPhase16Config ABI size mismatch");
+
+// Exact 128-byte Phase 16 live telemetry (`@repr(C, nopad)`).
+typedef struct TrRhiPhase16Stats {
+    uint32_t placed_tex_pool_active;
+    uint32_t placed_tex_heaps;
+    uint32_t placed_tex_live_allocs;
+    uint32_t placed_tex_total_allocs;
+    uint32_t placed_tex_total_frees;
+    uint32_t placed_tex_fallbacks;
+    uint32_t placed_tex_used_mb;
+    uint32_t placed_tex_cap_mb;
+    uint32_t deferred_pending;
+    uint32_t deferred_total_queued;
+    uint32_t deferred_total_freed;
+    uint32_t deferred_budget_deferrals;
+    uint32_t wait_for_idle_avoided;
+    uint32_t hitch_profiler_active;
+    uint32_t hitch_frames_over_16ms;
+    uint32_t hitch_frames_over_25ms;
+    uint32_t hitch_worst_frame_us;
+    uint32_t hitch_worst_bucket;
+    uint32_t hitch_last_frame_us;
+    uint32_t hitch_last_submit_us;
+    uint32_t hitch_last_present_us;
+    uint32_t hitch_last_deferred_free_us;
+    uint32_t entity_hud_active;
+    uint32_t entity_hud_active_count;
+    uint32_t entity_hud_high_water;
+    uint32_t entity_hud_dirty_spans;
+    uint32_t entity_hud_dirty_elems;
+    uint32_t entity_hud_draw_calls;
+    uint32_t ground_ao_draw_calls;
+    uint32_t icon_cutoff_active;
+    float    icon_cutoff_px;
+    uint32_t reserved0;
+} TrRhiPhase16Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase16Stats) == 128u, "TrRhiPhase16Stats ABI size mismatch");
+
+uint32_t tr_rhi_configure_phase16(uint64_t handle, const TrRhiPhase16Config *cfg);
+uint32_t tr_rhi_phase16_stats(uint64_t handle, TrRhiPhase16Stats *stats_out);
+uint32_t tr_rhi_upsert_entity_hud_batch(uint64_t handle, const TrRhiEntityHudState *items, uint32_t count);
+uint32_t tr_rhi_remove_entity_hud_batch(uint64_t handle, const uint32_t *entity_ids, uint32_t count);
+uint32_t tr_rhi_clear_entity_hud(uint64_t handle);
+uint32_t tr_rhi_set_entity_hud_safe_rects(
+    uint64_t handle,
+    float top_left_x,
+    float top_left_y,
+    float bot_right_x,
+    float bot_right_y,
+    float cur_time_sec
+);
+
+// ============================================================================
+// Phase 17: Real Native Frame Generation (DLSS-G / MFG, FSR 3.1/4 FI, XeSS-FG / XeLL)
+//           & HUD-Less / UI Surface Split + OptiScaler / MFG-Unlocker Interop
+// ============================================================================
+
+// Exact 32-byte Phase 17 Frame Generation configuration (`@repr(C, nopad)`).
+typedef struct TrRhiPhase17Config {
+    uint32_t fg_mode;             // TR_RHI_FG_* (0=Off, 1=Auto, 2=DLSS-G, 3=FSR3, 4=XeSS-FG)
+    uint32_t fg_multiplier;       // 0 = auto (2x), or 2..4 (clamped to hardware/backend max)
+    uint32_t hudless_ui_split;    // 1 = separate HUD-less color + transparent UI overlay (zero HUD ghosting)
+    uint32_t allow_async_fg;      // 1 = enable async compute frame interpolation where supported
+    uint32_t auto_hwnd_swapchain; // 1 = host auto-switches to TR_RHI_SURFACE_HWND while FG is enabled
+    uint32_t allow_tearing;       // 1 = allow DXGI_PRESENT_ALLOW_TEARING on HWND when vsync=0
+    uint32_t reserved[2];
+} TrRhiPhase17Config;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase17Config) == 32u, "TrRhiPhase17Config ABI size mismatch");
+
+// Exact 112-byte Phase 17 Frame Generation telemetry (`@repr(C, nopad)`).
+typedef struct TrRhiPhase17Stats {
+    uint32_t fg_supported_mask;        // bit0=DLSS-G, bit1=FSR3-FI, bit2=XeSS-FG
+    uint32_t fg_active_backend;        // 0=off, 1=DLSS-G, 2=FSR3-FI, 3=XeSS-FG
+    uint32_t fg_requested_mode;        // TR_RHI_FG_*
+    uint32_t fg_multiplier;            // Active total frame multiplier (1..4)
+    uint32_t fg_max_multiplier;        // Max supported multiplier for active backend (1..6)
+    uint32_t surface_mode;             // TR_RHI_SURFACE_* (0=none, 1=HWND, 2=DComp)
+    uint32_t swapchain_proxy_kind;     // TR_RHI_FG_PROXY_* (0=raw, 1=SL, 2=FSR3, 3=XeSS-FG)
+    uint32_t hudless_ui_split_active;  // 1 when HUD-less color + UI texture split ran on latest frame
+    uint32_t xell_active;              // 1 when Intel XeLL low-latency sleep/markers are active
+    uint32_t reflex_active;            // 1 when NVIDIA Reflex/PCL low-latency markers are active
+    uint32_t optiscaler_detected;      // 1 when external OptiScaler/dxgi interop proxy is detected
+    uint32_t mfg_unlocker_detected;    // 1 when MFG-Unlocker / >2x DLSS-G override is detected
+    uint32_t fg_last_status;           // 0 = ok, otherwise last vendor FG status code
+    uint32_t fg_ui_pixels_drawn;       // Non-zero when Pass 6b/6c2/6c wrote into isolated fg_ui_tex
+    uint64_t fg_real_frames;           // Real rendered frames presented through HWND/FG swapchain
+    uint64_t fg_generated_frames;      // Total interpolated frames generated by FG backend
+    uint64_t fg_total_presented_frames;// Total frames presented (real + generated)
+    uint64_t reserved[4];
+} TrRhiPhase17Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase17Stats) == 112u, "TrRhiPhase17Stats ABI size mismatch");
+
+uint32_t tr_rhi_configure_phase17(uint64_t handle, const TrRhiPhase17Config *cfg);
+uint32_t tr_rhi_phase17_stats(uint64_t handle, TrRhiPhase17Stats *stats_out);
+uint32_t tr_rhi_set_surface_mode(uint64_t handle, uint32_t surface_mode, uint32_t vsync);
+uint32_t tr_rhi_copy_fg_surface_rgba8(
+    uint64_t handle,
+    uint32_t which_surface, // 0 = HUD-less color, 1 = isolated UI overlay
+    uint8_t *rgba_out,
+    size_t rgba_len
+);
+
+// ============================================================================
+// Phase 20: GPU Compute Mipmap + BC7 Auto-Transcoder & Async Readback for
+//           DirectStorage GDeflate Disk Caching (4x VRAM reduction on RGBA8)
+// ============================================================================
+
+// Exact 32-byte Phase 20 GPU Compute BC7 configuration (`@repr(C, nopad)`).
+typedef struct TrRhiPhase20Config {
+    uint32_t auto_bc7_enabled;       // 1 = GPU-compute encode eligible RGBA8 uploads to BC7 (default 1)
+    uint32_t auto_bc7_min_dim;       // Minimum width & height to auto-BC7 (default 128, must be multiple of 4)
+    uint32_t bc7_try_mode5;          // 1 = evaluate BC7 Mode 5 channel rotations alongside Mode 6 (default 1)
+    uint32_t bc7_gdeflate_readback;  // 1 = async fence-polled readback for DirectStorage GDeflate cache (default 1)
+    uint32_t reserved[4];
+} TrRhiPhase20Config;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase20Config) == 32u, "TrRhiPhase20Config ABI size mismatch");
+
+// Exact 80-byte Phase 20 GPU Compute BC7 telemetry (`@repr(C, nopad)`).
+typedef struct TrRhiPhase20Stats {
+    uint32_t bc7_encoder_ready;
+    uint32_t auto_bc7_enabled;
+    uint32_t bc7_gpu_encoded_count;
+    uint32_t bc7_gdeflate_warm_hits;
+    uint32_t bc7_readbacks_completed;
+    uint32_t bc7_readbacks_pending;
+    uint64_t bc7_gpu_encode_us_total;
+    uint64_t bc7_vram_saved_bytes;
+    uint64_t bc7_total_vram_bytes;
+    uint64_t rgba_fallback_count;
+    uint64_t reserved[3];
+} TrRhiPhase20Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase20Stats) == 80u, "TrRhiPhase20Stats ABI size mismatch");
+
+// Exact 32-byte async BC7 readback metadata (`@repr(C, nopad)`).
+typedef struct TrRhiBc7ReadbackMeta {
+    uint64_t tex_hash;
+    uint32_t format_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t mip_count;
+    uint32_t byte_size;
+    uint32_t reserved0;
+} TrRhiBc7ReadbackMeta;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiBc7ReadbackMeta) == 32u, "TrRhiBc7ReadbackMeta ABI size mismatch");
+
+uint32_t tr_rhi_configure_phase20(uint64_t handle, const TrRhiPhase20Config *cfg);
+uint32_t tr_rhi_phase20_stats(uint64_t handle, TrRhiPhase20Stats *stats_out);
+uint32_t tr_rhi_upload_rgba_as_bc7_bindless(
+    uint64_t handle,
+    uint32_t width,
+    uint32_t height,
+    uint32_t is_srgb,
+    uint32_t gen_mips,
+    uint64_t tex_hash,
+    const uint8_t *rgba,
+    size_t rgba_len
+);
+uint32_t tr_rhi_poll_bc7_readback(
+    uint64_t handle,
+    TrRhiBc7ReadbackMeta *meta_out,
+    uint8_t *dst_out,
+    size_t dst_cap
+);
+void tr_rhi_note_bc7_gdeflate_hit(uint64_t handle, uint32_t width, uint32_t height, uint32_t mip_count);
+
+// ============================================================================
+// Phase 21: GPU Compute Two-Bone Skeletal IK (`cs_skin_pose`), GPU Compute SDF
+//           Surface Nets Organic Mesh Generator & Triplanar Organic Relief
+// ============================================================================
+
+#define TR_RHI_MAX_SKIN_IK_CHAINS       2048u
+#define TR_RHI_SKIN_IK_FLAG_ACTIVE      (1u << 0)
+#define TR_RHI_SKIN_IK_FLAG_CRATER_TEX  (1u << 1)
+#define TR_RHI_SKIN_IK_FLAG_ANKLE_SLOPE (1u << 2)
+#define TR_RHI_SKIN_IK_FLAG_Y_UP        (1u << 3)
+
+// Exact 80-byte per-leg GPU analytic 2-bone IK chain (`@repr(C, nopad)`).
+typedef struct TrRhiSkinIkChain {
+    uint32_t skin_slot;          // Target skeleton slot [0..TR_RHI_MAX_SKIN_SLOTS-1]
+    uint32_t pelvis_bone;        // Pelvis/root bone index (0xFFFFFFFF = none)
+    uint32_t hip_bone;           // Upper leg bone index
+    uint32_t knee_bone;          // Lower leg / shin bone index
+    uint32_t ankle_bone;         // Foot / ankle bone index
+    uint32_t flags;              // TR_RHI_SKIN_IK_FLAG_*
+    float    weight;             // Blend weight [0..1]
+    float    pelvis_drop;        // Vertical pelvis offset along model up axis (<= 0 drops)
+    float    target_model[3];    // Desired foot target position in model local space
+    float    max_reach_frac;     // Max leg extension ratio (default 0.996)
+    float    pole_model[3];      // Knee bend pole hint in model local space
+    float    ankle_slope_pitch;  // Foot pad pitch alignment (radians)
+    float    foot_world_xz[2];   // Foot world XZ (Y-up) for live GPU crater displacement lookup
+    float    ankle_slope_roll;   // Foot pad roll alignment (radians)
+    float    crater_scale;       // Multiplier for GPU crater map vertical displacement (0 = off)
+} TrRhiSkinIkChain;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiSkinIkChain) == 80u, "TrRhiSkinIkChain ABI size mismatch");
+
+// GPU Compute SDF + Surface Nets organic geometry primitives & operators
+#define TR_RHI_SDF_MAX_PRIMS            256u
+#define TR_RHI_SDF_MAX_BONES            64u
+
+#define TR_RHI_SDF_PRIM_SPHERE          0u
+#define TR_RHI_SDF_PRIM_CAPSULE         1u
+#define TR_RHI_SDF_PRIM_ELLIPSOID       2u
+#define TR_RHI_SDF_PRIM_ROUND_BOX       3u
+#define TR_RHI_SDF_PRIM_TORUS           4u
+
+#define TR_RHI_SDF_OP_UNION             0u
+#define TR_RHI_SDF_OP_SMOOTH_UNION      1u
+#define TR_RHI_SDF_OP_SUBTRACT          2u
+#define TR_RHI_SDF_OP_SMOOTH_SUBTRACT   3u
+#define TR_RHI_SDF_OP_INTERSECT         4u
+
+#define TR_RHI_SDF_FLAG_SKINNED         (1u << 0)
+#define TR_RHI_SDF_FLAG_TRIPLANAR       (1u << 1)
+#define TR_RHI_SDF_FLAG_UPLOAD_MESH     (1u << 2)
+
+// Exact 64-byte analytic SDF primitive descriptor (`@repr(C, nopad)`).
+typedef struct TrRhiSdfPrim {
+    uint32_t kind;        // TR_RHI_SDF_PRIM_*
+    uint32_t op;          // TR_RHI_SDF_OP_*
+    uint32_t bone_index;  // Hint bone index for organic weighting
+    float    smooth_k;    // Polynomial smooth-min / smooth-max blend radius
+    float    p0[4];       // Center (or capsule endpoint A) + w=radius / major radius
+    float    p1[4];       // Capsule endpoint B / ellipsoid radii / box half-extents + w=corner/minor radius
+    float    color[4];    // Linear RGB tint + w=roughness hint
+} TrRhiSdfPrim;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiSdfPrim) == 64u, "TrRhiSdfPrim ABI size mismatch");
+
+// Exact 48-byte bone capsule descriptor for automatic 4-bone GPU skin weight baking (`@repr(C, nopad)`).
+typedef struct TrRhiSdfBoneCapsule {
+    float    a[3];        // Capsule segment start (model space)
+    uint32_t bone_index;  // Target skeleton bone index [0..127]
+    float    b[3];        // Capsule segment end (model space)
+    float    radius;      // Influence falloff radius
+    float    falloff;     // Sharpness exponent (default 2.0)
+    uint32_t reserved[3];
+} TrRhiSdfBoneCapsule;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiSdfBoneCapsule) == 48u, "TrRhiSdfBoneCapsule ABI size mismatch");
+
+// Exact 64-byte GPU SDF + Surface Nets generation request (`@repr(C, nopad)`).
+typedef struct TrRhiSdfGenRequest {
+    uint32_t dst_mesh_slot;  // Target mesh slot [1..TR_RHI_MAX_MESHES-1] when UPLOAD_MESH is set
+    uint32_t skin_slot;      // Target skin palette slot when SKINNED is set
+    uint32_t grid_dim;       // Voxel grid resolution along each axis (32, 48, 64, 96, or 128)
+    uint32_t prim_count;     // Number of TrRhiSdfPrim entries (1..TR_RHI_SDF_MAX_PRIMS)
+    uint32_t bone_count;     // Number of TrRhiSdfBoneCapsule entries (0..TR_RHI_SDF_MAX_BONES)
+    uint32_t flags;          // TR_RHI_SDF_FLAG_*
+    float    bounds_min[3];  // Domain min XYZ in model space
+    float    noise_amp;      // 3D organic FBM surface displacement amplitude (0 = smooth)
+    float    bounds_max[3];  // Domain max XYZ in model space
+    float    noise_freq;     // 3D organic FBM frequency
+    uint32_t seed;           // Deterministic noise seed
+    float    metallic;       // Material metallic default when uploading
+} TrRhiSdfGenRequest;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiSdfGenRequest) == 64u, "TrRhiSdfGenRequest ABI size mismatch");
+
+// Exact 48-byte GPU SDF + Surface Nets generation result (`@repr(C, nopad)`).
+typedef struct TrRhiSdfGenResult {
+    uint32_t vertex_count;
+    uint32_t index_count;
+    uint32_t triangle_count;
+    uint32_t grid_dim;
+    uint32_t gpu_us;
+    uint32_t total_us;
+    uint32_t skinned;
+    uint32_t watertight_ok;
+    float    bound_radius;
+    uint32_t status;
+    uint32_t reserved[2];
+} TrRhiSdfGenResult;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiSdfGenResult) == 48u, "TrRhiSdfGenResult ABI size mismatch");
+
+// Exact 32-byte Phase 21 configuration (`@repr(C, nopad)`).
+typedef struct TrRhiPhase21Config {
+    uint32_t gpu_ik_enabled;            // 1 = apply analytic 2-bone IK inside cs_skin_pose (default 1)
+    uint32_t gpu_ik_crater_sample;      // 1 = sample live GPU crater displacement map in cs_skin_pose (default 1)
+    uint32_t sdf_enabled;               // 1 = enable GPU Compute SDF + Surface Nets generator (default 1)
+    uint32_t triplanar_organic_enabled; // 1 = enable triplanar organic micro-relief flag in PBR shading (default 1)
+    uint32_t reserved[4];
+} TrRhiPhase21Config;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase21Config) == 32u, "TrRhiPhase21Config ABI size mismatch");
+
+// Exact 80-byte Phase 21 telemetry (`@repr(C, nopad)`).
+typedef struct TrRhiPhase21Stats {
+    uint32_t gpu_ik_active;
+    uint32_t gpu_ik_chains_submitted;
+    uint32_t gpu_ik_slots_solved;
+    uint32_t gpu_ik_pass_us;
+    uint32_t sdf_ready;
+    uint32_t sdf_meshes_generated;
+    uint32_t sdf_last_verts;
+    uint32_t sdf_last_tris;
+    uint32_t sdf_last_gpu_us;
+    uint32_t sdf_last_grid_dim;
+    uint64_t sdf_total_gpu_us;
+    uint32_t triplanar_meshes_active;
+    uint32_t reserved[7];
+} TrRhiPhase21Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase21Stats) == 80u, "TrRhiPhase21Stats ABI size mismatch");
+
+uint32_t tr_rhi_configure_phase21(uint64_t handle, const TrRhiPhase21Config *cfg);
+uint32_t tr_rhi_phase21_stats(uint64_t handle, TrRhiPhase21Stats *stats_out);
+uint32_t tr_rhi_set_gpu_skin_ik_chains(
+    uint64_t handle,
+    const TrRhiSkinIkChain *chains,
+    uint32_t count
+);
+uint32_t tr_rhi_generate_sdf_mesh(
+    uint64_t handle,
+    const TrRhiSdfGenRequest *req,
+    const TrRhiSdfPrim *prims,
+    const TrRhiSdfBoneCapsule *bones,
+    TrRhiSdfGenResult *result_out
+);
+
+// ============================================================================
+// Phase 23 — GPU Virtual Terrain Clipmap, True Refractive Water & GPU Compute Flora
+// (Strictly game-agnostic engine primitives; dual-compiled DXIL + Vulkan 1.3 SPIR-V)
+// ============================================================================
+
+#define TR_RHI_GPU_FLORA_MAX_LAYERS    8u
+#define TR_RHI_GPU_FLORA_LAYER_CAP     4096u
+#define TR_RHI_GPU_FLORA_MAX_INSTANCES 32768u
+
+#define TR_RHI_FLORA_FLAG_ACTIVE       (1u << 0)
+#define TR_RHI_FLORA_FLAG_IS_PLANT     (1u << 1)
+#define TR_RHI_FLORA_FLAG_ALIGN_SLOPE  (1u << 2)
+#define TR_RHI_FLORA_FLAG_ZUP_MESH     (1u << 3)
+
+// Exact 32-byte Phase 23 feature configuration (`@repr(C, nopad)`).
+typedef struct TrRhiPhase23Config {
+    uint32_t vt_enabled;            // 1 = enable 2-level GPU Virtual Terrain Clipmap cache (default 1)
+    uint32_t water_refract_enabled; // 1 = enable true depth-refraction water & lava shoreline glow (default 1)
+    uint32_t gpu_flora_enabled;     // 1 = enable GPU Compute procedural flora/clutter scatter (default 1)
+    uint32_t skirt_blend_enabled;   // 1 = enable clipmap ground-skirt contact blending on structures/rocks (default 1)
+    uint32_t reserved[4];
+} TrRhiPhase23Config;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase23Config) == 32u, "TrRhiPhase23Config ABI size mismatch");
+
+// Exact 64-byte Phase 23 telemetry (`@repr(C, nopad)`).
+typedef struct TrRhiPhase23Stats {
+    uint32_t vt_active;
+    uint32_t vt_bakes_total;
+    uint32_t vt_last_bake_us;
+    uint32_t water_refract_active;
+    uint32_t gpu_flora_active;
+    uint32_t gpu_flora_layers;
+    uint32_t gpu_flora_pass_us;
+    uint32_t gpu_flora_instances;
+    uint32_t reserved[8];
+} TrRhiPhase23Stats;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiPhase23Stats) == 64u, "TrRhiPhase23Stats ABI size mismatch");
+
+// Exact 80-byte GPU Compute procedural surface-scatter layer descriptor (`@repr(C, nopad)`).
+typedef struct TrRhiGpuFloraLayer {
+    uint32_t mesh_slot;     // Uploaded PBR mesh slot [1..TR_RHI_MAX_MESHES-1]
+    uint32_t mask_channel;  // 0=R, 1=G, 2=B, 3=always-allow
+    uint32_t seed;          // Deterministic scatter seed
+    uint32_t flags;         // TR_RHI_FLORA_FLAG_*
+    float    spacing;       // World-space grid cell spacing
+    float    density;       // Acceptance probability [0..1]
+    float    min_grade;     // Min surface slope sin(theta) [0..1]
+    float    max_grade;     // Max surface slope sin(theta) [0..1]
+    float    scale_min;     // Min instance scale
+    float    scale_max;     // Max instance scale
+    float    width_gain;    // Horizontal XZ scale multiplier
+    float    max_dist;      // Max scatter radius from camera focus
+    float    base_rgb[3];   // Linear base species albedo tint
+    float    tint_mix;      // Blend weight toward local ground albedo [0..1]
+    float    water_level;   // Reject placements below water_level + water_margin
+    float    water_margin;  // Vertical margin above water_level
+    float    min_dist;      // Optional inner cutout radius (0 = none)
+    float    mask_threshold;// Minimum suitability mask value [0..1]
+} TrRhiGpuFloraLayer;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiGpuFloraLayer) == 80u, "TrRhiGpuFloraLayer ABI size mismatch");
+
+// Exact 48-byte GPU Compute procedural surface-scatter configuration header (`@repr(C, nopad)`).
+typedef struct TrRhiGpuFloraConfig {
+    uint32_t enabled;              // 0 = off / instant rollback, 1 = active
+    uint32_t layer_count;          // [0..TR_RHI_GPU_FLORA_MAX_LAYERS]
+    uint32_t mask_w;               // Suitability mask width (0 = no mask)
+    uint32_t mask_h;               // Suitability mask height
+    float    world_min_x;          // Suitability mask world min X
+    float    world_min_z;          // Suitability mask world min Z (Y-up)
+    float    world_span;           // Suitability mask world span
+    float    global_density_scale; // Quality-tier multiplier [0.25..1.5]
+    float    water_level;          // Global water level Y (-1e9 = no water)
+    float    reserved[3];
+} TrRhiGpuFloraConfig;
+TR_RHI_STATIC_ASSERT(sizeof(TrRhiGpuFloraConfig) == 48u, "TrRhiGpuFloraConfig ABI size mismatch");
+
+uint32_t tr_rhi_configure_phase23(uint64_t handle, const TrRhiPhase23Config *cfg);
+uint32_t tr_rhi_phase23_stats(uint64_t handle, TrRhiPhase23Stats *stats_out);
+uint32_t tr_rhi_set_gpu_flora(
+    uint64_t handle,
+    const TrRhiGpuFloraConfig *cfg,
+    const TrRhiGpuFloraLayer *layers
+);
+uint32_t tr_rhi_upload_gpu_flora_mask(
+    uint64_t handle,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *rgba8
+);
 
 #ifdef __cplusplus
 }

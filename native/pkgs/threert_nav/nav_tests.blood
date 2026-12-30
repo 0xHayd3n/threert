@@ -140,3 +140,99 @@ test "promoted kinematic Space A* and RVO2 ORCA / Land Crowd solver steer cleanl
     let lc_out: Vec<f32> = [0.0f32; 12].to_vec()
     assert land_crowd_step_impl(lc_agents.view_of(), 2u32, lc_haz.view_of(), 1u32, lc_params.view_of(), mut lc_out.slice_mut(0u64, 12u64)) == 2i32
 }
+
+test "HRVO asymmetric passing breaks head-on collision symmetry" {
+    let a: [f64; 8] = [0.0, 0.0, 10.0, 0.0, 10.0, 0.0, 4.0, 12.0]
+    let nb: [f64; 6] = [18.0, 0.0, -10.0, 0.0, 4.0, 0.0]
+    let out: [f64; 5] = [0.0; 5]
+    let side = hrvo_compute_velocity(a, nb, 1u32, 2.5, 0.5, mut out)
+    assert hrvo_has_head_on_symmetry(0.0, 0.0, 10.0, 0.0, nb, 1u32)
+    assert side != HRVO_SIDE_CLEAR
+    assert out[2u64] == 1.0 && std.f64.abs(out[1u64]) > 0.25
+}
+
+test "WHCA* windowed space-time solver routes around reserved corridor vertex" {
+    let w: u32 = 4u32
+    let pass: [u8; 81] = [1u8; 81]
+    // Reserve cell immediately right of center (5, 4) at dt = 1
+    let rv: [i32; 3] = [5i32, 4i32, 1i32]
+    let re: [i32; 5] = [0i32; 5]
+    let traj: [i32; 40] = [0i32; 40]
+    let meta: [i32; 3] = [0i32; 3]
+    let n = whca_plan_windowed_path(3i32, 0i32, w, 256u32, pass, rv, 1u32, re, 0u32, mut traj, mut meta)
+    assert n >= 2u32 && meta[0u64] >= 2i32 && meta[2u64] == 1i32
+    // Step at dt=1 must not occupy reserved (1, 0) relative cell
+    assert !(traj[4u64] == 1i32 && traj[5u64] == 0i32)
+}
+
+test "LaCAM multi-step bottleneck solver swaps two opposing agents cleanly" {
+    // 5x3 grid with central 1-cell bottleneck + passing bay at (2, 0)
+    let pass: [u8; 15] = [
+        0u8, 0u8, 1u8, 0u8, 0u8,
+        1u8, 1u8, 1u8, 1u8, 1u8,
+        0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let sx: [i32; 2] = [0i32, 4i32]
+    let sy: [i32; 2] = [1i32, 1i32]
+    let gx: [i32; 2] = [4i32, 0i32]
+    let gy: [i32; 2] = [1i32, 1i32]
+    let prio: [f64; 2] = [1.0, 0.5]
+    let steps: [i32; 64] = [0i32; 64]
+    let meta: [i32; 4] = [0i32; 4]
+    let len = lacam_solve_bottleneck(2u32, 5i32, 3i32, 512u32, 14u32, sx, sy, gx, gy, prio, pass, mut steps, mut meta)
+    assert len >= 2u32 && meta[0u64] == 1i32
+}
+
+test "QTPFS adaptive quad-tree compresses uniform space, repairs localized breaches & flags dirty routes" {
+    let bits: [i32; 1024] = [0i32; 1024]
+    let y: i32 = 4i32
+    while y < 28i32 {
+        bits[(y * 32i32 + 16i32).to_u64()] = 4i32
+        y = y + 1i32
+    }
+    let node_xywh: [i32; 4096] = [0i32; 4096]
+    let node_ch: [i32; 4096] = [-1i32; 4096]
+    let cell_to_leaf: [i32; 1024] = [-1i32; 1024]
+    let meta: [i32; 4] = [0i32; 4]
+    let nc = qtpfs_build_tree(32u32, 1i32, 1u32, bits, mut node_xywh, mut node_ch, mut cell_to_leaf, mut meta)
+    assert nc > 0u32 && meta[1u64] < 160i32 && meta[2u64] > 0i32 && meta[3u64] > 0i32
+
+    let sg: [f64; 1024] = [0.0f64; 1024]
+    let sf: [f64; 1024] = [0.0f64; 1024]
+    let sp: [i32; 1024] = [-1i32; 1024]
+    let st: [i32; 1024] = [0i32; 1024]
+    let sh: [i32; 1024] = [0i32; 1024]
+    let sbox: [i32; 1] = [0i32; 1]
+    let out_xy: [f64; 256] = [0.0f64; 256]
+    let stats: [u32; 2] = [0u32; 2]
+    let npts = qtpfs_search_path(
+        32u32, nc, 4i32, 15i32, 27i32, 15i32,
+        node_xywh, cell_to_leaf,
+        mut sg, mut sf, mut sp, mut st, mut sh, mut sbox, mut out_xy, 128u32, mut stats,
+    )
+    assert npts >= 3u32 && stats[0u64] < 120u32
+
+    // Open localized breach at (16, 15) & (16, 16)
+    bits[(15i32 * 32i32 + 16i32).to_u64()] = 0i32
+    bits[(16i32 * 32i32 + 16i32).to_u64()] = 0i32
+    let wstack: [i32; 256] = [0i32; 256]
+    let touched = qtpfs_repair_dirty_rect(
+        32u32, 1i32, 1u32, 16i32, 15i32, 16i32, 16i32,
+        bits, mut node_xywh, mut node_ch, mut cell_to_leaf, mut meta, mut wstack,
+    )
+    assert touched > 0u32 && touched < 40u32
+
+    let nc2 = meta[0u64].to_u32()
+    let npts2 = qtpfs_search_path(
+        32u32, nc2, 4i32, 15i32, 27i32, 15i32,
+        node_xywh, cell_to_leaf,
+        mut sg, mut sf, mut sp, mut st, mut sh, mut sbox, mut out_xy, 128u32, mut stats,
+    )
+    assert npts2 >= 2u32
+
+    let r_starts: [i32; 3] = [0i32, 2i32, 4i32]
+    let r_xy: [f64; 8] = [4.0, 15.5, 28.0, 15.5,  2.0, 2.0, 30.0, 2.0]
+    let r_dirty: [u8; 2] = [0u8; 2]
+    let ndirty = qtpfs_check_routes_dirty(2u32, 15.0, 14.0, 17.0, 17.0, r_starts, r_xy, mut r_dirty)
+    assert ndirty == 1u32 && r_dirty[0u64] == 1u8 && r_dirty[1u64] == 0u8
+}

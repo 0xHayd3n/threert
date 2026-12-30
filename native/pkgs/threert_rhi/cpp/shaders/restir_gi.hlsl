@@ -162,6 +162,7 @@ void shade_gi_secondary_hit(
     float2 bary,
     float3 hit_pos,
     float3 ray_dir,
+    float hit_dist,
     out float3 out_nrm,
     out float3 out_rad)
 {
@@ -222,12 +223,13 @@ void shade_gi_secondary_hit(
     float3 sun_col = is_land ? get_land_sun_color(scene) : (float3(1.18, 1.02, 0.86) * scene.sun_dir_intensity.w);
     float ndl = saturate(dot(N, L_sun));
     float vis = 1.0;
-    if (ndl > 0.04) {
+    // Phase 25: Skip secondary sun shadow ray for distant GI hits (>64u) to cut incoherent DXR ray volume!
+    if (ndl > 0.04 && hit_dist <= 64.0) {
         RayDesc sh_ray;
         sh_ray.Origin    = hit_pos + N * 0.15;
         sh_ray.Direction = L_sun;
         sh_ray.TMin      = 0.08;
-        sh_ray.TMax      = min(rtp.rt_tuning.z, 220.0);
+        sh_ray.TMax      = min(rtp.rt_tuning.z, 160.0);
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
         sq.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, sh_ray);
         sq.Proceed();
@@ -276,6 +278,31 @@ void cs_restir_gi_temporal(uint3 dtid : SV_DispatchThreadID) {
     gi_pcg(rng);
 
     bool reset = (rtp.rt_aux.y != 0u) || (scene.temporal_meta.w != 0u);
+    bool phase11_cb = (rtp.rt_flags.x & 256u) != 0u;
+    bool cb_trace_gi = !phase11_cb || reset || (((dtid.x ^ dtid.y ^ rtp.rt_flags.w) & 1u) == 0u);
+
+    // Phase 25: 2x1 temporal checkerboard alternation for ReSTIR-GI (~50% fewer DXR bounce + shadow rays!).
+    // Off-parity pixels reuse their temporally reprojected reservoir directly; disoccluded edges fall back to tracing!
+    bool has_prev = false;
+    RestirGiReservoir prev_r = empty_gi_reservoir();
+    if (!reset) {
+        float2 mv = motion_tex.SampleLevel(lin_samp, uv, 0.0);
+        float2 prev_uv = uv + mv;
+        if (prev_uv.x > 0.002 && prev_uv.x < 0.998 && prev_uv.y > 0.002 && prev_uv.y < 0.998) {
+            float prev_z = prev_depth_tex.SampleLevel(lin_samp, prev_uv, 0.0);
+            if (abs(lin_z - prev_z) / max(lin_z, 0.25) < 0.07) {
+                uint2 prev_px = min(uint2(prev_uv * float2(float(tw), float(th))), uint2(tw - 1u, th - 1u));
+                prev_r = gi_res_in[prev_px.y * tw + prev_px.x];
+                has_prev = (prev_r.M > 0.0 && prev_r.W > 0.0);
+            }
+        }
+    }
+
+    if (!cb_trace_gi && has_prev) {
+        prev_r.M = min(prev_r.M, 14.0);
+        gi_res_out[flat_idx] = prev_r;
+        return;
+    }
 
     float2 xi = float2(gi_rand(rng), gi_rand(rng));
     float3 bounce_dir = gi_sample_cosine_hemi(N, xi);
@@ -284,7 +311,7 @@ void cs_restir_gi_temporal(uint3 dtid : SV_DispatchThreadID) {
     ray.Origin    = wp + N * max(rtp.rt_denoise.w, 0.08);
     ray.Direction = bounce_dir;
     ray.TMin      = 0.08;
-    ray.TMax      = min(rtp.rt_tuning.z * 0.65, 160.0);
+    ray.TMax      = min(rtp.rt_tuning.z * 0.60, 128.0);
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
@@ -302,6 +329,7 @@ void cs_restir_gi_temporal(uint3 dtid : SV_DispatchThreadID) {
             q.CommittedTriangleBarycentrics(),
             hit_pos,
             bounce_dir,
+            hit_t,
             hit_nrm,
             hit_rad);
 
@@ -329,27 +357,16 @@ void cs_restir_gi_temporal(uint3 dtid : SV_DispatchThreadID) {
     }
 
     // Motion-vector temporal reservoir reuse
-    if (!reset) {
-        float2 mv = motion_tex.SampleLevel(lin_samp, uv, 0.0);
-        float2 prev_uv = uv + mv;
-        if (prev_uv.x > 0.002 && prev_uv.x < 0.998 && prev_uv.y > 0.002 && prev_uv.y < 0.998) {
-            float prev_z = prev_depth_tex.SampleLevel(lin_samp, prev_uv, 0.0);
-            if (abs(lin_z - prev_z) / max(lin_z, 0.25) < 0.07) {
-                uint2 prev_px = min(uint2(prev_uv * float2(float(tw), float(th))), uint2(tw - 1u, th - 1u));
-                RestirGiReservoir prev_r = gi_res_in[prev_px.y * tw + prev_px.x];
-                if (prev_r.M > 0.0 && prev_r.W > 0.0) {
-                    float clamp_m = min(prev_r.M, 14.0);
-                    float p_prev = eval_gi_target_pdf(wp, N, prev_r.sample_pos, prev_r.radiance);
-                    RestirGiReservoir comb = empty_gi_reservoir();
-                    float p_cur = eval_gi_target_pdf(wp, N, res.sample_pos, res.radiance);
-                    update_gi_reservoir(comb, res.sample_pos, res.sample_nrm, res.radiance, p_cur * res.W * res.M, res.M, rng);
-                    update_gi_reservoir(comb, prev_r.sample_pos, prev_r.sample_nrm, prev_r.radiance, p_prev * prev_r.W * clamp_m, clamp_m, rng);
-                    float p_fin = eval_gi_target_pdf(wp, N, comb.sample_pos, comb.radiance);
-                    comb.W = (p_fin > 1e-5 && comb.M > 0.0) ? min(comb.weight_sum / (p_fin * comb.M), 8.0) : 0.0;
-                    res = comb;
-                }
-            }
-        }
+    if (has_prev) {
+        float clamp_m = min(prev_r.M, 14.0);
+        float p_prev = eval_gi_target_pdf(wp, N, prev_r.sample_pos, prev_r.radiance);
+        RestirGiReservoir comb = empty_gi_reservoir();
+        float p_cur = eval_gi_target_pdf(wp, N, res.sample_pos, res.radiance);
+        update_gi_reservoir(comb, res.sample_pos, res.sample_nrm, res.radiance, p_cur * res.W * res.M, res.M, rng);
+        update_gi_reservoir(comb, prev_r.sample_pos, prev_r.sample_nrm, prev_r.radiance, p_prev * prev_r.W * clamp_m, clamp_m, rng);
+        float p_fin = eval_gi_target_pdf(wp, N, comb.sample_pos, comb.radiance);
+        comb.W = (p_fin > 1e-5 && comb.M > 0.0) ? min(comb.weight_sum / (p_fin * comb.M), 8.0) : 0.0;
+        res = comb;
     }
 
     gi_res_out[flat_idx] = res;

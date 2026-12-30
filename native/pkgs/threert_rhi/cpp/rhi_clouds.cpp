@@ -1,6 +1,7 @@
 // Three-Rattle Native RHI — Phase 6.3 Volumetric 3D Cloudscapes, 512x512 Cloud Shadow Map & Planetary Rings
 // Runs quarter-res multi-scattering 3D clouds on Async Compute and composites depth-aware with orbital rings.
 #include "rhi_internal.h"
+#include "rhi_pso_parallel.h"
 
 #include "g_cloud_shadow_cs_dxil.h"
 #include "g_clouds_march_cs_dxil.h"
@@ -133,10 +134,18 @@ bool init_phase6_clouds(RhiContext &ctx) {
 
         if (!st->bl_shadow || !st->bl_march || !st->bl_comp) return false;
 
-        nvrhi::ComputePipelineDesc pd;
-        pd.CS = st->cs_shadow; pd.bindingLayouts = { st->bl_shadow }; st->pso_shadow = ctx.device->createComputePipeline(pd);
-        pd.CS = st->cs_march;  pd.bindingLayouts = { st->bl_march };  st->pso_march  = ctx.device->createComputePipeline(pd);
-        pd.CS = st->cs_comp;   pd.bindingLayouts = { st->bl_comp };   st->pso_comp   = ctx.device->createComputePipeline(pd);
+        ParallelPsoBatch cl_pso;
+        cl_pso.reserve(3u);
+        auto add_cl = [&](nvrhi::ComputePipelineHandle &dst, nvrhi::IShader *cs, nvrhi::IBindingLayout *bl) {
+            nvrhi::ComputePipelineDesc pd;
+            pd.CS = cs;
+            pd.bindingLayouts = { bl };
+            cl_pso.add([&ctx, &dst, pd]() { dst = ctx.device->createComputePipeline(pd); });
+        };
+        add_cl(st->pso_shadow, st->cs_shadow, st->bl_shadow);
+        add_cl(st->pso_march,  st->cs_march,  st->bl_march);
+        add_cl(st->pso_comp,   st->cs_comp,   st->bl_comp);
+        cl_pso.run(ctx.caps.backend_id == TR_RHI_BACKEND_D3D12);
         if (!st->pso_shadow || !st->pso_march || !st->pso_comp) return false;
     }
 
@@ -145,7 +154,7 @@ bool init_phase6_clouds(RhiContext &ctx) {
     cmd->clearTextureFloat(st->cloud_shadow_tex, nvrhi::AllSubresources, nvrhi::Color(1.0f, 1.0f, 1.0f, 1.0f));
     cmd->close();
     ctx.device->executeCommandList(cmd);
-    ctx.device->waitForIdle();
+    ++sc.deferred_release.wait_for_idle_avoided;
 
     sc.p6_clouds.reset(st.release());
     return true;
@@ -189,7 +198,7 @@ bool rebuild_phase6_clouds_resolution_bindings(RhiContext &ctx) {
     cmd->clearTextureFloat(cl.cloud_tex[1], nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f));
     cmd->close();
     ctx.device->executeCommandList(cmd);
-    ctx.device->waitForIdle();
+    ++sc.deferred_release.wait_for_idle_avoided;
 
     // C1 (Graphics pre-scene): writes only cloud_shadow_tex
     {

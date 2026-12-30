@@ -71,23 +71,24 @@ void cs_bloom(uint3 gid : SV_DispatchThreadID) {
         tent += src_tex.SampleLevel(lin_samp, uv + float2( dx,  dy), 0.0).rgb * 1.0;
         float3 base_c = add_tex.SampleLevel(lin_samp, uv, 0.0).rgb;
         out_col = base_c + tent * (1.0 / 16.0);
-        // G6: Silky 12-tap horizontal anamorphic cinema lens streak on ultra-bright HDR emitters
-        // (runs on the 1/8-res Karis-smoothed mip -> continuous bilinear overlap, zero blocky dots!)
+        // G6/P24: Silky 12-tap horizontal anamorphic cinema lens streak strictly on ultra-bright HDR blasts/flashes
+        // (runs on the 1/8-res Karis-smoothed 3D HDR mip BEFORE UI compositing => zero UI bleed, razor-sharp hull speculars!)
         if (pad > 0u) {
             float streak_gain = float(pad) * 0.01;
             float3 s_sum = float3(0.0, 0.0, 0.0);
             [unroll]
             for (int si = 1; si <= 12; ++si) {
                 float k = float(si) / 12.0;
-                float du = k * 0.036;
+                float du = k * 0.044;
                 float3 cl = src_tex.SampleLevel(lin_samp, float2(saturate(uv.x - du), uv.y), 0.0).rgb;
                 float3 cr = src_tex.SampleLevel(lin_samp, float2(saturate(uv.x + du), uv.y), 0.0).rgb;
                 float pl = max(cl.r, max(cl.g, cl.b));
                 float pr = max(cr.r, max(cr.g, cr.b));
-                float3 wl = cl * smoothstep(0.32, 1.25, pl);
-                float3 wr = cr * smoothstep(0.32, 1.25, pr);
-                float3 wing_tint = lerp(float3(1.0, 1.0, 1.0), float3(0.68, 0.88, 1.22), k * 0.70);
-                s_sum += (wl + wr) * wing_tint * (exp(-k * 2.45) * 0.072);
+                // High HDR trigger keeps everyday stars & hull glints untouched while blasts/arrival flashes throw anamorphic streaks!
+                float3 wl = cl * smoothstep(1.15, 3.60, pl);
+                float3 wr = cr * smoothstep(1.15, 3.60, pr);
+                float3 wing_tint = lerp(float3(1.0, 1.0, 1.0), float3(0.58, 0.84, 1.28), k * 0.76);
+                s_sum += (wl + wr) * wing_tint * (exp(-k * 2.25) * 0.088);
             }
             out_col += s_sum * streak_gain;
         }

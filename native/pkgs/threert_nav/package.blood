@@ -1,4 +1,5 @@
-/// Pure-Blood A* Grid Pathfinding, Terrain Slope Cost Map, and 2D Crowd Steering (`threert_nav`).
+/// Pure-Blood Tactical Navigation & Multi-Agent Crowd Suite (`threert_nav`):
+/// A*, JPS, Lazy Theta*, QTPFS Adaptive Quad-Tree, 2D EDT, RVO2 ORCA, HRVO, PIBT, WHCA*, LaCAM & 3D Space A*.
 Package {
     name: "threert_nav"
     deps: [

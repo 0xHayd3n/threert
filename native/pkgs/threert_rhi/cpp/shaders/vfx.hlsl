@@ -172,7 +172,7 @@ VfxOut vs_vfx(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 struct VfxPsOut {
     float4 hdr      : SV_Target0;
     float2 mv       : SV_Target1; // Write-masked off in PSO so additive VFX never clobbers opaque ship/terrain MVs
-    float  reactive : SV_Target2; // Reactive mask for DLSS/FSR/XeSS/TAAU (prevents blaster/shield ghosting!)
+    float  reactive : SV_Target2; // Reactive mask for DLSS/FSR/XeSS/TAAU (prevents projectile/shield ghosting!)
 };
 
 VfxPsOut make_vfx_out(float3 hdr) {
@@ -298,28 +298,36 @@ VfxPsOut fs_vfx(VfxOut inp) {
         float3 hdr = lerp(col, float3(1.0, 0.72, 0.22), saturate(cracks * 0.85)) * ember * inten;
         return make_vfx_out(clamp(hdr, float3(0.0, 0.0, 0.0), float3(24.0, 24.0, 24.0)));
     } else if (kind == 6u) {
-        // Volumetric 3-diamond supersonic Mach shock-cone ion thruster exhaust plume
+        // Phase 24: Volumetric 4-diamond supersonic Mach shock-cone ion thruster plume + throttle-reactive heat shimmer
         // local_uv.y: -1 = nozzle throat, +1 = tapered exhaust tail; local_uv.x: [-1..+1] cross-section
         float u = saturate(inp.local_uv.y * 0.5 + 0.5);
-        float taper = lerp(0.88, 0.10, pow(max(u, 0.0001), 0.82));
+        float throttle_k = saturate((inten - 0.85) * 0.65);
+        float taper = lerp(0.90, 0.09, pow(max(u, 0.0001), 0.84));
         float cross_n = abs(inp.local_uv.x) / max(taper, 0.05);
-        if (cross_n > 1.35) discard;
-        float cross_env = exp(-cross_n * cross_n * 3.2);
-        float core_env = exp(-cross_n * cross_n * 14.0);
-        float along = smoothstep(0.0, 0.08, u) * pow(max(1.0 - u, 0.0001), 1.30);
-        float d1 = exp(-pow((u - 0.16) * 14.5, 2.0)) * exp(-cross_n * cross_n * 12.0);
-        float d2 = exp(-pow((u - 0.36) * 13.0, 2.0)) * exp(-cross_n * cross_n * 10.5) * 0.76;
-        float d3 = exp(-pow((u - 0.56) * 11.5, 2.0)) * exp(-cross_n * cross_n * 9.0) * 0.50;
-        float mach = (d1 + d2 + d3) * (0.85 + 0.15 * sin(t * 26.0 + inp.seed_f * 6.283));
-        float throat = exp(-u * u * 36.0) * exp(-cross_n * cross_n * 5.0) * 0.95;
-        float shear = 0.84 + 0.16 * sin(u * 24.0 - t * 28.0 + inp.seed_f * 6.283) * cos(inp.local_uv.x * 5.0 + t * 14.0);
-        float e = ((cross_env * 0.68 + core_env * 0.92) * along * shear + (mach * 0.95 + throat) * (1.0 - u * 0.58)) * inten;
+        if (cross_n > 1.38) discard;
+        float cross_env = exp(-cross_n * cross_n * 3.1);
+        float core_env = exp(-cross_n * cross_n * 15.5);
+        float along = smoothstep(0.0, 0.065, u) * pow(max(1.0 - u, 0.0001), 1.24);
+        // Authentic pinched diamond shock nodes (L1 diamond distance accentuates the classic Mach X-shock!)
+        float dd1 = abs(u - 0.13) * 14.5 + cross_n * 2.4;
+        float dd2 = abs(u - 0.29) * 13.5 + cross_n * 2.3;
+        float dd3 = abs(u - 0.46) * 12.2 + cross_n * 2.2;
+        float dd4 = abs(u - 0.64) * 10.8 + cross_n * 2.1;
+        float d1 = exp(-dd1 * dd1 * 0.88);
+        float d2 = exp(-dd2 * dd2 * 0.88) * 0.82;
+        float d3 = exp(-dd3 * dd3 * 0.88) * 0.60;
+        float d4 = exp(-dd4 * dd4 * 0.88) * 0.36;
+        float mach_flick = 0.86 + 0.14 * sin(t * 28.0 + inp.seed_f * 6.283 + u * 8.0);
+        float mach = (d1 + d2 + d3 + d4) * mach_flick * (0.92 + 0.34 * throttle_k);
+        float throat = exp(-u * u * 40.0) * exp(-cross_n * cross_n * 5.2) * (1.05 + 0.30 * throttle_k);
+        float shear = 0.82 + 0.18 * sin(u * 28.0 - t * 32.0 + inp.seed_f * 6.283) * cos(inp.local_uv.x * 5.5 + t * 16.0);
+        float e = ((cross_env * 0.66 + core_env * 0.94) * along * shear + (mach * 1.12 + throat) * (1.0 - u * 0.52)) * inten;
         if (e < 0.006) discard;
-        float heat_m = saturate((core_env * (1.0 - u * 0.60) + mach * 1.12 + throat) * 0.84);
+        float heat_m = saturate((core_env * (1.0 - u * 0.56) + mach * 1.24 + throat) * 0.88);
         float3 hot = lerp(col, float3(0.98, 0.99, 1.0), heat_m);
-        VfxPsOut o6 = make_vfx_out(clamp(hot * e, float3(0.0, 0.0, 0.0), float3(16.0, 16.0, 16.0)));
-        // P15: Mark supersonic ion exhaust wake for screen-space refractive heat-shimmer in post.hlsl
-        o6.reactive = max(o6.reactive, saturate(cross_env * along * 0.95) * 0.84);
+        VfxPsOut o6 = make_vfx_out(clamp(hot * e, float3(0.0, 0.0, 0.0), float3(18.0, 18.0, 18.0)));
+        // P15/P24: Throttle-reactive supersonic exhaust wake drives screen-space refractive heat-shimmer in post.hlsl
+        o6.reactive = max(o6.reactive, saturate(cross_env * along * (0.86 + 0.28 * throttle_k)) * 0.92);
         return o6;
     } else if (kind == 7u) {
         // Expanding capital reactor plasma shockwave ring with turbulent inner edge + refractive heat wave

@@ -239,6 +239,7 @@ priv fn pack_rgba8_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
     ru | (gu << 8u32) | (bu << 16u32) | (au << 24u32)
 }
 
+@overflow(wrap)
 priv fn read_color_rgba8(root: std.json.Value, bin: [u8], acc_idx: u64, count: u64) -> Vec<u32> {
     let out = Vec.with_capacity<u32>(count)
     let acc = match root.get_view("accessors") {
@@ -313,6 +314,7 @@ priv fn glb_transform_normal_mat4(m: threert_math.Mat4, nx: f32, ny: f32, nz: f3
     }
 }
 
+@overflow(wrap)
 priv fn glb_append_mesh(
     root: std.json.Value,
     bin: [u8],
@@ -515,6 +517,7 @@ priv fn glb_append_mesh(
     }
 }
 
+@overflow(wrap)
 priv fn glb_walk_node(
     root: std.json.Value,
     bin: [u8],

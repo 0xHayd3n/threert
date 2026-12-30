@@ -264,9 +264,22 @@ bool init_bindless_heap(RhiContext &ctx) {
     auto tex_orm   = create_solid_4x4_rgba(ctx, 255u, 153u, 0u,   255u, "BindlessNeutralORM");
     if (!tex_white || !tex_norm || !tex_orm) return false;
 
-    sc.bindless_entries.push_back({ tex_white, TR_RHI_FMT_RGBA8_UNORM, 4u, 4u, 1u, 64u, 0u, 1u, true });
-    sc.bindless_entries.push_back({ tex_norm,  TR_RHI_FMT_RGBA8_UNORM, 4u, 4u, 1u, 64u, 0u, 1u, true });
-    sc.bindless_entries.push_back({ tex_orm,   TR_RHI_FMT_RGBA8_UNORM, 4u, 4u, 1u, 64u, 0u, 1u, true });
+    auto push_builtin = [&](nvrhi::TextureHandle t) {
+        BindlessTexEntry e;
+        e.texture = std::move(t);
+        e.format_id = TR_RHI_FMT_RGBA8_UNORM;
+        e.width = 4u;
+        e.height = 4u;
+        e.mip_count = 1u;
+        e.vram_bytes = 64u;
+        e.last_used_frame = 0u;
+        e.generation = 1u;
+        e.alive = true;
+        sc.bindless_entries.push_back(std::move(e));
+    };
+    push_builtin(tex_white);
+    push_builtin(tex_norm);
+    push_builtin(tex_orm);
 
     ctx.device->writeDescriptorTable(sc.bindless_table, nvrhi::BindingSetItem::Texture_SRV(0u, tex_white));
     ctx.device->writeDescriptorTable(sc.bindless_table, nvrhi::BindingSetItem::Texture_SRV(1u, tex_norm));
@@ -295,11 +308,51 @@ uint32_t reserve_bindless_slot(RhiContext &ctx, uint32_t *out_generation) {
     return slot;
 }
 
+uint32_t register_placed_bindless_texture(
+    RhiContext &ctx,
+    nvrhi::TextureHandle tex,
+#ifdef _WIN32
+    ComPtr<ID3D12Resource> d3d_owned_res,
+#endif
+    const PlacedTexAlloc &placed_alloc,
+    uint32_t format_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t mip_count,
+    uint64_t vram_bytes)
+{
+    if (!ctx.scene || !tex) return 0u;
+    uint32_t slot = alloc_bindless_slot(ctx);
+    if (slot == 0u) return 0u;
+
+    auto &sc = *ctx.scene;
+    auto &e = sc.bindless_entries[slot];
+    e.texture = std::move(tex);
+#ifdef _WIN32
+    e.d3d_owned_res = std::move(d3d_owned_res);
+#endif
+    e.placed_alloc = placed_alloc;
+    e.format_id = format_id;
+    e.width = width;
+    e.height = height;
+    e.mip_count = mip_count;
+    e.vram_bytes = vram_bytes;
+    e.last_used_frame = sc.frame_index;
+    e.alive = true;
+
+    ctx.device->writeDescriptorTable(sc.bindless_table, nvrhi::BindingSetItem::Texture_SRV(slot, e.texture));
+    return slot;
+}
+
 bool bind_streamed_bindless_texture(
     RhiContext &ctx,
     uint32_t slot,
     uint32_t expected_generation,
     nvrhi::TextureHandle tex,
+#ifdef _WIN32
+    ComPtr<ID3D12Resource> d3d_owned_res,
+#endif
+    const PlacedTexAlloc &placed_alloc,
     uint32_t format_id,
     uint32_t width,
     uint32_t height,
@@ -310,7 +363,24 @@ bool bind_streamed_bindless_texture(
     auto &sc = *ctx.scene;
     auto &e = sc.bindless_entries[slot];
     if (!e.alive || e.generation != expected_generation) return false;
-    e.texture = tex;
+    ++sc.bindless_stream_commit_seq;
+    // If slot previously held a non-fallback placed/streamed texture, retire it cleanly via graveyard
+    if (e.placed_alloc.valid()) {
+        DeferredReleaseEntry dre;
+        dre.fence_value = next_retire_fence(ctx);
+        dre.tex = std::move(e.texture);
+#ifdef _WIN32
+        dre.d3d_obj = std::move(e.d3d_owned_res);
+#endif
+        dre.placed_alloc = e.placed_alloc;
+        sc.deferred_release.enqueue(std::move(dre));
+        e.placed_alloc.reset();
+    }
+    e.texture = std::move(tex);
+#ifdef _WIN32
+    e.d3d_owned_res = std::move(d3d_owned_res);
+#endif
+    e.placed_alloc = placed_alloc;
     e.format_id = format_id;
     e.width = width;
     e.height = height;
@@ -318,7 +388,7 @@ bool bind_streamed_bindless_texture(
     e.vram_bytes = vram_bytes;
     e.last_used_frame = sc.frame_index;
     e.alive = true;
-    ctx.device->writeDescriptorTable(sc.bindless_table, nvrhi::BindingSetItem::Texture_SRV(slot, tex));
+    ctx.device->writeDescriptorTable(sc.bindless_table, nvrhi::BindingSetItem::Texture_SRV(slot, e.texture));
     return true;
 }
 
@@ -403,7 +473,13 @@ uint32_t evict_unused_bindless_internal(RhiContext &ctx, uint64_t target_vram_by
     });
 
     flush_upload_batch(ctx);
-    ctx.device->waitForIdle();
+    const bool use_deferred = (ctx.frame_fence != nullptr);
+    if (!use_deferred) {
+        ctx.device->waitForIdle();
+    } else {
+        ++sc.deferred_release.wait_for_idle_avoided;
+    }
+    const uint64_t retire_fv = use_deferred ? next_retire_fence(ctx) : 0ull;
     uint32_t evicted = 0u;
     for (const auto &c : cands) {
         if (target_vram_bytes > 0ull && total_vram <= target_vram_bytes) break;
@@ -411,15 +487,38 @@ uint32_t evict_unused_bindless_internal(RhiContext &ctx, uint64_t target_vram_by
         ctx.device->writeDescriptorTable(
             sc.bindless_table,
             nvrhi::BindingSetItem::Texture_SRV(c.id, sc.bindless_entries[TR_RHI_BINDLESS_WHITE].texture));
-        const uint32_t next_gen = sc.bindless_entries[c.id].generation + 1u;
+        auto &entry = sc.bindless_entries[c.id];
+        const uint32_t next_gen = entry.generation + 1u;
         total_vram = (total_vram >= c.bytes) ? (total_vram - c.bytes) : 0ull;
-        sc.bindless_entries[c.id] = {};
-        sc.bindless_entries[c.id].generation = next_gen;
-        sc.bindless_free_list.push_back(c.id);
+        if (use_deferred) {
+            DeferredReleaseEntry dre;
+            dre.fence_value = retire_fv;
+            dre.tex = std::move(entry.texture);
+#ifdef _WIN32
+            dre.d3d_obj = std::move(entry.d3d_owned_res);
+#endif
+            dre.placed_alloc = entry.placed_alloc;
+            dre.recycle_bindless_slot = c.id;
+            sc.deferred_release.enqueue(std::move(dre));
+            entry = {};
+            entry.generation = next_gen;
+        } else {
+            PlacedTexAlloc pa = entry.placed_alloc;
+            entry = {};
+            entry.generation = next_gen;
+#ifdef _WIN32
+            if (pa.valid()) sc.placed_tex_pool.free_allocation(pa);
+#else
+            (void)pa;
+#endif
+            sc.bindless_free_list.push_back(c.id);
+        }
         ++evicted;
     }
     if (evicted > 0u) {
-        ctx.device->runGarbageCollection();
+        if (!use_deferred) {
+            ctx.device->runGarbageCollection();
+        }
         sc.bindless_evictions_total += evicted;
     }
     return evicted;
@@ -735,14 +834,40 @@ uint32_t tr_rhi_release_bindless_texture(uint64_t handle, uint32_t tex_id) {
 
     threert_rhi::flush_upload_batch(*ctx);
     threert_rhi::cancel_pending_stream_slot(*ctx, tex_id);
-    ctx->device->waitForIdle();
+    const bool use_deferred = (ctx->frame_fence != nullptr);
+    if (!use_deferred) {
+        ctx->device->waitForIdle();
+    } else {
+        ++sc.deferred_release.wait_for_idle_avoided;
+    }
     ctx->device->writeDescriptorTable(
         sc.bindless_table,
         nvrhi::BindingSetItem::Texture_SRV(tex_id, sc.bindless_entries[TR_RHI_BINDLESS_WHITE].texture));
-    const uint32_t next_gen = sc.bindless_entries[tex_id].generation + 1u;
-    sc.bindless_entries[tex_id] = {};
-    sc.bindless_entries[tex_id].generation = next_gen;
-    sc.bindless_free_list.push_back(tex_id);
+    auto &entry = sc.bindless_entries[tex_id];
+    const uint32_t next_gen = entry.generation + 1u;
+    if (use_deferred) {
+        threert_rhi::DeferredReleaseEntry dre;
+        dre.fence_value = threert_rhi::next_retire_fence(*ctx);
+        dre.tex = std::move(entry.texture);
+#ifdef _WIN32
+        dre.d3d_obj = std::move(entry.d3d_owned_res);
+#endif
+        dre.placed_alloc = entry.placed_alloc;
+        dre.recycle_bindless_slot = tex_id;
+        sc.deferred_release.enqueue(std::move(dre));
+        entry = {};
+        entry.generation = next_gen;
+    } else {
+        threert_rhi::PlacedTexAlloc pa = entry.placed_alloc;
+        entry = {};
+        entry.generation = next_gen;
+#ifdef _WIN32
+        if (pa.valid()) sc.placed_tex_pool.free_allocation(pa);
+#else
+        (void)pa;
+#endif
+        sc.bindless_free_list.push_back(tex_id);
+    }
     return 1u;
 }
 

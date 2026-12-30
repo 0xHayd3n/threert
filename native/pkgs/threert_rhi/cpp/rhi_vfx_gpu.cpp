@@ -1,5 +1,6 @@
 // Three-Rattle Native RHI — Phase 5.3 1M-Particle GPU Compute VFX & Ribbon Simulator
 #include "rhi_internal.h"
+#include "rhi_pso_parallel.h"
 
 #include "g_gpu_vfx_emit_cs_dxil.h"
 #include "g_gpu_vfx_sim_cs_dxil.h"
@@ -169,11 +170,9 @@ bool init_gpu_vfx_system(RhiContext &ctx) {
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, v.particles_buf))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, v.counters_buf)),
             v.bl_emit);
-        v.pso_emit = ctx.device->createComputePipeline(
-            nvrhi::ComputePipelineDesc().setComputeShader(v.cs_emit).addBindingLayout(v.bl_emit));
     }
 
-    // Sim layout + PSO (binding set rebuilt in rebuild_gpu_vfx_resolution_bindings)
+    // Sim layout (binding set rebuilt in rebuild_gpu_vfx_resolution_bindings)
     {
         nvrhi::BindingLayoutDesc ld;
         ld.visibility = nvrhi::ShaderType::Compute;
@@ -185,11 +184,9 @@ bool init_gpu_vfx_system(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
         v.bl_sim = ctx.device->createBindingLayout(ld);
-        v.pso_sim = ctx.device->createComputePipeline(
-            nvrhi::ComputePipelineDesc().setComputeShader(v.cs_sim).addBindingLayout(v.bl_sim));
     }
 
-    // Draw layout + binding set + Graphics PSO (matches pso_vfx MRT blend/write-mask contract!)
+    // Draw layout + binding set + parallel Graphics/Compute PSO creation (Phase 25)
     {
         nvrhi::BindingLayoutDesc ld;
         ld.visibility = nvrhi::ShaderType::AllGraphics;
@@ -235,7 +232,21 @@ bool init_gpu_vfx_system(RhiContext &ctx) {
         gpd.renderState.blendState.targets[3]
             .disableBlend()
             .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
-        v.pso_draw = ctx.device->createGraphicsPipeline(gpd, sc.hdr_fb->getFramebufferInfo());
+        const auto &hdr_fbi = sc.hdr_fb->getFramebufferInfo();
+        ParallelPsoBatch vfx_pso;
+        vfx_pso.reserve(3u);
+        vfx_pso.add([&ctx, &v]() {
+            v.pso_emit = ctx.device->createComputePipeline(
+                nvrhi::ComputePipelineDesc().setComputeShader(v.cs_emit).addBindingLayout(v.bl_emit));
+        });
+        vfx_pso.add([&ctx, &v]() {
+            v.pso_sim = ctx.device->createComputePipeline(
+                nvrhi::ComputePipelineDesc().setComputeShader(v.cs_sim).addBindingLayout(v.bl_sim));
+        });
+        vfx_pso.add([&ctx, &v, gpd, hdr_fbi]() {
+            v.pso_draw = ctx.device->createGraphicsPipeline(gpd, hdr_fbi);
+        });
+        vfx_pso.run(ctx.caps.backend_id == TR_RHI_BACKEND_D3D12);
     }
 
     if (!v.pso_emit || !v.pso_sim || !v.pso_draw || !v.bs_emit || !v.bs_draw) {

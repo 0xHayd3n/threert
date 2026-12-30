@@ -54,6 +54,7 @@ priv fn row_major_3x4_to_mat4(b: [u8], off: u64) -> threert_math.Mat4 {
     }
 }
 
+@overflow(wrap)
 priv fn parse_alo_bone(data: [u8], start: u64, end: u64) -> AloBone {
     let name: str = ""
     let parent: i32 = -1i32
@@ -88,6 +89,7 @@ priv struct AloMaterialParsed {
     normal_texture: str
 }
 
+@overflow(wrap)
 priv fn parse_alo_material(data: [u8], start: u64, end: u64) -> AloMaterialParsed {
     let shader: str = ""
     let base_texture: str = ""
@@ -460,6 +462,7 @@ pub fn AloModel.drawable_stats(m: AloModel) -> (u32, u32, u32) {
 /// Evaluates an `.ALO` submesh under live Z-up `bone_worlds` matrices (from `AlaClip.sample_world_mats`),
 /// performing linear blend skinning (LBS) for skinned submeshes or rigid bone transform otherwise,
 /// with optional Z-up -> Y-up rotation and normalization `(pos - center) * scale`.
+@overflow(wrap)
 pub fn AloModel.eval_submesh_posed(
     model: AloModel,
     sub_idx: u64,
@@ -548,6 +551,7 @@ pub fn AloModel.eval_submesh_posed(
 /// Appends static bind-pose `SkinnedVertexGpu` vertices for DX12 GPU skeletal skinning (`vs_pbr_skinned` / `vs_shadow_skinned`).
 /// Unifies 4-bone skinned submeshes and rigid-bone-attached submeshes into one 128-bone GPU palette
 /// (bone slot `127` holds the identity/root normalization transform `N_mat`).
+@overflow(wrap)
 pub fn AloModel.append_gpu_skinned_submesh(
     model: AloModel,
     sub_idx: u64,
@@ -629,6 +633,7 @@ pub fn AloModel.append_gpu_skinned_submesh(
 
 /// Builds the 128-bone GPU skinning palette (`2048` floats = `8 KB`) combining Z-up -> Y-up + normalization `N_mat`
 /// with `bone_worlds[b] * bones[b].inv_bind_mat`, writing `N_mat` into reserved root slot `127`.
+@overflow(wrap)
 pub fn AloModel.build_gpu_skin_palette(
     model: AloModel,
     bone_worlds: [threert_math.Mat4],

@@ -4,6 +4,7 @@
 //   - 425,984 GPU-generated deep-3D multi-population stars with sightline dust extinction & streaks
 //   - Full-screen 56-step volumetric raymarch + zoom-adaptive 5-octave procedural detail + 8 sculpted 3D nebulae
 #include "rhi_internal.h"
+#include "rhi_pso_parallel.h"
 
 #include "g_galaxy_vol_cs_dxil.h"
 #include "g_galaxy_stars_cs_dxil.h"
@@ -205,21 +206,21 @@ bool init_galaxy_renderer(RhiContext &ctx) {
         gs->bs_render = ctx.device->createBindingSet(bd, gs->bl_render);
     }
 
-    // Compute Pipelines
+    // Phase 25: Parallelized Galaxy Compute + Graphics Pipelines
     {
+        ParallelPsoBatch gal_pso;
+        gal_pso.reserve(4u);
+
         nvrhi::ComputePipelineDesc cpd;
         cpd.CS = gs->cs_vol;
         cpd.bindingLayouts = { gs->bl_bake_vol };
-        gs->pso_bake_vol = ctx.device->createComputePipeline(cpd);
+        gal_pso.add([&ctx, &gs, cpd]() { gs->pso_bake_vol = ctx.device->createComputePipeline(cpd); });
 
         nvrhi::ComputePipelineDesc spd;
         spd.CS = gs->cs_stars;
         spd.bindingLayouts = { gs->bl_bake_stars };
-        gs->pso_bake_stars = ctx.device->createComputePipeline(spd);
-    }
+        gal_pso.add([&ctx, &gs, spd]() { gs->pso_bake_stars = ctx.device->createComputePipeline(spd); });
 
-    // Graphics Pipelines (targeting Pass 3 hdr_fb: RGBA16F hdr, RG16F mv, R8 reactive, RGBA16F gbuf_nrm)
-    {
         const auto &hdr_fbi = sc.hdr_fb->getFramebufferInfo();
 
         // Volumetric Galaxy Backdrop (z = 0.99999, depth LessOrEqual, write = false -> cleanly behind planets/ships!)
@@ -232,7 +233,7 @@ bool init_galaxy_renderer(RhiContext &ctx) {
         vd.renderState.depthStencilState.depthTestEnable = true;
         vd.renderState.depthStencilState.depthWriteEnable = false;
         vd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
-        gs->pso_vol = ctx.device->createGraphicsPipeline(vd, hdr_fbi);
+        gal_pso.add([&ctx, &gs, vd, hdr_fbi]() { gs->pso_vol = ctx.device->createGraphicsPipeline(vd, hdr_fbi); });
 
         // 768K Additive HDR 3D Stars (RT0 = additive HDR, RT1/RT3 = masked off, RT2 = Max reactive mask)
         nvrhi::GraphicsPipelineDesc sd;
@@ -266,7 +267,9 @@ bool init_galaxy_renderer(RhiContext &ctx) {
         sd.renderState.blendState.targets[3]
             .disableBlend()
             .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
-        gs->pso_stars = ctx.device->createGraphicsPipeline(sd, hdr_fbi);
+        gal_pso.add([&ctx, &gs, sd, hdr_fbi]() { gs->pso_stars = ctx.device->createGraphicsPipeline(sd, hdr_fbi); });
+
+        gal_pso.run(ctx.caps.backend_id == TR_RHI_BACKEND_D3D12);
     }
 
     if (!gs->pso_bake_vol || !gs->pso_bake_stars || !gs->pso_vol || !gs->pso_stars) {

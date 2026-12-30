@@ -100,6 +100,10 @@ struct SceneParams {
     // Phase 7 GPU Terrain Crater Displacement & Deferred Battle-Scar Decal Ring (+32B -> 944B total)
     float4 crater_map_bounds;    // x = world_min_x, y = world_min_z, z = inv_world_span, w = active_depth_scale (0=off)
     float4 phase7_scars;         // x = active_scar_count, y = scar_heat_scale, z = crater_tex_res, w = flags
+    // Phase 23 GPU Virtual Terrain Clipmap & True Refractive Water (+48B -> 992B total)
+    float4 phase23_vt_near;      // x = min_x, y = min_z, z = inv_span, w = active (0/1)
+    float4 phase23_vt_far;       // x = min_x, y = min_z, z = inv_span, w = active (0/1)
+    float4 phase23_water;        // x = refract_active (0/1), y = inv_render_w, z = inv_render_h, w = skirt_blend_enabled
 };
 
 struct BattleScarData {
@@ -438,6 +442,7 @@ static const uint CLUSTER_X          = 16u;
 static const uint CLUSTER_Y          = 9u;
 static const uint CLUSTER_Z          = 24u;
 static const uint CLUSTER_MAX_LIGHTS = 128u;
+static const uint CLUSTER_MAX_SCARS  = 32u;
 
 static const uint GI_DIM_XZ = 32u;
 static const uint GI_DIM_Y  = 16u;

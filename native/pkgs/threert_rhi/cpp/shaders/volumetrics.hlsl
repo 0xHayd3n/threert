@@ -1,5 +1,5 @@
 // Phase 4: 160x90x64 Temporal Froxel Volumetric Fog, Battle Smoke & Space Nebulae
-// Lit by 16K Virtual Shadow Maps (Sun God Rays), 4,096+ Clustered Lights (Turbolasers/Explosions),
+// Lit by 16K Virtual Shadow Maps (Sun God Rays), 4,096+ Clustered Lights (Projectiles/Explosions),
 // and Brixel GI Cascades, with temporal reprojection & in-place HDR compositing.
 // Dual-compiled via DXC (-WX -O3) to DXIL and Vulkan 1.3 SPIR-V.
 #include "common.hlsli"
@@ -135,13 +135,16 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
     float nebula_g = max(lp.vol_color.w, 0.0);
 
     float density = 0.0;
+    float space_wisp_cache = 0.0;
+    float land_mist_cache = 0.0;
+    float land_storm_cache = 0.0;
     float3 medium_albedo = (dot(lp.vol_color.xyz, float3(1.0, 1.0, 1.0)) > 0.02)
         ? lp.vol_color.xyz
         : max(scene.fog_color_density.xyz * 1.45 + float3(0.06, 0.07, 0.09), float3(0.08, 0.10, 0.14));
 
     if (is_space) {
-        // G4/P13: True zero-haze obsidian vacuum baseline + self-shadowing fly-through 3D volumetric
-        // nebula gas pillars + zero-G fluid-curled battle smoke around burning hulls & capital blasts!
+        // G4/P13/P24: True zero-haze obsidian vacuum baseline + self-shadowing fly-through 3D volumetric
+        // nebula gas filaments + combat-illuminated ion clouds & zero-G fluid battle smoke!
         float3 np0 = wp * 0.0038 + float3(scene.time_sec * 0.0055, -scene.time_sec * 0.0022, -scene.time_sec * 0.0040);
         float n0 = vnoise3(np0);
         float3 curl_w = float3(
@@ -149,39 +152,44 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
             vnoise3(np0 * 1.35 + float3(-3.1, 2.9, -1.8)) - 0.5,
             vnoise3(np0 * 1.35 + float3(1.9, -3.4, 2.6)) - 0.5
         );
-        float n1 = vnoise3(np0 * 2.25 + curl_w * 2.10);
+        float n1 = vnoise3(np0 * 2.25 + curl_w * 2.15);
         float n2 = vnoise3(np0 * 4.40 - curl_w * 1.45 + float3(7.1, 3.3, -5.2));
-        float cloud_f = n0 * 0.46 + n1 * 0.36 + n2 * 0.18;
-        float ridge = 1.0 - abs(n1 * 2.0 - 1.0);
-        float filament = ridge * ridge * ridge;
+        float cloud_f = n0 * 0.44 + n1 * 0.36 + n2 * 0.20;
+        float ridge1 = 1.0 - abs(n1 * 2.0 - 1.0);
+        float ridge2 = 1.0 - abs(n2 * 2.0 - 1.0);
+        float filament = ridge1 * ridge1 * ridge1 * 0.72 + ridge2 * ridge2 * ridge2 * 0.42;
         // Dark molecular dust lane absorption carves dramatic 3D silhouettes through fly-through clouds
         float dust_lane = smoothstep(0.56, 0.84, vnoise3(np0 * 1.85 + float3(13.7, -8.9, 6.4)));
-        float wisp = (smoothstep(0.60, 0.92, cloud_f) * 0.78 + filament * smoothstep(0.54, 0.86, n0) * 0.52) * (1.0 - 0.62 * dust_lane);
-        // Smooth fly-through near fade (ships fly cleanly through volumes without near-plane popping!)
-        float dist_fade = smoothstep(55.0, 360.0, lin_z) * smoothstep(4600.0, 1450.0, lin_z);
-        density = (wisp * 0.00046 * nebula_g * dist_fade) * base_den;
-        float3 sec_hue = (dot(scene.atmo_rayleigh.xyz, float3(1.0, 1.0, 1.0)) > 0.04)
-            ? scene.atmo_rayleigh.xyz : float3(0.16, 0.30, 0.58);
-        float3 hot_fil = lerp(sec_hue * 1.45, float3(0.95, 0.86, 0.78), 0.38);
-        medium_albedo = lerp(sec_hue * (0.62 + 0.55 * n0), hot_fil, saturate(filament * 0.72));
+        float wisp = (smoothstep(0.56, 0.90, cloud_f) * 0.82 + filament * smoothstep(0.48, 0.84, n0) * 0.62) * (1.0 - 0.60 * dust_lane);
+        space_wisp_cache = wisp;
+        // Smooth fly-through near fade (keep immediate foreground crisp vacuum while mid/far volumes glow!)
+        float dist_fade = smoothstep(130.0, 560.0, lin_z) * smoothstep(4800.0, 1450.0, lin_z);
+        density = (wisp * 0.00032 * nebula_g * dist_fade) * base_den;
+        float3 sec_hue = (dot(lp.vol_color.xyz, float3(1.0, 1.0, 1.0)) > 0.04)
+            ? lp.vol_color.xyz
+            : ((dot(scene.atmo_rayleigh.xyz, float3(1.0, 1.0, 1.0)) > 0.04) ? scene.atmo_rayleigh.xyz : float3(0.16, 0.30, 0.58));
+        float3 hot_fil = lerp(sec_hue * 1.55, float3(0.96, 0.88, 0.80), 0.36);
+        medium_albedo = lerp(sec_hue * (0.64 + 0.58 * n0), hot_fil, saturate(filament * 0.76));
     } else {
         // P8/L6/W1: Live Weather-Responsive Volumetric Fog, Valley Mist, Storm Curtains & Battle Smoke
         float night_f = (scene.wx_enabled != 0u) ? saturate(scene.wx_surface.w) : 0.0;
         float storm_l = (scene.wx_enabled != 0u) ? saturate(scene.wx_storm_level) : 0.0;
+        land_storm_cache = storm_l;
         float2 wind_xz = (scene.wx_enabled != 0u) ? scene.wx_wind_fog.xy : float2(6.0, -4.5);
         float h_den = exp(-max(wp.y + 3.0, 0.0) * h_fall);
         float valley_band = exp(-max(wp.y + 4.5, 0.0) * lerp(0.058, 0.024, storm_l));
         float3 mp = wp * 0.016 - float3(wind_xz.x, 0.0, wind_xz.y) * (scene.time_sec * 0.0085);
         float mist_wisp = smoothstep(0.30, 0.82, vnoise3(mp) * 0.65 + vnoise3(mp * 2.2) * 0.35);
+        land_mist_cache = mist_wisp;
         float smoke = 0.0;
         if (smoke_g > 0.01 && wp.y < 36.0) {
             float3 sp = wp * 0.072 - float3(wind_xz.x * 0.012, 0.04, wind_xz.y * 0.012) * scene.time_sec;
             smoke = smoothstep(0.45, 0.84, vnoise3(sp)) * exp(-max(wp.y + 1.0, 0.0) * 0.09) * smoke_g;
         }
-        float near_clear = smoothstep(lerp(62.0, 24.0, storm_l), lerp(240.0, 120.0, storm_l), lin_z);
-        float clear_atten = lerp(0.42, 1.0, smoothstep(0.05, 0.35, storm_l));
-        float fog_base = clamp(scene.fog_color_density.w * (0.38 + 0.92 * storm_l), 0.00014, 0.0068) * near_clear * clear_atten;
-        float valley_mist = valley_band * mist_wisp * lerp(0.00072, 0.00265, storm_l) * smoothstep(lerp(70.0, 28.0, storm_l), lerp(240.0, 135.0, storm_l), lin_z);
+        float near_clear = smoothstep(lerp(180.0, 52.0, storm_l), lerp(680.0, 260.0, storm_l), lin_z);
+        float clear_atten = lerp(0.18, 1.0, smoothstep(0.06, 0.40, storm_l));
+        float fog_base = clamp(scene.fog_color_density.w * (0.28 + 0.85 * storm_l), 0.00005, 0.0052) * near_clear * clear_atten;
+        float valley_mist = valley_band * mist_wisp * lerp(0.00020, 0.00145, storm_l) * smoothstep(lerp(180.0, 60.0, storm_l), lerp(520.0, 240.0, storm_l), lin_z);
         density = (fog_base * h_den + valley_mist * (1.0 - night_f * 0.34) + smoke * 0.0038) * base_den;
     }
 
@@ -220,15 +228,20 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
         gr_cl = vol_cl_grid[(cz * CLUSTER_Y + cy) * CLUSTER_X + cx];
     }
 
+    float3 L_sun = normalize(scene.sun_dir_intensity.xyz);
+    float v_dot_l = dot(view_dir, L_sun);
+    float night_v = (!is_space && scene.wx_enabled != 0u) ? saturate(scene.wx_surface.w) : 0.0;
+    // Phase 24: Compute horizontal-view & sun-shaft eligibility BEFORE early-out so steep RTS top-down views pay 0.00 ms!
+    float horiz_view = (!is_space) ? smoothstep(-0.62, -0.14, view_dir.y) : 0.0;
+    bool land_godray_zone = (horiz_view > 0.02 && base_den > 0.02 && night_v < 0.72 && L_sun.y > 0.08 && L_sun.y < 0.88 && lin_z > 32.0 && lin_z < 520.0 && wp.y > -2.0 && wp.y < 72.0 && v_dot_l > -0.25);
+
     float ns_fire_mag = dot(ns_fire_emit, float3(1.0, 1.0, 1.0));
-    if (density < 0.00012 && gr_cl.y == 0u && ns_fire_mag < 0.001) {
+    if (density < 0.00012 && gr_cl.y == 0u && ns_fire_mag < 0.001 && !land_godray_zone) {
         vol_scat_out[dtid] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    float3 L_sun = normalize(scene.sun_dir_intensity.xyz);
     float3 sun_col = is_space ? (float3(1.18, 1.00, 0.82) * scene.sun_dir_intensity.w) : get_land_sun_color(scene);
-    float night_v = (!is_space && scene.wx_enabled != 0u) ? saturate(scene.wx_surface.w) : 0.0;
     float sh_vis = sample_vol_shadow(wp, lin_z);
     if (is_space && density > 0.00005) {
         // P13: Directional 3D cloud self-shadowing along L_sun for sculptural volumetric nebula depth
@@ -237,8 +250,20 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
         sh_vis *= lerp(1.0, 0.36, sh_d);
     }
     float eff_g = is_space ? max(g_aniso, 0.56) : max(g_aniso, 0.70);
-    float phase_sun = henyey_greenstein(dot(view_dir, L_sun), eff_g);
+    float phase_sun = henyey_greenstein(v_dot_l, eff_g);
     float3 inscatter = sun_col * sh_vis * phase_sun * (is_space ? 0.36 : (1.42 * (1.0 - night_v * 0.72)));
+
+    // Phase 24: Shadowed Land Canopy / Canyon Volumetric Sun God Rays (heroic low/mid-angle sun shafts, zero top-down stripes or shadow haze!)
+    float3 canopy_shaft_scat = float3(0.0, 0.0, 0.0);
+    if (land_godray_zone && sh_vis > 0.14) {
+        float shaft_z = smoothstep(32.0, 120.0, lin_z) * smoothstep(520.0, 220.0, lin_z);
+        float shaft_h = smoothstep(-2.0, 5.0, wp.y) * exp(-max(wp.y - 2.0, 0.0) * 0.038);
+        float shaft_ang = henyey_greenstein(v_dot_l, 0.80) * 0.72 + 0.08 * pow(saturate(v_dot_l * 0.5 + 0.5), 2.0);
+        float storm_suppress = 1.0 - smoothstep(0.45, 0.90, land_storm_cache) * 0.65;
+        float shaft_den = 0.00046 * horiz_view * shaft_z * shaft_h * (0.55 + 0.45 * land_mist_cache) * storm_suppress * (1.0 - night_v * 0.88) * clamp(base_den * 3.5, 0.25, 1.10);
+        float3 shaft_tint = lerp(sun_col, sun_col * float3(1.06, 0.98, 0.82), 0.45);
+        canopy_shaft_scat = shaft_tint * (sh_vis * shaft_ang * shaft_den);
+    }
 
     // Live sheet-lightning illumination through Land storm mist & precipitation curtains!
     if (!is_space && scene.wx_enabled != 0u && scene.wx_lightning.w > 0.01) {
@@ -252,11 +277,13 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
     inscatter += gi_amb * (is_space ? 0.16 : lerp(0.30, 0.14, night_v));
 
     // Local clustered weapon / explosion / thruster lights illuminate nearby battle smoke & fly-through nebulae!
+    float3 space_neb_lit = float3(0.0, 0.0, 0.0);
     if ((scene.feature_flags & 8u) != 0u) {
         if ((scene.feature_flags & 65536u) != 0u) {
             uint lim = min(gr_cl.y, 12u);
             float extra_smoke = 0.0;
             float3 smoke_emit = float3(0.0, 0.0, 0.0);
+            float neb_gas_k = is_space ? (saturate(nebula_g) * (0.28 + 0.72 * space_wisp_cache) * clamp(base_den * 1.4, 0.25, 1.35)) : 0.0;
             for (uint k = 0u; k < lim; ++k) {
                 PointLight pt = vol_lights[vol_cl_indices[gr_cl.x + k]];
                 if (pt.color_intensity.w <= 0.0) continue;
@@ -269,7 +296,12 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
                     att = (att * att) / (d2 + 2.2);
                     float ph = 0.72 * henyey_greenstein(dot(view_dir, to_l / d), 0.48)
                              + 0.28 * henyey_greenstein(dot(view_dir, to_l / d), -0.22);
-                    inscatter += pt.color_intensity.xyz * (pt.color_intensity.w * att * ph * (is_space ? 2.45 : 0.90));
+                    float3 l_contrib = pt.color_intensity.xyz * (pt.color_intensity.w * att * ph * (is_space ? 2.65 : 0.90));
+                    inscatter += l_contrib;
+                    // Phase 24: Combat broadside / detonation illumination inside 3D Space nebula & ion clouds!
+                    if (is_space && neb_gas_k > 0.02) {
+                        space_neb_lit += l_contrib * (0.00072 * neb_gas_k);
+                    }
                     // P13: Zero-G curled 3D battle smoke ribbons around burning capital hulls & major detonations
                     if (is_space && pt.color_intensity.w > 2.2 && r > 45.0) {
                         float3 rel_s = (wp - pt.pos_radius.xyz) * 0.042;
@@ -306,7 +338,8 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
     }
 
     float3 scat_soft = inscatter / (1.0 + inscatter * 0.22);
-    float3 scat_curr = safe_hdr3(scat_soft * medium_albedo * density + ns_fire_emit, 6.0);
+    float3 neb_lit_soft = space_neb_lit / (1.0 + space_neb_lit * 0.30);
+    float3 scat_curr = safe_hdr3(scat_soft * medium_albedo * density + ns_fire_emit + canopy_shaft_scat + neb_lit_soft, 6.0);
     float4 curr = float4(scat_curr, clamp(density, 0.0, 0.35));
 
     // Temporal reprojection into previous frame froxel grid for silky noise-free god rays
@@ -319,8 +352,10 @@ void cs_froxel_inject(uint3 dtid : SV_DispatchThreadID) {
             float prev_lin_z = linearize_depth_zo(saturate(prev_ndc.z), z_near, z_far);
             float prev_zf = log(clamp(prev_lin_z, z_near, z_far) / z_near) / max(log(z_far / z_near), 1e-4);
             if (prev_uv.x > 0.0 && prev_uv.x < 1.0 && prev_uv.y > 0.0 && prev_uv.y < 1.0 && prev_zf > 0.0 && prev_zf < 1.0) {
+                float edge_w = smoothstep(0.0, 0.08, min(min(prev_uv.x, 1.0 - prev_uv.x), min(prev_uv.y, 1.0 - prev_uv.y)))
+                             * smoothstep(0.0, 0.06, min(prev_zf, 1.0 - prev_zf));
                 float4 hist = vol_scat_prev.SampleLevel(vol_lin_samp, float3(prev_uv, prev_zf), 0.0);
-                curr = lerp(hist, curr, 0.22);
+                curr = lerp(curr, hist, 0.78 * edge_w);
             }
         }
     }

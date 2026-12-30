@@ -46,6 +46,11 @@ Texture2D<uint2>               vbuf_tex          : register(t21);
 Texture2D<float>               cloud_shadow_tex  : register(t22);
 Texture2D<float4>              terrain_crater_tex: register(t23);
 StructuredBuffer<BattleScarData> battle_scars    : register(t24);
+StructuredBuffer<uint2>        scar_cluster_grid    : register(t25);
+StructuredBuffer<uint>         scar_cluster_indices : register(t26);
+Texture2DArray<float4>         terrain_vt_albedo_h  : register(t29);
+Texture2DArray<float4>         terrain_vt_nrm_rgh   : register(t30);
+Texture2DArray<float4>         terrain_vt_geom      : register(t31);
 
 SamplerComparisonState shadow_sampler    : register(s0);
 SamplerState           albedo_sampler    : register(s1);

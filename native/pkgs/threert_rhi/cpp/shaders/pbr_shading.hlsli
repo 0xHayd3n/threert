@@ -128,8 +128,12 @@ void apply_terrain_crater_disp(inout float4 world, inout float4 prev_world) {
     }
 }
 
-// Phase 7.2: Deferred Projected Battle-Scar Decal Ring (up to 1,024 scars, Kelvin blackbody cooling + bumped carbon char)
+// Phase 7.2 + Phase 13.1: Clustered O(1) Deferred Projected Battle-Scar Decal Ring
+// Uses the 16x9x24 3D frustum cluster grid (`scar_cluster_grid` / `scar_cluster_indices`) so pixels
+// only evaluate scars inside their own 3D frustum cell (0..4 typical) instead of scanning all 1,024!
 void apply_deferred_battle_scars(
+    float4 clip_pos,
+    float4 curr_clip,
     float3 world_pos,
     float3 N_geom,
     inout float3 N,
@@ -140,11 +144,31 @@ void apply_deferred_battle_scars(
 {
     uint scar_cnt = uint(scene.phase7_scars.x + 0.5);
     if (scar_cnt == 0u) return;
-    uint lim = min(scar_cnt, 1024u);
     float heat_scale = max(scene.phase7_scars.y, 0.0);
 
-    for (uint i = 0u; i < lim; ++i) {
-        BattleScarData s = battle_scars[i];
+    bool use_cl = (scene.feature_flags & 65536u) != 0u;
+    uint base_off = 0u;
+    uint lim = 0u;
+    if (use_cl) {
+        float2 screen_uv = saturate(clip_pos.xy / max(scene.viewport_params.xy, float2(1.0, 1.0)));
+        uint cx = min(uint(screen_uv.x * float(CLUSTER_X)), CLUSTER_X - 1u);
+        uint cy = min(uint(screen_uv.y * float(CLUSTER_Y)), CLUSTER_Y - 1u);
+        float z_near = max(light_p.cluster_params.x, 0.05);
+        float z_far  = max(light_p.cluster_params.y, z_near + 1.0);
+        float lin_z  = max(curr_clip.w, z_near);
+        uint cz = compute_log_slice(lin_z, z_near, z_far, CLUSTER_Z);
+        uint cid = cx + cy * CLUSTER_X + cz * (CLUSTER_X * CLUSTER_Y);
+        uint2 cl = scar_cluster_grid[cid];
+        base_off = cl.x;
+        lim = min(cl.y, CLUSTER_MAX_SCARS);
+        if (lim == 0u) return;
+    } else {
+        lim = min(scar_cnt, 64u);
+    }
+
+    for (uint k = 0u; k < lim; ++k) {
+        uint si = use_cl ? scar_cluster_indices[base_off + k] : k;
+        BattleScarData s = battle_scars[si];
         float r = s.pos_radius.w;
         if (r <= 0.05) continue;
         float3 d = world_pos - s.pos_radius.xyz;
@@ -165,6 +189,7 @@ void apply_deferred_battle_scars(
         if (char_m <= 0.005) continue;
 
         // Permanent charred carbonized blast mark + matte roughness
+        bool is_space_scar = ((scene.feature_flags & 32u) != 0u) || ((scene.feature_flags & 256u) != 0u);
         albedo = lerp(albedo, float3(0.024, 0.021, 0.019), char_m * 0.92);
         rough = lerp(rough, 0.95, char_m * 0.88);
         metallic = lerp(metallic, 0.06, char_m * 0.78);
@@ -174,17 +199,34 @@ void apply_deferred_battle_scars(
         float3 rad_dir = d / max(dist, 0.02);
         N = normalize(N + rad_dir * rim_bump);
 
+        // Phase 24: Heavy orbital hull impacts expose recessed internal deck girders + breach rim
+        float breach_open = 0.0;
+        float girder_mask = 0.0;
+        if (is_space_scar && r >= 2.2 && tn < 0.62) {
+            float inner_hole = smoothstep(0.56, 0.18, tn) * char_m;
+            float2 gp = np * (5.2 / max(r, 2.2)) + float2(seed * 5.7, -seed * 4.3);
+            float gx = smoothstep(0.14, 0.04, abs(frac(gp.x) - 0.5));
+            float gy = smoothstep(0.14, 0.04, abs(frac(gp.y) - 0.5));
+            girder_mask = saturate(max(gx, gy)) * inner_hole;
+            breach_open = inner_hole * (1.0 - girder_mask * 0.88);
+            // Recessed dark interior void with exposed torn steel ribs
+            albedo = lerp(albedo, float3(0.008, 0.007, 0.007), breach_open * 0.94);
+            albedo = lerp(albedo, float3(0.09, 0.095, 0.105), girder_mask * 0.78);
+            metallic = lerp(metallic, 0.68, girder_mask * 0.65);
+            rough = lerp(rough, 0.42, girder_mask * 0.55);
+        }
+
         // Kelvin blackbody cooling curve: dark charred obsidian pit veined with molten orange-gold fissures
         float age = max(scene.time_sec - s.birth_cool_seed_flags.x, 0.0);
         float cool_dur = max(s.birth_cool_seed_flags.y, 1.5);
         float heat = saturate(s.normal_temp.w * exp(-age / cool_dur)) * heat_scale;
-        if (heat > 0.025) {
+        if (heat > 0.025 || (is_space_scar && breach_open > 0.08 && age < cool_dur * 3.2)) {
             float cn1 = vnoise2(np * (3.8 / max(r, 1.0)) + float2(seed * 21.3, -seed * 15.1));
             float cn2 = vnoise2(np * (8.4 / max(r, 1.0)) + float2(-seed * 11.7 + cn1 * 1.4, seed * 19.3));
             float vein1 = 1.0 - smoothstep(0.0, 0.14, abs(cn1 - 0.5));
             float vein2 = 1.0 - smoothstep(0.0, 0.11, abs(cn2 - 0.5));
             float cracks = saturate(vein1 * 0.85 + vein2 * 0.55);
-            float rim_glow = exp(-pow((tn - 0.58) * 8.5, 2.0)) * (0.22 + 0.55 * cracks);
+            float rim_glow = exp(-pow((tn - 0.58) * (is_space_scar ? 10.0 : 8.5), 2.0)) * (0.28 + 0.62 * cracks);
             float core_glow = smoothstep(0.78, 0.08, tn) * (0.12 + 0.88 * cracks) + smoothstep(0.28, 0.0, tn) * 0.32;
             float molten_m = saturate(core_glow + rim_glow) * char_m;
 
@@ -200,7 +242,18 @@ void apply_deferred_battle_scars(
                 glow_c = lerp(glow_c, high_c, smoothstep(0.55, 1.0, heat));
                 glow_c *= lerp(float3(1.0, 1.0, 1.0), max(s.color_tint.rgb, float3(0.2, 0.2, 0.2)), 0.30);
             }
-            em_out += glow_c * (molten_m * heat * 1.45);
+            em_out += glow_c * (molten_m * heat * 1.50);
+
+            if (is_space_scar && breach_open > 0.05) {
+                // Lingering internal deck fire behind exposed girders + flickering damaged conduit sparks!
+                float deck_fade = saturate(exp(-age / max(cool_dur * 2.4, 4.0))) * heat_scale;
+                float fire_pulse = 0.72 + 0.28 * sin(scene.time_sec * 8.5 + seed * 17.0 + cn1 * 6.0);
+                em_out += float3(1.65, 0.44, 0.06) * (breach_open * (0.45 + 0.55 * cn2) * fire_pulse * deck_fade * 0.95);
+                float spark_t = frac(scene.time_sec * (1.7 + frac(seed * 7.1) * 1.4) + seed * 11.3);
+                float spark_burst = smoothstep(0.84, 0.96, spark_t) * smoothstep(1.0, 0.96, spark_t);
+                float spark_spot = exp(-pow((tn - 0.52) * 16.0, 2.0)) * smoothstep(0.76, 0.94, cn2) * char_m;
+                em_out += float3(0.55, 0.92, 1.85) * (spark_spot * spark_burst * deck_fade * 2.4);
+            }
         }
     }
 }
@@ -309,6 +362,9 @@ float sample_shadow_pcf3x3(float3 world_pos, float3 N, float3 L, float2 frag_xy)
         }
         return 1.0;
     }
+    if (scene.csm_splits.x < 0.0) {
+        return 1.0;
+    }
     if (scene.csm_splits.x <= 0.0) {
         return sample_cascade_pcf3x3(0, scene.light_vp, 1.15, world_pos, N, L).x;
     }
@@ -332,7 +388,7 @@ float3 eval_dynamic_lights(
     float att_bias,
     uint legacy_cap)
 {
-    if ((scene.feature_flags & 8u) == 0u || scene.light_count == 0u) {
+    if ((scene.feature_flags & 8u) == 0u || (scene.light_count == 0u && (scene.feature_flags & 536870912u) == 0u)) {
         return float3(0.0, 0.0, 0.0);
     }
     float3 acc = float3(0.0, 0.0, 0.0);
@@ -346,7 +402,7 @@ float3 eval_dynamic_lights(
         uint cz = compute_log_slice(lin_z, z_near, z_far, CLUSTER_Z);
         uint cid = cx + cy * CLUSTER_X + cz * (CLUSTER_X * CLUSTER_Y);
         uint2 cl = cluster_grid[cid];
-        uint cnt = min(cl.y, CLUSTER_MAX_LIGHTS);
+        uint cnt = min(cl.y, 32u);
         for (uint i = 0u; i < cnt; ++i) {
             uint li = cluster_indices[cl.x + i];
             PointLight pt = lights[li];
@@ -421,6 +477,7 @@ float apply_specular_aa_grad(float3 dnx, float3 dny, float rough) {
     return clamp(sqrt(rough * rough + min(2.0 * var, 0.18)), 0.06, 0.98);
 }
 
+// Phase 24: True 3D ray-box interior parallax rooms for illuminated hull viewports & bridges
 float3 eval_interior_parallax_window(float3 world_pos, float3 V, float3 N, float3 base_rgb, float cell_scale) {
     float3 an = abs(N);
     float3 tU = (an.x > an.z) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
@@ -430,22 +487,45 @@ float3 eval_interior_parallax_window(float3 world_pos, float3 V, float3 N, float
     float2 uv = frac(plane_p) * 2.0 - float2(1.0, 1.0);
     float rU = dot(-V, tU);
     float rV = dot(-V, tV);
-    float rD = max(0.18, abs(dot(-V, N)));
-    float tBack = 1.15 / rD;
+    float rD = max(0.16, abs(dot(-V, N)));
+    float depth_d = 1.38;
+    float tBack = depth_d / rD;
     float tSideU = (sign(rU) - uv.x) / ((abs(rU) > 1e-4) ? rU : (rU >= 0.0 ? 1e-4 : -1e-4));
     float tSideV = (sign(rV) - uv.y) / ((abs(rV) > 1e-4) ? rV : (rV >= 0.0 ? 1e-4 : -1e-4));
     float tHit = min(tBack, min(max(tSideU, 0.0), max(tSideV, 0.0)));
     float2 hit_uv = clamp(uv + float2(rU, rV) * tHit, float2(-1.0, -1.0), float2(1.0, 1.0));
-    float hit_depth = saturate(tHit * rD / 1.15);
-    float is_ceil = step(0.90, hit_uv.y);
-    float is_floor = step(0.90, -hit_uv.y);
-    float seed = hash21(room_id);
-    float occ = step(0.18, seed);
-    float ceil_lamp = is_ceil * smoothstep(0.74, 0.14, abs(hit_uv.x)) * 1.45;
-    float wall_grad = (1.0 - hit_depth * 0.52) * lerp(0.62, 1.06, hit_uv.y * 0.5 + 0.5) * (1.0 - is_floor * 0.45);
-    float3 tint = lerp(float3(1.0, 0.86, 0.64), float3(0.74, 0.90, 1.08), step(0.66, hash21(room_id + float2(9.1, 4.7))));
-    float mullion = smoothstep(0.06, 0.14, 1.0 - abs(uv.x)) * smoothstep(0.06, 0.14, 1.0 - abs(uv.y));
-    return base_rgb * tint * (wall_grad + ceil_lamp) * mullion * (0.35 + 0.65 * occ);
+    float hit_depth = saturate(tHit * rD / depth_d);
+    float is_back  = step(0.96, hit_depth);
+    float is_ceil  = step(0.90, hit_uv.y) * (1.0 - is_back);
+    float is_floor = step(0.90, -hit_uv.y) * (1.0 - is_back);
+    float is_side  = (1.0 - is_back) * (1.0 - is_ceil) * (1.0 - is_floor);
+    float seed  = hash21(room_id);
+    float seed2 = hash21(room_id + float2(9.1, 4.7));
+    float seed3 = hash21(room_id + float2(19.3, -7.2));
+    float occ   = step(0.16, seed);
+
+    // Overhead recessed deck light strips + illuminated bulkhead panels + glossy deck floor reflection
+    float ceil_lamp = is_ceil * smoothstep(0.68, 0.10, abs(hit_uv.x)) * (0.85 + 0.65 * smoothstep(0.25, 0.75, abs(sin(hit_depth * 6.283)))) * 1.65;
+    float floor_ref = is_floor * smoothstep(0.62, 0.08, abs(hit_uv.x)) * (1.0 - hit_depth * 0.55) * 0.42;
+    float bulkhead_rib = 0.78 + 0.22 * smoothstep(0.08, 0.24, abs(frac(hit_depth * 2.5) - 0.5));
+    float back_panel = is_back * (0.48 + 0.52 * smoothstep(0.10, 0.22, abs(hit_uv.x))) * lerp(0.55, 1.15, hit_uv.y * 0.5 + 0.5);
+    float side_wall  = is_side * (1.0 - hit_depth * 0.56) * lerp(0.52, 1.05, hit_uv.y * 0.5 + 0.5) * bulkhead_rib;
+
+    // Subtle command console / status pip glints along lower back wall on bridge/ops decks
+    float console_band = is_back * smoothstep(-0.78, -0.45, hit_uv.y) * smoothstep(-0.08, -0.35, hit_uv.y);
+    float console_pip = console_band * smoothstep(0.68, 0.94, hash21(floor(hit_uv * 6.0) + room_id * 3.1)) * (0.70 + 0.30 * sin(scene.time_sec * (2.5 + seed3 * 4.0) + seed2 * 12.0));
+
+    // Authentic multi-deck palette: warm amber crew quarters, cool cyan command bridges, crisp alabaster hangars
+    float3 warm_deck = float3(1.04, 0.78, 0.46);
+    float3 cyan_deck = float3(0.52, 0.86, 1.18);
+    float3 deck_tint = (seed2 > 0.64) ? cyan_deck : lerp(warm_deck, float3(0.98, 0.94, 0.86), step(0.40, seed2) * 0.55);
+    float3 pip_col = (seed2 > 0.64) ? float3(1.15, 0.76, 0.32) : float3(0.42, 0.92, 1.25);
+
+    // Metallic viewport mullion frame + subtle recessed frame depth shading
+    float mullion = smoothstep(0.055, 0.135, 1.0 - abs(uv.x)) * smoothstep(0.055, 0.135, 1.0 - abs(uv.y));
+    float room_l = ceil_lamp + floor_ref + back_panel + side_wall;
+    float3 room_rgb = base_rgb * deck_tint * room_l + pip_col * (console_pip * 0.85);
+    return room_rgb * mullion * (0.30 + 0.70 * occ);
 }
 
 float3 eval_clearcoat_lobe(float3 N, float3 V, float3 L, float3 sun_col, float shadow, float coat_w, float coat_rough) {
@@ -466,6 +546,7 @@ float3 eval_clearcoat_lobe(float3 N, float3 V, float3 L, float3 sun_col, float s
     return sun_col * (D * G * F / max(4.0 * ndv * ndl, 1e-4) * ndl * shadow * coat_w);
 }
 
+// Phase 24: 2-Octave beveled orbital hull plating, micro-greeble rivets/vents, seam cavity AO & roughness breakup
 void apply_space_hull_detail(
     float2 uv,
     float3 albedo_in,
@@ -481,81 +562,304 @@ void apply_space_hull_detail(
     inout float metallic,
     inout float ao)
 {
-    float fade = smoothstep(1450.0, 160.0, cam_dist);
+    float fade = smoothstep(1480.0, 150.0, cam_dist);
     if (fade <= 0.01) return;
-    float2 p = uv * 24.0;
-    float2 cell = floor(p);
-    float2 f = frac(p);
-    float h_cell = hash21(cell);
-    float seam_x = smoothstep(0.0, 0.048, min(f.x, 1.0 - f.x));
-    float seam_y = smoothstep(0.0, 0.048, min(f.y, 1.0 - f.y));
-    float seam = seam_x * seam_y;
-    float bevel_x = (smoothstep(0.04, 0.10, f.x) - smoothstep(0.90, 0.96, f.x)) * 2.0 - 1.0;
-    float bevel_y = (smoothstep(0.04, 0.10, f.y) - smoothstep(0.90, 0.96, f.y)) * 2.0 - 1.0;
-    float grain = (vnoise2(uv * 96.0) - 0.5) * 0.16;
+
+    // Mask gently off saturated faction liveries & very dark shadow recesses
+    float cmax = max(albedo_in.r, max(albedo_in.g, albedo_in.b));
+    float cmin = min(albedo_in.r, min(albedo_in.g, albedo_in.b));
+    float sat_h = (cmax - cmin) / max(cmax, 0.001);
+    float livery_m = 1.0 - smoothstep(0.24, 0.52, sat_h) * 0.72;
+    float eff_fade = fade * livery_m;
+
+    // Octave 1: Macro beveled hull armor plates
+    float2 p1 = uv * 22.0;
+    float2 cell1 = floor(p1);
+    float2 f1 = frac(p1);
+    float h1 = hash21(cell1);
+    float seam1_x = smoothstep(0.0, 0.044, min(f1.x, 1.0 - f1.x));
+    float seam1_y = smoothstep(0.0, 0.044, min(f1.y, 1.0 - f1.y));
+    float seam1 = seam1_x * seam1_y;
+    float bev1_x = (smoothstep(0.036, 0.095, f1.x) - smoothstep(0.905, 0.964, f1.x)) * 2.0 - 1.0;
+    float bev1_y = (smoothstep(0.036, 0.095, f1.y) - smoothstep(0.905, 0.964, f1.y)) * 2.0 - 1.0;
+    float2 grad_xy = float2(
+        (1.0 - seam1_x) * (f1.x < 0.5 ? -1.0 : 1.0) * 0.28 + bev1_x * 0.055,
+        (1.0 - seam1_y) * (f1.y < 0.5 ? -1.0 : 1.0) * 0.28 + bev1_y * 0.055
+    );
+
+    // Octave 2 (Close-up < 540u): Sub-plate micro-greeble seams, corner rivets & hull vent louvers
+    float close_f = smoothstep(540.0, 95.0, cam_dist) * livery_m;
+    float micro_ao = 1.0;
+    float micro_r = 0.0;
+    if (close_f > 0.01) {
+        float2 p2 = uv * 68.0 + float2(h1 * 3.0, -h1 * 2.0);
+        float2 cell2 = floor(p2);
+        float2 f2 = frac(p2);
+        float h2 = hash21(cell2 + float2(13.7, 7.3));
+        float s2x = smoothstep(0.0, 0.052, min(f2.x, 1.0 - f2.x));
+        float s2y = smoothstep(0.0, 0.052, min(f2.y, 1.0 - f2.y));
+        float seam2 = s2x * s2y;
+        // Corner micro-rivets on armor plate corners
+        float2 corner_d = abs(abs(f2 - 0.5) - float2(0.36, 0.36));
+        float rivet = 1.0 - smoothstep(0.035, 0.070, length(corner_d));
+        // Occasional recessed louver vents on select sub-panels
+        float has_vent = step(0.84, h2) * smoothstep(0.14, 0.24, min(f2.x, 1.0 - f2.x)) * smoothstep(0.18, 0.28, min(f2.y, 1.0 - f2.y));
+        float louver = has_vent * (0.5 + 0.5 * sin(f2.y * 37.7));
+        float brushed = (vnoise2(uv * float2(180.0, 52.0)) - 0.5) * 0.14;
+        grad_xy += float2(
+            (1.0 - s2x) * (f2.x < 0.5 ? -1.0 : 1.0) * 0.15 + brushed,
+            (1.0 - s2y) * (f2.y < 0.5 ? -1.0 : 1.0) * 0.15 + louver * 0.22 - brushed
+        ) * close_f;
+        micro_ao = lerp(1.0, lerp(0.80, 1.0, seam2) * (1.0 - rivet * 0.22) * (1.0 - louver * 0.32), close_f);
+        micro_r = ((h2 - 0.5) * 0.12 + (1.0 - seam2) * 0.12 + louver * 0.18) * close_f;
+    }
+
+    float grain = (vnoise2(uv * 96.0) - 0.5) * 0.14;
     float3 tn_det = normalize(float3(
-        ((1.0 - seam_x) * (f.x < 0.5 ? -1.0 : 1.0) * 0.24 + bevel_x * 0.04 + grain) * fade,
-        ((1.0 - seam_y) * (f.y < 0.5 ? -1.0 : 1.0) * 0.24 + bevel_y * 0.04 - grain) * fade,
+        (grad_xy.x + grain) * eff_fade,
+        (grad_xy.y - grain) * eff_fade,
         1.0
     ));
     N = perturb_normal_cotangent(N, dpx, dpy, duvx, duvy, tn_det);
+
     float luma = dot(albedo_in, float3(0.2126, 0.7152, 0.0722));
-    float panel_tone = lerp(0.91, 1.07, h_cell) * lerp(0.84, 1.0, seam);
-    albedo *= lerp(1.0, panel_tone, fade * 0.55);
-    ao *= lerp(1.0, lerp(0.76, 1.02, seam) * lerp(0.78, 1.06, smoothstep(0.06, 0.65, luma)), fade * 0.65);
-    rough = clamp(rough + ((h_cell - 0.5) * 0.18 + (1.0 - seam) * 0.16) * fade, 0.12, 0.94);
-    metallic = saturate(metallic + (h_cell - 0.45) * 0.14 * fade);
+    float panel_tone = lerp(0.89, 1.09, h1) * lerp(0.80, 1.0, seam1);
+    albedo *= lerp(1.0, panel_tone, eff_fade * 0.62) * lerp(1.0, micro_ao, 0.55);
+    ao *= lerp(1.0, lerp(0.72, 1.02, seam1) * lerp(0.78, 1.06, smoothstep(0.06, 0.65, luma)), eff_fade * 0.68) * micro_ao;
+    rough = clamp(rough + ((h1 - 0.5) * 0.20 + (1.0 - seam1) * 0.18) * eff_fade + micro_r, 0.11, 0.94);
+    metallic = saturate(metallic + (h1 - 0.45) * 0.16 * eff_fade);
 }
 
 float3 eval_space_planetshine(float3 N, float3 V, float3 L, float3 albedo, float metallic, float rough, float3 sun_col) {
     float p_str = saturate(scene.atmo_rayleigh.w);
     float3 p_col = scene.atmo_ground_tint.xyz;
     float3 out_c = float3(0.0, 0.0, 0.0);
+    float ndv = clamp(dot(N, V), 0.001, 1.0);
     if (p_str > 0.01 && dot(p_col, float3(1.0, 1.0, 1.0)) > 0.01) {
         float3 p_dir_raw = scene.atmo_mie_clouds.xyz;
         float pl2 = dot(p_dir_raw, p_dir_raw);
         float3 p_dir = (pl2 > 1e-4) ? (p_dir_raw * rsqrt(pl2)) : float3(0.0, -1.0, 0.0);
-        float p_wrap = saturate(dot(N, p_dir) * 0.52 + 0.48);
-        out_c += albedo * p_col * (p_wrap * p_str * 0.36 * (1.0 - metallic * 0.55));
-        out_c += brdf_ggx(N, V, p_dir, albedo, metallic, clamp(rough + 0.18, 0.20, 0.95)) * p_col * (p_str * 0.42);
+        float ndp = dot(N, p_dir);
+        float p_wrap = saturate(ndp * 0.54 + 0.46);
+        float ventral_rim = pow(1.0 - ndv, 2.4) * saturate(ndp * 0.65 + 0.35);
+        out_c += albedo * p_col * (p_wrap * p_str * 0.42 * (1.0 - metallic * 0.50));
+        out_c += brdf_ggx(N, V, p_dir, albedo, metallic, clamp(rough + 0.15, 0.18, 0.94)) * p_col * (p_str * 0.52);
+        out_c += p_col * lerp(float3(0.18, 0.18, 0.20), albedo, 0.55) * (ventral_rim * p_str * (0.16 + 0.22 * metallic));
     }
-    float ndv = clamp(dot(N, V), 0.001, 1.0);
     float rim = pow(1.0 - ndv, 3.8) * saturate(dot(N, L) * 0.55 + 0.45);
     out_c += sun_col * lerp(float3(0.06, 0.08, 0.12), albedo, 0.5) * (rim * 0.22);
     return out_c;
+}
+
+// Phase 23: Sample 2-level GPU Virtual Terrain Clipmap (Slice 0 = near 512u, Slice 1 = far 2560u)
+bool sample_terrain_vt_clipmap(
+    float2 wxz,
+    float2 dpx_xz,
+    float2 dpy_xz,
+    out float4 out_ah,
+    out float4 out_nr,
+    out float4 out_geom,
+    out float  out_slice,
+    out float2 out_uv,
+    out float2 out_duvx,
+    out float2 out_duvy)
+{
+    out_ah = float4(0.0, 0.0, 0.0, 0.5);
+    out_nr = float4(0.5, 0.5, 1.0, 0.8);
+    out_geom = float4(0.0, 0.0, 0.0, 0.0);
+    out_slice = 0.0;
+    out_uv = float2(0.0, 0.0);
+    out_duvx = float2(0.0, 0.0);
+    out_duvy = float2(0.0, 0.0);
+
+    if (scene.phase23_vt_near.w > 0.5) {
+        float2 uv0 = (wxz - scene.phase23_vt_near.xy) * scene.phase23_vt_near.z;
+        if (uv0.x > 0.015 && uv0.x < 0.985 && uv0.y > 0.015 && uv0.y < 0.985) {
+            float4 g0 = terrain_vt_geom.SampleLevel(pbr_clamp_sampler, float3(uv0, 0.0), 0.0);
+            if (g0.a > 0.85) {
+                float2 gx0 = dpx_xz * scene.phase23_vt_near.z;
+                float2 gy0 = dpy_xz * scene.phase23_vt_near.z;
+                out_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(uv0, 0.0), gx0, gy0);
+                out_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(uv0, 0.0), gx0, gy0);
+                out_geom = g0;
+                out_slice = 0.0;
+                out_uv = uv0;
+                out_duvx = gx0;
+                out_duvy = gy0;
+                return true;
+            }
+        }
+    }
+    if (scene.phase23_vt_far.w > 0.5) {
+        float2 uv1 = (wxz - scene.phase23_vt_far.xy) * scene.phase23_vt_far.z;
+        if (uv1.x > 0.015 && uv1.x < 0.985 && uv1.y > 0.015 && uv1.y < 0.985) {
+            float4 g1 = terrain_vt_geom.SampleLevel(pbr_clamp_sampler, float3(uv1, 1.0), 0.0);
+            if (g1.a > 0.85) {
+                float2 gx1 = dpx_xz * scene.phase23_vt_far.z;
+                float2 gy1 = dpy_xz * scene.phase23_vt_far.z;
+                out_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(uv1, 1.0), gx1, gy1);
+                out_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(uv1, 1.0), gx1, gy1);
+                out_geom = g1;
+                out_slice = 1.0;
+                out_uv = uv1;
+                out_duvx = gx1;
+                out_duvy = gy1;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void apply_land_terrain_skirt(
     float3 wp, float3 N_geom, float foot_h,
     inout float3 albedo, inout float rough, inout float metallic, inout float ao)
 {
-    if (foot_h < -1.4 || foot_h > 4.2) return;
-    float3 gnd = scene.atmo_ground_tint.xyz;
-    if (dot(gnd, float3(1.0, 1.0, 1.0)) <= 0.02) return;
-    float n1 = vnoise2(wp.xz * 0.22);
-    float n2 = vnoise2(wp.xz * 0.68 + float2(7.1, 13.7));
-    float skirt_span = 2.2 + (n1 - 0.5) * 1.15 + (n2 - 0.5) * 0.45;
-    float contact = smoothstep(-1.2, 0.04, foot_h) * smoothstep(-0.22, 0.14, N_geom.y);
-    float matte_w = 1.0 - smoothstep(0.60, 0.92, metallic) * (1.0 - smoothstep(0.18, 0.48, rough));
-    float skirt = pow(1.0 - smoothstep(0.0, skirt_span, max(foot_h, 0.0)), 1.40) * contact * matte_w;
-    if (skirt > 0.005) {
-        float3 soil_col = gnd * (0.84 + 0.24 * n2);
-        albedo = lerp(albedo, soil_col, clamp(skirt * 0.58, 0.0, 0.62));
-        rough = lerp(rough, 0.92, clamp(skirt * 0.68, 0.0, 0.72));
-        metallic *= (1.0 - skirt * 0.65);
-        float foot_ao = lerp(0.68, 1.0, smoothstep(0.0, 1.35, max(foot_h, 0.0)));
-        ao *= lerp(1.0, foot_ao, contact);
+    if (foot_h >= -2.0 && foot_h <= 6.5) {
+        float eff_h = foot_h;
+        float3 gnd = scene.atmo_ground_tint.xyz;
+        bool used_vt_soil = false;
+        // Phase 23: Fast 1-2 tap clipmap contact lookup ONLY inside the ground contact band (skips 95% of geometry!)
+        if (scene.phase23_water.w > 0.5 && scene.phase23_vt_near.w > 0.5) {
+            float2 uv0 = (wp.xz - scene.phase23_vt_near.xy) * scene.phase23_vt_near.z;
+            float sl = -1.0;
+            float2 suv = float2(0.0, 0.0);
+            if (uv0.x > 0.015 && uv0.x < 0.985 && uv0.y > 0.015 && uv0.y < 0.985) {
+                sl = 0.0; suv = uv0;
+            } else if (scene.phase23_vt_far.w > 0.5) {
+                float2 uv1 = (wp.xz - scene.phase23_vt_far.xy) * scene.phase23_vt_far.z;
+                if (uv1.x > 0.015 && uv1.x < 0.985 && uv1.y > 0.015 && uv1.y < 0.985) {
+                    sl = 1.0; suv = uv1;
+                }
+            }
+            if (sl >= 0.0) {
+                float4 vt_g = terrain_vt_geom.SampleLevel(pbr_clamp_sampler, float3(suv, sl), 0.0);
+                if (vt_g.a > 0.85) {
+                    float true_h = wp.y - vt_g.r;
+                    if (true_h > -1.2 && true_h < 3.6) {
+                        eff_h = true_h;
+                        float3 vt_col = terrain_vt_albedo_h.SampleLevel(pbr_clamp_sampler, float3(suv, sl), 0.0).rgb;
+                        gnd = max(vt_col, float3(0.03, 0.03, 0.03));
+                        used_vt_soil = true;
+                    }
+                }
+            }
+        }
+        if (eff_h >= -1.4 && eff_h <= 4.2 && dot(gnd, float3(1.0, 1.0, 1.0)) > 0.02) {
+            float n1 = vnoise2(wp.xz * 0.22);
+            float n2 = vnoise2(wp.xz * 0.68 + float2(7.1, 13.7));
+            float skirt_span = (used_vt_soil ? 1.85 : 2.2) + (n1 - 0.5) * 1.05 + (n2 - 0.5) * 0.40;
+            float contact = smoothstep(-1.2, 0.04, eff_h) * smoothstep(-0.22, 0.14, N_geom.y);
+            float matte_w = 1.0 - smoothstep(0.60, 0.92, metallic) * (1.0 - smoothstep(0.18, 0.48, rough));
+            float skirt = pow(1.0 - smoothstep(0.0, skirt_span, max(eff_h, 0.0)), 1.45) * contact * matte_w;
+            if (skirt > 0.005) {
+                float3 soil_col = gnd * (used_vt_soil ? (0.92 + 0.16 * n2) : (0.84 + 0.24 * n2));
+                albedo = lerp(albedo, soil_col, clamp(skirt * (used_vt_soil ? 0.66 : 0.58), 0.0, 0.68));
+                rough = lerp(rough, 0.92, clamp(skirt * 0.68, 0.0, 0.72));
+                metallic *= (1.0 - skirt * 0.65);
+                float foot_ao = lerp(0.66, 1.0, smoothstep(0.0, 1.35, max(eff_h, 0.0)));
+                ao *= lerp(1.0, foot_ao, contact);
+            }
+        }
     }
-    float min_gnd = min(gnd.r, min(gnd.g, gnd.b));
+    float3 atmo_gnd = scene.atmo_ground_tint.xyz;
+    float min_gnd = min(atmo_gnd.r, min(atmo_gnd.g, atmo_gnd.b));
     float wx_frost = (scene.wx_enabled != 0u) ? saturate(scene.wx_surface.x) : 0.0;
-    float frost_driver = max(smoothstep(0.38, 0.56, min_gnd), wx_frost * 0.92);
+    float alpine_gnd = (atmo_gnd.b >= atmo_gnd.r * 0.94) ? smoothstep(0.64, 0.78, min_gnd) : 0.0;
+    float frost_driver = max(alpine_gnd, wx_frost * 0.92);
     if (frost_driver > 0.02 && metallic < 0.35 && (rough > 0.50 || wx_frost > 0.05) && N_geom.y > 0.30) {
+        float n1 = vnoise2(wp.xz * 0.22);
+        float n2 = vnoise2(wp.xz * 0.68 + float2(7.1, 13.7));
         float snow_top = smoothstep(0.30, 0.78, N_geom.y + (n1 - 0.5) * 0.26) * frost_driver;
         if (snow_top > 0.02) {
-            float3 snow_base = (min_gnd > 0.38) ? gnd * 0.96 : float3(0.78, 0.84, 0.94);
+            float3 snow_base = (min_gnd > 0.38) ? atmo_gnd * 0.96 : float3(0.78, 0.84, 0.94);
             float3 frost = lerp(snow_base, float3(0.86, 0.92, 1.00), 0.42) * (0.90 + 0.14 * n2);
             albedo = lerp(albedo, frost, snow_top * 0.68);
             rough = lerp(rough, 0.72, snow_top * 0.50);
+        }
+    }
+}
+
+// Phase 24: Weather-reactive surface response for outdoor units, armor & structures
+// (rain wetness + animated vertical rain streaks + clearcoat sheen, metallic frost dusting,
+// lower-chassis mud/sand weathering, and volcanic molten underglow on downward overhangs).
+void apply_land_unit_weather_response(
+    float3 wp,
+    float3 N_geom,
+    float  foot_h,
+    inout float3 albedo,
+    inout float  rough,
+    inout float  metallic,
+    inout float  ao,
+    out float    extra_coat,
+    out float3   extra_em)
+{
+    extra_coat = 0.0;
+    extra_em = float3(0.0, 0.0, 0.0);
+    bool wx_on = (scene.wx_enabled != 0u);
+    float raw_wet = scene.csm_splits.w; // >0 = surface wetness, <0 = arid/volcanic heat mirage
+    if (!wx_on && abs(raw_wet) <= 0.04) return;
+
+    float storm_l = wx_on ? saturate(scene.wx_storm_level) : 0.0;
+    float rain_l  = wx_on ? saturate(scene.wx_surface.y) : 0.0;
+    float wet_w   = saturate(max(rain_l, max(raw_wet, 0.0) * (0.28 + 0.72 * storm_l)));
+    if (wet_w > 0.14) {
+        // Porous darkening on matte surfaces + glossy rain film on upward faces + animated vertical rivulets only during active rain/storm
+        float up_f = smoothstep(0.10, 0.72, N_geom.y);
+        float riv = 0.0;
+        if (rain_l > 0.05 || storm_l > 0.12) {
+            float side_f = smoothstep(0.88, 0.25, abs(N_geom.y));
+            float riv_u = (wp.x + wp.z) * 1.45;
+            float riv_v = wp.y * 0.52 + scene.time_sec * (2.6 + storm_l * 2.2);
+            riv = smoothstep(0.56, 0.88, vnoise2(float2(riv_u, riv_v))) * side_f;
+        }
+        float film = saturate(wet_w * (0.48 + 0.52 * up_f) + wet_w * riv * 0.55);
+        albedo *= lerp(1.0, 0.80, film * (1.0 - metallic * 0.78));
+        rough = lerp(rough, min(rough, 0.14), film * 0.68);
+        extra_coat = film * 0.58;
+    }
+
+    // Frost/snow accumulation on metallic armor & vehicle hulls (supplements matte roof frost in skirt pass)
+    float frost_w = wx_on ? saturate(scene.wx_surface.x) : 0.0;
+    if (frost_w > 0.06 && metallic >= 0.35 && N_geom.y > 0.42) {
+        float fn = vnoise2(wp.xz * 0.34 + float2(3.1, -5.7));
+        float f_top = smoothstep(0.42, 0.82, N_geom.y + (fn - 0.5) * 0.24) * frost_w;
+        if (f_top > 0.02) {
+            albedo = lerp(albedo, float3(0.84, 0.90, 0.98) * (0.90 + 0.14 * fn), f_top * 0.52);
+            rough = lerp(rough, 0.58, f_top * 0.48);
+            metallic *= (1.0 - f_top * 0.58);
+        }
+    }
+
+    // Lower-chassis arid sand / storm mud dusting strictly inside foot contact band (skipped for upper hulls!)
+    if (foot_h >= -0.5 && foot_h < 3.4) {
+        float arid_w = saturate(-raw_wet);
+        float dust_w = max(arid_w * 0.75, wx_on ? saturate(scene.wx_surface.z) * 0.85 : 0.0);
+        float mud_w  = wet_w * (0.45 + 0.55 * storm_l);
+        float grime_driver = max(dust_w, mud_w);
+        if (grime_driver > 0.08 && dot(scene.atmo_ground_tint.xyz, float3(1.0, 1.0, 1.0)) > 0.03) {
+            float gn = vnoise2(wp.xz * 0.55 + float2(wp.y * 0.35, -wp.y * 0.25));
+            float h_m = pow(1.0 - smoothstep(0.0, 2.8 + gn * 0.8, max(foot_h, 0.0)), 1.55) * grime_driver;
+            if (h_m > 0.01) {
+                float3 grime_col = (mud_w > dust_w)
+                    ? (scene.atmo_ground_tint.xyz * 0.54)
+                    : (scene.atmo_ground_tint.xyz * 1.06);
+                albedo = lerp(albedo, grime_col, h_m * 0.44);
+                rough = lerp(rough, (mud_w > dust_w) ? 0.42 : 0.90, h_m * 0.46);
+                metallic *= (1.0 - h_m * 0.48);
+            }
+        }
+    }
+
+    // Volcanic molten magma upward underglow on downward-facing unit bellies & cliff overhangs
+    float volc_w = wx_on ? saturate(scene.wx_volcanic_glow) : 0.0;
+    if (volc_w > 0.05 && foot_h < 28.0) {
+        float down_f = smoothstep(0.32, -0.68, N_geom.y);
+        float alt_f = smoothstep(28.0, 0.0, max(foot_h, 0.0));
+        if (down_f * alt_f > 0.01) {
+            float flick = 0.82 + 0.18 * sin(scene.time_sec * 3.8 + wp.x * 0.14 + wp.z * 0.11);
+            float3 magma_c = float3(1.25, 0.28, 0.04) * (volc_w * down_f * alt_f * flick * 0.34);
+            extra_em += magma_c * lerp(albedo, float3(0.55, 0.48, 0.42), 0.45);
         }
     }
 }
@@ -621,8 +925,8 @@ float3 apply_land_aerial_perspective(float3 lit, float3 V, float3 L, float cam_d
         fog = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 0.88);
     }
     if (vol_on) {
-        float far_w = lerp(smoothstep(220.0, 1250.0, cam_dist), smoothstep(110.0, 620.0, cam_dist), storm_l);
-        fog *= lerp(0.58, 0.88, storm_l) * far_w;
+        float far_w = lerp(smoothstep(420.0, 1850.0, cam_dist), smoothstep(180.0, 820.0, cam_dist), storm_l);
+        fog *= lerp(0.32, 0.72, storm_l) * far_w;
     }
     if (fog <= 0.001) return lit;
     float sun_align = saturate(dot(-V, L));
@@ -787,20 +1091,29 @@ PbrShadeResult eval_pbr_std_core(
                 metallic = saturate(max(metallic, spec_l * 0.72));
             }
             if (n_id > 0u && !normal_bc5 && nm_alpha > 0.04) {
+                float3 em_lin = pow(max(dm.emissive_rgb.xyz, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
                 float3 win_col = (dot(dm.emissive_rgb.xyz, float3(1.0, 1.0, 1.0)) > 0.05)
-                    ? dm.emissive_rgb.xyz
-                    : lerp(float3(1.0, 0.88, 0.64), tex_sample.rgb * 1.4 + float3(0.25, 0.30, 0.35), 0.35);
-                float3 base_w = win_col * (nm_alpha * max(dm.emissive_rgb.w, 1.45) * 2.4);
-                if (is_space && cam_dist < 680.0 && nm_alpha > 0.10) {
-                    float3 room_w = eval_interior_parallax_window(world_pos, V, N, win_col, 0.14) * (nm_alpha * max(dm.emissive_rgb.w, 1.45) * 3.1);
-                    base_w = lerp(base_w, room_w, (1.0 - smoothstep(260.0, 680.0, cam_dist)) * 0.62);
+                    ? em_lin
+                    : lerp(float3(1.0, 0.80, 0.45), tex_sample.rgb * 1.2 + float3(0.18, 0.22, 0.28), 0.35);
+                float em_gain = (dm.emissive_rgb.w > 0.01) ? min(dm.emissive_rgb.w, 2.0) * 1.45 : 1.15;
+                float3 base_w = win_col * (nm_alpha * em_gain);
+                if (is_space && cam_dist < 760.0 && nm_alpha > 0.10) {
+                    float3 room_w = eval_interior_parallax_window(world_pos, V, N, win_col, 0.15) * (nm_alpha * em_gain * 1.42);
+                    base_w = lerp(base_w, room_w, (1.0 - smoothstep(280.0, 760.0, cam_dist)) * 0.72);
                 }
                 window_glow += base_w;
             }
         } else if ((pf & 4u) != 0u && o_id > 0u) {
             float4 orm = bindless_textures[NonUniformResourceIndex(o_id)].SampleGrad(pbr_sampler, uv_b, duvx_b, duvy_b);
-            rough = clamp(rough + (orm.g - 0.5) * 0.28, 0.08, 0.98);
-            metallic = saturate(metallic + (orm.b - 0.5) * 0.14 * step(0.05, metallic));
+            if ((pf & 64u) != 0u) {
+                ao *= lerp(0.40, 1.0, orm.r);
+                rough = clamp(orm.g, 0.06, 0.96);
+                metallic = saturate(orm.b);
+            } else {
+                ao *= lerp(0.55, 1.0, orm.r);
+                rough = clamp(rough + (orm.g - 0.5) * 0.28, 0.08, 0.98);
+                metallic = saturate(metallic + (orm.b - 0.5) * 0.14 * step(0.05, metallic));
+            }
         }
         if (self_illum_a && (flags_u & 256u) == 0u) {
             rough = clamp(lerp(0.78, 0.22, tex_sample.a), 0.12, 0.94);
@@ -849,12 +1162,15 @@ PbrShadeResult eval_pbr_std_core(
     }
 
     bool is_land_std = !is_space && (scene.feature_flags & 64u) == 0u && (scene.feature_flags & 1024u) == 0u;
+    float wx_coat_std = 0.0;
+    float3 wx_em_std = float3(0.0, 0.0, 0.0);
     if (is_land_std) {
         apply_land_terrain_skirt(world_pos, N_geom, foot_h, albedo, rough, metallic, ao);
+        apply_land_unit_weather_response(world_pos, N_geom, foot_h, albedo, rough, metallic, ao, wx_coat_std, wx_em_std);
         shadow *= eval_land_cloud_shadow(world_pos, L);
     }
     float3 scar_em_std = float3(0.0, 0.0, 0.0);
-    apply_deferred_battle_scars(world_pos, N_geom, N, albedo, rough, metallic, scar_em_std);
+    apply_deferred_battle_scars(clip_pos, curr_clip, world_pos, N_geom, N, albedo, rough, metallic, scar_em_std);
     rough = apply_specular_aa_grad(dnx_geom, dny_geom, rough);
     float3 sun_col = is_space ? (float3(1.28, 1.12, 0.96) * scene.sun_dir_intensity.w) : (get_land_sun_color(scene) * 1.62);
     float3 pmrem_diff = env_pmrem.SampleLevel(pbr_clamp_sampler, N, 4.0).rgb;
@@ -876,13 +1192,13 @@ PbrShadeResult eval_pbr_std_core(
     float3 lit = albedo * hemi * amb_scale * ao * gi_s.a + brdf_ggx(N, V, L, albedo, metallic, rough) * sun_col * shadow;
     float lum_a = dot(albedo, float3(0.2126, 0.7152, 0.0722));
     float sat_a = (max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b))) / max(max(albedo.r, max(albedo.g, albedo.b)), 0.001);
-    float plastoid_cc = (!is_space) ? (smoothstep(0.42, 0.74, lum_a) * (1.0 - smoothstep(0.12, 0.32, sat_a)) * (1.0 - metallic) * 0.48) : ((1.0 - smoothstep(0.14, 0.34, rough)) * 0.28);
-    lit += eval_clearcoat_lobe(N, V, L, sun_col, shadow, plastoid_cc, apply_specular_aa_grad(dnx_geom, dny_geom, 0.14));
-    lit += env_leg * F_leg * spec_ibl_s * ao * gi_s.a;
+    float plastoid_cc = (!is_space) ? max(smoothstep(0.42, 0.74, lum_a) * (1.0 - smoothstep(0.12, 0.32, sat_a)) * (1.0 - metallic) * 0.48, wx_coat_std) : ((1.0 - smoothstep(0.14, 0.34, rough)) * 0.28);
+    lit += eval_clearcoat_lobe(N, V, L, sun_col, shadow, plastoid_cc, apply_specular_aa_grad(dnx_geom, dny_geom, lerp(0.14, 0.08, saturate(wx_coat_std * 1.5))));
+    lit += env_leg * F_leg * spec_ibl_s * ao * gi_s.a + wx_em_std;
     if (is_space) {
         lit += eval_space_planetshine(N, V, L, albedo, metallic, rough, sun_col) * ao;
     }
-    lit += albedo * gi_s.rgb * (1.0 - metallic * 0.65) * (is_land_std ? 0.56 : 0.85);
+    lit += albedo * gi_s.rgb * (1.0 - metallic * 0.65) * (is_land_std ? 0.34 : 0.85);
     if (is_land_std) {
         lit += eval_land_lightning_flash(N, V, albedo, metallic, rough);
     }
@@ -960,7 +1276,7 @@ PbrShadeResult eval_pbr_ext_opaque_core(
     float shadow = is_studio ? 1.0 : sample_shadow_pcf3x3(world_pos, N_geom, L, clip_pos.xy);
     float3 sun_col = (is_studio ? float3(1.05, 1.02, 0.98) : float3(1.15, 0.98, 0.82)) * scene.sun_dir_intensity.w;
 
-    // --- Path A: 4-Layer Height-Weighted Splat PBR Terrain + Anti-Tiling Macro Blend ---
+    // --- Path A: 4-Layer Height-Weighted Splat PBR Terrain + Phase 23 Virtual Terrain Clipmap Fast Path ---
     if (is_terrain) {
         bool use_bindless_t = (pf & 16384u) != 0u;
         bool normal_bc5_t   = (pf & 32768u) != 0u;
@@ -968,7 +1284,68 @@ PbrShadeResult eval_pbr_ext_opaque_core(
         float3 albedo;
         float3 N;
         float rough;
-        if (use_bindless_t) {
+        float vt_baked_ao = 1.0;
+        bool used_vt = false;
+        // Phase 23 Fast Path: 2 coherent clipmap fetches replace ~27 divergent 4-layer splat+hex+POM fetches!
+        // Steep canyon/cliff walls (N_geom.y <= 0.54) stay on direct triplanar cliff strata so vertical walls never stretch.
+        if (scene.phase23_vt_near.w > 0.5 && N_geom.y > 0.54) {
+            float4 vt_ah, vt_nr, vt_g;
+            float vt_sl;
+            float2 vt_uv, vt_gx, vt_gy;
+            if (sample_terrain_vt_clipmap(world_pos.xz, dpx.xz, dpy.xz, vt_ah, vt_nr, vt_g, vt_sl, vt_uv, vt_gx, vt_gy) &&
+                abs(vt_g.r - world_pos.y) < 10.0) {
+                float pom_sh_vt = 1.0;
+                // Distance-adaptive 4-step micro-POM on high-res Slice 0 ONLY when close to camera (< 175u)
+                float pom_fade_vt = (vt_sl < 0.5) ? ((1.0 - smoothstep(60.0, 175.0, cam_dist)) * smoothstep(0.55, 0.85, N_geom.y)) : 0.0;
+                if (pom_fade_vt > 0.04) {
+                    float2 v_xz = clamp(V.xz / max(abs(V.y) + 0.36, 0.42), float2(-1.6, -1.6), float2(1.6, 1.6));
+                    float2 pom_off = v_xz * (scene.phase23_vt_near.z * 1.85 * pom_fade_vt);
+                    float2 pom_step = pom_off * 0.25;
+                    float2 cur_uv = vt_uv + pom_off * 0.5;
+                    float cur_layer = 1.0;
+                    float prev_diff = 0.0;
+                    float2 prev_uv = cur_uv;
+                    float hit_h = vt_ah.a;
+                    [unroll]
+                    for (uint ps = 0u; ps < 4u; ++ps) {
+                        float sh_h = terrain_vt_albedo_h.SampleLevel(pbr_clamp_sampler, float3(saturate(cur_uv), 0.0), 0.0).a;
+                        float diff = cur_layer - sh_h;
+                        if (diff <= 0.0) {
+                            float wt = saturate(prev_diff / max(prev_diff - diff, 0.0001));
+                            cur_uv = lerp(prev_uv, cur_uv, wt);
+                            hit_h = sh_h;
+                            break;
+                        }
+                        prev_diff = diff;
+                        prev_uv = cur_uv;
+                        cur_uv -= pom_step;
+                        cur_layer -= 0.25;
+                        hit_h = sh_h;
+                    }
+                    vt_uv = saturate(cur_uv);
+                    vt_ah = terrain_vt_albedo_h.SampleGrad(pbr_clamp_sampler, float3(vt_uv, 0.0), vt_gx, vt_gy);
+                    vt_nr = terrain_vt_nrm_rgh.SampleGrad(pbr_clamp_sampler, float3(vt_uv, 0.0), vt_gx, vt_gy);
+                    if (L.y > 0.10) {
+                        float2 l_off = clamp(L.xz / max(L.y + 0.38, 0.42), float2(-1.4, -1.4), float2(1.4, 1.4)) * (scene.phase23_vt_near.z * 1.15 * pom_fade_vt);
+                        float h_l = terrain_vt_albedo_h.SampleLevel(pbr_clamp_sampler, float3(saturate(vt_uv + l_off), 0.0), 0.0).a;
+                        pom_sh_vt = lerp(1.0, 1.0 - saturate((h_l - (hit_h + 0.14)) * 1.6) * 0.34, pom_fade_vt);
+                    }
+                }
+                albedo = vt_ah.rgb * pom_sh_vt;
+                float2 nxy_vt = vt_nr.rg * 2.0 - 1.0;
+                float nz_vt = sqrt(max(1.0 - dot(nxy_vt, nxy_vt), 0.04));
+                float3 tn_vt = float3(nxy_vt, nz_vt);
+                float2 dwx_vt = float2(dpx.x, -dpx.z);
+                float2 dwy_vt = float2(dpy.x, -dpy.z);
+                N = perturb_normal_cotangent(N_geom, dpx, dpy, dwx_vt, dwy_vt, tn_vt);
+                rough = clamp(lerp(vt_nr.a, 0.92, smoothstep(110.0, 420.0, cam_dist) * 0.34), 0.34, 0.98);
+                vt_baked_ao = clamp(vt_nr.b, 0.24, 1.0);
+                used_vt = true;
+            }
+        }
+        if (used_vt) {
+            // Virtual Terrain Clipmap hit: skipped 27-tap splat+hex+POM cleanly!
+        } else if (use_bindless_t) {
             uint4 lids = min(uint4(vcolor * 255.0 + 0.5), uint4(63u, 63u, 63u, 63u));
             float2 w_xy = float2(world_pos.x, -world_pos.z);
             float tile_div = is_photoreal_t ? 78.0 : 64.0;
@@ -1275,7 +1652,7 @@ PbrShadeResult eval_pbr_ext_opaque_core(
             }
         }
         float terr_metal_tmp = 0.0;
-        apply_deferred_battle_scars(world_pos, N_geom, N, albedo, rough, terr_metal_tmp, terr_scar_em);
+        apply_deferred_battle_scars(clip_pos, curr_clip, world_pos, N_geom, N, albedo, rough, terr_metal_tmp, terr_scar_em);
         float cloud_sh_t = is_studio ? 1.0 : eval_land_cloud_shadow(world_pos, L);
         float crater_scorch = saturate(uv2.x);
         float3 crater_ember = terr_scar_em;
@@ -1290,7 +1667,7 @@ PbrShadeResult eval_pbr_ext_opaque_core(
                 crater_ember += float3(1.55, 0.38, 0.06) * (crack * fresh_heat * (0.78 + 0.22 * sin(scene.time_sec * 4.5 + world_pos.x)));
             }
         }
-        float ao = clamp(uv2.y, 0.24, 1.12);
+        float ao = used_vt ? vt_baked_ao : clamp(uv2.y, 0.24, 1.12);
         float3 env_diff_raw = env_pmrem.SampleLevel(pbr_clamp_sampler, N, 4.0).rgb;
         float env_d_lum = dot(env_diff_raw, float3(0.2126, 0.7152, 0.0722));
         float3 env_diff = lerp(float3(env_d_lum, env_d_lum, env_d_lum), env_diff_raw, 0.86);
@@ -1383,20 +1760,28 @@ PbrShadeResult eval_pbr_ext_opaque_core(
             metallic = saturate(max(metallic, spec_l * 0.72));
         }
         if (n_slot > 0u && !normal_bc5 && tex_normal.a > 0.04) {
+            float3 em_lin = pow(max(dm.emissive_rgb.xyz, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
             float3 win_col = (dot(dm.emissive_rgb.xyz, float3(1.0, 1.0, 1.0)) > 0.05)
-                ? dm.emissive_rgb.xyz
-                : lerp(float3(1.0, 0.88, 0.64), tex_albedo.rgb * 1.4 + float3(0.25, 0.30, 0.35), 0.35);
-            float3 base_w = win_col * (tex_normal.a * max(dm.emissive_rgb.w, 1.45) * 2.4);
-            if (is_space && cam_dist < 680.0 && tex_normal.a > 0.10) {
-                float3 room_w = eval_interior_parallax_window(world_pos, V, N, win_col, 0.14) * (tex_normal.a * max(dm.emissive_rgb.w, 1.45) * 3.1);
-                base_w = lerp(base_w, room_w, (1.0 - smoothstep(260.0, 680.0, cam_dist)) * 0.62);
+                ? em_lin
+                : lerp(float3(1.0, 0.80, 0.45), tex_albedo.rgb * 1.2 + float3(0.18, 0.22, 0.28), 0.35);
+            float em_gain = (dm.emissive_rgb.w > 0.01) ? min(dm.emissive_rgb.w, 2.0) * 1.45 : 1.15;
+            float3 base_w = win_col * (tex_normal.a * em_gain);
+            if (is_space && cam_dist < 760.0 && tex_normal.a > 0.10) {
+                float3 room_w = eval_interior_parallax_window(world_pos, V, N, win_col, 0.15) * (tex_normal.a * em_gain * 1.42);
+                base_w = lerp(base_w, room_w, (1.0 - smoothstep(280.0, 760.0, cam_dist)) * 0.72);
             }
             ext_window_glow += base_w;
         }
     } else if ((pf & 4u) != 0u && o_slot > 0u && !is_thruster && !is_foliage) {
-        ao *= lerp(0.55, 1.0, tex_orm.r);
-        rough = clamp(rough + (tex_orm.g - 0.5) * 0.28, 0.08, 0.98);
-        metallic = saturate(metallic + (tex_orm.b - 0.5) * 0.14 * step(0.05, metallic));
+        if ((pf & 64u) != 0u) {
+            ao *= lerp(0.40, 1.0, tex_orm.r);
+            rough = clamp(tex_orm.g, 0.06, 0.96);
+            metallic = saturate(tex_orm.b);
+        } else {
+            ao *= lerp(0.55, 1.0, tex_orm.r);
+            rough = clamp(rough + (tex_orm.g - 0.5) * 0.28, 0.08, 0.98);
+            metallic = saturate(metallic + (tex_orm.b - 0.5) * 0.14 * step(0.05, metallic));
+        }
     }
     if (self_illum_ext && !is_foliage && !is_glass && !is_thruster) {
         rough = clamp(lerp(0.78, 0.22, tex_albedo.a), 0.12, 0.94);
@@ -1404,6 +1789,75 @@ PbrShadeResult eval_pbr_ext_opaque_core(
     }
     if (hull_det_ext && is_space && !is_glass && !is_thruster && !is_foliage) {
         apply_space_hull_detail(uv_tiled, albedo, cam_dist, N_geom, dpx, dpy, duvx, duvy, N, albedo, rough, metallic, ao);
+    }
+
+    // Phase 21.3: Game-Agnostic Triplanar World-Scale Scan & Organic Micro-Relief Shading (TR_RHI_PBR_FLAG_TRIPLANAR_ORGANIC = 1<<22).
+    // Supports BOTH authored 2K triplanar albedo+normal scans (zero UV stretching on large cliffs/aprons)
+    // AND zero-texture procedural triplanar mineral/bark/dermal relief with derivative bump and cavity AO.
+    bool is_triplanar_organic = (pf & 4194304u) != 0u;
+    if (is_triplanar_organic && !is_glass && !is_thruster && !is_foliage) {
+        float3 tri_w = pow(max(abs(N_geom), float3(1e-4, 1e-4, 1e-4)), float3(4.0, 4.0, 4.0));
+        tri_w /= max(tri_w.x + tri_w.y + tri_w.z, 1e-4);
+        float tri_freq = max(dm.uv_scale, 0.015) * 1.85;
+        float2 p_yz = world_pos.zy * tri_freq;
+        float2 p_xz = world_pos.xz * tri_freq;
+        float2 p_xy = world_pos.xy * tri_freq;
+        float tex_freq = tri_freq * 0.25;
+        if (a_slot > 0u && use_bindless) {
+            float4 cx = bindless_textures[NonUniformResourceIndex(a_slot)].SampleGrad(pbr_sampler, p_yz * 0.25, dpx.zy * tex_freq, dpy.zy * tex_freq);
+            float4 cy = bindless_textures[NonUniformResourceIndex(a_slot)].SampleGrad(pbr_sampler, p_xz * 0.25, dpx.xz * tex_freq, dpy.xz * tex_freq);
+            float4 cz = bindless_textures[NonUniformResourceIndex(a_slot)].SampleGrad(pbr_sampler, p_xy * 0.25, dpx.xy * tex_freq, dpy.xy * tex_freq);
+            albedo = (cx.rgb * tri_w.x + cy.rgb * tri_w.y + cz.rgb * tri_w.z) * base_tint * inst_color;
+        }
+        if (n_slot > 0u && use_bindless) {
+            float4 nx_s = bindless_textures[NonUniformResourceIndex(n_slot)].SampleGrad(pbr_sampler, p_yz * 0.25, dpx.zy * tex_freq, dpy.zy * tex_freq);
+            float4 ny_s = bindless_textures[NonUniformResourceIndex(n_slot)].SampleGrad(pbr_sampler, p_xz * 0.25, dpx.xz * tex_freq, dpy.xz * tex_freq);
+            float4 nz_s = bindless_textures[NonUniformResourceIndex(n_slot)].SampleGrad(pbr_sampler, p_xy * 0.25, dpx.xy * tex_freq, dpy.xy * tex_freq);
+            float2 b_x = nx_s.xy * 2.0 - 1.0;
+            float2 b_y = ny_s.xy * 2.0 - 1.0;
+            float2 b_z = nz_s.xy * 2.0 - 1.0;
+            float3 tx = normal_bc5 ? float3(b_x, sqrt(max(1.0 - dot(b_x, b_x), 0.01))) : (nx_s.xyz * 2.0 - 1.0);
+            float3 ty = normal_bc5 ? float3(b_y, sqrt(max(1.0 - dot(b_y, b_y), 0.01))) : (ny_s.xyz * 2.0 - 1.0);
+            float3 tz = normal_bc5 ? float3(b_z, sqrt(max(1.0 - dot(b_z, b_z), 0.01))) : (nz_s.xyz * 2.0 - 1.0);
+            float3 tri_slope = float3(0.0, tx.y, tx.x) * tri_w.x
+                             + float3(ty.x, 0.0, ty.y) * tri_w.y
+                             + float3(tz.x, tz.y, 0.0) * tri_w.z;
+            N = normalize(N_geom + (tri_slope - dot(tri_slope, N_geom) * N_geom) * 0.85);
+            if (!normal_bc5) {
+                float tri_r = nx_s.a * tri_w.x + ny_s.a * tri_w.y + nz_s.a * tri_w.z;
+                if (tri_r > 0.04 && tri_r < 0.99) rough = clamp(tri_r, 0.24, 0.96);
+            }
+        } else {
+            // Multi-octave procedural triplanar dermal/mineral micro-relief & derivative bump (when no authored 2K normal scan is bound)
+            float n_x1 = vnoise2(p_yz * 2.3);
+            float n_x2 = vnoise2(p_yz * 6.7 + float2(n_x1 * 1.4, -n_x1 * 1.1));
+            float n_y1 = vnoise2(p_xz * 2.3 + float2(7.1, 3.3));
+            float n_y2 = vnoise2(p_xz * 6.7 + float2(n_y1 * 1.4, -n_y1 * 1.1));
+            float n_z1 = vnoise2(p_xy * 2.3 + float2(13.7, 5.9));
+            float n_z2 = vnoise2(p_xy * 6.7 + float2(n_z1 * 1.4, -n_z1 * 1.1));
+            float rx = n_x1 * 0.58 + n_x2 * 0.42;
+            float ry = n_y1 * 0.58 + n_y2 * 0.42;
+            float rz = n_z1 * 0.58 + n_z2 * 0.42;
+            float relief = rx * tri_w.x + ry * tri_w.y + rz * tri_w.z;
+            float eps = 0.08;
+            float dx_x = vnoise2((p_yz + float2(eps, 0.0)) * 5.2) - vnoise2((p_yz - float2(eps, 0.0)) * 5.2);
+            float dy_x = vnoise2((p_yz + float2(0.0, eps)) * 5.2) - vnoise2((p_yz - float2(0.0, eps)) * 5.2);
+            float dx_y = vnoise2((p_xz + float2(eps, 0.0)) * 5.2) - vnoise2((p_xz - float2(eps, 0.0)) * 5.2);
+            float dy_y = vnoise2((p_xz + float2(0.0, eps)) * 5.2) - vnoise2((p_xz - float2(0.0, eps)) * 5.2);
+            float dx_z = vnoise2((p_xy + float2(eps, 0.0)) * 5.2) - vnoise2((p_xy - float2(eps, 0.0)) * 5.2);
+            float dy_z = vnoise2((p_xy + float2(0.0, eps)) * 5.2) - vnoise2((p_xy - float2(0.0, eps)) * 5.2);
+            float3 tri_bump = float3(
+                dy_y * tri_w.y + dx_z * tri_w.z,
+                dy_x * tri_w.x + dy_z * tri_w.z,
+                dx_x * tri_w.x + dx_y * tri_w.y
+            ) * 0.62;
+            N = normalize(N + tri_bump - N_geom * dot(tri_bump, N_geom));
+            float pore_ao = lerp(0.68, 1.12, relief);
+            albedo *= pore_ao;
+            rough = clamp(rough + (0.5 - relief) * 0.24, 0.26, 0.94);
+            metallic = min(metallic, 0.08);
+            ao *= lerp(0.76, 1.0, smoothstep(0.18, 0.78, relief));
+        }
     }
 
     if ((pf & 2u) != 0u && w_slot > 0u && !is_glass && !is_thruster) {
@@ -1422,6 +1876,8 @@ PbrShadeResult eval_pbr_ext_opaque_core(
     }
 
     bool is_land_ext = !is_space && !is_studio && !is_lightmap && (scene.feature_flags & 1024u) == 0u;
+    float wx_coat_ext = 0.0;
+    float3 wx_em_ext = float3(0.0, 0.0, 0.0);
     if (is_foliage) {
         rough = max(rough, 0.56);
         metallic = min(metallic, 0.04);
@@ -1431,6 +1887,7 @@ PbrShadeResult eval_pbr_ext_opaque_core(
         metallic = max(metallic, 0.12);
     } else if (is_land_ext && !is_foliage && !is_thruster) {
         apply_land_terrain_skirt(world_pos, N_geom, foot_h, albedo, rough, metallic, ao);
+        apply_land_unit_weather_response(world_pos, N_geom, foot_h, albedo, rough, metallic, ao, wx_coat_ext, wx_em_ext);
     }
     if (is_land_ext) {
         shadow *= eval_land_cloud_shadow(world_pos, L);
@@ -1459,37 +1916,41 @@ PbrShadeResult eval_pbr_ext_opaque_core(
 
     float3 scar_em_ext = float3(0.0, 0.0, 0.0);
     if (!is_foliage && !is_glass && !is_thruster) {
-        apply_deferred_battle_scars(world_pos, N_geom, N, albedo, rough, metallic, scar_em_ext);
+        apply_deferred_battle_scars(clip_pos, curr_clip, world_pos, N_geom, N, albedo, rough, metallic, scar_em_ext);
     }
     float4 gi_p = is_studio ? float4(0.0, 0.0, 0.0, 1.0) : sample_brixel_gi(world_pos, N);
     float3 lit = albedo * env_diff * (diff_ibl_scale * lerp(1.0, 0.52, night_ext)) * ao * gi_p.a * (1.0 - metallic * 0.58)
                + brdf_ggx(N, V, L, albedo, metallic, rough) * key_sun * shadow
                + brdf_ggx(N, V, fill_dir, albedo, metallic, rough) * fill_col * ao * gi_p.a
                + env_spec * F_ibl * ibl_gain * ao * gi_p.a
-               + albedo * gi_p.rgb * (1.0 - metallic * 0.58) * (is_land_ext ? lerp(0.58, 0.24, night_ext) : 0.85);
+               + albedo * gi_p.rgb * (1.0 - metallic * 0.58) * (is_land_ext ? lerp(0.34, 0.16, night_ext) : 0.85);
     if (is_land_ext) {
         lit += eval_land_lightning_flash(N, V, albedo, metallic, rough);
     }
-    float ext_cc = is_glass ? 0.65 : ((1.0 - smoothstep(0.14, 0.34, rough)) * 0.28);
-    lit += eval_clearcoat_lobe(N, V, L, key_sun, shadow, ext_cc, apply_specular_aa_grad(dnx_geom, dny_geom, 0.13));
+    float ext_cc = is_glass ? 0.65 : max((1.0 - smoothstep(0.14, 0.34, rough)) * 0.28, wx_coat_ext);
+    lit += eval_clearcoat_lobe(N, V, L, key_sun, shadow, ext_cc, apply_specular_aa_grad(dnx_geom, dny_geom, lerp(0.13, 0.08, saturate(wx_coat_ext * 1.5)))) + wx_em_ext;
     if (is_space && !is_studio) {
         lit += eval_space_planetshine(N, V, L, albedo, metallic, rough, sun_col) * ao;
     }
 
     if (is_foliage) {
         float leaf_tip = saturate(uv.y);
+        // Phase 24: Organic per-clump chlorophyll/dryness micro-variation + richer backlit canopy translucency
+        float clump_h = hash21(floor(world_pos.xz * 0.14));
+        float3 clump_shift = lerp(float3(0.92, 1.05, 0.90), float3(1.10, 0.98, 0.84), clump_h);
+        albedo *= lerp(float3(1.0, 1.0, 1.0), clump_shift, 0.55);
         if (!is_space && !is_studio && dot(scene.atmo_ground_tint.xyz, float3(1.0, 1.0, 1.0)) > 0.02) {
             float root_m = (1.0 - smoothstep(0.0, 0.44, leaf_tip)) * 0.48;
             albedo = lerp(albedo, scene.atmo_ground_tint.xyz * 0.90, root_m);
         }
-        float root_ao = lerp(0.70, 1.0, smoothstep(0.0, 0.38, leaf_tip));
+        float root_ao = lerp(0.68, 1.0, smoothstep(0.0, 0.38, leaf_tip));
         lit *= root_ao;
-        float3 lt_dir = normalize(L + N * 0.28);
+        float3 lt_dir = normalize(L + N * 0.26);
         float fwd = saturate(dot(V, -lt_dir));
-        float back_sun = pow(fwd, 3.8) * 0.85 + pow(fwd, 1.6) * 0.24 + saturate(dot(-N_geom, L)) * 0.28;
-        float rim_w = pow(1.0 - ndv, 3.0) * pow(saturate(dot(-V, L)), 1.6) * 0.45;
-        float3 chloro_t = lerp(float3(1.06, 1.16, 0.62), float3(0.55, 0.78, 1.05), night_ext);
-        lit += albedo * chloro_t * key_sun * ((back_sun + rim_w) * (0.34 + 0.66 * shadow) * (0.24 + 0.26 * leaf_tip) * (1.0 - night_ext * 0.82));
+        float back_sun = pow(fwd, 3.2) * 1.05 + pow(fwd, 1.5) * 0.28 + saturate(dot(-N_geom, L)) * 0.32;
+        float rim_w = pow(1.0 - ndv, 2.6) * (0.28 + 0.72 * pow(saturate(dot(-V, L)), 1.5)) * 0.52;
+        float3 chloro_t = lerp(float3(1.18, 1.28, 0.58), float3(0.55, 0.78, 1.05), night_ext);
+        lit += albedo * chloro_t * key_sun * ((back_sun + rim_w) * (0.34 + 0.66 * shadow) * (0.30 + 0.34 * leaf_tip) * (1.0 - night_ext * 0.82));
     }
 
     if (!is_studio) {

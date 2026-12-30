@@ -268,10 +268,11 @@ void cs_clouds_raymarch(uint3 dtid : SV_DispatchThreadID) {
         t += step_len;
     }
 
-    // Distance aerial fade toward horizon so distant cloud bases blend seamlessly into atmosphere
-    float hor_fade = is_low_orb ? 1.0 : smoothstep(0.015, 0.14, rd.y);
+    // Distance aerial fade toward horizon so distant cloud bases blend seamlessly into atmosphere (zero low-horizon shelf!)
+    float hor_fade = is_low_orb ? 1.0 : smoothstep(0.028, 0.18, rd.y);
     float alpha = (1.0 - trans) * hor_fade;
-    float3 out_rgb = lerp(sky_hor * alpha, accum_l * hor_fade, smoothstep(0.02, 0.22, abs(rd.y)));
+    float aerial_mix = is_low_orb ? 1.0 : smoothstep(0.035, 0.24, abs(rd.y));
+    float3 out_rgb = lerp(sky_hor * alpha, accum_l * hor_fade, aerial_mix);
     float4 curr = float4(safe_hdr3(out_rgb, 14.0), saturate(1.0 - alpha));
 
     // Temporal reprojection into previous quarter-res cloud buffer for noise-free silky clouds
@@ -282,9 +283,10 @@ void cs_clouds_raymarch(uint3 dtid : SV_DispatchThreadID) {
         if (prev_clip.w > 0.1) {
             float2 prev_ndc = prev_clip.xy / prev_clip.w;
             float2 prev_uv = float2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            if (prev_uv.x > 0.003 && prev_uv.x < 0.997 && prev_uv.y > 0.003 && prev_uv.y < 0.997) {
-                float4 hist = cloud_prev_tex.SampleLevel(lin_samp, prev_uv, 0.0);
-                curr = lerp(hist, curr, 0.18);
+            if (prev_uv.x > 0.0 && prev_uv.x < 1.0 && prev_uv.y > 0.0 && prev_uv.y < 1.0) {
+                float edge_w = smoothstep(0.0, 0.08, min(min(prev_uv.x, 1.0 - prev_uv.x), min(prev_uv.y, 1.0 - prev_uv.y)));
+                float4 hist = cloud_prev_tex.SampleLevel(lin_samp, clamp(prev_uv, float2(0.002, 0.002), float2(0.998, 0.998)), 0.0);
+                curr = lerp(curr, hist, 0.80 * edge_w);
             }
         }
     }
@@ -331,33 +333,39 @@ float4 eval_orbital_planetary_rings(float3 ro, float3 rd, float3 sun_dir) {
     float rf = saturate((r_norm - r_in) / (r_out - r_in));
     float edge_fade = smoothstep(0.0, 0.08, rf) * smoothstep(1.0, 0.90, rf);
 
-    // Multi-frequency concentric Cassini-style ring bands + icy dust micro-ringlets
+    // Multi-frequency concentric ring bands: inner warm dusty C-ring, dense B-ring, Cassini/Encke/Colombo gaps, icy outer A-ring
     float b1 = 0.5 + 0.5 * sin(rf * 48.0 + 0.6);
-    float b2 = 0.5 + 0.5 * sin(rf * 132.0 - 1.4);
-    float b3 = 0.5 + 0.5 * cos(rf * 290.0 + 2.2);
-    float cassini_gap = 1.0 - smoothstep(0.55, 0.58, rf) * (1.0 - smoothstep(0.63, 0.66, rf)) * 0.94;
-    float encke_gap   = 1.0 - smoothstep(0.81, 0.825, rf) * (1.0 - smoothstep(0.84, 0.855, rf)) * 0.82;
+    float b2 = 0.5 + 0.5 * sin(rf * 136.0 - 1.4);
+    float b3 = 0.5 + 0.5 * cos(rf * 310.0 + 2.2);
+    float b4 = 0.5 + 0.5 * sin(rf * 560.0 + 0.9);
+    float c_ring_thin = lerp(0.46, 1.0, smoothstep(0.10, 0.24, rf));
+    float colombo_gap = 1.0 - smoothstep(0.18, 0.195, rf) * (1.0 - smoothstep(0.205, 0.22, rf)) * 0.68;
+    float cassini_gap = 1.0 - smoothstep(0.545, 0.572, rf) * (1.0 - smoothstep(0.632, 0.660, rf)) * 0.96;
+    float encke_gap   = 1.0 - smoothstep(0.812, 0.824, rf) * (1.0 - smoothstep(0.838, 0.852, rf)) * 0.86;
     float az = atan2(rel.z, rel.x);
-    float sparkle = 0.85 + 0.28 * vnoise2(float2(rf * 110.0, az * 28.0 + scene.time_sec * 0.015));
-    float ring_den = saturate((0.20 + 0.38 * b1 + 0.24 * b2 + 0.16 * b3) * cassini_gap * encke_gap * edge_fade * sparkle);
+    float sparkle = 0.82 + 0.34 * vnoise2(float2(rf * 130.0, az * 34.0 + scene.time_sec * 0.015));
+    float ring_den = saturate((0.18 + 0.36 * b1 + 0.24 * b2 + 0.14 * b3 + 0.08 * b4) * c_ring_thin * colombo_gap * cassini_gap * encke_gap * edge_fade * sparkle);
     if (ring_den <= 0.005) return float4(0.0, 0.0, 0.0, 1.0);
 
-    // Analytic spherical planet umbra shadow cast sharply across the rings!
-    float2 sh_hit = atmo_ray_sphere(hp - planet_c, sun_dir, planet_r * 1.01);
-    float umbra = (sh_hit.x > 0.0) ? 0.05 : 1.0;
+    // Analytic spherical planet umbra + soft penumbra shadow cast cleanly across the rings!
+    float2 sh_hit = atmo_ray_sphere(hp - planet_c, sun_dir, planet_r * 1.015);
+    float umbra = (sh_hit.x > 0.0) ? 0.04 : 1.0;
 
-    // Ice/silicate dual-lobe Henyey-Greenstein phase scattering
+    // Ice/silicate dual-lobe Henyey-Greenstein phase + backlit icy-dust forward scatter shimmer
     float mu = dot(rd, sun_dir);
-    float phase = 0.65 * hg_phase(mu, 0.42) + 0.35 * hg_phase(mu, -0.30);
+    float phase = 0.62 * hg_phase(mu, 0.52) + 0.38 * hg_phase(mu, -0.32);
+    float backlit_ice = pow(saturate(mu), 5.5) * (0.35 + 0.65 * smoothstep(0.50, 0.92, rf)) * 0.85;
     float3 p_tint = (dot(scene.atmo_ground_tint.xyz, float3(1.0, 1.0, 1.0)) > 0.05)
-        ? lerp(float3(0.68, 0.62, 0.54), scene.atmo_ground_tint.xyz * 1.15, 0.34)
-        : float3(0.68, 0.64, 0.58);
-    float3 band_tint = lerp(p_tint * float3(0.86, 0.78, 0.68), p_tint * float3(0.76, 0.86, 1.02), b2);
-    float3 sun_c = float3(1.08, 0.96, 0.84) * max(scene.sun_dir_intensity.w, 0.55);
-    float3 ring_col = band_tint * sun_c * (umbra * (0.32 + phase * 2.4) + 0.03) * ring_int;
+        ? lerp(float3(0.70, 0.64, 0.56), scene.atmo_ground_tint.xyz * 1.18, 0.36)
+        : float3(0.70, 0.65, 0.58);
+    float3 inner_rock = p_tint * float3(0.90, 0.78, 0.64);
+    float3 outer_ice  = lerp(p_tint * float3(0.78, 0.88, 1.05), float3(0.84, 0.92, 1.04), 0.35);
+    float3 band_tint  = lerp(inner_rock, outer_ice, saturate(smoothstep(0.22, 0.82, rf) * 0.65 + b2 * 0.35));
+    float3 sun_c = float3(1.10, 0.98, 0.86) * max(scene.sun_dir_intensity.w, 0.55);
+    float3 ring_col = band_tint * sun_c * (umbra * (0.34 + phase * 2.55 + backlit_ice) + 0.028) * ring_int;
 
-    float alpha = saturate(ring_den * 0.42 * min(ring_int, 1.15));
-    return float4(safe_hdr3(ring_col * alpha, 4.5), 1.0 - alpha);
+    float alpha = saturate(ring_den * 0.46 * min(ring_int, 1.20));
+    return float4(safe_hdr3(ring_col * alpha, 5.2), 1.0 - alpha);
 }
 
 // ============================================================================

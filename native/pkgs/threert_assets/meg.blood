@@ -28,6 +28,7 @@ priv fn meg_entry_less(entries: Vec<MegEntry>, ia: u64, ib: u64) -> bool {
 }
 
 /// Iterative in-place heapsort of `sorted_idx` (zero recursion, O(N log N) worst-case).
+@overflow(wrap)
 priv fn sort_meg_index(entries: Vec<MegEntry>, mut idx: Vec<u64>) {
     let n = idx.len()
     if n < 2u64 { return }
@@ -171,6 +172,7 @@ pub fn MegArchive.open_indexed(path: str) -> Option<MegArchive> needs { std.sys.
 }
 
 /// O(log N) binary-search lookup in an indexed `.MEG` archive.
+@overflow(wrap)
 pub fn MegArchive.find_entry(a: MegArchive, vfs_path: str) -> Option<MegEntry> {
     let n = a.sorted_idx.len()
     if n == 0u64 { return .None }
@@ -212,6 +214,7 @@ pub fn MegArchive.read_entry_bytes(a: MegArchive, entry: MegEntry) -> Option<Vec
 }
 
 /// Builds a valid v1 `.MEG` binary archive in memory from `(path, payload)` pairs (useful for tests & pack tools).
+@overflow(wrap)
 pub fn build_meg_v1(paths: [str], payloads: [Vec<u8>]) -> Vec<u8> {
     let count = if paths.len() < payloads.len() { paths.len() } else { payloads.len() }
     let hdr_len: u64 = 8u64

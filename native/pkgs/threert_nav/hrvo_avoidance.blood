@@ -1,0 +1,367 @@
+/// HRVO (Hybrid Reciprocal Velocity Obstacles) Asymmetric Passing Solver (Jamie Snape et al., IEEE TRO 2011).
+/// Pure deterministic Blood: zero host imports, zero unsafe, bit-exact cross-target execution.
+namespace threert_nav
+
+const HRVO_EPS: f64 = 1.0e-6f64
+const HRVO_PI: f64 = 3.141592653589793f64
+const HRVO_TAU: f64 = 6.283185307179586f64
+const HRVO_MAX_CANDS: u64 = 160u64
+
+pub const HRVO_SIDE_CLEAR: u32 = 0u32
+pub const HRVO_SIDE_RIGHT: u32 = 1u32
+pub const HRVO_SIDE_LEFT: u32 = 2u32
+
+@derive(Copy)
+pub struct HrvoCone {
+    pub apex_x: f64
+    pub apex_y: f64
+    pub left_x: f64
+    pub left_y: f64
+    pub right_x: f64
+    pub right_y: f64
+    pub dist: f64
+    pub combined_r: f64
+    pub rel_x: f64
+    pub rel_y: f64
+    pub bvx: f64
+    pub bvy: f64
+    pub pass_side: u32
+}
+
+priv fn hrvo_cross2(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * by - ay * bx
+}
+
+priv fn hrvo_hypot2(x: f64, y: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y)
+}
+
+priv fn hrvo_asin_exact(x: f64) -> f64 {
+    let c = if x < -1.0f64 { -1.0f64 } else if x > 1.0f64 { 1.0f64 } else { x }
+    let d = 1.0f64 - c * c
+    std.f64.atan2(c, std.f64.sqrt(if d > 0.0f64 { d } else { 0.0f64 }))
+}
+
+priv fn hrvo_intersect_lines(
+    p1x: f64,
+    p1y: f64,
+    d1x: f64,
+    d1y: f64,
+    p2x: f64,
+    p2y: f64,
+    d2x: f64,
+    d2y: f64,
+) -> (f64, f64) {
+    let denom = hrvo_cross2(d1x, d1y, d2x, d2y)
+    if std.f64.abs(denom) < HRVO_EPS {
+        return ((p1x + p2x) * 0.5f64, (p1y + p2y) * 0.5f64)
+    }
+    let t = hrvo_cross2(p2x - p1x, p2y - p1y, d2x, d2y) / denom
+    (p1x + t * d1x, p1y + t * d1y)
+}
+
+/// Build an asymmetric HRVO cone for agent `a` relative to neighbor `b`.
+pub fn hrvo_build_cone(
+    ax: f64,
+    ay: f64,
+    avx: f64,
+    avy: f64,
+    a_rad: f64,
+    bx: f64,
+    by: f64,
+    bvx: f64,
+    bvy: f64,
+    b_rad: f64,
+    margin: f64,
+) -> HrvoCone {
+    let rel_x = bx - ax
+    let rel_y = by - ay
+    let dist = hrvo_hypot2(rel_x, rel_y)
+    let ra = if a_rad > 2.0f64 { a_rad } else { 2.0f64 }
+    let rb = if b_rad > 2.0f64 { b_rad } else { 2.0f64 }
+    let combined_r = ra + rb + margin
+
+    let center_ang = std.f64.atan2(rel_y, rel_x)
+    let half_ang = if dist > combined_r + HRVO_EPS {
+        let ratio = combined_r / dist
+        hrvo_asin_exact(if ratio < 0.995f64 { ratio } else { 0.995f64 })
+    } else {
+        HRVO_PI * 0.48f64
+    }
+
+    let left_ang = center_ang + half_ang
+    let right_ang = center_ang - half_ang
+    let left_x = std.f64.cos(left_ang)
+    let left_y = std.f64.sin(left_ang)
+    let right_x = std.f64.cos(right_ang)
+    let right_y = std.f64.sin(right_ang)
+
+    let rvo_x = 0.5f64 * (avx + bvx)
+    let rvo_y = 0.5f64 * (avy + bvy)
+    let side_det = hrvo_cross2(rel_x, rel_y, avx - bvx, avy - bvy)
+
+    let (apex_x, apex_y, pass_side) = if side_det <= 0.15f64 * dist {
+        let (ix, iy) = hrvo_intersect_lines(rvo_x, rvo_y, right_x, right_y, bvx, bvy, left_x, left_y)
+        (ix, iy, HRVO_SIDE_RIGHT)
+    } else {
+        let (ix, iy) = hrvo_intersect_lines(rvo_x, rvo_y, left_x, left_y, bvx, bvy, right_x, right_y)
+        (ix, iy, HRVO_SIDE_LEFT)
+    }
+
+    HrvoCone {
+        apex_x, apex_y, left_x, left_y, right_x, right_y,
+        dist, combined_r, rel_x, rel_y, bvx, bvy, pass_side,
+    }
+}
+
+priv fn hrvo_inside_cone(c: HrvoCone, vx: f64, vy: f64) -> bool {
+    let dx = vx - c.apex_x
+    let dy = vy - c.apex_y
+    hrvo_cross2(c.right_x, c.right_y, dx, dy) > 1.0e-4f64
+        && hrvo_cross2(c.left_x, c.left_y, dx, dy) < -1.0e-4f64
+}
+
+priv fn hrvo_ttc(c: HrvoCone, vx: f64, vy: f64) -> f64 {
+    let rvx = vx - c.bvx
+    let rvy = vy - c.bvy
+    let a = rvx * rvx + rvy * rvy
+    let b = -(c.rel_x * rvx + c.rel_y * rvy)
+    let cc = c.rel_x * c.rel_x + c.rel_y * c.rel_y - c.combined_r * c.combined_r
+    if cc <= 0.0f64 { return 0.0f64 }
+    if a < HRVO_EPS || b <= 0.0f64 { return std.f64.INFINITY }
+    let disc = b * b - a * cc
+    if disc < 0.0f64 { return std.f64.INFINITY }
+    let t = (b - std.f64.sqrt(disc)) / a
+    if t > 0.0f64 { t } else { 0.0f64 }
+}
+
+/// Compute asymmetric HRVO collision-free velocity for agent `a` against `neighbors`.
+/// - `a_params`: `[x, y, vx, vy, prefVx, prefVy, radius, maxSpeed]` (8 f64s)
+/// - `neighbors`: stride-6 `[x, y, vx, vy, radius, skip_self_flag]`
+/// - `out_f64`: `[vx, vy, deflected (0|1), cone_count, pass_side (0=clear,1=right,2=left)]`
+/// Returns `pass_side` code.
+@overflow(wrap)
+pub fn hrvo_compute_velocity(
+    a_params: [f64],
+    neighbors: [f64],
+    n_neighbors: u32,
+    horizon: f64,
+    margin: f64,
+    mut out_f64: [f64],
+) -> u32 {
+    if a_params.len() < 8u64 || out_f64.len() < 5u64 { return HRVO_SIDE_CLEAR }
+    let ax = a_params[0u64]
+    let ay = a_params[1u64]
+    let avx = a_params[2u64]
+    let avy = a_params[3u64]
+    let pref_vx = a_params[4u64]
+    let pref_vy = a_params[5u64]
+    let a_rad_raw = a_params[6u64]
+    let a_rad_reach = if a_rad_raw > 0.0f64 { a_rad_raw } else { 5.0f64 }
+    let ms_in = a_params[7u64]
+    let pref_mag_init = hrvo_hypot2(pref_vx, pref_vy)
+    let ms_base = if ms_in > 0.0f64 { ms_in } else if pref_mag_init > 0.0f64 { pref_mag_init } else { 30.0f64 }
+    let max_speed = if ms_base > 1.0f64 { ms_base } else { 1.0f64 }
+
+    let nn = n_neighbors.to_u64()
+    let cones = Vec.with_capacity<HrvoCone>(if nn < 32u64 { nn } else { 32u64 })
+    let i: u64 = 0u64
+    while i < nn && i * 6u64 + 5u64 < neighbors.len() {
+        let base = i * 6u64
+        if neighbors[base + 5u64] == 0.0f64 {
+            let bx = neighbors[base]
+            let by = neighbors[base + 1u64]
+            let bvx = neighbors[base + 2u64]
+            let bvy = neighbors[base + 3u64]
+            let b_rad_raw = neighbors[base + 4u64]
+            let b_rad_reach = if b_rad_raw > 0.0f64 { b_rad_raw } else { 5.0f64 }
+            let dx = bx - ax
+            let dy = by - ay
+            let reach = a_rad_reach + b_rad_reach + (max_speed + hrvo_hypot2(bvx, bvy)) * horizon
+            if dx * dx + dy * dy <= reach * reach {
+                cones.push(hrvo_build_cone(
+                    ax, ay, avx, avy, a_rad_reach,
+                    bx, by, bvx, bvy, b_rad_reach, margin,
+                ))
+            }
+        }
+        i = i + 1u64
+    }
+
+    let cone_cnt = cones.len()
+    out_f64[3u64] = cone_cnt.to_f64()
+    if cone_cnt == 0u64 {
+        out_f64[0u64] = pref_vx
+        out_f64[1u64] = pref_vy
+        out_f64[2u64] = 0.0f64
+        out_f64[4u64] = HRVO_SIDE_CLEAR.to_f64()
+        return HRVO_SIDE_CLEAR
+    }
+
+    let pref_in_any = false
+    let ci: u64 = 0u64
+    while ci < cone_cnt {
+        if hrvo_inside_cone(cones[ci], pref_vx, pref_vy) {
+            pref_in_any = true
+            break
+        }
+        ci = ci + 1u64
+    }
+    if !pref_in_any {
+        out_f64[0u64] = pref_vx
+        out_f64[1u64] = pref_vy
+        out_f64[2u64] = 0.0f64
+        out_f64[4u64] = HRVO_SIDE_CLEAR.to_f64()
+        return HRVO_SIDE_CLEAR
+    }
+
+    let cand_vx: [f64; 160] = [0.0f64; 160]
+    let cand_vy: [f64; 160] = [0.0f64; 160]
+    let cand_n: u64 = 1u64 // cand[0] = (0, 0)
+
+    let k: u64 = 0u64
+    while k < cone_cnt && cand_n + 2u64 <= HRVO_MAX_CANDS - 32u64 {
+        let c = cones[k]
+        // Right leg projection
+        {
+            let lx = c.right_x
+            let ly = c.right_y
+            let raw_p = (pref_vx - c.apex_x) * lx + (pref_vy - c.apex_y) * ly
+            let proj = if raw_p > 0.0f64 { raw_p } else { 0.0f64 }
+            let vx = c.apex_x + lx * proj + ly * 0.5f64
+            let vy = c.apex_y + ly * proj - lx * 0.5f64
+            let mag = hrvo_hypot2(vx, vy)
+            if mag > max_speed {
+                vx = (vx / mag) * max_speed
+                vy = (vy / mag) * max_speed
+            }
+            cand_vx[cand_n] = vx
+            cand_vy[cand_n] = vy
+            cand_n = cand_n + 1u64
+        }
+        // Left leg projection
+        {
+            let lx = c.left_x
+            let ly = c.left_y
+            let raw_p = (pref_vx - c.apex_x) * lx + (pref_vy - c.apex_y) * ly
+            let proj = if raw_p > 0.0f64 { raw_p } else { 0.0f64 }
+            let vx = c.apex_x + lx * proj - ly * 0.5f64
+            let vy = c.apex_y + ly * proj + lx * 0.5f64
+            let mag = hrvo_hypot2(vx, vy)
+            if mag > max_speed {
+                vx = (vx / mag) * max_speed
+                vy = (vy / mag) * max_speed
+            }
+            cand_vx[cand_n] = vx
+            cand_vy[cand_n] = vy
+            cand_n = cand_n + 1u64
+        }
+        k = k + 1u64
+    }
+
+    // 16-angle ring at 100% and 55% speed aligned to preferred velocity
+    let p_cos = if pref_mag_init > HRVO_EPS { pref_vx / pref_mag_init } else { 1.0f64 }
+    let p_sin = if pref_mag_init > HRVO_EPS { pref_vy / pref_mag_init } else { 0.0f64 }
+    let half_speed = max_speed * 0.55f64
+    let r: u64 = 0u64
+    while r < 16u64 {
+        let ang = (r.to_f64() / 16.0f64) * HRVO_TAU
+        let c16 = std.f64.cos(ang)
+        let s16 = std.f64.sin(ang)
+        let ca = p_cos * c16 - p_sin * s16
+        let sa = p_sin * c16 + p_cos * s16
+        cand_vx[cand_n] = ca * max_speed
+        cand_vy[cand_n] = sa * max_speed
+        cand_n = cand_n + 1u64
+        cand_vx[cand_n] = ca * half_speed
+        cand_vy[cand_n] = sa * half_speed
+        cand_n = cand_n + 1u64
+        r = r + 1u64
+    }
+
+    let best_vx: f64 = 0.0f64
+    let best_vy: f64 = 0.0f64
+    let best_score = std.f64.INFINITY
+
+    let si: u64 = 0u64
+    while si < cand_n {
+        let cvx = cand_vx[si]
+        let cvy = cand_vy[si]
+        let dev = hrvo_hypot2(cvx - pref_vx, cvy - pref_vy)
+        if dev < best_score {
+            let penalty: f64 = 0.0f64
+            let j: u64 = 0u64
+            while j < cone_cnt {
+                let c = cones[j]
+                if hrvo_inside_cone(c, cvx, cvy) {
+                    let ttc = hrvo_ttc(c, cvx, cvy)
+                    let add = if ttc < horizon {
+                        (max_speed * 3.5f64) / (if ttc > 0.15f64 { ttc } else { 0.15f64 })
+                    } else {
+                        max_speed * 0.9f64
+                    }
+                    penalty = penalty + add
+                    if dev + penalty >= best_score { break }
+                }
+                j = j + 1u64
+            }
+            let sc = dev + penalty
+            if sc < best_score {
+                best_score = sc
+                best_vx = cvx
+                best_vy = cvy
+            }
+        }
+        si = si + 1u64
+    }
+
+    let deflected = hrvo_hypot2(best_vx - pref_vx, best_vy - pref_vy) > 0.5f64
+    let pside = cones[0u64].pass_side
+    out_f64[0u64] = best_vx
+    out_f64[1u64] = best_vy
+    out_f64[2u64] = if deflected { 1.0f64 } else { 0.0f64 }
+    out_f64[4u64] = pside.to_f64()
+    pside
+}
+
+/// Detect whether `neighbors` contains a symmetrical head-on encounter where HRVO outshines ORCA.
+/// `neighbors` stride-5: `[x, y, vx, vy, moving_flag]`.
+@overflow(wrap)
+pub fn hrvo_has_head_on_symmetry(
+    ax: f64,
+    ay: f64,
+    pref_vx: f64,
+    pref_vy: f64,
+    neighbors: [f64],
+    n_neighbors: u32,
+) -> bool {
+    let p_len = hrvo_hypot2(pref_vx, pref_vy)
+    if !(p_len > 1.0f64) { return false }
+    let pax = pref_vx / p_len
+    let pay = pref_vy / p_len
+
+    let nn = n_neighbors.to_u64()
+    let i: u64 = 0u64
+    while i < nn && i * 5u64 + 4u64 < neighbors.len() {
+        let base = i * 5u64
+        if neighbors[base + 4u64] != 0.0f64 {
+            let bvx = neighbors[base + 2u64]
+            let bvy = neighbors[base + 3u64]
+            let b_len = hrvo_hypot2(bvx, bvy)
+            if b_len > 1.0f64 {
+                let dot_vel = pax * (bvx / b_len) + pay * (bvy / b_len)
+                if dot_vel <= -0.78f64 {
+                    let dx = neighbors[base] - ax
+                    let dy = neighbors[base + 1u64] - ay
+                    let d = hrvo_hypot2(dx, dy)
+                    if d > 1.0f64 && d <= 140.0f64 {
+                        let ahead = (dx / d) * pax + (dy / d) * pay
+                        if ahead >= 0.72f64 { return true }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}

@@ -45,6 +45,13 @@ Texture2D<float4>              bindless_textures[] : register(t0, space1);
 Texture2D<float>       cloud_shadow_tex  : register(t22);
 Texture2D<float4>      terrain_crater_tex: register(t23);
 StructuredBuffer<BattleScarData> battle_scars : register(t24);
+StructuredBuffer<uint2> scar_cluster_grid     : register(t25);
+StructuredBuffer<uint>  scar_cluster_indices  : register(t26);
+Texture2D<float4>      water_refract_hdr_tex  : register(t27);
+Texture2D<float>       water_refract_depth_tex: register(t28);
+Texture2DArray<float4> terrain_vt_albedo_h    : register(t29);
+Texture2DArray<float4> terrain_vt_nrm_rgh     : register(t30);
+Texture2DArray<float4> terrain_vt_geom        : register(t31);
 
 SamplerComparisonState shadow_sampler    : register(s0);
 SamplerState           albedo_sampler    : register(s1);
@@ -141,10 +148,13 @@ ScenePsOut shade_result_to_ps(PbrShadeResult r) {
 // --- Standard + Skinned Vertex Shaders ---
 
 PbrOut vs_pbr(VertIn v, uint iid : SV_InstanceID) {
-    DrawMeta dm = draw_metas[draw_push.draw_mesh_id];
+    uint raw_push = draw_push.draw_mesh_id;
+    uint mid = raw_push & 0xFFFFu;
+    bool is_gpu_flora = (raw_push & 0x80000000u) != 0u;
+    DrawMeta dm = draw_metas[mid];
     bool use_gpu_cull = (scene.feature_flags & 4u) != 0u;
     uint slot_idx = dm.mesh_offset + iid;
-    uint idx = use_gpu_cull ? visible_indices[slot_idx] : slot_idx;
+    uint idx = is_gpu_flora ? (((raw_push >> 16u) & 0x7Fu) * 4096u + iid) : (use_gpu_cull ? visible_indices[slot_idx] : slot_idx);
     InstanceData inst = instances[idx];
     Mat4Cols model = { inst.m0, inst.m1, inst.m2, inst.m3 };
     float4 world = mul_col(model, float4(v.pos, 1.0));
@@ -232,7 +242,7 @@ ScenePsOut fs_pbr(PbrOut inp) {
     float3 dnx = ddx(N_geom);
     float3 dny = ddy(N_geom);
     PbrShadeResult r = eval_pbr_std_core(
-        draw_push.draw_mesh_id, inp.clip_pos, inp.world_pos, dpx, dpy,
+        draw_push.draw_mesh_id & 0xFFFFu, inp.clip_pos, inp.world_pos, dpx, dpy,
         inp.world_n, dnx, dny, inp.uv, duvx, duvy,
         inp.color, inp.mat_info, inp.tex_flags, inp.curr_clip, inp.prev_clip, inp.foot_h);
     return shade_result_to_ps(r);
@@ -241,10 +251,13 @@ ScenePsOut fs_pbr(PbrOut inp) {
 // --- Extended High-Res Mipmapped PBR Vertex & Fragment Shaders ---
 
 PbrExtOut vs_pbr_ext(PbrVertIn v, uint iid : SV_InstanceID) {
-    DrawMeta dm = draw_metas[draw_push.draw_mesh_id];
+    uint raw_push = draw_push.draw_mesh_id;
+    uint mid = raw_push & 0xFFFFu;
+    bool is_gpu_flora = (raw_push & 0x80000000u) != 0u;
+    DrawMeta dm = draw_metas[mid];
     bool use_gpu_cull = (scene.feature_flags & 4u) != 0u;
     uint slot_idx = dm.mesh_offset + iid;
-    uint idx = use_gpu_cull ? visible_indices[slot_idx] : slot_idx;
+    uint idx = is_gpu_flora ? (((raw_push >> 16u) & 0x7Fu) * 4096u + iid) : (use_gpu_cull ? visible_indices[slot_idx] : slot_idx);
     InstanceData inst = instances[idx];
     Mat4Cols model = { inst.m0, inst.m1, inst.m2, inst.m3 };
     float4 world = mul_col(model, float4(v.pos, 1.0));
@@ -290,24 +303,53 @@ float lava_fbm(float2 p) {
     return v;
 }
 
+float3 water_qnoise_grad(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    float k0 = a;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    float2 grad = du * float2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return float3(val, grad);
+}
+
 float3 water_wave_normal(float2 xz, float t) {
-    float2 q0 = xz * 0.055 + float2(t * 0.14, -t * 0.11);
-    float2 q1 = xz * 0.145 + float2(-t * 0.22, t * 0.17);
-    float2 q2 = xz * 0.380 + float2(t * 0.42, t * 0.31);
-    float eps = 0.35;
-    float h0 = vnoise2(q0) * 0.55 + vnoise2(q1) * 0.30 + vnoise2(q2) * 0.15;
-    float hx = vnoise2(q0 + float2(eps * 0.055, 0.0)) * 0.55 + vnoise2(q1 + float2(eps * 0.145, 0.0)) * 0.30 + vnoise2(q2 + float2(eps * 0.380, 0.0)) * 0.15;
-    float hz = vnoise2(q0 + float2(0.0, eps * 0.055)) * 0.55 + vnoise2(q1 + float2(0.0, eps * 0.145)) * 0.30 + vnoise2(q2 + float2(0.0, eps * 0.380)) * 0.15;
-    float p0 = dot(xz, float2( 0.19,  0.13)) + t * 1.35 + h0 * 2.4;
-    float p1 = dot(xz, float2(-0.15,  0.24)) - t * 1.10 + h0 * 1.8;
-    float p2 = dot(xz, float2( 0.48, -0.34)) + t * 2.15 - h0 * 1.4;
-    float dx = (hx - h0) * 3.8 + cos(p0) * 0.075 - cos(p1) * 0.062 + cos(p2) * 0.048;
-    float dz = (hz - h0) * 3.8 + cos(p0) * 0.052 + cos(p1) * 0.078 - cos(p2) * 0.042;
-    return normalize(float3(-dx, 1.0, -dz));
+    // 3 non-orthogonal rotated C2-quintic noise octaves (zero axis-aligned grid artifacts!)
+    const float2x2 R0 = float2x2( 0.8829, -0.4695,  0.4695,  0.8829);
+    const float2x2 R1 = float2x2(-0.2250, -0.9744,  0.9744, -0.2250);
+    const float2x2 R2 = float2x2(-0.9563,  0.2924, -0.2924, -0.9563);
+    float2 q0 = mul(R0, xz * 0.052) + float2(t * 0.16, -t * 0.11);
+    float2 q1 = mul(R1, xz * 0.135) + float2(-t * 0.24, t * 0.19);
+    float2 q2 = mul(R2, xz * 0.340) + float2(t * 0.38,  t * 0.29);
+    float3 n0 = water_qnoise_grad(q0);
+    float3 n1 = water_qnoise_grad(q1);
+    float3 n2 = water_qnoise_grad(q2);
+    float2 g0 = mul(transpose(R0), n0.yz) * (0.052 * 1.45);
+    float2 g1 = mul(transpose(R1), n1.yz) * (0.135 * 0.72);
+    float2 g2 = mul(transpose(R2), n2.yz) * (0.340 * 0.34);
+    float h_warp = n0.x * 1.85 + n1.x * 0.95;
+    // Directional wind-driven capillary swells
+    float p0 = dot(xz, float2( 0.17,  0.12)) + t * 1.35 + h_warp;
+    float p1 = dot(xz, float2(-0.14,  0.23)) - t * 1.12 + h_warp * 0.75;
+    float p2 = dot(xz, float2( 0.44, -0.31)) + t * 2.10 - h_warp * 0.55;
+    float2 swell = float2(0.17, 0.12) * (cos(p0) * 0.36)
+                 + float2(-0.14, 0.23) * (cos(p1) * 0.28)
+                 + float2(0.44, -0.31) * (cos(p2) * 0.14);
+    float2 grad = g0 + g1 + g2 + swell;
+    return normalize(float3(-grad.x, 1.0, -grad.y));
 }
 
 ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
-    DrawMeta dm = draw_metas[draw_push.draw_mesh_id];
+    uint mid_ext = draw_push.draw_mesh_id & 0xFFFFu;
+    DrawMeta dm = draw_metas[mid_ext];
     float3 dpx = ddx(inp.world_pos);
     float3 dpy = ddy(inp.world_pos);
     float2 duvx_raw = ddx(inp.uv);
@@ -329,7 +371,7 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
         float3 dnx = ddx(N_g);
         float3 dny = ddy(N_g);
         PbrShadeResult r = eval_pbr_ext_opaque_core(
-            draw_push.draw_mesh_id, inp.clip_pos, inp.world_pos, dpx, dpy,
+            mid_ext, inp.clip_pos, inp.world_pos, dpx, dpy,
             wn, dnx, dny, inp.uv, duvx_raw, duvy_raw, inp.uv2, duv2x, duv2y,
             inp.vcolor, inp.inst_color, inp.mat_info, inp.curr_clip, inp.prev_clip,
             inp.foot_h, false);
@@ -353,9 +395,25 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
     float shadow = is_studio ? 1.0 : sample_shadow_pcf3x3(inp.world_pos, N_geom, L, inp.clip_pos.xy);
     float3 sun_col = (is_studio ? float3(1.05, 1.02, 0.98) : float3(1.15, 0.98, 0.82)) * scene.sun_dir_intensity.w;
 
-    // --- Path B: Reflective Animated Water / Glowing Molten Lava ---
+    // --- Path B: Phase 23 True Refractive Water / Glowing Molten Lava with Optical Depth & Contact Foam ---
     if (is_water) {
         float depth = saturate(inp.vcolor.r);
+        bool use_refract = (scene.phase23_water.x > 0.5) && (scene.phase23_water.y > 0.0);
+        float2 screen_uv = saturate(inp.clip_pos.xy * scene.phase23_water.yz);
+
+        // Reconstruct true vertical water/lava column depth from opaque pre-water depth snapshot
+        float h_depth = max(depth - 0.04, 0.0) * 14.0;
+        float d_scene = 1.0;
+        if (use_refract) {
+            d_scene = water_refract_depth_tex.SampleLevel(pbr_clamp_sampler, screen_uv, 0.0);
+            if (d_scene < 0.99985) {
+                float2 ndc_s = float2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
+                float4 bed_h = mul_col(scene.inv_view_proj, float4(ndc_s, d_scene, 1.0));
+                float bed_y = bed_h.y / max(abs(bed_h.w), 1e-5);
+                h_depth = max(inp.world_pos.y - bed_y, 0.0);
+            }
+        }
+
         if (dm.emissive_rgb.w > 0.5) {
             float2 flow = float2(scene.time_sec * 0.14, -scene.time_sec * 0.09);
             float2 uv0 = inp.world_pos.xz * 0.14 + flow;
@@ -366,6 +424,9 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
             float c_minor = (1.0 - smoothstep(0.0, 0.055, abs(fine_f - 0.50))) * 0.72;
             float hot_core = (1.0 - smoothstep(0.0, 0.032, abs(plate_f - 0.51))) * smoothstep(0.25, 0.95, depth);
             float molten = saturate(c_major * 0.92 + c_minor + hot_core * 0.45) * (0.28 + 0.72 * smoothstep(0.02, 0.42, depth));
+            // Incandescent shoreline slag collar where molten lava contacts rocks/terrain
+            float shore_slag = use_refract ? (smoothstep(5.5, 0.25, h_depth) * smoothstep(0.0, 0.45, h_depth) * (0.55 + 0.45 * fine_f)) : 0.0;
+            molten = saturate(molten + shore_slag * 0.58);
             float3 crust_n = normalize(float3((fine_f - 0.5) * 0.55, 1.0, (plate_f - 0.5) * 0.55));
             float3 crust_col = float3(0.024, 0.018, 0.018) + float3(0.065, 0.020, 0.008) * pow(max(dot(crust_n, L), 0.0), 2.5);
             float3 deep_red = float3(0.68, 0.045, 0.006);
@@ -375,9 +436,19 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
             float3 lit_l = lerp(crust_col * (0.55 + 0.45 * shadow), magma_col * dm.emissive_rgb.w * 1.15, smoothstep(0.08, 0.82, molten));
             float fog_l = 1.0 - exp(-cam_dist * scene.fog_color_density.w);
             float3 out_l = lerp(lit_l, scene.fog_color_density.xyz, clamp(fog_l, 0.0, 0.85));
+            if (use_refract && h_depth < 1.6) {
+                float3 bank_hdr = water_refract_hdr_tex.SampleLevel(pbr_clamp_sampler, screen_uv, 0.0).rgb;
+                float lava_edge = smoothstep(0.0, 1.25, h_depth);
+                out_l = lerp(bank_hdr + float3(0.65, 0.15, 0.02) * (1.0 - lava_edge) * 0.42, out_l, lava_edge);
+            }
             return make_scene_out(clamp(out_l, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), mv, 0.65, crust_n, 0.72, 0.05);
         }
-        if (depth < 0.19) discard;
+
+        if (!use_refract) {
+            if (depth < 0.05) discard;
+        } else {
+            if (depth < 0.004 && h_depth < 0.012) discard;
+        }
         float3 N = water_wave_normal(inp.world_pos.xz, scene.time_sec);
         float wet_w = saturate(scene.csm_splits.w);
         if (wet_w > 0.50 && cam_dist < 240.0) {
@@ -389,32 +460,56 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
         float ndv = clamp(dot(N, V), 0.001, 1.0);
         float3 R = reflect(-V, N);
         float3 env_refl = env_pmrem.SampleLevel(pbr_clamp_sampler, float3(R.x, max(R.y, 0.06), R.z), 0.45).rgb;
-        float depth_eff = max(depth - 0.19, 0.0);
-        float depth_m = depth_eff * 15.0;
-        float3 beer_trans = exp(-float3(0.42, 0.20, 0.16) * depth_m);
+        float depth_eff = use_refract ? saturate(h_depth * (1.0 / 24.0)) : max(depth - 0.05, 0.0);
+        float depth_m = use_refract ? (h_depth * 0.22) : (depth_eff * 5.0);
+        float3 beer_trans = exp(-float3(0.42, 0.19, 0.14) * depth_m);
         float3 deep_col = (dm.base_color.w > 0.5)
             ? lerp(float3(0.008, 0.036, 0.044), dm.base_color.xyz * 0.34, 0.45)
             : float3(0.008, 0.038, 0.050);
-        float3 bed_tint = (dot(scene.atmo_ground_tint.xyz, float3(1.0, 1.0, 1.0)) > 0.02)
-            ? scene.atmo_ground_tint.xyz * float3(0.36, 0.42, 0.34) : float3(0.09, 0.12, 0.09);
+
+        // Dual-layer animated underwater sun caustics
         float2 cw_warp = float2(vnoise2(inp.world_pos.xz * 0.12 + float2(scene.time_sec * 0.18, 0.0)),
                                 vnoise2(inp.world_pos.xz * 0.12 + float2(5.7, -scene.time_sec * 0.15)));
         float c_n1 = 1.0 - abs(vnoise2(inp.world_pos.xz * 0.28 + cw_warp * 1.45 + float2(scene.time_sec * 0.25, -scene.time_sec * 0.18)) * 2.0 - 1.0);
         float c_n2 = 1.0 - abs(vnoise2(inp.world_pos.xz * 0.52 - cw_warp * 1.20 + float2(-scene.time_sec * 0.21, scene.time_sec * 0.24)) * 2.0 - 1.0);
-        float caust = pow(saturate(c_n1 * c_n2), 2.8) * smoothstep(0.45, 0.04, depth_eff) * smoothstep(0.01, 0.08, depth_eff) * sun_vis_w;
-        float3 shallow_bed = (bed_tint + sun_col * caust * 0.14) * (0.34 + 0.66 * sun_vis_w);
-        float sss_w = pow(saturate(dot(V, -L + N * 0.45)), 3.2) * saturate(0.4 + 0.6 * depth_eff) * sun_vis_w;
+        float caust = pow(saturate(c_n1 * c_n2), 2.4) * smoothstep(4.5, 0.15, depth_m) * smoothstep(0.02, 0.20, depth_m) * sun_vis_w;
+
+        float3 shallow_bed;
+        float3 raw_underwater = float3(0.0, 0.0, 0.0);
+        if (use_refract) {
+            float refr_amp = (0.018 * saturate(depth_m * 0.45)) / max(cam_dist * 0.009, 0.40);
+            float2 refr_uv = clamp(screen_uv + N.xz * refr_amp, float2(0.002, 0.002), float2(0.998, 0.998));
+            float d_refr = water_refract_depth_tex.SampleLevel(pbr_clamp_sampler, refr_uv, 0.0);
+            // Foreground depth guard: never refract above-water bridge piers, boulders, or wading legs into water!
+            if (d_refr <= inp.clip_pos.z + 1e-6) {
+                refr_uv = screen_uv;
+            }
+            raw_underwater = water_refract_hdr_tex.SampleLevel(pbr_clamp_sampler, refr_uv, 0.0).rgb;
+            shallow_bed = raw_underwater + sun_col * (caust * 0.36);
+        } else {
+            float3 bed_tint = (dot(scene.atmo_ground_tint.xyz, float3(1.0, 1.0, 1.0)) > 0.02)
+                ? scene.atmo_ground_tint.xyz * float3(0.36, 0.42, 0.34) : float3(0.09, 0.12, 0.09);
+            shallow_bed = (bed_tint + sun_col * caust * 0.14) * (0.34 + 0.66 * sun_vis_w);
+        }
+
+        float sss_w = pow(saturate(dot(V, -L + N * 0.45)), 3.2) * saturate(0.35 + 0.65 * depth_eff) * sun_vis_w;
         float3 water_body = lerp(deep_col * (0.32 + 0.68 * sun_vis_w), shallow_bed, beer_trans)
                           + float3(0.018, 0.092, 0.084) * sss_w * 0.55;
-        float fresnel = clamp(0.02 + 0.56 * pow(1.0 - ndv, 4.8), 0.02, 0.58) * smoothstep(0.0, 0.10, depth_eff);
-        float3 sun_spec = brdf_ggx(N, V, L, float3(0.03, 0.03, 0.03), 0.0, 0.075) * sun_col * sun_vis_w * 2.15;
-        float fn1 = vnoise2(inp.world_pos.xz * 0.48 + float2(scene.time_sec * 0.28, -scene.time_sec * 0.22));
-        float fn2 = vnoise2(inp.world_pos.xz * 1.35 - float2(scene.time_sec * 0.36, scene.time_sec * 0.26));
-        float foam = smoothstep(0.065, 0.005, depth_eff) * smoothstep(0.58, 0.88, fn1 * 0.6 + fn2 * 0.4) * 0.28;
-        float3 lit_w = lerp(water_body, env_refl * 0.48, fresnel) + sun_spec;
-        lit_w = lerp(lit_w, float3(0.68, 0.74, 0.76) * (0.48 + 0.52 * sun_vis_w), foam);
+        float fresnel = clamp(0.02 + 0.58 * pow(1.0 - ndv, 4.8), 0.02, 0.62) * smoothstep(0.0, 1.4, h_depth);
+        float3 sun_spec = brdf_ggx(N, V, L, float3(0.03, 0.03, 0.03), 0.0, 0.072) * sun_col * sun_vis_w * 2.25;
+        float fn1 = vnoise2(inp.world_pos.xz * 0.42 + float2(scene.time_sec * 0.28, -scene.time_sec * 0.22));
+        float fn2 = vnoise2(inp.world_pos.xz * 1.18 - float2(scene.time_sec * 0.36, scene.time_sec * 0.26));
+        float foam_zone = use_refract ? smoothstep(4.6, 0.20, h_depth) : smoothstep(0.065, 0.005, depth_eff);
+        float foam = foam_zone * smoothstep(0.42, 0.84, fn1 * 0.55 + fn2 * 0.45) * (use_refract ? 0.48 : 0.28);
+        float3 lit_w = lerp(water_body, env_refl * 0.52, fresnel) + sun_spec;
+        lit_w = lerp(lit_w, float3(0.76, 0.82, 0.84) * (0.48 + 0.52 * sun_vis_w), foam);
         float3 out_w = apply_land_aerial_perspective(lit_w, V, L, cam_dist);
-        return make_water_scene_out(clamp(out_w, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), mv, 0.32, N, 0.08, depth_eff);
+        if (use_refract) {
+            // Ultra-smooth shoreline feathering so water melts seamlessly into wet riverbank soil
+            float shore_fade = smoothstep(0.0, 1.75, h_depth);
+            out_w = lerp(raw_underwater, out_w, shore_fade);
+        }
+        return make_water_scene_out(clamp(out_w, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), mv, 0.32, N, 0.08, max(depth_eff, 0.01));
     }
 
     // --- Path D: High Orbit Planet Globes & Curved Low Orbit Horizons (Bindless SM 6.6 + Legacy Array) ---
@@ -521,10 +616,21 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
         return make_scene_out(clamp(r_col, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), mv, 0.0, N_o, 0.90, 0.08);
     }
 
-    float2 cld_uv = float2(uv_tiled.x + scene.time_sec * 0.0022, uv_tiled.y);
-    float2 cld_sh_uv = cld_uv - float2(0.0045, -0.0025);
+    // Phase 24: Dual-Layer View-Parallax Orbital Clouds + Light-Projected Shadows + True Ocean Sun-Glint + Sunset Terminator
+    float3 t_up = (abs(N_o.y) < 0.94) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 T_o = normalize(cross(t_up, N_o));
+    float3 B_o = cross(N_o, T_o);
+    float2 v_tan = clamp(float2(dot(V, T_o), dot(V, B_o)) / max(ndv, 0.30), float2(-2.2, -2.2), float2(2.2, 2.2));
+    float2 l_tan = clamp(float2(dot(L_p, T_o), dot(L_p, B_o)) / max(abs(ndl_g) + 0.28, 0.32), float2(-2.0, -2.0), float2(2.0, 2.0));
+
+    // Layer 1 (Lower Cumulus Deck) + light-direction-projected cloud shadow onto terrain & oceans
+    float2 cld_uv = float2(uv_tiled.x + scene.time_sec * 0.0020, uv_tiled.y) - v_tan * 0.0024;
+    float2 cld_sh_uv = cld_uv - l_tan * 0.0052;
+    // Layer 2 (Upper Wispy Cirrus Deck — higher altitude => stronger view parallax & faster jetstream drift)
+    float2 cir_uv = float2(uv_tiled.x * 1.18 + scene.time_sec * 0.0036 + 0.31, uv_tiled.y * 1.12 - 0.14) - v_tan * 0.0056;
     float4 cld_s = float4(0.0, 0.0, 0.0, 0.0);
     float cld_sh_a = 0.0;
+    float cir_a = 0.0;
     if (c_sl > 0u) {
         cld_s = use_bindless_o
             ? bindless_textures[NonUniformResourceIndex(c_sl)].SampleGrad(pbr_sampler, cld_uv, duvx, duvy)
@@ -532,22 +638,44 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
         cld_sh_a = use_bindless_o
             ? bindless_textures[NonUniformResourceIndex(c_sl)].SampleGrad(pbr_sampler, cld_sh_uv, duvx, duvy).a
             : pbr_aux_array.SampleGrad(pbr_sampler, float3(cld_sh_uv, float(c_sl)), duvx, duvy).a;
+        float cir_raw = use_bindless_o
+            ? bindless_textures[NonUniformResourceIndex(c_sl)].SampleGrad(pbr_sampler, cir_uv, duvx * 1.2, duvy * 1.2).a
+            : pbr_aux_array.SampleGrad(pbr_sampler, float3(cir_uv, float(c_sl)), duvx * 1.2, duvy * 1.2).a;
+        cir_a = smoothstep(0.32, 0.84, cir_raw) * 0.38;
     } else if (use_bindless_o) {
         float cw1 = fbm2_cloud(cld_uv * float2(10.0, 5.0));
         float cw2 = fbm2_cloud(cld_uv * float2(22.0, 11.0) + float2(cw1 * 0.75, -cw1 * 0.45));
-        float ca = smoothstep(0.52, 0.82, cw1 * 0.62 + cw2 * 0.38) * 0.42;
+        float ca = smoothstep(0.50, 0.82, cw1 * 0.62 + cw2 * 0.38) * 0.46;
         float cws1 = fbm2_cloud(cld_sh_uv * float2(10.0, 5.0));
         float cws2 = fbm2_cloud(cld_sh_uv * float2(22.0, 11.0) + float2(cws1 * 0.75, -cws1 * 0.45));
         cld_s = float4(0.95, 0.97, 1.0, ca);
-        cld_sh_a = smoothstep(0.52, 0.82, cws1 * 0.62 + cws2 * 0.38) * 0.42;
+        cld_sh_a = smoothstep(0.50, 0.82, cws1 * 0.62 + cws2 * 0.38) * 0.46;
+        float cr1 = fbm2_cloud(cir_uv * float2(15.0, 6.0));
+        float cr2 = fbm2_cloud(cir_uv * float2(34.0, 14.0) + float2(cr1 * 0.9, -cr1 * 0.4));
+        cir_a = smoothstep(0.58, 0.88, cr1 * 0.55 + cr2 * 0.45) * 0.28;
     }
-    float term = smoothstep(-0.14, 0.22, ndl_g);
-    float sunset_band = exp(-pow((ndl_g + 0.01) * 5.6, 2.0));
-    float rough_g = lerp(0.86, 0.14, ocean_m);
-    float night_floor = is_gal_sky ? 0.015 : 0.16;
-    float3 day_surf = brdf_ggx(N_o, V, L_p, alb_s.rgb * inp.inst_color, 0.02, rough_g) * sun_col * (is_gal_sky ? 1.24 : 1.0) * (1.0 - cld_sh_a * 0.64) * (night_floor + (1.0 - night_floor) * term);
+    float cld_sh_tot = saturate(cld_sh_a * 0.72 + cir_a * 0.22);
+    float term = smoothstep(-0.15, 0.20, ndl_g);
+    float sunset_gold = exp(-pow((ndl_g - 0.04) * 5.8, 2.0));
+    float sunset_crim = exp(-pow((ndl_g + 0.05) * 6.8, 2.0));
+    float sunset_band = saturate(sunset_gold * 0.85 + sunset_crim * 0.65);
+    float rough_g = lerp(0.86, 0.12, ocean_m);
+    float night_floor = is_gal_sky ? 0.015 : 0.15;
+    float3 day_surf = brdf_ggx(N_o, V, L_p, alb_s.rgb * inp.inst_color, 0.02, rough_g) * sun_col * (is_gal_sky ? 1.24 : 1.05) * (1.0 - cld_sh_tot * 0.72) * (night_floor + (1.0 - night_floor) * term);
+    // True crisp GGX ocean sun-glint specular across planetary seas (masked by cloud shadows!)
+    if (ocean_m > 0.20 && ndl_g > 0.0) {
+        float3 H_oc = normalize(V + L_p);
+        float swell = (vnoise2(uv_tiled * float2(160.0, 80.0) + float2(scene.time_sec * 0.03, 0.0)) - 0.5) * 0.035;
+        float3 N_oc = normalize(N_o + (T_o * swell - B_o * swell));
+        float ndh_oc = max(dot(N_oc, H_oc), 0.0);
+        float glint_d = pow(ndh_oc, 110.0) * 1.45 + pow(ndh_oc, 24.0) * 0.22;
+        float fres_oc = 0.04 + 0.96 * pow(1.0 - saturate(dot(V, H_oc)), 5.0);
+        float3 glint_tint = lerp(sun_col, float3(1.18, 0.82, 0.44), sunset_band * 0.65);
+        day_surf += glint_tint * (glint_d * fres_oc * ocean_m * smoothstep(0.0, 0.24, ndl_g) * (1.0 - cld_sh_tot * 0.85) * 2.15);
+    }
     float3 amb_surf = alb_s.rgb * inp.inst_color * (is_gal_sky ? float3(0.006, 0.011, 0.024) : float3(0.012, 0.018, 0.032)) * (0.35 + 0.65 * term);
-    float3 sunset_scatter = alb_s.rgb * float3(0.95, 0.42, 0.14) * sunset_band * (is_gal_sky ? 0.16 : 0.08);
+    float3 sunset_col = float3(1.05, 0.54, 0.16) * sunset_gold + float3(0.92, 0.20, 0.09) * sunset_crim;
+    float3 sunset_scatter = alb_s.rgb * sunset_col * (is_gal_sky ? 0.18 : 0.11);
     float3 p_col = day_surf + amb_surf + sunset_scatter;
 
     float em_pow = max(dm.emissive_rgb.w, 0.35);
@@ -556,7 +684,7 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
     if (is_lava_world) {
         float lava_mask = smoothstep(0.14, 0.48, alb_s.r - alb_s.b * 0.55);
         float3 l_tint = (dm.emissive_rgb.w > 0.05) ? dm.emissive_rgb.xyz : float3(1.0, 0.34, 0.06);
-        p_col += l_tint * (em_pow * 1.30) * (0.38 + 0.62 * night_m) * lava_mask;
+        p_col += l_tint * (em_pow * 1.32) * (0.38 + 0.62 * night_m) * lava_mask;
     } else if (night_m > 0.01) {
         float alb_lum = dot(alb_s.rgb, float3(0.30, 0.59, 0.11));
         float city_hubs = smoothstep(0.22, 0.58, alb_lum) * (1.0 - ocean_m);
@@ -565,17 +693,27 @@ ScenePsOut fs_pbr_ext(PbrExtOut inp, bool is_front : SV_IsFrontFace) {
         float sparkle = pow(smoothstep(0.48, 0.86, grid_a * 0.45 + grid_b * 0.55), 1.90);
         float arteries = smoothstep(0.32, 0.68, city_hubs) * (0.16 + 0.84 * sparkle);
         float3 city_col = (dm.emissive_rgb.w > 0.05) ? dm.emissive_rgb.xyz : float3(1.0, 0.78, 0.44);
-        p_col += city_col * (em_pow * 1.15) * night_m * arteries * (1.0 - cld_s.a * 0.55);
+        p_col += city_col * (em_pow * 1.18) * night_m * arteries * (1.0 - cld_s.a * 0.55);
     }
-    float3 cld_tint = lerp(float3(1.0, 1.0, 1.0), float3(1.15, 0.66, 0.36), sunset_band * 0.68);
-    float3 cld_lit = cld_s.rgb * cld_tint * (sun_col * 0.44 * max(ndl_g, 0.0) * (0.04 + 0.96 * term) + float3(0.008, 0.012, 0.024));
-    p_col = lerp(p_col, cld_lit, clamp(cld_s.a * 0.88, 0.0, 0.92));
-    float3 auto_limb = lerp(float3(0.30, 0.66, 1.0), normalize(alb_s.rgb + float3(0.18, 0.28, 0.45)), 0.35);
+    // Composite lower cumulus deck + upper high-altitude parallax cirrus catching golden-crimson terminator light
+    float3 cld_tint = lerp(float3(1.0, 1.0, 1.0), float3(1.22, 0.58, 0.24), sunset_gold * 0.72) + float3(0.55, 0.12, 0.06) * sunset_crim;
+    float3 cld_lit = cld_s.rgb * cld_tint * (sun_col * 0.46 * max(ndl_g, 0.0) * (0.04 + 0.96 * term) + float3(0.008, 0.012, 0.024));
+    p_col = lerp(p_col, cld_lit, clamp(cld_s.a * 0.90, 0.0, 0.93));
+    if (cir_a > 0.01) {
+        float cir_term = smoothstep(-0.20, 0.16, ndl_g); // High cirrus catches sunlight past the ground terminator!
+        float3 cir_tint = lerp(float3(0.95, 0.98, 1.02), float3(1.28, 0.62, 0.28), saturate(sunset_band * 0.85));
+        float3 cir_lit = cir_tint * (sun_col * 0.42 * max(ndl_g + 0.08, 0.0) * (0.05 + 0.95 * cir_term) + float3(0.010, 0.015, 0.028));
+        p_col = lerp(p_col, cir_lit, clamp(cir_a * (1.0 - cld_s.a * 0.35), 0.0, 0.52));
+    }
+    float3 auto_limb = lerp(float3(0.30, 0.68, 1.0), normalize(alb_s.rgb + float3(0.18, 0.28, 0.45)), 0.35);
     float3 limb_hue = (dm.base_color.w > 0.5 && dot(dm.base_color.xyz, float3(1,1,1)) < 2.85) ? dm.base_color.xyz : auto_limb;
-    float fres_limb = pow(1.0 - ndv, 3.6);
-    float term_band = exp(-ndl_g * ndl_g * 16.0) * fres_limb;
+    float fres_limb = pow(1.0 - ndv, 3.4);
+    float fres_outer = pow(1.0 - ndv, 6.2);
+    float term_band = exp(-pow((ndl_g + 0.02) * 4.4, 2.0)) * fres_limb;
     float day_limb = fres_limb * smoothstep(-0.18, 0.36, ndl_g);
-    p_col += limb_hue * day_limb * (0.88 + 0.40 * scene.sun_dir_intensity.w * 0.42);
-    p_col += float3(1.0, 0.46, 0.16) * term_band * 0.76;
+    float night_limb = fres_outer * smoothstep(0.12, -0.35, ndl_g);
+    p_col += limb_hue * (day_limb * (0.95 + 0.42 * scene.sun_dir_intensity.w * 0.42) + fres_outer * smoothstep(-0.08, 0.52, ndl_g) * 0.45);
+    p_col += lerp(float3(1.05, 0.48, 0.14), float3(0.95, 0.22, 0.12), sunset_crim) * term_band * 0.96;
+    p_col += lerp(limb_hue, float3(0.18, 0.34, 0.72), 0.55) * (night_limb * 0.16);
     return make_scene_out(clamp(p_col, float3(0.0, 0.0, 0.0), float3(64.0, 64.0, 64.0)), mv, 0.0, N_o, rough_g, 0.02);
 }

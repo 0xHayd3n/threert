@@ -310,6 +310,7 @@ pub fn parse_ala(data: [u8]) -> Option<AlaClip> {
 }
 
 /// Evaluates an `.ALA` animation clip at `time_sec` onto an `.ALO` skeleton, returning Z-up world bone matrices.
+@overflow(wrap)
 pub fn AlaClip.sample_world_mats(clip: AlaClip, bones: [AloBone], time_sec: f32, looping: bool) -> Vec<threert_math.Mat4> {
     let nb = bones.len()
     let locals = Vec.with_capacity<threert_math.Mat4>(nb)
@@ -856,6 +857,7 @@ pub fn TedMap.object_to_world_xz(map: TedMap, ox: f32, oy: f32, world_size: f32)
 
 /// Converts a parsed `.TED` heightfield into a smooth-normal GPU `MeshData` centered at the origin,
 /// automatically resampling to at most `max_grid x max_grid` vertices (`uv_repeat` controls texture tiling).
+@overflow(wrap)
 pub fn TedMap.to_mesh(map: TedMap, max_grid: u32, world_size: f32, height_scale: f32, uv_repeat: f32) -> threert_gpu.MeshData {
     let s = map.size
     if s < 2u32 || map.heights.len() < s.to_u64() * s.to_u64() {
@@ -937,6 +939,7 @@ pub fn TedMap.to_mesh(map: TedMap, max_grid: u32, world_size: f32, height_scale:
 }
 
 /// Computes mean terrain elevation used to center `TedMap.to_mesh` around `y = 0`.
+@overflow(wrap)
 pub fn TedMap.mean_height(map: TedMap) -> f32 {
     if map.heights.len() == 0u64 { return 0.0f32 }
     let sum: f32 = 0.0f32
@@ -1022,6 +1025,7 @@ priv fn axis_piecewise_coord(i: u64, g: u64, border: u64, inner_half: f32, outer
 /// Converts a parsed `.TED` terrain into a seamless 4-layer height-weighted splat PBR mesh
 /// (`TrWgpuPbrVertex` with `PBR_FLAG_TERRAIN_SPLAT`) + stitched geological outskirts relief horizon!
 /// Playable inner zone `[-world_size/2..+world_size/2]` matches `HeightfieldCollider.from_ted` 1-for-1.
+@overflow(wrap)
 pub fn TedMap.to_splat_pbr_mesh(
     map: TedMap,
     world_size: f32,
@@ -1218,6 +1222,7 @@ pub fn sample_height_grid(heights: [f32], grid: u32, half_extent: f32, wx: f32, 
 
 /// Generates a rich procedural 4-layer splat PBR valley/basin terrain + exact `grid x grid` height array
 /// (ideal for reflective water valleys, lava gorges, and seamless distant horizons!).
+@overflow(wrap)
 pub fn build_procedural_biome_terrain(
     grid: u32,
     half_extent: f32,
@@ -1319,6 +1324,7 @@ pub fn build_procedural_biome_terrain(
 
 /// Builds a subdivided reflective water / molten lava plane at `water_y` whose `vcolor.r` encodes exact
 /// shoreline-to-deep depth `clamp((water_y - terrain_y) / max_depth, 0, 1)` for Beer-Lambert & foam shading.
+@overflow(wrap)
 pub fn build_water_surface_mesh(
     grid: u32,
     half_extent: f32,
@@ -1375,6 +1381,7 @@ pub fn build_water_surface_mesh(
 
 /// High-resolution `segs x rings` equirectangular PBR sphere (`TrWgpuPbrVertex`) for orbital planet globes
 /// (`PBR_FLAG_PLANET_ORBITAL`) with seamless tangent relief, drifting cloud decks & Bruneton Fresnel limbs.
+@overflow(wrap)
 pub fn build_orbital_sphere_pbr(segs: u32, rings: u32) -> PbrMeshData {
     let sx = if segs < 12u32 { 12u32 } else { segs }
     let ry = if rings < 8u32 { 8u32 } else { rings }
@@ -1430,6 +1437,7 @@ pub fn build_orbital_sphere_pbr(segs: u32, rings: u32) -> PbrMeshData {
 /// Builds a true spherical-sag curved Low Orbit planetary horizon mesh (`TrWgpuPbrVertex`) powered by
 /// `threert_atmosphere.terrain_build_curved_grid_impl`, adding sculpted macro elevation relief, analytical normals,
 /// and radial horizon taper in `uv2.x` (`0` = nadir, `1` = curved planetary limb).
+@overflow(wrap)
 pub fn build_low_orbit_curved_horizon(
     grid_res: u32,
     outer_radius: f32,

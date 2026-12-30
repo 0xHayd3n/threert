@@ -318,19 +318,30 @@ void cs_rt_composite(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    // 3. Optional Hybrid 1-Bounce RayQuery / ReSTIR Diffuse GI (true geometric sunlit soil/building bounce!)
+    // 3. Optional Hybrid 1-Bounce RayQuery / ReSTIR Diffuse GI (albedo-modulated so dark materials stay rich!)
+    float3 est_albedo = float3(0.42, 0.42, 0.42);
+    if ((rtp.rt_flags.x & (4u | 32u | 64u)) != 0u) {
+        float3 L_est = normalize(scene.sun_dir_intensity.xyz);
+        float ndl_est = saturate(dot(N, L_est));
+        float sh_est = ((rtp.rt_flags.x & 2u) != 0u) ? saturate(rt_sample.a) : 0.85;
+        float3 env_est = comp_env_pmrem.SampleLevel(comp_lin_samp, N, 4.0).rgb;
+        float3 sun_est = ((scene.feature_flags & 128u) != 0u) ? get_land_sun_color(scene) : (float3(1.15, 0.98, 0.82) * scene.sun_dir_intensity.w);
+        float3 white_irrad = max(env_est * 0.36 + sun_est * (ndl_est * sh_est * 0.48), float3(0.14, 0.14, 0.14));
+        est_albedo = clamp(hdr / white_irrad, float3(0.025, 0.025, 0.025), float3(0.85, 0.85, 0.85));
+    }
     if ((rtp.rt_flags.x & (4u | 64u)) != 0u) {
         float4 gi_s = comp_gi_tex.SampleLevel(comp_lin_samp, uv, 0.0);
-        float land_boost = ((scene.feature_flags & 128u) != 0u) ? 0.42 : 0.32;
-        float bounce_w = (1.0 - metallic * 0.65) * rtp.rt_denoise.y * land_boost;
-        hdr += safe_hdr3(gi_s.rgb, 4.0) * bounce_w;
+        float land_boost = ((scene.feature_flags & 128u) != 0u) ? 0.24 : 0.26;
+        float bounce_w = (1.0 - metallic * 0.72) * rtp.rt_denoise.y * land_boost;
+        hdr += safe_hdr3(gi_s.rgb, 4.0) * est_albedo * bounce_w;
     }
 
-    // 4. Phase 6.2: ReSTIR Direct Illumination (shadowed multi-light DXR 1.1 radiance boost)
+    // 4. Phase 6.2: ReSTIR Direct Illumination (shadowed multi-light DXR 1.1 radiance boost, surface-albedo modulated)
     if ((rtp.rt_flags.x & 32u) != 0u) {
         float4 di_s = comp_restir_di.SampleLevel(comp_lin_samp, uv, 0.0);
         if (di_s.a > 0.01) {
-            hdr += safe_hdr3(di_s.rgb, 6.0) * 0.38;
+            float3 di_tint = lerp(est_albedo, float3(0.62, 0.62, 0.62), metallic * 0.58);
+            hdr += safe_hdr3(di_s.rgb, 6.0) * di_tint * 0.24;
         }
     }
 

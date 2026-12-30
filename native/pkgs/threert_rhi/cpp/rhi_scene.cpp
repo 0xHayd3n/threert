@@ -1,6 +1,7 @@
 // Three-Rattle Native RHI — Phase 1 + Phase 2 Full NVRHI DX12 PBR, CSM, PMREM, GTAO, Bloom, VFX,
 // SM 6.6 Uncapped Bindless Heap, Unified Mega-Buffers, 2-Pass Hi-Z Occlusion Culling & Hardware Mesh Shaders
 #include "rhi_internal.h"
+#include "rhi_pso_parallel.h"
 #ifdef _WIN32
 #include <nvrhi/d3d12.h>
 #endif
@@ -28,6 +29,8 @@
 #include "g_vfx_fs_dxil.h"
 #include "g_alpha_vs_dxil.h"
 #include "g_alpha_fs_dxil.h"
+#include "g_alpha_inst_vs_dxil.h"
+#include "g_alpha_inst_fs_dxil.h"
 #include "g_line_vs_dxil.h"
 #include "g_line_fs_dxil.h"
 #include "g_gtao_cs_dxil.h"
@@ -53,6 +56,14 @@
 #include "g_ui_vector_fs_dxil.h"
 #include "g_mdi_pack_meshlet_cs_dxil.h"
 #include "g_vrs_rate_cs_dxil.h"
+#include "g_interp_instances_cs_dxil.h"
+#include "g_reset_indirect_cs_dxil.h"
+#include "g_entity_ao_vs_dxil.h"
+#include "g_entity_ao_fs_dxil.h"
+#include "g_entity_hud_vs_dxil.h"
+#include "g_entity_hud_fs_dxil.h"
+#include "g_ui_composite_vs_dxil.h"
+#include "g_ui_composite_fs_dxil.h"
 
 #include "g_cull_cs_spv.h"
 #include "g_cull_pass2_cs_spv.h"
@@ -76,6 +87,8 @@
 #include "g_vfx_fs_spv.h"
 #include "g_alpha_vs_spv.h"
 #include "g_alpha_fs_spv.h"
+#include "g_alpha_inst_vs_spv.h"
+#include "g_alpha_inst_fs_spv.h"
 #include "g_line_vs_spv.h"
 #include "g_line_fs_spv.h"
 #include "g_gtao_cs_spv.h"
@@ -101,6 +114,14 @@
 #include "g_ui_vector_fs_spv.h"
 #include "g_mdi_pack_meshlet_cs_spv.h"
 #include "g_vrs_rate_cs_spv.h"
+#include "g_interp_instances_cs_spv.h"
+#include "g_reset_indirect_cs_spv.h"
+#include "g_entity_ao_vs_spv.h"
+#include "g_entity_ao_fs_spv.h"
+#include "g_entity_hud_vs_spv.h"
+#include "g_entity_hud_fs_spv.h"
+#include "g_ui_composite_vs_spv.h"
+#include "g_ui_composite_fs_spv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -200,6 +221,73 @@ nvrhi::GraphicsPipelineHandle build_ui_vector_pipeline(
     return ctx.device->createGraphicsPipeline(desc, fb_info);
 }
 
+struct EntityOverlayPushCpu {
+    uint32_t output_mode;
+    float    vp_w;
+    float    vp_h;
+    float    paper_white_override;
+    float    icon_cutoff_px;
+    float    cur_time_sec;
+    float    safe_top_left_x;
+    float    safe_top_left_y;
+    float    safe_bot_right_x;
+    float    safe_bot_right_y;
+    float    ao_global_strength;
+    uint32_t flags;
+};
+static_assert(sizeof(EntityOverlayPushCpu) == 48u, "EntityOverlayPushCpu size mismatch");
+
+nvrhi::GraphicsPipelineHandle build_entity_hud_pipeline(
+    RhiContext &ctx,
+    const nvrhi::FramebufferInfo &fb_info)
+{
+    auto &sc = *ctx.scene;
+    if (!sc.vs_entity_hud || !sc.fs_entity_hud || !sc.bl_entity_overlay) return nullptr;
+    nvrhi::GraphicsPipelineDesc desc;
+    desc.VS = sc.vs_entity_hud;
+    desc.PS = sc.fs_entity_hud;
+    desc.primType = nvrhi::PrimitiveType::TriangleList;
+    desc.bindingLayouts = { sc.bl_entity_overlay };
+    desc.renderState.depthStencilState.depthTestEnable = false;
+    desc.renderState.depthStencilState.depthWriteEnable = false;
+    desc.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+    desc.renderState.blendState.targets[0]
+        .enableBlend()
+        .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
+        .setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
+        .setBlendOp(nvrhi::BlendOp::Add)
+        .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+        .setDestBlendAlpha(nvrhi::BlendFactor::InvSrcAlpha)
+        .setBlendOpAlpha(nvrhi::BlendOp::Add);
+    return ctx.device->createGraphicsPipeline(desc, fb_info);
+}
+
+nvrhi::GraphicsPipelineHandle build_ui_composite_pipeline(
+    RhiContext &ctx,
+    const nvrhi::FramebufferInfo &fb_info)
+{
+    auto &sc = *ctx.scene;
+    if (!sc.vs_ui_composite || !sc.fs_ui_composite || !sc.bl_ui_composite) return nullptr;
+    nvrhi::GraphicsPipelineDesc desc;
+    desc.VS = sc.vs_ui_composite;
+    desc.PS = sc.fs_ui_composite;
+    desc.primType = nvrhi::PrimitiveType::TriangleList;
+    desc.bindingLayouts = { sc.bl_ui_composite };
+    desc.renderState.depthStencilState.depthTestEnable = false;
+    desc.renderState.depthStencilState.depthWriteEnable = false;
+    desc.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+    // Exact premultiplied Porter-Duff Over blend (matches Pass 6b/6c2/6c alpha accumulation over transparent 0)
+    desc.renderState.blendState.targets[0]
+        .enableBlend()
+        .setSrcBlend(nvrhi::BlendFactor::One)
+        .setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
+        .setBlendOp(nvrhi::BlendOp::Add)
+        .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+        .setDestBlendAlpha(nvrhi::BlendFactor::InvSrcAlpha)
+        .setBlendOpAlpha(nvrhi::BlendOp::Add);
+    return ctx.device->createGraphicsPipeline(desc, fb_info);
+}
+
 void encode_build_hiz(SceneState &sc, nvrhi::ICommandList *cmd) {
     if (!sc.hiz_tex || !sc.pso_hiz_mip0 || !sc.pso_hiz_down) return;
     for (uint32_t m = 0u; m < sc.hiz_mips; ++m) {
@@ -213,9 +301,13 @@ void encode_build_hiz(SceneState &sc, nvrhi::ICommandList *cmd) {
     }
 }
 
+inline bool is_transparent_inst_mesh(const MeshSlot &ms) {
+    return (ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE)) != 0u;
+}
+
 inline bool is_vbuffer_eligible_mesh(const MeshSlot &ms) {
     if (ms.mesh_kind == 1u || ms.meshlet_count == 0u) return false;
-    if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_PLANET_ORBITAL)) != 0u) return false;
+    if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_PLANET_ORBITAL | TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE)) != 0u) return false;
     return true;
 }
 
@@ -245,6 +337,18 @@ inline nvrhi::d3d12::ICommandList *get_d3d12_mdi_cmd_list(const RhiContext &ctx,
 #endif
 }
 
+struct alignas(16) Phase14PushCpu {
+    uint32_t count;
+    uint32_t dst_offset;
+    float    alpha_curr;
+    float    alpha_prev;
+    uint32_t flags;
+    uint32_t max_meshes;
+    uint32_t clear_pass2;
+    uint32_t pad0;
+};
+static_assert(sizeof(Phase14PushCpu) == 32u, "Phase14PushCpu size mismatch");
+
 inline void apply_vrs_graphics_state(const SceneState &sc, bool use_vrs, nvrhi::GraphicsState &gs) {
     if (use_vrs && sc.hdr_fb_vrs) {
         gs.framebuffer = sc.hdr_fb_vrs;
@@ -270,7 +374,8 @@ uint32_t encode_vbuffer_geometry_pass(
     size_t n_dyn,
     bool use_gpu_cull,
     uint32_t &out_mdi_vbuf_calls,
-    uint32_t &out_mdi_meshes_batched)
+    uint32_t &out_mdi_meshes_batched,
+    bool is_free_frame = false)
 {
     auto &sc = *ctx.scene;
     uint32_t draws = 0u;
@@ -278,8 +383,8 @@ uint32_t encode_vbuffer_geometry_pass(
 
     auto *d3d_cl = get_d3d12_mdi_cmd_list(ctx, cmd);
     const bool use_mdi = use_gpu_cull && (sc.phase11_cfg.mdi_enabled != 0u) && (d3d_cl != nullptr) &&
-                         sc.pso_mdi_pack_meshlet && sc.bs_mdi_pack_pass1 &&
-                         sc.mdi_bucket_entries_buf && sc.mdi_meshlet_args_buf && sc.mdi_meshlet_counts_buf;
+                         sc.pso_mdi_pack_meshlet && sc.bs_mdi_pack_vbuf &&
+                         sc.mdi_vbuf_entries_buf && sc.mdi_meshlet_args_buf && sc.mdi_meshlet_counts_buf;
 
     if (use_mdi) {
         nvrhi::IMeshletPipeline *bucket_psos[SceneState::kMdiMaxBuckets] = {
@@ -289,46 +394,69 @@ uint32_t encode_vbuffer_geometry_pass(
             sc.pso_vbuf_pbr_ext_alpha.Get()
         };
         uint32_t bucket_caps[SceneState::kMdiMaxBuckets] = {};
-        sc.mdi_entries_scratch.clear();
-        for (size_t m = 0u; m < n_meshes; ++m) {
-            const auto &ms = sc.meshes[m];
-            if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) continue;
-            if (!is_vbuffer_eligible_mesh(ms)) continue;
+        uint32_t entry_count = 0u;
 
-            uint32_t bkt = 0u;
-            if (ms.mesh_kind == 2u) {
-                bkt = ((ms.mat.pbr_flags & TR_RHI_PBR_FLAG_FOLIAGE) != 0u) ? 3u : 2u;
-            } else {
-                bool rigid_alpha = false;
-                const uint32_t off = mesh_offsets[m];
-                const TrRhiInstance *first_inst = nullptr;
-                if (off < n_static) {
-                    first_inst = &sc.static_instances_cpu[off];
-                } else if (dyn_instances && (off - n_static) < n_dyn) {
-                    first_inst = &dyn_instances[off - n_static];
+        // Phase 14.2: Dedicated V-Buffer MDI entry buffer — zero cache thrash & O(1) reuse on free-run frames!
+        if (is_free_frame && sc.cached_vbuf_mdi_epoch == sc.mesh_meta_epoch && sc.cached_vbuf_mdi_entry_count > 0u) {
+            entry_count = sc.cached_vbuf_mdi_entry_count;
+            std::memcpy(bucket_caps, sc.cached_vbuf_mdi_bucket_caps, sizeof(bucket_caps));
+        } else {
+            uint64_t mdi_hash = 0xcbf29ce484222325ull;
+            sc.mdi_entries_scratch.clear();
+            for (size_t m = 0u; m < n_meshes; ++m) {
+                const auto &ms = sc.meshes[m];
+                if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) continue;
+                if (!is_vbuffer_eligible_mesh(ms)) continue;
+
+                uint32_t bkt = 0u;
+                if (ms.mesh_kind == 2u) {
+                    bkt = ((ms.mat.pbr_flags & TR_RHI_PBR_FLAG_FOLIAGE) != 0u) ? 3u : 2u;
+                } else {
+                    bool rigid_alpha = false;
+                    const uint32_t off = mesh_offsets[m];
+                    const TrRhiInstance *first_inst = nullptr;
+                    if (off < n_static) {
+                        first_inst = &sc.static_instances_cpu[off];
+                    } else if (dyn_instances && (off - n_static) < n_dyn) {
+                        first_inst = &dyn_instances[off - n_static];
+                    }
+                    if (first_inst) {
+                        const uint32_t f_u = static_cast<uint32_t>(std::max(first_inst->mat_meta[3], 0.0f) + 0.5f);
+                        rigid_alpha = (f_u & 256u) != 0u;
+                    } else if (sc.pose_snap_active && m < sc.pose_mesh_counts.size() && sc.pose_mesh_counts[m] > 0u) {
+                        const uint32_t poff = (m < sc.pose_mesh_offsets.size()) ? sc.pose_mesh_offsets[m] : 0u;
+                        if (poff < sc.pose_curr_cpu.size()) {
+                            rigid_alpha = (sc.pose_curr_cpu[poff].flags_skin & 256u) != 0u;
+                        }
+                    }
+                    bkt = (rigid_alpha && bucket_psos[1]) ? 1u : 0u;
                 }
-                if (first_inst) {
-                    const uint32_t f_u = static_cast<uint32_t>(std::max(first_inst->mat_meta[3], 0.0f) + 0.5f);
-                    rigid_alpha = (f_u & 256u) != 0u;
-                }
-                bkt = (rigid_alpha && bucket_psos[1]) ? 1u : 0u;
+                if (!bucket_psos[bkt]) continue;
+                sc.mdi_entries_scratch.push_back(static_cast<uint32_t>(m));
+                sc.mdi_entries_scratch.push_back(bkt);
+                mdi_hash ^= (static_cast<uint64_t>(m) << 4) | static_cast<uint64_t>(bkt);
+                mdi_hash *= 0x100000001b3ull;
+                ++bucket_caps[bkt];
             }
-            if (!bucket_psos[bkt]) continue;
-            sc.mdi_entries_scratch.push_back(static_cast<uint32_t>(m));
-            sc.mdi_entries_scratch.push_back(bkt);
-            ++bucket_caps[bkt];
+
+            entry_count = static_cast<uint32_t>(sc.mdi_entries_scratch.size() / 2u);
+            if (entry_count == 0u) return 0u;
+
+            if (sc.cached_vbuf_mdi_epoch != sc.mesh_meta_epoch ||
+                sc.cached_vbuf_mdi_hash != mdi_hash || sc.cached_vbuf_mdi_entry_count != entry_count) {
+                cmd->writeBuffer(sc.mdi_vbuf_entries_buf, sc.mdi_entries_scratch.data(), sc.mdi_entries_scratch.size() * sizeof(uint32_t));
+                sc.cached_vbuf_mdi_epoch = sc.mesh_meta_epoch;
+                sc.cached_vbuf_mdi_hash = mdi_hash;
+                sc.cached_vbuf_mdi_entry_count = entry_count;
+            }
+            std::memcpy(sc.cached_vbuf_mdi_bucket_caps, bucket_caps, sizeof(bucket_caps));
         }
-
-        const uint32_t entry_count = static_cast<uint32_t>(sc.mdi_entries_scratch.size() / 2u);
-        if (entry_count == 0u) return 0u;
-
-        cmd->writeBuffer(sc.mdi_bucket_entries_buf, sc.mdi_entries_scratch.data(), sc.mdi_entries_scratch.size() * sizeof(uint32_t));
         cmd->clearBufferUInt(sc.mdi_meshlet_counts_buf, 0u);
         {
             MdiPackPushCpu pp = { entry_count, SceneState::kMdiSlotStride, 0u, 0u };
             nvrhi::ComputeState cs;
             cs.pipeline = sc.pso_mdi_pack_meshlet;
-            cs.bindings = { sc.bs_mdi_pack_pass1 };
+            cs.bindings = { sc.bs_mdi_pack_vbuf };
             cmd->setComputeState(cs);
             cmd->setPushConstants(&pp, sizeof(pp));
             cmd->dispatch((entry_count + 63u) / 64u, 1u, 1u);
@@ -418,10 +546,20 @@ uint32_t encode_opaque_geometry_pass(
     nvrhi::IBuffer *indirect_buf,
     nvrhi::IBuffer *meshlet_indirect_buf,
     uint32_t &io_mdi_calls,
-    uint32_t &io_mdi_meshes_batched)
+    uint32_t &io_mdi_meshes_batched,
+    bool is_free_frame = false,
+    uint32_t water_mode = 0u)
 {
     auto &sc = *ctx.scene;
     uint32_t draws = 0u;
+
+    // Phase 14.2: O(1) free-run fast path when V-Buffer handles opaque meshes and cached non-V-Buffer list is empty/small!
+    const bool is_water_only = (water_mode == 1u);
+    const bool skip_water    = (water_mode == 0u);
+    const bool use_cached_fwd_list = is_free_frame && !is_pass2 && !is_water_only && skip_vbuffer_meshes && sc.cached_fwd_opaque_valid;
+    if (use_cached_fwd_list && sc.cached_fwd_opaque_meshes.empty()) {
+        return 0u;
+    }
 
     auto *d3d_cl = get_d3d12_mdi_cmd_list(ctx, cmd);
     nvrhi::IBindingSet *pack_bs = is_pass2 ? sc.bs_mdi_pack_pass2.Get() : sc.bs_mdi_pack_pass1.Get();
@@ -440,26 +578,48 @@ uint32_t encode_opaque_geometry_pass(
             sc.pso_meshlet_pbr_ext_earlyz.Get()
         };
         uint32_t bucket_caps[SceneState::kMdiMaxBuckets] = {};
+        uint64_t mdi_hash = 0xcbf29ce484222325ull;
         sc.mdi_entries_scratch.clear();
-        for (size_t m = 0u; m < n_meshes; ++m) {
+        auto consider_mdi = [&](size_t m) {
             const auto &ms = sc.meshes[m];
-            if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) continue;
-            if (skip_vbuffer_meshes && is_vbuffer_eligible_mesh(ms)) continue;
-            if (ms.meshlet_count == 0u || ms.mesh_kind == 1u) continue;
+            if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) return;
+            if (is_transparent_inst_mesh(ms)) return;
+            const bool ms_water = (ms.mat.pbr_flags & TR_RHI_PBR_FLAG_WATER) != 0u;
+            if (skip_water && ms_water) return;
+            if (is_water_only && !ms_water) return;
+            if (skip_vbuffer_meshes && is_vbuffer_eligible_mesh(ms)) return;
+            if (ms.meshlet_count == 0u || ms.mesh_kind == 1u) return;
 
             const bool slot_earlyz = use_earlyz &&
                                      ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_WATER)) == 0u) &&
                                      bucket_psos[2] && bucket_psos[3];
             uint32_t bkt = (ms.mesh_kind == 2u) ? (slot_earlyz ? 3u : 1u) : (slot_earlyz ? 2u : 0u);
-            if (!bucket_psos[bkt]) continue;
+            if (!bucket_psos[bkt]) return;
             sc.mdi_entries_scratch.push_back(static_cast<uint32_t>(m));
             sc.mdi_entries_scratch.push_back(bkt);
+            mdi_hash ^= (static_cast<uint64_t>(m) << 4) | static_cast<uint64_t>(bkt);
+            mdi_hash *= 0x100000001b3ull;
             ++bucket_caps[bkt];
+        };
+        if (use_cached_fwd_list) {
+            for (uint32_t mid : sc.cached_fwd_opaque_meshes) {
+                if (mid < n_meshes) consider_mdi(mid);
+            }
+        } else {
+            for (size_t m = 0u; m < n_meshes; ++m) consider_mdi(m);
         }
 
         const uint32_t entry_count = static_cast<uint32_t>(sc.mdi_entries_scratch.size() / 2u);
         if (entry_count >= (is_pass2 ? 1u : 2u)) {
-            cmd->writeBuffer(sc.mdi_bucket_entries_buf, sc.mdi_entries_scratch.data(), sc.mdi_entries_scratch.size() * sizeof(uint32_t));
+            const uint32_t mode_tag = is_pass2 ? 3u : 2u;
+            if (sc.cached_mdi_mode != mode_tag || sc.cached_mdi_epoch != sc.mesh_meta_epoch ||
+                sc.cached_mdi_hash != mdi_hash || sc.cached_mdi_entry_count != entry_count) {
+                cmd->writeBuffer(sc.mdi_bucket_entries_buf, sc.mdi_entries_scratch.data(), sc.mdi_entries_scratch.size() * sizeof(uint32_t));
+                sc.cached_mdi_mode = mode_tag;
+                sc.cached_mdi_epoch = sc.mesh_meta_epoch;
+                sc.cached_mdi_hash = mdi_hash;
+                sc.cached_mdi_entry_count = entry_count;
+            }
             cmd->clearBufferUInt(mdi_cnts, 0u);
             {
                 MdiPackPushCpu pp = { entry_count, SceneState::kMdiSlotStride, 0u, 0u };
@@ -492,34 +652,53 @@ uint32_t encode_opaque_geometry_pass(
         }
     }
 
-    for (size_t m = 0u; m < n_meshes; ++m) {
+    const bool record_fwd_cache = !is_free_frame && !is_pass2 && !is_water_only && skip_vbuffer_meshes;
+    if (record_fwd_cache) {
+        sc.cached_fwd_opaque_meshes.clear();
+    }
+    nvrhi::IGraphicsPipeline *last_gfx_pipe = nullptr;
+    nvrhi::IBuffer *last_gfx_vb = nullptr;
+    nvrhi::IMeshletPipeline *last_ml_pipe = nullptr;
+
+    auto draw_one_opaque = [&](size_t m) {
         const auto &ms = sc.meshes[m];
-        if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) continue;
-        if (skip_vbuffer_meshes && is_vbuffer_eligible_mesh(ms)) continue;
+        if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) return;
+        if (is_transparent_inst_mesh(ms)) return;
+        const bool ms_water = (ms.mat.pbr_flags & TR_RHI_PBR_FLAG_WATER) != 0u;
+        if (skip_water && ms_water) return;
+        if (is_water_only && !ms_water) return;
+        if (skip_vbuffer_meshes && is_vbuffer_eligible_mesh(ms)) return;
 
         const uint32_t mid = static_cast<uint32_t>(m);
+        if (record_fwd_cache) {
+            sc.cached_fwd_opaque_meshes.push_back(mid);
+        }
         const bool dispatch_as_meshlet = use_meshlets && sc.mesh_shader_ready &&
                                          sc.bs_meshlet_geom && (ms.meshlet_count > 0u) &&
                                          (ms.mesh_kind != 1u);
 
         if (dispatch_as_meshlet) {
-            if (did_mdi_meshlets) continue;
+            if (did_mdi_meshlets) return;
             const bool slot_earlyz = use_earlyz &&
                                      ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_WATER)) == 0u) &&
                                      sc.pso_meshlet_pbr_earlyz && sc.pso_meshlet_pbr_ext_earlyz;
-            nvrhi::MeshletState mls;
-            if (slot_earlyz) {
-                mls.pipeline = (ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext_earlyz : sc.pso_meshlet_pbr_earlyz;
-            } else {
-                mls.pipeline = (ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext : sc.pso_meshlet_pbr;
+            nvrhi::IMeshletPipeline *ml_pipe = slot_earlyz
+                ? ((ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext_earlyz.Get() : sc.pso_meshlet_pbr_earlyz.Get())
+                : ((ms.mesh_kind == 2u) ? sc.pso_meshlet_pbr_ext.Get() : sc.pso_meshlet_pbr.Get());
+            if (ml_pipe != last_ml_pipe) {
+                nvrhi::MeshletState mls;
+                mls.pipeline = ml_pipe;
+                mls.framebuffer = sc.hdr_fb;
+                mls.viewport.addViewportAndScissorRect(vp);
+                mls.bindings = { scene_bs, sc.bindless_table, sc.bs_meshlet_geom };
+                if (use_gpu_cull) {
+                    mls.indirectParams = meshlet_indirect_buf;
+                }
+                cmd->setMeshletState(mls);
+                last_ml_pipe = ml_pipe;
+                last_gfx_pipe = nullptr;
+                last_gfx_vb = nullptr;
             }
-            mls.framebuffer = sc.hdr_fb;
-            mls.viewport.addViewportAndScissorRect(vp);
-            mls.bindings = { scene_bs, sc.bindless_table, sc.bs_meshlet_geom };
-            if (use_gpu_cull) {
-                mls.indirectParams = meshlet_indirect_buf;
-            }
-            cmd->setMeshletState(mls);
             cmd->setPushConstants(&mid, sizeof(mid));
 
             if (use_gpu_cull) {
@@ -529,25 +708,31 @@ uint32_t encode_opaque_geometry_pass(
                 cmd->dispatchMesh(mesh_counts[m], groups_y, 1u);
             }
             ++draws;
-            continue;
+            return;
         }
 
         nvrhi::IBuffer *vb = (ms.mesh_kind == 1u) ? sc.mega_vb_skinned.buf.Get()
                            : (ms.mesh_kind == 2u) ? sc.mega_vb_pbr.buf.Get()
                                                   : sc.mega_vb_rigid.buf.Get();
-        nvrhi::GraphicsState gs;
-        gs.pipeline = (ms.mesh_kind == 1u) ? sc.pso_pbr_skinned
-                    : (ms.mesh_kind == 2u) ? sc.pso_pbr_ext
-                                           : sc.pso_pbr;
-        apply_vrs_graphics_state(sc, use_vrs, gs);
-        gs.viewport.addViewportAndScissorRect(vp);
-        gs.bindings = { scene_bs, sc.bindless_table };
-        gs.vertexBuffers = { { vb, 0u, 0u } };
-        gs.indexBuffer = { sc.mega_ib.buf, nvrhi::Format::R32_UINT, 0u };
-        if (use_gpu_cull) {
-            gs.indirectParams = indirect_buf;
+        nvrhi::IGraphicsPipeline *pipe = (ms.mesh_kind == 1u) ? sc.pso_pbr_skinned.Get()
+                                       : (ms.mesh_kind == 2u) ? sc.pso_pbr_ext.Get()
+                                                              : sc.pso_pbr.Get();
+        if (pipe != last_gfx_pipe || vb != last_gfx_vb) {
+            nvrhi::GraphicsState gs;
+            gs.pipeline = pipe;
+            apply_vrs_graphics_state(sc, use_vrs, gs);
+            gs.viewport.addViewportAndScissorRect(vp);
+            gs.bindings = { scene_bs, sc.bindless_table };
+            gs.vertexBuffers = { { vb, 0u, 0u } };
+            gs.indexBuffer = { sc.mega_ib.buf, nvrhi::Format::R32_UINT, 0u };
+            if (use_gpu_cull) {
+                gs.indirectParams = indirect_buf;
+            }
+            cmd->setGraphicsState(gs);
+            last_gfx_pipe = pipe;
+            last_gfx_vb = vb;
+            last_ml_pipe = nullptr;
         }
-        cmd->setGraphicsState(gs);
         cmd->setPushConstants(&mid, sizeof(mid));
 
         if (use_gpu_cull) {
@@ -561,6 +746,17 @@ uint32_t encode_opaque_geometry_pass(
             cmd->drawIndexed(da);
         }
         ++draws;
+    };
+
+    if (use_cached_fwd_list) {
+        for (uint32_t mid : sc.cached_fwd_opaque_meshes) {
+            if (mid < n_meshes) draw_one_opaque(mid);
+        }
+    } else {
+        for (size_t m = 0u; m < n_meshes; ++m) draw_one_opaque(m);
+        if (record_fwd_cache) {
+            sc.cached_fwd_opaque_valid = true;
+        }
     }
     return draws;
 }
@@ -660,14 +856,33 @@ uint32_t encode_scene_frame(
     nvrhi::IGraphicsPipeline *present_pso,
     uint32_t present_w,
     uint32_t present_h,
-    uint32_t post_output_mode)
+    uint32_t post_output_mode,
+    bool is_free_frame = false,
+    float free_alpha = 1.0f,
+    nvrhi::ITexture *present_tex = nullptr)
 {
     auto &sc = *ctx.scene;
     const uint64_t enc_t0 = now_us();
-    poll_pass_timer_ring(ctx);
-
-    // Phase 11.4: Smooth Closed-Loop Dynamic Resolution Scaling (DRS) before opening command lists
+    sc.hitch.begin_frame();
     {
+        ScopedHitch _hd(&sc.hitch, kHitchDeferredFree);
+        drain_deferred_releases(ctx, sc.phase16_cfg.deferred_release_budget_us);
+    }
+    static int s_prof_enc = -1;
+    if (s_prof_enc < 0) {
+        char b[8] = {};
+        s_prof_enc = (GetEnvironmentVariableA("THREERT_PROFILE_ENCODE", b, sizeof(b)) > 0 && b[0] == '1') ? 1 : 0;
+    }
+    const bool prof_enc = (s_prof_enc == 1);
+    uint64_t prof_open = 0, prof_cull = 0, prof_vbuf_p4 = 0, prof_opaque = 0, prof_rt = 0, prof_vfx = 0, prof_up = 0, prof_post = 0, prof_sub = 0;
+    // Sample GPU pass timers every 15th free-run frame (coprime to 2, 4, 16 so even/odd cadence frames sample unbiased!)
+    const bool sample_pass_timers = !is_free_frame || ((sc.frame_index % 15u) == 0u) || !sc.pass_timings.valid;
+    if (sample_pass_timers) {
+        poll_pass_timer_ring(ctx);
+    }
+
+    // Phase 11.4: Smooth Closed-Loop Dynamic Resolution Scaling (DRS) before opening command lists (skip on free-run frames!)
+    if (!is_free_frame) {
         const uint32_t drs_up = select_active_upscaler(ctx, sc.temporal_cfg.upscaler_mode);
         if (drs_up != TR_RHI_UPSCALER_OFF && !copy_to_staging) {
             if (sc.drs_base_render_w == 0u || sc.drs_base_render_h == 0u) {
@@ -724,7 +939,7 @@ uint32_t encode_scene_frame(
     }
 
     PassTimerRingSlot *tslot = nullptr;
-    if (sc.pass_timers_ready) {
+    if (sc.pass_timers_ready && sample_pass_timers) {
         auto &cand = sc.pass_timer_ring[sc.pass_timer_write_idx];
         if (!cand.in_flight) {
             tslot = &cand;
@@ -750,7 +965,7 @@ uint32_t encode_scene_frame(
     const uint64_t *dyn_eids_ptr = (!sc.pending_entity_ids.empty() && sc.pending_entity_ids.size() == n_dyn) ? sc.pending_entity_ids.data() : nullptr;
 
     uint32_t active_retained_count = 0u;
-    if (!sc.retained_entities.empty()) {
+    if (!is_free_frame && !sc.retained_entities.empty()) {
         size_t max_m = raw_dyn_meshes;
         for (const auto &re : sc.retained_entities) {
             if ((re.flags & 1u) != 0u && re.mesh_slot < TR_RHI_MAX_MESHES) {
@@ -820,14 +1035,48 @@ uint32_t encode_scene_frame(
         }
     }
 
-    const size_t n_inst = n_static + n_dyn;
-    const size_t n_lights = std::min<size_t>(light_count, TR_RHI_MAX_LIGHTS);
-    const size_t n_meshes = std::max(dyn_n_meshes, static_n_meshes);
+    // Phase 14.1: Append GPU pose-interpolated instances directly after [n_static .. n_static + n_reg_dyn)
+    const size_t n_reg_dyn = n_dyn;
+    const bool use_gpu_pose_interp =
+        (sc.phase14_cfg.gpu_interp_enabled != 0u) &&
+        sc.pose_snap_active &&
+        (sc.pose_snap_count > 0u) &&
+        (sc.pso_interp_instances != nullptr) &&
+        (sc.bs_interp_instances != nullptr);
+    const size_t pose_avail_cap = (sc.instance_cap > n_static + n_reg_dyn) ? (sc.instance_cap - n_static - n_reg_dyn) : 0u;
+    const size_t n_poses = use_gpu_pose_interp ? std::min<size_t>(sc.pose_snap_count, pose_avail_cap) : 0u;
+    const size_t pose_n_meshes = (n_poses > 0u) ? std::min<size_t>(sc.pose_mesh_counts.size(), static_cast<size_t>(TR_RHI_MAX_MESHES)) : 0u;
 
-    // Merge retained static mesh ranges [0..n_static) with per-frame dynamic ranges [n_static..n_inst)
+    const size_t n_dyn_total = n_reg_dyn + n_poses;
+    const size_t n_inst = n_static + n_dyn_total;
+    const size_t n_lights = std::min<size_t>(light_count, TR_RHI_MAX_LIGHTS);
+    const size_t n_meshes = std::max({ dyn_n_meshes, static_n_meshes, pose_n_meshes });
+
+    // Merge retained static [0..n_static), regular dynamic [n_static..n_static+n_reg_dyn),
+    // and GPU pose-interpolated [n_static+n_reg_dyn..n_inst) mesh bucket ranges!
     const uint32_t *eff_offsets = dyn_offsets_ptr;
     const uint32_t *eff_counts = dyn_counts_ptr;
-    if (n_static > 0u) {
+    if (is_free_frame && sc.cached_merged_valid && sc.cached_merged_n_meshes == n_meshes && (n_poses > 0u || n_static > 0u)) {
+        eff_offsets = sc.merged_mesh_offsets_scratch.data();
+        eff_counts  = sc.merged_mesh_counts_scratch.data();
+    } else if (n_poses > 0u) {
+        if (sc.merged_mesh_offsets_scratch.size() < n_meshes) sc.merged_mesh_offsets_scratch.resize(n_meshes, 0u);
+        if (sc.merged_mesh_counts_scratch.size() < n_meshes)  sc.merged_mesh_counts_scratch.resize(n_meshes, 0u);
+        uint32_t running_off = 0u;
+        for (size_t m = 0u; m < n_meshes; ++m) {
+            const uint32_t scnt = (m < static_n_meshes) ? sc.static_mesh_counts[m] : 0u;
+            const uint32_t dcnt = (m < dyn_n_meshes && dyn_counts_ptr) ? dyn_counts_ptr[m] : 0u;
+            const uint32_t pcnt = (m < pose_n_meshes) ? sc.pose_mesh_counts[m] : 0u;
+            const uint32_t tot  = scnt + dcnt + pcnt;
+            sc.merged_mesh_offsets_scratch[m] = running_off;
+            sc.merged_mesh_counts_scratch[m]  = tot;
+            running_off += tot;
+        }
+        eff_offsets = sc.merged_mesh_offsets_scratch.data();
+        eff_counts  = sc.merged_mesh_counts_scratch.data();
+        sc.cached_merged_n_meshes = n_meshes;
+        sc.cached_merged_valid = true;
+    } else if (n_static > 0u) {
         if (sc.merged_mesh_offsets_scratch.size() < n_meshes) sc.merged_mesh_offsets_scratch.resize(n_meshes, 0u);
         if (sc.merged_mesh_counts_scratch.size() < n_meshes)  sc.merged_mesh_counts_scratch.resize(n_meshes, 0u);
         for (size_t m = 0u; m < n_meshes; ++m) {
@@ -845,6 +1094,10 @@ uint32_t encode_scene_frame(
         }
         eff_offsets = sc.merged_mesh_offsets_scratch.data();
         eff_counts  = sc.merged_mesh_counts_scratch.data();
+        sc.cached_merged_n_meshes = n_meshes;
+        sc.cached_merged_valid = true;
+    } else {
+        sc.cached_merged_valid = false;
     }
 
     // Phase 3: Build ABI v2 SceneParamsV2 with Halton(2,3) jitter, prev_view_proj, HDR nits & debug mode
@@ -984,16 +1237,36 @@ uint32_t encode_scene_frame(
     const bool use_bloom       = (p_copy.feature_flags & TR_RHI_FEAT_BLOOM)         != 0u;
     const bool use_gpu_cull    = (p_copy.feature_flags & TR_RHI_FEAT_GPU_CULL)      != 0u;
     const bool use_gtao        = (p_copy.feature_flags & TR_RHI_FEAT_GTAO)          != 0u;
-    const bool use_hiz         = (p_copy.feature_flags & TR_RHI_FEAT_HIZ_OCCLUSION) != 0u && use_gpu_cull;
+    const bool is_open_space   = ((p_copy.feature_flags & TR_RHI_FEAT_SPACE_SKY) != 0u) &&
+                                 ((p_copy.feature_flags & (TR_RHI_FEAT_ATMO_SKY | TR_RHI_FEAT_LOW_ORBIT | TR_RHI_FEAT_STUDIO_SKY)) == 0u);
+    const bool use_hiz         = (p_copy.feature_flags & TR_RHI_FEAT_HIZ_OCCLUSION) != 0u && use_gpu_cull && !(is_open_space && n_inst > 1024u);
     const bool use_meshlets    = (p_copy.feature_flags & TR_RHI_FEAT_MESHLETS)      != 0u && sc.mesh_shader_ready;
-    const bool use_vsm         = use_shadows && sc.p4 && (((p_copy.feature_flags & TR_RHI_FEAT_VSM) != 0u) || (sc.lighting_cfg.enable_vsm != 0u));
-    const bool use_clustered   = sc.p4 && (((p_copy.feature_flags & TR_RHI_FEAT_CLUSTERED_LIGHTS) != 0u) || (sc.lighting_cfg.enable_clustered != 0u));
+    const bool cam_static      = !reset_history && sc.has_prev_frame &&
+                                 (std::memcmp(sp.unjittered_vp, sc.prev_unjittered_vp, 64u) == 0) &&
+                                 (std::memcmp(sp.base.cam_pos, sc.prev_cam_pos, 12u) == 0);
+    const bool space_vsm_bypass = is_open_space && (n_inst > 1024u) &&
+                                  (sc.temporal_cfg.debug_view != TR_RHI_DEBUG_VSM_PAGES);
+    const bool use_vsm         = use_shadows && sc.p4 && !space_vsm_bypass &&
+                                 (((p_copy.feature_flags & TR_RHI_FEAT_VSM) != 0u) || (sc.lighting_cfg.enable_vsm != 0u));
+    const bool use_gpu_bolt_lights = sc.p4 && (sc.phase14_cfg.gpu_bolt_lights_enabled != 0u) && (sc.vfx_count > 0u);
+    const bool use_clustered   = sc.p4 && (((p_copy.feature_flags & TR_RHI_FEAT_CLUSTERED_LIGHTS) != 0u) || (sc.lighting_cfg.enable_clustered != 0u) || use_gpu_bolt_lights);
+    if (use_gpu_bolt_lights) {
+        p_copy.feature_flags |= TR_RHI_FEAT_LIGHTS | TR_RHI_FEAT_CLUSTERED_LIGHTS | TR_RHI_FEAT_GPU_BOLT_LIGHTS;
+    } else {
+        p_copy.feature_flags &= ~TR_RHI_FEAT_GPU_BOLT_LIGHTS;
+    }
     const bool use_gi          = sc.p4 && (((p_copy.feature_flags & TR_RHI_FEAT_GI) != 0u) || (sc.lighting_cfg.enable_gi != 0u));
     const bool use_volumetrics = sc.p4 && (((p_copy.feature_flags & TR_RHI_FEAT_VOLUMETRICS) != 0u) || (sc.lighting_cfg.enable_volumetrics != 0u));
     const bool use_rt_refl     = sc.p5_rt && (((p_copy.feature_flags & TR_RHI_FEAT_RT_REFLECTIONS) != 0u) || (sc.rt_cfg.enable_rt_reflections != 0u));
     const bool use_rt_shadows  = use_shadows && sc.p5_rt && (((p_copy.feature_flags & TR_RHI_FEAT_RT_SHADOWS) != 0u) || (sc.rt_cfg.enable_rt_shadows != 0u));
     const bool use_rt_gi       = sc.p5_rt && (((p_copy.feature_flags & TR_RHI_FEAT_RT_GI) != 0u) || (sc.rt_cfg.enable_rt_gi != 0u));
     if (use_vsm)         p_copy.feature_flags |= TR_RHI_FEAT_VSM;
+    else                 p_copy.feature_flags &= ~TR_RHI_FEAT_VSM;
+    if (space_vsm_bypass) {
+        // Phase 13.1: Skip redundant 27-tap 3-cascade CSM sampling in opaque shaders when
+        // DXR RT sun shadows are active (csm_splits[0] < 0), or sample only cascade 0 on non-DXR (0.0).
+        p_copy.csm_splits[0] = use_rt_shadows ? -1.0f : 0.0f;
+    }
     if (use_clustered)   p_copy.feature_flags |= TR_RHI_FEAT_CLUSTERED_LIGHTS;
     if (use_gi)          p_copy.feature_flags |= TR_RHI_FEAT_GI;
     if (use_volumetrics) p_copy.feature_flags |= TR_RHI_FEAT_VOLUMETRICS;
@@ -1015,20 +1288,24 @@ uint32_t encode_scene_frame(
         sc.hiz_prev_valid = false;
     }
 
-    // Phase 5.1: Cache-friendly FlatEntityHistory prev-model table ONLY for dynamic instances (zero node allocations!)
-    if (n_dyn > 0u && dyn_inst_ptr && upload_static_data) {
+    // Phase 5.1: Cache-friendly FlatEntityHistory prev-model table ONLY for regular dynamic instances on non-free frames!
+    if (!is_free_frame && n_reg_dyn > 0u && dyn_inst_ptr && upload_static_data) {
         if (reset_history) {
             sc.entity_history.clear();
         }
-        for (size_t i = 0u; i < n_dyn; ++i) {
+        for (size_t i = 0u; i < n_reg_dyn; ++i) {
+            const uint32_t mid_k = static_cast<uint32_t>(std::max(dyn_inst_ptr[i].mat_meta[2], 0.0f) + 0.5f);
+            float *dst_prev = sc.prev_models_scratch.data() + i * 16u;
+            if (mid_k < sc.meshes.size() && is_transparent_inst_mesh(sc.meshes[mid_k])) {
+                std::memcpy(dst_prev, dyn_inst_ptr[i].model, 16u * sizeof(float));
+                continue;
+            }
             uint64_t uid = 0u;
             if (dyn_eids_ptr && dyn_eids_ptr[i] != 0u) {
                 uid = dyn_eids_ptr[i];
             } else {
-                uint32_t mid_k = static_cast<uint32_t>(std::max(dyn_inst_ptr[i].mat_meta[2], 0.0f) + 0.5f);
                 uid = (uint64_t(1u) << 62) | (static_cast<uint64_t>(mid_k) << 32) | static_cast<uint64_t>(i);
             }
-            float *dst_prev = sc.prev_models_scratch.data() + i * 16u;
             PrevModelEntry *existing = (!reset_history) ? sc.entity_history.find(uid) : nullptr;
             if (existing) {
                 std::memcpy(dst_prev, existing->model, 16u * sizeof(float));
@@ -1041,91 +1318,153 @@ uint32_t encode_scene_frame(
                 e.last_frame = sc.frame_index;
             }
         }
-        if ((sc.frame_index & 63u) == 63u && sc.entity_history.count > n_dyn * 2u + 256u && sc.frame_index > 8u) {
+        if ((sc.frame_index & 63u) == 63u && sc.entity_history.count > n_reg_dyn * 2u + 256u && sc.frame_index > 8u) {
             sc.entity_history.prune_older_than(sc.frame_index - 8u);
         }
         sc.pending_entity_ids.clear();
-    } else if (upload_static_data) {
+    } else if (!is_free_frame && upload_static_data) {
         sc.pending_entity_ids.clear();
     }
 
     // Phase 5.1: Parallel CPU prep overlap — persistent worker computes VSM clipmaps/moving spheres/GI origins
-    // concurrently while main thread populates DrawMeta, CullMeshMeta, IndirectArgs & bindless LRU timestamps!
+    // concurrently while main thread checks dirty-epoch metadata cache!
     GpuLightingParams lp = {};
-    const bool use_parallel_prep = (sc.phase5_cfg.parallel_encode != 0u) && any_phase4 && (sc.p4 != nullptr) && (n_meshes >= 16u);
+    const bool use_parallel_prep = (sc.phase5_cfg.parallel_encode != 0u) && use_vsm && any_phase4 && (sc.p4 != nullptr) && (n_meshes >= 16u) && !is_free_frame;
     if (use_parallel_prep) {
         sc.phase5_worker.run_async([&]() {
-            prepare_phase4_frame_params(ctx, sp, dyn_inst_ptr, n_dyn, reset_history, lp);
+            prepare_phase4_frame_params(ctx, sp, dyn_inst_ptr, n_reg_dyn, reset_history, lp);
         });
     } else if (any_phase4 && sc.p4) {
-        prepare_phase4_frame_params(ctx, sp, dyn_inst_ptr, n_dyn, reset_history, lp);
-    }
-
-    // Prepare CPU-side per-mesh DrawMeta + CullMeshMeta + IndirectArgs tables (zero per-frame heap allocations)
-    const size_t upload_slots = std::max<size_t>(n_meshes, 1u);
-    std::memset(sc.draw_meta_scratch.data(), 0, upload_slots * sizeof(GpuDrawMeta));
-    std::memset(sc.cull_meta_scratch.data(), 0, upload_slots * sizeof(GpuCullMeshMeta));
-    if (use_gpu_cull) {
-        std::memset(sc.indirect_scratch.data(), 0, upload_slots * sizeof(GpuDrawIndexedIndirectArgs));
-        std::memset(sc.meshlet_indirect_scratch.data(), 0, upload_slots * sizeof(GpuDispatchMeshIndirectArgs));
-    }
-    for (size_t m = 0u; m < n_meshes; ++m) {
-        const auto &ms = sc.meshes[m];
-        const auto &mm = ms.mat;
-        auto &dm = sc.draw_meta_scratch[m];
-        dm.mesh_offset = eff_offsets[m];
-        dm.mesh_id = static_cast<uint32_t>(m);
-        dm.skin_base = (ms.mesh_kind == 1u) ? (ms.skin_slot * TR_RHI_MAX_BONES) : 0u;
-        dm.pbr_flags = mm.pbr_flags;
-        dm.pbr_albedo_slot = mm.pbr_albedo_slot;
-        dm.pbr_normal_slot = mm.pbr_normal_slot;
-        dm.pbr_orm_slot = mm.pbr_orm_slot;
-        dm.pbr_wear_slot = mm.pbr_wear_slot;
-        dm.uv_scale = (mm.uv_scale > 0.0f) ? mm.uv_scale : 1.0f;
-        dm.metallic_override = mm.metallic_override;
-        dm.roughness_override = mm.roughness_override;
-        std::memcpy(dm.base_color, mm.base_color, 4u * sizeof(float));
-        std::memcpy(dm.emissive_rgb, mm.emissive_rgb, 4u * sizeof(float));
-
-        auto &cm = sc.cull_meta_scratch[m];
-        cm.mesh_offset = eff_offsets[m];
-        cm.bound_radius = (ms.bound_radius > 0.0f) ? ms.bound_radius : 4.5f;
-        cm.base_vertex = ms.base_vertex;
-        cm.first_index = ms.first_index;
-        cm.index_count = ms.index_count;
-        cm.first_meshlet = ms.first_meshlet;
-        cm.meshlet_count = ms.meshlet_count;
-        cm.mesh_kind = ms.mesh_kind;
-
-        if (use_gpu_cull) {
-            sc.indirect_scratch[m].index_count = ms.index_count;
-            sc.indirect_scratch[m].instance_count = 0u;
-            sc.indirect_scratch[m].first_index = ms.first_index;
-            sc.indirect_scratch[m].base_vertex = static_cast<int32_t>(ms.base_vertex);
-            sc.indirect_scratch[m].first_instance = 0u;
-
-            sc.meshlet_indirect_scratch[m].groups_x = 0u;
-            sc.meshlet_indirect_scratch[m].groups_y = (ms.meshlet_count > 0u) ? ((ms.meshlet_count + 31u) / 32u) : 1u;
-            sc.meshlet_indirect_scratch[m].groups_z = 1u;
+        if (is_free_frame && cam_static && sc.cached_lp_valid) {
+            lp = sc.cached_lp;
+        } else {
+            prepare_phase4_frame_params(ctx, sp, is_free_frame ? nullptr : dyn_inst_ptr, is_free_frame ? 0u : n_reg_dyn, reset_history, lp);
         }
-        if (eff_counts[m] > 0u && ms.loaded) {
-            touch_bindless_slots_for_mesh(sc, mm, sc.frame_index);
+    }
+
+    // Phase 14.2: Dirty-epoch cached DrawMeta + CullMeshMeta + GPU Indirect Reset (eliminates 6x writeBuffer + memset/frame!)
+    const size_t upload_slots = std::max<size_t>(n_meshes, 1u);
+    const bool use_gpu_indirect_reset = use_gpu_cull && (sc.pso_reset_indirect != nullptr) && (sc.bs_reset_indirect != nullptr);
+    uint64_t off_hash = sc.cached_meta_offsets_hash;
+    bool meta_cache_hit = false;
+    if (is_free_frame && sc.cached_meta_epoch == sc.mesh_meta_epoch && sc.cached_meta_upload_slots == upload_slots) {
+        meta_cache_hit = true;
+    } else {
+        off_hash = 0xcbf29ce484222325ull;
+        for (size_t m = 0u; m < n_meshes; ++m) {
+            uint32_t dm_off = (eff_offsets ? eff_offsets[m] : 0u);
+            if (n_poses > 0u && is_transparent_inst_mesh(sc.meshes[m]) && m < dyn_n_meshes && dyn_offsets_ptr) {
+                dm_off = static_cast<uint32_t>(n_static) + dyn_offsets_ptr[m];
+            }
+            off_hash ^= (static_cast<uint64_t>(dm_off) << 32) ^ static_cast<uint64_t>(eff_offsets ? eff_offsets[m] : 0u);
+            off_hash *= 0x100000001b3ull;
+        }
+        meta_cache_hit =
+            (sc.cached_meta_epoch == sc.mesh_meta_epoch) &&
+            (sc.cached_meta_offsets_hash == off_hash) &&
+            (sc.cached_meta_upload_slots == upload_slots);
+    }
+
+    if (!meta_cache_hit) {
+        std::memset(sc.draw_meta_scratch.data(), 0, upload_slots * sizeof(GpuDrawMeta));
+        std::memset(sc.cull_meta_scratch.data(), 0, upload_slots * sizeof(GpuCullMeshMeta));
+        if (use_gpu_cull && !use_gpu_indirect_reset) {
+            std::memset(sc.indirect_scratch.data(), 0, upload_slots * sizeof(GpuDrawIndexedIndirectArgs));
+            std::memset(sc.meshlet_indirect_scratch.data(), 0, upload_slots * sizeof(GpuDispatchMeshIndirectArgs));
+        }
+        for (size_t m = 0u; m < n_meshes; ++m) {
+            const auto &ms = sc.meshes[m];
+            const auto &mm = ms.mat;
+            auto &dm = sc.draw_meta_scratch[m];
+            uint32_t dm_off = (eff_offsets ? eff_offsets[m] : 0u);
+            if (n_poses > 0u && is_transparent_inst_mesh(ms) && m < dyn_n_meshes && dyn_offsets_ptr) {
+                dm_off = static_cast<uint32_t>(n_static) + dyn_offsets_ptr[m];
+            }
+            dm.mesh_offset = dm_off;
+            dm.mesh_id = static_cast<uint32_t>(m);
+            dm.skin_base = (ms.mesh_kind == 1u) ? (ms.skin_slot * TR_RHI_MAX_BONES) : 0u;
+            dm.pbr_flags = mm.pbr_flags;
+            dm.pbr_albedo_slot = mm.pbr_albedo_slot;
+            dm.pbr_normal_slot = mm.pbr_normal_slot;
+            dm.pbr_orm_slot = mm.pbr_orm_slot;
+            dm.pbr_wear_slot = mm.pbr_wear_slot;
+            dm.uv_scale = (mm.uv_scale > 0.0f) ? mm.uv_scale : 1.0f;
+            dm.metallic_override = mm.metallic_override;
+            dm.roughness_override = mm.roughness_override;
+            std::memcpy(dm.base_color, mm.base_color, 4u * sizeof(float));
+            std::memcpy(dm.emissive_rgb, mm.emissive_rgb, 4u * sizeof(float));
+
+            auto &cm = sc.cull_meta_scratch[m];
+            cm.mesh_offset = (eff_offsets ? eff_offsets[m] : 0u);
+            cm.bound_radius = (ms.bound_radius > 0.0f) ? ms.bound_radius : 4.5f;
+            cm.base_vertex = ms.base_vertex;
+            cm.first_index = ms.first_index;
+            cm.index_count = ms.index_count;
+            cm.first_meshlet = ms.first_meshlet;
+            cm.meshlet_count = ms.meshlet_count;
+            cm.mesh_kind = ms.mesh_kind;
+
+            if (use_gpu_cull && !use_gpu_indirect_reset) {
+                sc.indirect_scratch[m].index_count = ms.index_count;
+                sc.indirect_scratch[m].instance_count = 0u;
+                sc.indirect_scratch[m].first_index = ms.first_index;
+                sc.indirect_scratch[m].base_vertex = static_cast<int32_t>(ms.base_vertex);
+                sc.indirect_scratch[m].first_instance = 0u;
+
+                sc.meshlet_indirect_scratch[m].groups_x = 0u;
+                sc.meshlet_indirect_scratch[m].groups_y = (ms.meshlet_count > 0u) ? ((ms.meshlet_count + 31u) / 32u) : 1u;
+                sc.meshlet_indirect_scratch[m].groups_z = 1u;
+            }
+        }
+        sc.cached_meta_epoch = sc.mesh_meta_epoch;
+        sc.cached_meta_offsets_hash = off_hash;
+        sc.cached_meta_upload_slots = upload_slots;
+    } else {
+        ++sc.phase14_stats.meta_cache_hits;
+        if (use_gpu_cull && !use_gpu_indirect_reset) {
+            for (size_t m = 0u; m < n_meshes; ++m) {
+                const auto &ms = sc.meshes[m];
+                sc.indirect_scratch[m].index_count = ms.index_count;
+                sc.indirect_scratch[m].instance_count = 0u;
+                sc.indirect_scratch[m].first_index = ms.first_index;
+                sc.indirect_scratch[m].base_vertex = static_cast<int32_t>(ms.base_vertex);
+                sc.indirect_scratch[m].first_instance = 0u;
+                sc.meshlet_indirect_scratch[m].groups_x = 0u;
+                sc.meshlet_indirect_scratch[m].groups_y = (ms.meshlet_count > 0u) ? ((ms.meshlet_count + 31u) / 32u) : 1u;
+                sc.meshlet_indirect_scratch[m].groups_z = 1u;
+            }
+        }
+    }
+    if (!is_free_frame && ((sc.frame_index & 15u) == 0u || !meta_cache_hit) && eff_counts) {
+        for (size_t m = 0u; m < n_meshes; ++m) {
+            if (eff_counts[m] > 0u && sc.meshes[m].loaded) {
+                touch_bindless_slots_for_mesh(sc, sc.meshes[m].mat, sc.frame_index);
+            }
         }
     }
     if (use_parallel_prep) {
         sc.phase5_worker.wait();
     }
+    if (any_phase4 && sc.p4 && (!is_free_frame || !cam_static || !sc.cached_lp_valid)) {
+        sc.cached_lp = lp;
+        sc.cached_lp_valid = true;
+    }
 
-    // Phase 2.2 + 11.4: Pooled multi-frame command lists + DX12 Async Compute (Volumetrics + 3D Clouds + GTAO)
+    // Phase 2.2 + 11.4 + 14.2: Pooled multi-frame command lists; single-CL fast path on Open Space & Free-Run
+    // eliminates 3x redundant ExecuteCommandLists + 2x cross-queue WDDM fences while preserving Land Async GTAO/Clouds!
     sc.frame_ring_idx = (sc.frame_ring_idx + 1u) % SceneState::kFramesInFlight;
     const bool use_vrs = (ctx.vrs_tier >= 2u) && (sc.phase11_cfg.vrs_mode != 0u) &&
                          (sc.pso_vrs_rate != nullptr) && (sc.bs_vrs_rate != nullptr) &&
                          (sc.hdr_fb_vrs != nullptr) && !use_pathtrace;
-    const bool use_async_gtao = sc.async_compute_ready && use_gtao && use_hiz && (n_inst > 0u) &&
+    // Phase 14.2 + 25: Single-CL fast path on Open Space eliminates 3x ExecuteCommandLists + 2x WDDM cross-queue
+    // fences AND avoids RT/GTAO SM contention (Space GTAO is trimmed directly in gtao.hlsl), while Land retains
+    // full Async Compute GTAO + Volumetrics + 3D Volumetric Clouds overlap with Land RT!
+    const bool allow_async_split = !is_open_space;
+    const bool use_async_gtao = allow_async_split && sc.async_compute_ready && use_gtao && use_hiz && (n_inst > 0u) &&
                                 (sc.phase11_cfg.async_gtao_enabled != 0u) && (sc.bs_gtao_async != nullptr) &&
                                 !use_pathtrace && !copy_to_staging &&
                                 sc.frame_cmd_s1 && sc.frame_cmd_s2 && sc.frame_cmd_s3 && sc.async_compute_cmd;
-    const bool use_async_vol = sc.async_compute_ready && !use_pathtrace && !copy_to_staging &&
+    const bool use_async_vol = allow_async_split && sc.async_compute_ready && !use_pathtrace && !copy_to_staging &&
                                sc.frame_cmd_s1 && sc.frame_cmd_s2 && sc.frame_cmd_s3 && sc.async_compute_cmd &&
                                ((sc.p4 && (use_volumetrics || use_vol_clouds)) || use_async_gtao);
     uint32_t mdi_vbuf_calls = 0u;
@@ -1134,7 +1473,8 @@ uint32_t encode_scene_frame(
     wait_pending_copy_on_graphics(ctx);
     nvrhi::ICommandList *cmd = sc.frame_cmd_s1 ? sc.frame_cmd_s1.Get() : ctx.cmd_list.Get();
     cmd->open();
-    if (sc.lod_stats_buf) {
+    if (prof_enc) prof_open = now_us();
+    if (sc.lod_stats_buf && sample_pass_timers) {
         cmd->clearBufferUInt(sc.lod_stats_buf, 0u);
     }
     if (tslot && tslot->queries[kPassTimerTotal]) {
@@ -1142,10 +1482,34 @@ uint32_t encode_scene_frame(
         cmd->beginTimerQuery(tslot->queries[kPassTimerTotal]);
     }
 
-    // Upload per-frame uniforms & metadata tables
+    // Phase 23: Prepare GPU 2-Level Virtual Terrain Clipmap & Refractive Water parameters before SceneCB upload
+    prepare_phase23_terrain_vt_params(ctx, sp, n_meshes, eff_counts);
+    bool has_water_meshes = false;
+    if (n_inst > 0u && eff_counts) {
+        for (size_t m = 0u; m < n_meshes && m < sc.meshes.size(); ++m) {
+            const auto &ms = sc.meshes[m];
+            if (ms.loaded && eff_counts[m] > 0u && ms.index_count > 0u &&
+                (ms.mat.pbr_flags & TR_RHI_PBR_FLAG_WATER) != 0u) {
+                has_water_meshes = true;
+                break;
+            }
+        }
+    }
+    const bool allow_water_refract =
+        has_water_meshes &&
+        (sc.phase23_cfg.water_refract_enabled != 0u) &&
+        (sc.water_refract_hdr_tex != nullptr) &&
+        (sc.water_refract_depth_tex != nullptr) &&
+        ((p_copy.feature_flags & (TR_RHI_FEAT_SPACE_SKY | TR_RHI_FEAT_STUDIO_SKY | TR_RHI_FEAT_GALAXY_SKY)) == 0u);
+    sp.phase23_water[0] = allow_water_refract ? 1.0f : 0.0f;
+    sc.phase23_stats.water_refract_active = allow_water_refract ? 1u : 0u;
+
+    // Upload per-frame uniforms & dirty-cached metadata tables
     cmd->writeBuffer(sc.scene_cb, &sp, sizeof(sp));
-    cmd->writeBuffer(sc.draw_meta_buf, sc.draw_meta_scratch.data(), upload_slots * sizeof(GpuDrawMeta));
-    cmd->writeBuffer(sc.cull_mesh_meta_buf, sc.cull_meta_scratch.data(), upload_slots * sizeof(GpuCullMeshMeta));
+    if (!meta_cache_hit) {
+        cmd->writeBuffer(sc.draw_meta_buf, sc.draw_meta_scratch.data(), upload_slots * sizeof(GpuDrawMeta));
+        cmd->writeBuffer(sc.cull_mesh_meta_buf, sc.cull_meta_scratch.data(), upload_slots * sizeof(GpuCullMeshMeta));
+    }
 
     const uint32_t bloom_src_w = use_temporal ? sc.display_w : sc.render_w;
     const uint32_t bloom_src_h = use_temporal ? sc.display_h : sc.render_h;
@@ -1157,13 +1521,11 @@ uint32_t encode_scene_frame(
     bp0.dst_w = sc.bloom_w[0];
     bp0.dst_h = sc.bloom_h[0];
     bp0.mode = 0u;
-    cmd->writeBuffer(sc.bloom_cbs[0], &bp0, sizeof(bp0));
 
-    // G6: Update bloom step 5 (1/8 -> 1/4 Karis upsample) with dynamic horizontal anamorphic streak gain
+    GpuBloomParams bp5 = {};
     {
         const bool is_space_sky = (p_copy.feature_flags & TR_RHI_FEAT_SPACE_SKY) != 0u;
         const float sg = is_space_sky ? std::clamp(p_copy.atmo_ground_tint[3], 0.0f, 1.5f) : 0.0f;
-        GpuBloomParams bp5 = {};
         bp5.inv_src_w = 1.0f / static_cast<float>(std::max(sc.bloom_w[2], 1u));
         bp5.inv_src_h = 1.0f / static_cast<float>(std::max(sc.bloom_h[2], 1u));
         bp5.threshold = 0.0f;
@@ -1172,28 +1534,42 @@ uint32_t encode_scene_frame(
         bp5.dst_h = sc.bloom_h[1];
         bp5.mode = 2u;
         bp5.pad = static_cast<uint32_t>(sg * 100.0f + 0.5f);
-        cmd->writeBuffer(sc.bloom_cbs[5], &bp5, sizeof(bp5));
     }
+    if (!sc.bloom_cbs_cached || std::memcmp(&bp0, &sc.cached_bloom0, sizeof(bp0)) != 0) {
+        cmd->writeBuffer(sc.bloom_cbs[0], &bp0, sizeof(bp0));
+        sc.cached_bloom0 = bp0;
+    }
+    if (!sc.bloom_cbs_cached || std::memcmp(&bp5, &sc.cached_bloom5, sizeof(bp5)) != 0) {
+        cmd->writeBuffer(sc.bloom_cbs[5], &bp5, sizeof(bp5));
+        sc.cached_bloom5 = bp5;
+    }
+    sc.bloom_cbs_cached = true;
 
     if (need_lin_depth) {
+        const bool taau_reads_jitter = (selected_upscaler == TR_RHI_UPSCALER_TAAU);
         GpuUpscaleParams up = {};
         up.render_w   = sc.render_w;
         up.render_h   = sc.render_h;
         up.display_w  = sc.display_w;
         up.display_h  = sc.display_h;
-        up.jitter_x   = jx;
-        up.jitter_y   = jy;
+        up.jitter_x   = taau_reads_jitter ? jx : 0.0f;
+        up.jitter_y   = taau_reads_jitter ? jy : 0.0f;
         up.sharpness  = sp.hdr_params[2];
         up.reset_flag = reset_history ? 1u : 0u;
-        cmd->writeBuffer(sc.upscale_cb, &up, sizeof(up));
+        static_assert(sizeof(GpuUpscaleParams) == sizeof(sc.cached_upscale_key), "GpuUpscaleParams size");
+        if (!sc.cached_upscale_cb_valid || std::memcmp(&up, sc.cached_upscale_key, sizeof(up)) != 0) {
+            cmd->writeBuffer(sc.upscale_cb, &up, sizeof(up));
+            std::memcpy(sc.cached_upscale_key, &up, sizeof(up));
+            sc.cached_upscale_cb_valid = true;
+        }
     }
 
     // Bind newly completed DirectStorage / async streamed textures into bindless heap with zero stalls!
-    if (sc.stream_q) {
+    if (sc.stream_q && !is_free_frame) {
         poll_stream_queue_on_cmd(ctx, cmd);
     }
 
-    if (upload_static_data) {
+    if (upload_static_data && !is_free_frame) {
         if (sc.static_gpu_dirty && n_static > 0u) {
             cmd->writeBuffer(sc.instance_buf, sc.static_instances_cpu.data(), n_static * sizeof(TrRhiInstance), 0u);
             std::vector<float> static_prev(n_static * 16u);
@@ -1203,9 +1579,9 @@ uint32_t encode_scene_frame(
             cmd->writeBuffer(sc.prev_instance_buf, static_prev.data(), static_prev.size() * sizeof(float), 0u);
             sc.static_gpu_dirty = false;
         }
-        if (n_dyn > 0u && dyn_inst_ptr) {
-            cmd->writeBuffer(sc.instance_buf, dyn_inst_ptr, n_dyn * sizeof(TrRhiInstance), n_static * sizeof(TrRhiInstance));
-            cmd->writeBuffer(sc.prev_instance_buf, sc.prev_models_scratch.data(), n_dyn * 16u * sizeof(float), n_static * 16u * sizeof(float));
+        if (n_reg_dyn > 0u && dyn_inst_ptr) {
+            cmd->writeBuffer(sc.instance_buf, dyn_inst_ptr, n_reg_dyn * sizeof(TrRhiInstance), n_static * sizeof(TrRhiInstance));
+            cmd->writeBuffer(sc.prev_instance_buf, sc.prev_models_scratch.data(), n_reg_dyn * 16u * sizeof(float), n_static * 16u * sizeof(float));
         }
         if (n_lights > 0u && lights) {
             cmd->writeBuffer(sc.lights_buf, lights, n_lights * sizeof(TrRhiPointLight));
@@ -1260,6 +1636,47 @@ uint32_t encode_scene_frame(
         // BEFORE VSM shadows, Z-prepass, Opaque PBR, and DXR RT skinning read them!
         encode_gpu_skin_pose_pass(ctx, cmd);
     }
+
+    // Phase 14.1: GPU Pose Interpolation (`cs_interp_instances`) — uploads 64B pose snapshots ONLY when dirty
+    // (0 bytes uploaded on free-running frames!) and writes both current & previous 4x4 matrices directly in VRAM!
+    if (n_poses > 0u) {
+        if (sc.pose_snap_dirty) {
+            cmd->writeBuffer(sc.pose_prev_buf, sc.pose_prev_cpu.data(), n_poses * sizeof(TrRhiPoseSample));
+            cmd->writeBuffer(sc.pose_curr_buf, sc.pose_curr_cpu.data(), n_poses * sizeof(TrRhiPoseSample));
+            sc.pose_snap_dirty = false;
+        }
+        const bool continuous_free = (!is_free_frame && sc.phase14_cfg.free_run_enabled != 0u &&
+                                      sc.phase14_stats.free_run_active != 0u && !copy_to_staging);
+        const float ac = std::clamp(is_free_frame ? free_alpha : (continuous_free ? 0.0f : 1.0f), 0.0f, 1.0f);
+        const float ap = (reset_history || sc.pose_snap_reset_prev) ? ac
+            : std::clamp(is_free_frame ? sc.pose_snap_prev_alpha : (continuous_free ? 0.0f : 0.0f), 0.0f, 1.0f);
+        Phase14PushCpu pp = {};
+        pp.count       = static_cast<uint32_t>(n_poses);
+        pp.dst_offset  = static_cast<uint32_t>(n_static + n_reg_dyn);
+        pp.alpha_curr  = ac;
+        pp.alpha_prev  = ap;
+        pp.flags       = (reset_history || sc.pose_snap_reset_prev) ? 1u : 0u;
+        pp.max_meshes  = static_cast<uint32_t>(upload_slots);
+        pp.clear_pass2 = 0u;
+        pp.pad0        = 0u;
+
+        nvrhi::ComputeState cs;
+        cs.pipeline = sc.pso_interp_instances;
+        cs.bindings = { sc.bs_interp_instances };
+        cmd->setComputeState(cs);
+        cmd->setPushConstants(&pp, sizeof(pp));
+        cmd->dispatch(static_cast<uint32_t>((n_poses + 63u) / 64u), 1u, 1u);
+
+        sc.pose_snap_prev_alpha = ac;
+        sc.pose_snap_reset_prev = false;
+        sc.phase14_stats.gpu_interp_active    = 1u;
+        sc.phase14_stats.gpu_interp_instances = static_cast<uint32_t>(n_poses);
+        sc.phase14_stats.gpu_interp_alpha     = ac;
+    } else {
+        sc.phase14_stats.gpu_interp_active    = 0u;
+        sc.phase14_stats.gpu_interp_instances = 0u;
+        sc.phase14_stats.gpu_interp_alpha     = 1.0f;
+    }
     if (sc.staged_vfx_dirty && sc.vfx_count > 0u) {
         cmd->writeBuffer(sc.vfx_buf, sc.staged_vfx.data(), static_cast<size_t>(sc.vfx_count) * sizeof(TrRhiVfxInstance));
         sc.staged_vfx_dirty = false;
@@ -1298,8 +1715,44 @@ uint32_t encode_scene_frame(
         cmd->writeBuffer(sc.ui_prims_buf, sc.staged_ui_prims.data(), static_cast<size_t>(sc.ui_prim_count) * sizeof(TrRhiUiPrim));
         sc.staged_ui_prims_dirty = false;
     }
+    if (sc.staged_host_ui_prims_dirty && sc.host_ui_prim_count > 0u && !sc.staged_host_ui_prims.empty() && sc.host_ui_prims_buf) {
+        cmd->writeBuffer(sc.host_ui_prims_buf, sc.staged_host_ui_prims.data(), static_cast<size_t>(sc.host_ui_prim_count) * sizeof(TrRhiUiPrim));
+        sc.staged_host_ui_prims_dirty = false;
+    }
+
+    // Phase 16: Dirty-Span Ring SSBO Upload for GPU Entity HUD + Contact Ground AO Plates (0 B/frame when idle!)
+    {
+        uint32_t dirty_elems = 0u;
+        uint32_t dirty_spans = 0u;
+        if (sc.entity_hud_buf && sc.entity_hud_ul.any_dirty() && sc.entity_hud_high_water > 0u) {
+            dirty_elems = sc.entity_hud_ul.collect_and_decrement_spans(
+                sc.entity_hud_high_water, sc.entity_hud_spans_scratch, 4u);
+            dirty_spans = static_cast<uint32_t>(sc.entity_hud_spans_scratch.size());
+            for (const auto &sp_rng : sc.entity_hud_spans_scratch) {
+                const size_t off_elems = static_cast<size_t>(sp_rng.first);
+                const size_t cnt_elems = static_cast<size_t>(sp_rng.second);
+                if (cnt_elems > 0u && off_elems + cnt_elems <= sc.entity_hud_cpu.size()) {
+                    cmd->writeBuffer(
+                        sc.entity_hud_buf,
+                        sc.entity_hud_cpu.data() + off_elems,
+                        cnt_elems * sizeof(TrRhiEntityHudState),
+                        off_elems * sizeof(TrRhiEntityHudState));
+                }
+            }
+        }
+        sc.phase16_stats.entity_hud_dirty_spans = dirty_spans;
+        sc.phase16_stats.entity_hud_dirty_elems = dirty_elems;
+    }
 
     const bool run_hiz_pass2 = use_hiz && sc.hiz_prev_valid && n_inst > 0u;
+    const float eff_icon_cutoff_px =
+        (sc.phase16_cfg.entity_hud_enabled != 0u && sc.phase16_cfg.icon_cutoff_px > 0.5f && sc.entity_hud_active_count > 0u)
+            ? sc.phase16_cfg.icon_cutoff_px
+            : 0.0f;
+    const float eff_icon_max_rad =
+        (sc.phase16_cfg.icon_cutoff_max_radius > 0.5f) ? sc.phase16_cfg.icon_cutoff_max_radius : 18.0f;
+    sc.phase16_stats.icon_cutoff_active = (eff_icon_cutoff_px > 0.5f) ? 1u : 0u;
+    sc.phase16_stats.icon_cutoff_px     = eff_icon_cutoff_px;
 
     if (use_gpu_cull) {
         GpuCullUniforms cu1 = {};
@@ -1311,21 +1764,42 @@ uint32_t encode_scene_frame(
         cu1.hiz_params[2] = static_cast<float>(sc.hiz_mips);
         cu1.hiz_params[3] = run_hiz_pass2 ? 1.0f : 0.0f;
         cu1.max_meshes = static_cast<uint32_t>(upload_slots);
-        cu1.pass_index = 0u;
-        cmd->writeBuffer(sc.cull_cb, &cu1, sizeof(cu1));
-        cmd->writeBuffer(sc.indirect_buf, sc.indirect_scratch.data(), upload_slots * sizeof(GpuDrawIndexedIndirectArgs));
-        cmd->writeBuffer(sc.meshlet_indirect_buf, sc.meshlet_indirect_scratch.data(), upload_slots * sizeof(GpuDispatchMeshIndirectArgs));
+        cu1.pass_static = (static_cast<uint32_t>(n_static) << 1u) | 0u;
+        cu1.icon_cutoff_px = eff_icon_cutoff_px;
+        cu1.icon_cutoff_max_radius = eff_icon_max_rad;
+        if (!sc.cached_cull_cb_valid || std::memcmp(&cu1, &sc.cached_cull_cb, sizeof(cu1)) != 0) {
+            cmd->writeBuffer(sc.cull_cb, &cu1, sizeof(cu1));
+            sc.cached_cull_cb = cu1;
+            sc.cached_cull_cb_valid = true;
+        }
 
         if (run_hiz_pass2) {
             GpuCullUniforms cu2 = cu1;
             cu2.hiz_params[3] = 1.0f;
-            cu2.pass_index = 1u;
+            cu2.pass_static = (static_cast<uint32_t>(n_static) << 1u) | 1u;
             cmd->writeBuffer(sc.cull_cb_pass2, &cu2, sizeof(cu2));
+        }
 
-            uint32_t zero_count[4] = { 0u, 0u, 0u, 0u };
-            cmd->writeBuffer(sc.occluded_count_buf, zero_count, sizeof(zero_count));
-            cmd->writeBuffer(sc.indirect_pass2_buf, sc.indirect_scratch.data(), upload_slots * sizeof(GpuDrawIndexedIndirectArgs));
-            cmd->writeBuffer(sc.meshlet_indirect_pass2_buf, sc.meshlet_indirect_scratch.data(), upload_slots * sizeof(GpuDispatchMeshIndirectArgs));
+        if (use_gpu_indirect_reset) {
+            Phase14PushCpu rp = {};
+            rp.max_meshes  = static_cast<uint32_t>(upload_slots);
+            rp.clear_pass2 = run_hiz_pass2 ? 1u : 0u;
+            nvrhi::ComputeState cs;
+            cs.pipeline = sc.pso_reset_indirect;
+            cs.bindings = { sc.bs_reset_indirect };
+            cmd->setComputeState(cs);
+            cmd->setPushConstants(&rp, sizeof(rp));
+            cmd->dispatch(static_cast<uint32_t>((upload_slots + 63u) / 64u), 1u, 1u);
+            ++sc.phase14_stats.gpu_indirect_resets;
+        } else {
+            cmd->writeBuffer(sc.indirect_buf, sc.indirect_scratch.data(), upload_slots * sizeof(GpuDrawIndexedIndirectArgs));
+            cmd->writeBuffer(sc.meshlet_indirect_buf, sc.meshlet_indirect_scratch.data(), upload_slots * sizeof(GpuDispatchMeshIndirectArgs));
+            if (run_hiz_pass2) {
+                uint32_t zero_count[4] = { 0u, 0u, 0u, 0u };
+                cmd->writeBuffer(sc.occluded_count_buf, zero_count, sizeof(zero_count));
+                cmd->writeBuffer(sc.indirect_pass2_buf, sc.indirect_scratch.data(), upload_slots * sizeof(GpuDrawIndexedIndirectArgs));
+                cmd->writeBuffer(sc.meshlet_indirect_pass2_buf, sc.meshlet_indirect_scratch.data(), upload_slots * sizeof(GpuDispatchMeshIndirectArgs));
+            }
         }
     }
 
@@ -1337,7 +1811,7 @@ uint32_t encode_scene_frame(
     // ------------------------------------------------------------------------
     {
     ScopedPassTimer pt_cull(cmd, tslot, kPassTimerCull);
-    {
+    if (!is_free_frame || !sc.pmrem_valid) {
         const bool is_gal_sky = (p_copy.feature_flags & TR_RHI_FEAT_GALAXY_SKY) != 0u;
         float sky_mode = ((p_copy.feature_flags & TR_RHI_FEAT_STUDIO_SKY) != 0u) ? 2.0f
                        : ((p_copy.feature_flags & TR_RHI_FEAT_SPACE_SKY)  != 0u) ? 1.0f
@@ -1427,6 +1901,7 @@ uint32_t encode_scene_frame(
         cmd->dispatch(static_cast<uint32_t>((n_inst + 63u) / 64u), 1u, 1u);
     }
     } // end pt_cull
+    if (prof_enc) prof_cull = now_us();
 
     // Pass 0b: One-time GPU Compute Bake for Astrophysical 3D Galaxy Volume + 768K Stars
     if ((p_copy.feature_flags & TR_RHI_FEAT_GALAXY_SKY) != 0u && sc.galaxy) {
@@ -1471,7 +1946,7 @@ uint32_t encode_scene_frame(
         vbuf_draws = encode_vbuffer_geometry_pass(
             ctx, cmd, render_vp, n_meshes, eff_offsets, eff_counts,
             dyn_inst_ptr, n_static, n_dyn, use_gpu_cull,
-            mdi_vbuf_calls, mdi_meshes_batched);
+            mdi_vbuf_calls, mdi_meshes_batched, is_free_frame);
         draw_calls += vbuf_draws;
         did_zprepass = true;
     }
@@ -1480,15 +1955,24 @@ uint32_t encode_scene_frame(
         encode_phase4_pre_scene_passes(
             ctx, cmd, sp, lp, n_meshes, eff_counts,
             use_gpu_cull, use_meshlets, use_vsm, use_clustered, use_gi,
-            use_vbuffer, vsm_draws, did_zprepass);
+            use_vbuffer, vsm_draws, did_zprepass, is_free_frame, cam_static);
         draw_calls += vsm_draws;
     }
 
+    // Phase 23: Bake dirty GPU Terrain Clipmap slice(s) (0.00 ms when cached!) & run GPU Compute Procedural Flora Scatter
+    encode_phase23_terrain_vt_pass(ctx, cmd, eff_offsets, eff_counts, is_free_frame);
+    encode_phase23_gpu_flora_scatter(ctx, cmd, sp, is_free_frame);
+
     // ------------------------------------------------------------------------
     // Pass 2: 3-Cascade 2048x2048x3 Directional CSM Shadow Maps (Mega-Buffers, skipped when VSM active)
+    // Phase 13.1: Under Space VSM Bypass, skip CSM when DXR 1.1 RT sun shadows handle shadowing (clear to 1.0),
+    // or rasterize a single 2048px capital-ship-only cascade (bound_radius >= 8) on non-DXR hardware!
     // ------------------------------------------------------------------------
     if (use_shadows && !use_vsm && n_inst > 0u) {
-        uint32_t n_cascades = (p_copy.csm_splits[0] > 0.0f) ? TR_RHI_CSM_CASCADES : 1u;
+        if (space_vsm_bypass && use_rt_shadows) {
+            // DXR RT sun shadows handle all shadowing; pbr_shading early-outs on csm_splits.x < 0.0.
+        } else {
+        uint32_t n_cascades = space_vsm_bypass ? 1u : ((p_copy.csm_splits[0] > 0.0f) ? TR_RHI_CSM_CASCADES : 1u);
         const float *c_vps[3] = { p_copy.light_vp, p_copy.light_vp1, p_copy.light_vp2 };
         for (uint32_t c = 0u; c < n_cascades; ++c) {
             GpuShadowPass shadow_p = {};
@@ -1506,7 +1990,8 @@ uint32_t encode_scene_frame(
                 const auto &ms = sc.meshes[m];
                 if (!ms.loaded || eff_counts[m] == 0u || ms.index_count == 0u) continue;
                 if (m == 4u && (p_copy.feature_flags & TR_RHI_FEAT_GRID) != 0u) continue;
-                if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL)) != 0u) continue;
+                if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL | TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE)) != 0u) continue;
+                if (space_vsm_bypass && ms.bound_radius > 0.0f && ms.bound_radius < 8.0f) continue;
 
                 nvrhi::IBuffer *vb = (ms.mesh_kind == 1u) ? sc.mega_vb_skinned.buf.Get()
                                    : (ms.mesh_kind == 2u) ? sc.mega_vb_pbr.buf.Get()
@@ -1534,8 +2019,10 @@ uint32_t encode_scene_frame(
                 ++draw_calls;
             }
         }
+        }
     }
     } // end pt_vsm
+    if (prof_enc) prof_vbuf_p4 = now_us();
 
     // ------------------------------------------------------------------------
     // Pass 3: HDR RGBA16F + RG16F Motion Vectors + R8 Reactive Mask Main 3D Scene (at render_w x render_h)
@@ -1547,7 +2034,8 @@ uint32_t encode_scene_frame(
     bool pathtrace_ran = false;
     {
         // Phase 11.4: Generate Tier-2 Hardware VRS rate image from previous frame's HDR contrast & motion BEFORE clearing!
-        if (use_vrs) {
+        // On high-refresh free-run frames (300-400 Hz), refresh 16x16 VRS tiles at 150-200 Hz (alternating frames).
+        if (use_vrs && (!is_free_frame || reset_history || ((sc.frame_index & 1u) == 0u))) {
             VrsPushCpu vp_push = {
                 sc.render_w,
                 sc.render_h,
@@ -1574,6 +2062,7 @@ uint32_t encode_scene_frame(
         nvrhi::Viewport vp = render_vp;
 
         // 3a. Phase 5.2 Deferred Compute Visibility Buffer Shading (1x per visible pixel!) + Remaining Forward (Skinned/Water/Orbital)
+        uint32_t opq_fwd_draws = 0u;
         if (n_inst > 0u) {
             ScopedPassTimer pt_op1(cmd, tslot, kPassTimerOpaquePass1);
             if (use_vbuffer && vbuf_draws > 0u) {
@@ -1583,12 +2072,14 @@ uint32_t encode_scene_frame(
                 cmd->setComputeState(cs_vb);
                 cmd->dispatch((sc.render_w + 7u) / 8u, (sc.render_h + 7u) / 8u, 1u);
             }
-            draw_calls += encode_opaque_geometry_pass(
+            opq_fwd_draws = encode_opaque_geometry_pass(
                 ctx, cmd, vp, n_meshes, eff_counts,
                 use_gpu_cull, use_meshlets, did_zprepass && !use_vbuffer, use_vbuffer,
                 use_vrs, false,
                 sc.bs_scene, sc.indirect_buf, sc.meshlet_indirect_buf,
-                mdi_meshlet_calls, mdi_meshes_batched);
+                mdi_meshlet_calls, mdi_meshes_batched, is_free_frame, 0u);
+            draw_calls += opq_fwd_draws;
+            encode_phase23_gpu_flora_draw(ctx, cmd, vp, use_vrs, draw_calls);
         }
 
         // 3a-hiz. Build current-frame Conservative Hi-Z pyramid & run Zero-Popping Disocclusion Pass 2
@@ -1633,6 +2124,20 @@ uint32_t encode_scene_frame(
                 ++draw_calls;
             }
         }
+        // 3b-water. Phase 23: Snapshot opaque HDR + Depth for True Depth-Refraction Water & Glowing Lava!
+        if (has_water_meshes && n_inst > 0u) {
+            if (allow_water_refract) {
+                cmd->copyTexture(sc.water_refract_hdr_tex, nvrhi::TextureSlice(), sc.hdr_tex, nvrhi::TextureSlice());
+                cmd->copyTexture(sc.water_refract_depth_tex, nvrhi::TextureSlice(), sc.depth_tex, nvrhi::TextureSlice());
+            }
+            draw_calls += encode_opaque_geometry_pass(
+                ctx, cmd, vp, n_meshes, eff_counts,
+                use_gpu_cull, use_meshlets, false, false,
+                use_vrs, false,
+                sc.bs_scene, sc.indirect_buf, sc.meshlet_indirect_buf,
+                mdi_meshlet_calls, mdi_meshes_batched, is_free_frame, 1u);
+        }
+        if (prof_enc) prof_opaque = now_us();
 
         // Phase 2.2 + 11.4: Submit Stage 1 + Async Compute eagerly so GPU overlaps GTAO + Volumetrics + 3D Clouds with Stage 2 RT/VFX!
         Phase4AsyncVolHandoff async_vol_handoff = {};
@@ -1696,24 +2201,44 @@ uint32_t encode_scene_frame(
                 sc.phase6_stats.pathtrace_active = 0u;
                 sc.phase6_stats.pathtrace_pass_us = 0u;
                 if (sc.p5_rt) {
-                    // Phase 5.1 + 6.2: Zero-copy static + dynamic TLAS split + ReSTIR DI/GI
+                    // Phase 5.1 + 6.2 + 14.2: GPU TLAS Descriptor Build & PerformUpdate Refit + ReSTIR DI/GI
                     encode_phase5_rt_passes(
                         ctx, cmd, sp,
                         sc.static_instances_cpu.data(), n_static,
-                        dyn_inst_ptr, n_dyn,
-                        use_rt_refl, use_rt_shadows, use_rt_gi, reset_history);
+                        (is_free_frame || n_poses > 0u) ? nullptr : dyn_inst_ptr, n_dyn_total,
+                        use_rt_refl, use_rt_shadows, use_rt_gi, reset_history,
+                        eff_offsets, eff_counts, n_meshes, (n_poses > 0u || is_free_frame), is_free_frame);
                 }
             }
         }
+        if (prof_enc) prof_rt = now_us();
 
         // 3b-vfx, 3b-gpu-vfx, 3b-alpha, 3b-lines: Additive HDR Volumetric VFX, 1M GPU Compute Particles, Alpha Triangles & Tactical Lines
         if (!pathtrace_ran) {
+            if (!is_free_frame || !sc.cached_alpha_lists_valid) {
+                sc.cached_alpha_blend_meshes.clear();
+                sc.cached_alpha_add_meshes.clear();
+                if (n_inst > 0u && sc.bs_alpha_inst && sc.pso_alpha_inst_blend && sc.pso_alpha_inst_add && eff_counts) {
+                    for (size_t m = 0u; m < n_meshes; ++m) {
+                        const auto &ms = sc.meshes[m];
+                        if (!ms.loaded || eff_counts[m] == 0u || ms.index_count == 0u || ms.mesh_kind != 0u) continue;
+                        if ((ms.mat.pbr_flags & TR_RHI_PBR_FLAG_ALPHA_BLEND) != 0u) sc.cached_alpha_blend_meshes.push_back(static_cast<uint32_t>(m));
+                        if ((ms.mat.pbr_flags & TR_RHI_PBR_FLAG_ADDITIVE) != 0u)    sc.cached_alpha_add_meshes.push_back(static_cast<uint32_t>(m));
+                    }
+                }
+                sc.cached_alpha_lists_valid = true;
+            }
+            const bool any_inst_alpha_blend = !sc.cached_alpha_blend_meshes.empty();
+            const bool any_inst_alpha_add   = !sc.cached_alpha_add_meshes.empty();
             const bool any_trans = (sc.vfx_count > 0u) || use_gpu_vfx ||
+                any_inst_alpha_blend || any_inst_alpha_add ||
                 (sc.static_alpha_blend_verts >= 3u) || (sc.static_alpha_add_verts >= 3u) ||
                 (sc.alpha_blend_verts >= 3u) || (sc.alpha_add_verts >= 3u) || (sc.line_verts >= 2u);
             ScopedPassTimer pt_trans(cmd, tslot, kPassTimerTransparentVfx, any_trans);
             if (use_gpu_vfx) {
-                encode_gpu_vfx_sim_pass(ctx, cmd, false);
+                if (!is_free_frame) {
+                    encode_gpu_vfx_sim_pass(ctx, cmd, false);
+                }
                 encode_gpu_vfx_draw_pass(ctx, cmd, vp, draw_calls);
             } else {
                 sc.phase5_stats.gpu_vfx_active = 0u;
@@ -1731,6 +2256,32 @@ uint32_t encode_scene_frame(
             da.instanceCount = sc.vfx_count;
             cmd->draw(da);
             ++draw_calls;
+        }
+
+        // 3b-ao. Phase 16: Single-Draw GPU World-Space Contact Ground AO Plates (depth-tested on HDR RT0)
+        sc.phase16_stats.ground_ao_draw_calls = 0u;
+        if (sc.phase16_cfg.ground_ao_enabled != 0u && sc.entity_hud_ao_count > 0u &&
+            sc.entity_hud_high_water > 0u && sc.pso_entity_ao && sc.bs_entity_overlay) {
+            EntityOverlayPushCpu eop = {};
+            eop.output_mode        = 0u;
+            eop.vp_w               = static_cast<float>(sc.render_w);
+            eop.vp_h               = static_cast<float>(sc.render_h);
+            eop.cur_time_sec       = (sc.entity_hud_cur_time_sec > 0.0f) ? sc.entity_hud_cur_time_sec : sp.base.time_sec;
+            eop.ao_global_strength = std::clamp(sc.phase16_cfg.ground_ao_strength, 0.0f, 1.5f);
+            eop.flags              = 4u; // bit2 = draw_ao
+            nvrhi::GraphicsState aogs;
+            aogs.pipeline = sc.pso_entity_ao;
+            apply_vrs_graphics_state(sc, use_vrs, aogs);
+            aogs.viewport.addViewportAndScissorRect(vp);
+            aogs.bindings = { sc.bs_entity_overlay };
+            cmd->setGraphicsState(aogs);
+            cmd->setPushConstants(&eop, sizeof(eop));
+            nvrhi::DrawArguments aoda;
+            aoda.vertexCount   = 6u;
+            aoda.instanceCount = sc.entity_hud_high_water;
+            cmd->draw(aoda);
+            ++draw_calls;
+            sc.phase16_stats.ground_ao_draw_calls = 1u;
         }
 
         // 3b-alpha. World-Space Alpha-Blended & Additive Textured Triangles (retained static first, then dynamic)
@@ -1762,6 +2313,28 @@ uint32_t encode_scene_frame(
             cmd->draw(da);
             ++draw_calls;
         }
+        if (any_inst_alpha_blend) {
+            nvrhi::GraphicsState gs;
+            gs.pipeline = sc.pso_alpha_inst_blend;
+            apply_vrs_graphics_state(sc, use_vrs, gs);
+            gs.viewport.addViewportAndScissorRect(vp);
+            gs.bindings = { sc.bs_alpha_inst, sc.bindless_table };
+            gs.vertexBuffers = { { sc.mega_vb_rigid.buf.Get(), 0u, 0u } };
+            gs.indexBuffer = { sc.mega_ib.buf, nvrhi::Format::R32_UINT, 0u };
+            cmd->setGraphicsState(gs);
+            for (uint32_t mid : sc.cached_alpha_blend_meshes) {
+                const auto &ms = sc.meshes[mid];
+                if (!ms.loaded || mid >= n_meshes || eff_counts[mid] == 0u || ms.index_count == 0u) continue;
+                cmd->setPushConstants(&mid, sizeof(mid));
+                nvrhi::DrawArguments da;
+                da.vertexCount = ms.index_count;
+                da.instanceCount = eff_counts[mid];
+                da.startIndexLocation = ms.first_index;
+                da.startVertexLocation = ms.base_vertex;
+                cmd->drawIndexed(da);
+                ++draw_calls;
+            }
+        }
         if (sc.static_alpha_add_verts >= 3u && sc.bs_static_alpha) {
             nvrhi::GraphicsState gs;
             gs.pipeline = sc.pso_alpha_add;
@@ -1790,6 +2363,28 @@ uint32_t encode_scene_frame(
             cmd->draw(da);
             ++draw_calls;
         }
+        if (any_inst_alpha_add) {
+            nvrhi::GraphicsState gs;
+            gs.pipeline = sc.pso_alpha_inst_add;
+            apply_vrs_graphics_state(sc, use_vrs, gs);
+            gs.viewport.addViewportAndScissorRect(vp);
+            gs.bindings = { sc.bs_alpha_inst, sc.bindless_table };
+            gs.vertexBuffers = { { sc.mega_vb_rigid.buf.Get(), 0u, 0u } };
+            gs.indexBuffer = { sc.mega_ib.buf, nvrhi::Format::R32_UINT, 0u };
+            cmd->setGraphicsState(gs);
+            for (uint32_t mid : sc.cached_alpha_add_meshes) {
+                const auto &ms = sc.meshes[mid];
+                if (!ms.loaded || mid >= n_meshes || eff_counts[mid] == 0u || ms.index_count == 0u) continue;
+                cmd->setPushConstants(&mid, sizeof(mid));
+                nvrhi::DrawArguments da;
+                da.vertexCount = ms.index_count;
+                da.instanceCount = eff_counts[mid];
+                da.startIndexLocation = ms.first_index;
+                da.startVertexLocation = ms.base_vertex;
+                cmd->drawIndexed(da);
+                ++draw_calls;
+            }
+        }
 
         // 3b-lines. World-Space Tactical Lines (order lines, formation facing arrows, wireframes)
         if (sc.line_verts >= 2u) {
@@ -1817,7 +2412,9 @@ uint32_t encode_scene_frame(
             tslot->active[kPassTimerGtaoVol] = true;
             cmd->beginTimerQuery(tslot->queries[kPassTimerGtaoVol]);
         }
-        if (use_gtao && !async_gtao_submitted) {
+        const bool run_sync_gtao_now = use_gtao && !async_gtao_submitted &&
+            (!is_free_frame || !is_open_space || n_inst <= 1024u || reset_history || ((sc.frame_index & 1u) == 0u));
+        if (run_sync_gtao_now) {
             nvrhi::ComputeState cs1;
             cs1.pipeline = sc.pso_gtao;
             cs1.bindings = { sc.bs_gtao };
@@ -1843,7 +2440,7 @@ uint32_t encode_scene_frame(
             }
         } else {
             if (sc.p4 && !pathtrace_ran) {
-                encode_phase4_post_scene_volumetrics(ctx, cmd, sp, lp, lights, n_lights, use_volumetrics);
+                encode_phase4_post_scene_volumetrics(ctx, cmd, sp, lp, lights, n_lights, use_volumetrics, is_free_frame, cam_static);
             }
             if (use_vol_clouds && !pathtrace_ran) {
                 encode_phase6_clouds_async(ctx, cmd, sp);
@@ -1855,13 +2452,14 @@ uint32_t encode_scene_frame(
         }
 
         // Phase 6.1: Non-blocking GPU Cluster LOD counter readback copy into ping-pong staging slot
-        if (use_meshlets && sc.lod_stats_buf) {
+        if (use_meshlets && sc.lod_stats_buf && sample_pass_timers) {
             const uint32_t lslot = sc.lod_stats_write_idx & 1u;
             if (!sc.lod_stats_in_flight[lslot] && sc.lod_stats_staging[lslot]) {
                 cmd->copyBuffer(sc.lod_stats_staging[lslot], 0u, sc.lod_stats_buf, 0u, 16u);
                 sc.lod_stats_pending_slot = static_cast<int32_t>(lslot);
             }
         }
+        if (prof_enc) prof_vfx = now_us();
     }
 
     const bool run_upscaler = use_temporal && !pathtrace_ran;
@@ -1873,12 +2471,14 @@ uint32_t encode_scene_frame(
         dispatch_upscaler_pass(ctx, cmd, sp, reset_history, active_upscaler_used);
         upscale_encode_us = now_us() - tu0;
     }
+    if (prof_enc) prof_up = now_us();
 
     // ------------------------------------------------------------------------
     // Pass 4 & 5: Karis-Kawase HDR Bloom Pyramid (4 down + 3 tent up)
     // Pass 5b: D5 256-Bin Log-Luminance Histogram Auto-Exposure
     // Pass 6: Filmic AgX / ACES + True HDR10/scRGB + 2D Overlay
     // ------------------------------------------------------------------------
+    bool fg_any_ui_drawn = false;
     {
     ScopedPassTimer pt_post(cmd, tslot, kPassTimerPost);
     if (use_bloom) {
@@ -1895,8 +2495,9 @@ uint32_t encode_scene_frame(
 
     // ------------------------------------------------------------------------
     // Pass 5b: D5 256-Bin Log-Luminance Histogram Auto-Exposure + Temporal Eye Adaptation
+    //   At 300-400 Hz free-run, eye adaptation updates cleanly at ~85-100 Hz (every 4th frame)!
     // ------------------------------------------------------------------------
-    if (use_auto_exp) {
+    if (use_auto_exp && (!is_free_frame || reset_history || ((sc.frame_index & 3u) == 0u))) {
         const uint32_t hw = run_upscaler ? sc.display_w : sc.render_w;
         const uint32_t hh = run_upscaler ? sc.display_h : sc.render_h;
         nvrhi::ComputeState csh;
@@ -1914,6 +2515,8 @@ uint32_t encode_scene_frame(
 
     // ------------------------------------------------------------------------
     // Pass 6: Filmic AgX / ACES + True HDR10/scRGB + Debug Views -> Swapchain OR Offscreen SRGBA8
+    // Phase 17: When Frame Generation is active on HWND swapchain, separate HUD-less 3D (`fg_hudless_tex`)
+    //           from isolated premultiplied-alpha UI (`fg_ui_tex`) for zero HUD ghosting!
     // ------------------------------------------------------------------------
     {
         nvrhi::IFramebuffer *target_fb = present_fb ? present_fb : sc.ldr_fb.Get();
@@ -1921,7 +2524,7 @@ uint32_t encode_scene_frame(
         uint32_t tw = present_fb ? present_w : sc.display_w;
         uint32_t th = present_fb ? present_h : sc.display_h;
 
-        nvrhi::utils::ClearColorAttachment(cmd, target_fb, 0u, nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f));
+        // Opaque full-screen triangle overwrites 100% of target_fb pixels (no ClearColorAttachment barrier needed!)
         nvrhi::GraphicsState gs;
         gs.pipeline = target_pso;
         gs.framebuffer = target_fb;
@@ -1935,13 +2538,29 @@ uint32_t encode_scene_frame(
         cmd->draw(da);
         ++draw_calls;
 
+        const bool use_fg_split =
+            (present_fb != nullptr) &&
+            (present_tex != nullptr) &&
+            fg_wants_hudless_ui_split(ctx) &&
+            ensure_fg_split_targets(ctx, tw, th, ctx.swapchain_nvrhi_fmt);
+        nvrhi::IFramebuffer *ui_target_fb = target_fb;
+        if (use_fg_split) {
+            // Capture pure HUD-less 3D image before any 2D overlay / HUD passes run
+            nvrhi::TextureSlice hl_slice;
+            hl_slice.width = tw;
+            hl_slice.height = th;
+            cmd->copyTexture(sc.fg_hudless_tex, hl_slice, present_tex, hl_slice);
+            nvrhi::utils::ClearColorAttachment(cmd, sc.fg_ui_fb, 0u, nvrhi::Color(0.0f, 0.0f, 0.0f, 0.0f));
+            ui_target_fb = sc.fg_ui_fb.Get();
+        }
+
         // Pass 6b: Native 2D Screen-Space Textured Overlay Pass (zero-trail world-locked HUD!)
         if (sc.overlay_verts >= 3u) {
             nvrhi::IGraphicsPipeline *ov_pso = present_fb ? sc.pso_overlay_surface.Get() : sc.pso_overlay_ldr.Get();
             if (ov_pso && sc.bs_overlay && sc.bindless_table) {
                 nvrhi::GraphicsState ogs;
                 ogs.pipeline = ov_pso;
-                ogs.framebuffer = target_fb;
+                ogs.framebuffer = ui_target_fb;
                 ogs.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(tw), static_cast<float>(th)));
                 ogs.bindings = { sc.bs_overlay, sc.bindless_table };
                 cmd->setGraphicsState(ogs);
@@ -1950,11 +2569,54 @@ uint32_t encode_scene_frame(
                 oda.vertexCount = sc.overlay_verts;
                 cmd->draw(oda);
                 ++draw_calls;
+                fg_any_ui_drawn = true;
             }
         }
 
-        // Pass 6c: Phase 9 Game-Agnostic Native 2D Analytic SDF Vector UI Primitive Overlay Pass
+        // Pass 6c2: Phase 16 Zero-CPU GPU-Projected Entity HUD Bars & Strategic-Zoom SDF Tactical Icons
+        // Drawn right BEFORE 2D vector HUD so telemetry pill, radar minimap & F3 card always layer cleanly on top.
+        sc.phase16_stats.entity_hud_active       = 0u;
+        sc.phase16_stats.entity_hud_active_count = sc.entity_hud_active_count;
+        sc.phase16_stats.entity_hud_high_water   = sc.entity_hud_high_water;
+        sc.phase16_stats.entity_hud_draw_calls   = 0u;
+        if (sc.phase16_cfg.entity_hud_enabled != 0u && sc.entity_hud_active_count > 0u &&
+            sc.entity_hud_high_water > 0u && sc.bs_entity_overlay) {
+            nvrhi::IGraphicsPipeline *eh_pso = present_fb ? sc.pso_entity_hud_surface.Get() : sc.pso_entity_hud_ldr.Get();
+            if (eh_pso) {
+                EntityOverlayPushCpu eop = {};
+                eop.output_mode          = post_output_mode;
+                eop.vp_w                 = static_cast<float>(std::max(tw, 1u));
+                eop.vp_h                 = static_cast<float>(std::max(th, 1u));
+                eop.paper_white_override = sc.phase9_cfg.hdr_paper_white_nits;
+                eop.icon_cutoff_px       = eff_icon_cutoff_px;
+                eop.cur_time_sec         = (sc.entity_hud_cur_time_sec > 0.0f) ? sc.entity_hud_cur_time_sec : sp.base.time_sec;
+                eop.safe_top_left_x      = sc.entity_hud_safe_tl_x;
+                eop.safe_top_left_y      = sc.entity_hud_safe_tl_y;
+                eop.safe_bot_right_x     = sc.entity_hud_safe_br_x;
+                eop.safe_bot_right_y     = sc.entity_hud_safe_br_y;
+                eop.ao_global_strength   = std::clamp(sc.phase16_cfg.ground_ao_strength, 0.0f, 1.5f);
+                eop.flags                = 3u; // bit0=draw_bars, bit1=draw_icons
+                nvrhi::GraphicsState ehgs;
+                ehgs.pipeline    = eh_pso;
+                ehgs.framebuffer = ui_target_fb;
+                ehgs.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(tw), static_cast<float>(th)));
+                ehgs.bindings    = { sc.bs_entity_overlay };
+                cmd->setGraphicsState(ehgs);
+                cmd->setPushConstants(&eop, sizeof(eop));
+                nvrhi::DrawArguments ehda;
+                ehda.vertexCount   = 6u;
+                ehda.instanceCount = sc.entity_hud_high_water;
+                cmd->draw(ehda);
+                ++draw_calls;
+                sc.phase16_stats.entity_hud_active     = 1u;
+                sc.phase16_stats.entity_hud_draw_calls = 1u;
+                fg_any_ui_drawn = true;
+            }
+        }
+
+        // Pass 6c: Phase 9 + Phase 15 Game-Agnostic Native 2D Analytic SDF Vector UI Primitive Overlay Pass
         const bool draw_ui_vec = (sc.phase9_cfg.ui_vector_enabled != 0u) && (sc.ui_prim_count > 0u);
+        const bool draw_host_ui_vec = (sc.host_ui_prim_count > 0u);
         sc.phase9_stats.ui_vector_active = draw_ui_vec ? 1u : 0u;
         sc.phase9_stats.ui_prims_count = draw_ui_vec ? sc.ui_prim_count : 0u;
         sc.phase9_stats.ui_glyph_prims_count = draw_ui_vec ? sc.ui_glyph_prim_count : 0u;
@@ -1963,9 +2625,17 @@ uint32_t encode_scene_frame(
         sc.phase9_stats.hdr_paper_white_nits = (sc.phase9_cfg.hdr_paper_white_nits > 1.0f)
             ? sc.phase9_cfg.hdr_paper_white_nits
             : std::max(sp.hdr_params[1], 80.0f);
-        if (draw_ui_vec) {
+        sc.phase15_stats.instance_cap       = sc.instance_cap;
+        sc.phase15_stats.max_pose_instances = TR_RHI_MAX_POSE_INSTANCES;
+        sc.phase15_stats.max_vfx            = TR_RHI_MAX_VFX;
+        sc.phase15_stats.max_ui_prims       = TR_RHI_MAX_UI_PRIMS;
+        sc.phase15_stats.max_host_ui_prims  = TR_RHI_MAX_HOST_UI_PRIMS;
+        sc.phase15_stats.host_ui_active     = 0u;
+        sc.phase15_stats.host_ui_prims_count = 0u;
+        sc.phase15_stats.host_ui_draw_calls = 0u;
+        if (draw_ui_vec || draw_host_ui_vec) {
             nvrhi::IGraphicsPipeline *ui_pso = present_fb ? sc.pso_ui_vector_surface.Get() : sc.pso_ui_vector_ldr.Get();
-            if (ui_pso && sc.bs_ui_vector) {
+            if (ui_pso) {
                 const uint64_t t_ui0 = now_us();
                 struct UiVecPushCpu {
                     uint32_t output_mode;
@@ -1978,24 +2648,67 @@ uint32_t encode_scene_frame(
                     1.0f / static_cast<float>(std::max(th, 1u)),
                     sc.phase9_cfg.hdr_paper_white_nits
                 };
-                nvrhi::GraphicsState ugs;
-                ugs.pipeline = ui_pso;
-                ugs.framebuffer = target_fb;
-                ugs.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(tw), static_cast<float>(th)));
-                ugs.bindings = { sc.bs_ui_vector };
-                cmd->setGraphicsState(ugs);
-                cmd->setPushConstants(&uip, sizeof(uip));
-                nvrhi::DrawArguments uda;
-                uda.vertexCount = 6u;
-                uda.instanceCount = sc.ui_prim_count;
-                cmd->draw(uda);
-                ++draw_calls;
-                sc.phase9_stats.ui_draw_calls = 1u;
+                if (draw_ui_vec && sc.bs_ui_vector) {
+                    nvrhi::GraphicsState ugs;
+                    ugs.pipeline = ui_pso;
+                    ugs.framebuffer = ui_target_fb;
+                    ugs.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(tw), static_cast<float>(th)));
+                    ugs.bindings = { sc.bs_ui_vector };
+                    cmd->setGraphicsState(ugs);
+                    cmd->setPushConstants(&uip, sizeof(uip));
+                    nvrhi::DrawArguments uda;
+                    uda.vertexCount = 6u;
+                    uda.instanceCount = sc.ui_prim_count;
+                    cmd->draw(uda);
+                    ++draw_calls;
+                    sc.phase9_stats.ui_draw_calls = 1u;
+                    fg_any_ui_drawn = true;
+                }
+                if (draw_host_ui_vec && sc.bs_host_ui_vector) {
+                    nvrhi::GraphicsState hgs;
+                    hgs.pipeline = ui_pso;
+                    hgs.framebuffer = ui_target_fb;
+                    hgs.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(tw), static_cast<float>(th)));
+                    hgs.bindings = { sc.bs_host_ui_vector };
+                    cmd->setGraphicsState(hgs);
+                    cmd->setPushConstants(&uip, sizeof(uip));
+                    nvrhi::DrawArguments hda;
+                    hda.vertexCount = 6u;
+                    hda.instanceCount = sc.host_ui_prim_count;
+                    cmd->draw(hda);
+                    ++draw_calls;
+                    sc.phase15_stats.host_ui_active = 1u;
+                    sc.phase15_stats.host_ui_prims_count = sc.host_ui_prim_count;
+                    sc.phase15_stats.host_ui_draw_calls = 1u;
+                    fg_any_ui_drawn = true;
+                }
                 sc.phase9_stats.ui_pass_us = static_cast<uint32_t>(now_us() - t_ui0);
             }
         }
+
+        // Pass 6d: Phase 17 Premultiplied-Alpha UI Composite onto real backbuffer for XeSS-FG / DLSS-G
+        // (FSR 3.1/4 composites `fg_ui_tex` onto BOTH real and generated frames inside its swapchain!)
+        if (use_fg_split && fg_any_ui_drawn && !fg_swapchain_composites_ui(ctx) &&
+            sc.pso_ui_composite_surface && sc.bs_ui_composite) {
+            nvrhi::GraphicsState cgs;
+            cgs.pipeline = sc.pso_ui_composite_surface;
+            cgs.framebuffer = target_fb;
+            cgs.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(tw), static_cast<float>(th)));
+            cgs.bindings = { sc.bs_ui_composite };
+            cmd->setGraphicsState(cgs);
+            nvrhi::DrawArguments cda;
+            cda.vertexCount = 3u;
+            cmd->draw(cda);
+            ++draw_calls;
+        }
     }
     } // end pt_post
+    if (prof_enc) prof_post = now_us();
+
+    // Phase 17: Prepare & Tag Frame Generation buffers (FSR 3.1/4 PrepareV2, XeSS-FG TagFrameResource, DLSS-G Tags)
+    if (present_fb && ctx.surface_mode == TR_RHI_SURFACE_HWND) {
+        fg_prepare_and_tag_frame(ctx, cmd, sp, reset_history, present_tex, fg_any_ui_drawn);
+    }
 
     if (copy_to_staging && !present_fb) {
         nvrhi::TextureSlice slice;
@@ -2008,15 +2721,21 @@ uint32_t encode_scene_frame(
         cmd->endTimerQuery(tslot->queries[kPassTimerTotal]);
     }
     cmd->close();
-    if (use_async_vol) {
-        // Stage 1, Async Compute, and Stage 2 are already running on GPU; fence Async Compute -> submit Stage 3!
-        if (async_any_submitted && async_vol_fence_id != 0ull) {
-            ctx.device->queueWaitForCommandList(nvrhi::CommandQueue::Graphics, nvrhi::CommandQueue::Compute, async_vol_fence_id);
+    {
+        ScopedHitch _hsub(&sc.hitch, kHitchSubmit);
+        if (use_async_vol) {
+            // Stage 1, Async Compute, and Stage 2 are already running on GPU; fence Async Compute -> submit Stage 3!
+            if (async_any_submitted && async_vol_fence_id != 0ull) {
+                ctx.device->queueWaitForCommandList(nvrhi::CommandQueue::Graphics, nvrhi::CommandQueue::Compute, async_vol_fence_id);
+            }
+            ctx.device->executeCommandList(sc.frame_cmd_s3.Get(), nvrhi::CommandQueue::Graphics);
+        } else {
+            ctx.device->executeCommandList(cmd);
         }
-        ctx.device->executeCommandList(sc.frame_cmd_s3.Get(), nvrhi::CommandQueue::Graphics);
-    } else {
-        ctx.device->executeCommandList(cmd);
-        flush_phase4_post_execute(ctx);
+    }
+    flush_phase4_post_execute(ctx);
+    if (sample_pass_timers) {
+        poll_phase5_rt_stats(ctx);
     }
     if (sc.lod_stats_pending_slot >= 0) {
         const uint32_t lslot = static_cast<uint32_t>(sc.lod_stats_pending_slot) & 1u;
@@ -2027,8 +2746,10 @@ uint32_t encode_scene_frame(
         }
         sc.lod_stats_pending_slot = -1;
     }
+    mark_gpu_flora_readback_event(ctx);
     {
         const uint32_t enc_us = static_cast<uint32_t>(now_us() - enc_t0);
+        sc.phase14_stats.cpu_encode_us = enc_us;
         if (tslot) {
             tslot->cpu_encode_us = enc_us;
             tslot->in_flight = true;
@@ -2038,8 +2759,31 @@ uint32_t encode_scene_frame(
             sc.pass_timings.cpu_encode_us = enc_us;
         }
     }
-    ctx.device->runGarbageCollection();
-    if (ctx.d3d_device) {
+    if (!is_free_frame || (sc.frame_index & 63u) == 0u) {
+        ctx.device->runGarbageCollection();
+    }
+    if (prof_enc) {
+        prof_sub = now_us();
+        const uint32_t fm = static_cast<uint32_t>(sc.frame_index & 127u);
+        if (fm == 0u || fm == 1u || fm == 2u) {
+            std::fprintf(stderr,
+                "[ENC_PROF] f=%llu free=%d draws=%u(vb=%u,ab=%zu,aa=%zu) inst=%zu | prep=%llu cull=%llu vbuf_p4=%llu opq=%llu rt=%llu vfx_vol=%llu up=%llu post=%llu sub_gc=%llu | tot=%llu us\n",
+                static_cast<unsigned long long>(sc.frame_index), is_free_frame ? 1 : 0, draw_calls,
+                vbuf_draws, sc.cached_alpha_blend_meshes.size(), sc.cached_alpha_add_meshes.size(), n_inst,
+                static_cast<unsigned long long>(prof_open - enc_t0),
+                static_cast<unsigned long long>(prof_cull - prof_open),
+                static_cast<unsigned long long>(prof_vbuf_p4 - prof_cull),
+                static_cast<unsigned long long>(prof_opaque - prof_vbuf_p4),
+                static_cast<unsigned long long>(prof_rt - prof_opaque),
+                static_cast<unsigned long long>(prof_vfx - prof_rt),
+                static_cast<unsigned long long>(prof_up - prof_vfx),
+                static_cast<unsigned long long>(prof_post - prof_up),
+                static_cast<unsigned long long>(prof_sub - prof_post),
+                static_cast<unsigned long long>(prof_sub - enc_t0));
+            std::fflush(stderr);
+        }
+    }
+    if (ctx.d3d_device && (!is_free_frame || (sc.frame_index & 63u) == 17u)) {
         static bool logged_dev_removed = false;
         HRESULT dr = ctx.d3d_device->GetDeviceRemovedReason();
         if (FAILED(dr) && !logged_dev_removed) {
@@ -2133,12 +2877,14 @@ uint32_t encode_scene_frame(
     sc.nextgen_stats.asset_overrides_registered = static_cast<uint32_t>(sc.asset_overrides.size());
     sc.nextgen_stats.asset_overrides_applied    = sc.asset_overrides_applied;
 
-    // Update Phase 5 Core Engine telemetry
+    // Update Phase 5 Core Engine telemetry (preserve commit-frame retained/parallel telemetry on free-run frames)
     sc.phase5_stats.vbuffer_active           = (use_vbuffer && vbuf_draws > 0u) ? 1u : 0u;
     sc.phase5_stats.vbuffer_draws            = vbuf_draws;
-    sc.phase5_stats.retained_entities_active = active_retained_count;
+    if (!is_free_frame) {
+        sc.phase5_stats.retained_entities_active = active_retained_count;
+        sc.phase5_stats.parallel_encode_active   = use_parallel_prep ? 1u : 0u;
+    }
     sc.phase5_stats.retained_delta_updates   = sc.retained_delta_updates_acc;
-    sc.phase5_stats.parallel_encode_active   = use_parallel_prep ? 1u : 0u;
     sc.phase5_stats.meshlet_cache_hits       = sc.meshlet_cache_hits.load(std::memory_order_relaxed);
     sc.phase5_stats.meshlet_cache_misses     = sc.meshlet_cache_misses.load(std::memory_order_relaxed);
     sc.phase5_stats.meshlet_cache_writes     = sc.meshlet_cache_writes.load(std::memory_order_relaxed);
@@ -2153,15 +2899,17 @@ uint32_t encode_scene_frame(
     sc.phase6_stats.hdr_output_max_nits        = ctx.caps.hdr_max_nits;
     sc.phase6_stats.hdr_output_min_nits        = ctx.hdr_output_min_nits;
 
-    // Update Phase 11 GPU Hyper-Throughput telemetry
+    // Update Phase 11 GPU Hyper-Throughput telemetry (skip mutex lock on non-sampled free-run frames!)
     {
-        uint32_t p_act = 0u, p_hits = 0u, p_miss = 0u, p_kb = 0u;
-        query_pso_cache_stats(ctx, p_act, p_hits, p_miss, p_kb);
-        sc.phase11_stats.pso_cache_active     = p_act;
-        sc.phase11_stats.pso_cache_hits       = p_hits;
-        sc.phase11_stats.pso_cache_misses     = p_miss;
-        sc.phase11_stats.pso_cache_kb         = p_kb;
-        sc.phase11_stats.pso_init_us          = ctx.pso_init_us;
+        if (!is_free_frame || (sc.frame_index & 15u) == 0u) {
+            uint32_t p_act = 0u, p_hits = 0u, p_miss = 0u, p_kb = 0u;
+            query_pso_cache_stats(ctx, p_act, p_hits, p_miss, p_kb);
+            sc.phase11_stats.pso_cache_active     = p_act;
+            sc.phase11_stats.pso_cache_hits       = p_hits;
+            sc.phase11_stats.pso_cache_misses     = p_miss;
+            sc.phase11_stats.pso_cache_kb         = p_kb;
+            sc.phase11_stats.pso_init_us          = ctx.pso_init_us;
+        }
         sc.phase11_stats.mdi_active           = ((mdi_vbuf_calls + mdi_meshlet_calls + sc.phase11_stats.mdi_vsm_calls) > 0u) ? 1u : 0u;
         sc.phase11_stats.mdi_vbuf_calls       = mdi_vbuf_calls;
         sc.phase11_stats.mdi_vbuf_buckets     = mdi_meshes_batched;
@@ -2173,6 +2921,7 @@ uint32_t encode_scene_frame(
         sc.phase11_stats.drs_current_scale    = sc.drs_scale_curr;
     }
 
+    sc.hitch.end_frame(sc.frame_index);
     return draw_calls;
 }
 
@@ -2238,7 +2987,7 @@ bool init_foliage_stamp_map(RhiContext &ctx) {
     cmd->clearTextureFloat(sc.foliage_stamp_tex[1], nvrhi::AllSubresources, nvrhi::Color(0.0f));
     cmd->close();
     ctx.device->executeCommandList(cmd);
-    ctx.device->waitForIdle();
+    ++sc.deferred_release.wait_for_idle_avoided;
     sc.foliage_stamps_reset = true;
     return true;
 }
@@ -2432,12 +3181,81 @@ nvrhi::IBuffer *get_phase7_battle_scar_buf(const SceneState &sc) {
     return sc.battle_scar_buf.Get();
 }
 
+bool ensure_fg_split_targets(RhiContext &ctx, uint32_t w, uint32_t h, nvrhi::Format fmt) {
+    if (!ctx.scene || !ctx.device || w == 0u || h == 0u || fmt == nvrhi::Format::UNKNOWN) return false;
+    auto &sc = *ctx.scene;
+    if (sc.fg_hudless_tex && sc.fg_ui_tex && sc.fg_ui_fb && sc.bs_ui_composite &&
+        sc.fg_tex_w == w && sc.fg_tex_h == h && sc.fg_tex_fmt == fmt) {
+        return true;
+    }
+    release_fg_split_targets(ctx);
+
+    nvrhi::TextureDesc hd;
+    hd.width = w;
+    hd.height = h;
+    hd.format = fmt;
+    hd.isRenderTarget = true;
+    hd.isShaderResource = true;
+    hd.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource);
+    hd.debugName = "Phase17_FgHudlessColor";
+    sc.fg_hudless_tex = ctx.device->createTexture(hd);
+
+    nvrhi::TextureDesc ud;
+    ud.width = w;
+    ud.height = h;
+    ud.format = fmt;
+    ud.isRenderTarget = true;
+    ud.isShaderResource = true;
+    ud.setClearValue(nvrhi::Color(0.0f, 0.0f, 0.0f, 0.0f));
+    ud.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource);
+    ud.debugName = "Phase17_FgIsolatedUiOverlay";
+    sc.fg_ui_tex = ctx.device->createTexture(ud);
+
+    if (!sc.fg_hudless_tex || !sc.fg_ui_tex) {
+        release_fg_split_targets(ctx);
+        return false;
+    }
+
+    nvrhi::FramebufferDesc fbd;
+    fbd.addColorAttachment(sc.fg_ui_tex);
+    sc.fg_ui_fb = ctx.device->createFramebuffer(fbd);
+    if (!sc.fg_ui_fb) {
+        release_fg_split_targets(ctx);
+        return false;
+    }
+
+    if (sc.bl_ui_composite) {
+        nvrhi::BindingSetDesc bsd;
+        bsd.addItem(nvrhi::BindingSetItem::Texture_SRV(0, sc.fg_ui_tex));
+        sc.bs_ui_composite = ctx.device->createBindingSet(bsd, sc.bl_ui_composite);
+    }
+
+    sc.fg_tex_w = w;
+    sc.fg_tex_h = h;
+    sc.fg_tex_fmt = fmt;
+    return true;
+}
+
+void release_fg_split_targets(RhiContext &ctx) {
+    if (!ctx.scene) return;
+    auto &sc = *ctx.scene;
+    sc.bs_ui_composite = nullptr;
+    sc.fg_ui_fb        = nullptr;
+    sc.fg_ui_tex       = nullptr;
+    sc.fg_hudless_tex  = nullptr;
+    sc.fg_tex_w        = 0u;
+    sc.fg_tex_h        = 0u;
+    sc.fg_tex_fmt      = nvrhi::Format::UNKNOWN;
+}
+
 bool rebuild_scene_surface_pipeline(RhiContext &ctx) {
     if (!ctx.scene || ctx.swapchain_fbs.empty()) return true;
     const auto &fbi = ctx.swapchain_fbs[0]->getFramebufferInfo();
-    ctx.scene->pso_post_surface      = build_post_pipeline(ctx, fbi);
-    ctx.scene->pso_overlay_surface   = build_overlay_pipeline(ctx, fbi);
-    ctx.scene->pso_ui_vector_surface = build_ui_vector_pipeline(ctx, fbi);
+    ctx.scene->pso_post_surface         = build_post_pipeline(ctx, fbi);
+    ctx.scene->pso_overlay_surface      = build_overlay_pipeline(ctx, fbi);
+    ctx.scene->pso_ui_vector_surface    = build_ui_vector_pipeline(ctx, fbi);
+    ctx.scene->pso_entity_hud_surface   = build_entity_hud_pipeline(ctx, fbi);
+    ctx.scene->pso_ui_composite_surface = build_ui_composite_pipeline(ctx, fbi);
     return ctx.scene->pso_post_surface != nullptr &&
            ctx.scene->pso_overlay_surface != nullptr &&
            ctx.scene->pso_ui_vector_surface != nullptr;
@@ -2445,9 +3263,12 @@ bool rebuild_scene_surface_pipeline(RhiContext &ctx) {
 
 void release_scene_surface_pipeline(RhiContext &ctx) {
     if (ctx.scene) {
-        ctx.scene->pso_post_surface      = nullptr;
-        ctx.scene->pso_overlay_surface   = nullptr;
-        ctx.scene->pso_ui_vector_surface = nullptr;
+        ctx.scene->pso_post_surface         = nullptr;
+        ctx.scene->pso_overlay_surface      = nullptr;
+        ctx.scene->pso_ui_vector_surface    = nullptr;
+        ctx.scene->pso_entity_hud_surface   = nullptr;
+        ctx.scene->pso_ui_composite_surface = nullptr;
+        release_fg_split_targets(ctx);
     }
 }
 
@@ -2490,6 +3311,11 @@ bool rebuild_scene_resolution_targets(
     sc.hiz_prev_valid = false;
     sc.temporal_reset_pending = true;
     sc.taa_history_idx = 0u;
+    sc.cached_upscale_cb_valid = false;
+    sc.bloom_cbs_cached = false;
+    sc.cached_lp_valid = false;
+    sc.cached_cull_cb_valid = false;
+    upscaler_invalidate_caches(ctx);
 
     // 1. Main Render-Res MRT: HDR (RGBA16F) + Motion Vectors (RG16F) + Reactive Mask (R8_UNORM) + Depth (D32)
     {
@@ -2555,7 +3381,25 @@ bool rebuild_scene_resolution_targets(
         dd.debugName = "MainDepth32";
         sc.depth_tex = ctx.device->createTexture(dd);
 
-        if (!sc.hdr_tex || !sc.motion_tex || !sc.reactive_tex || !sc.gbuf_nrm_tex || !sc.vbuf_tex || !sc.linear_depth_tex || !sc.depth_tex) return false;
+        // Phase 23: Pre-water opaque HDR & Depth snapshot targets for True Depth-Refraction Water & Lava
+        nvrhi::TextureDesc whd;
+        whd.width = render_w; whd.height = render_h;
+        whd.format = nvrhi::Format::RGBA16_FLOAT;
+        whd.isShaderResource = true;
+        whd.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource);
+        whd.debugName = "Phase23_WaterRefractHDR";
+        sc.water_refract_hdr_tex = ctx.device->createTexture(whd);
+
+        nvrhi::TextureDesc wdd;
+        wdd.width = render_w; wdd.height = render_h;
+        wdd.format = nvrhi::Format::D32;
+        wdd.isRenderTarget = true; wdd.isShaderResource = true; wdd.isTypeless = true;
+        wdd.setClearValue(nvrhi::Color(1.0f, 0.0f, 0.0f, 0.0f));
+        wdd.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource);
+        wdd.debugName = "Phase23_WaterRefractDepth";
+        sc.water_refract_depth_tex = ctx.device->createTexture(wdd);
+
+        if (!sc.hdr_tex || !sc.motion_tex || !sc.reactive_tex || !sc.gbuf_nrm_tex || !sc.vbuf_tex || !sc.linear_depth_tex || !sc.depth_tex || !sc.water_refract_hdr_tex || !sc.water_refract_depth_tex) return false;
         nvrhi::FramebufferDesc fbd;
         fbd.addColorAttachment(sc.hdr_tex)
            .addColorAttachment(sc.motion_tex)
@@ -2723,7 +3567,7 @@ bool rebuild_scene_resolution_targets(
         }
         cmd->close();
         ctx.device->executeCommandList(cmd);
-        ctx.device->waitForIdle();
+        ++sc.deferred_release.wait_for_idle_avoided;
     }
 
     // 4. Rebuild Resolution-Dependent Binding Sets (when layouts already exist)
@@ -2886,6 +3730,46 @@ bool rebuild_scene_resolution_targets(
         sc.bs_post          = build_post_bs(sc.hdr_tex);
         sc.bs_post_upscaled = build_post_bs(sc.upscaled_hdr_tex);
     }
+    if (sc.bl_scene && sc.p4 && sc.foliage_stamp_tex[0] && sc.water_refract_hdr_tex && sc.water_refract_depth_tex) {
+        auto build_scene_bs_res = [&](nvrhi::IBuffer *inst_buf, nvrhi::IBuffer *vis_buf, nvrhi::IBuffer *prev_buf) {
+            nvrhi::BindingSetDesc bd;
+            bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
+            bd.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, inst_buf));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, vis_buf));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, sc.lights_buf));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(3, sc.shadow_tex, depth_srv_format(ctx)));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(4, sc.albedo_array));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, sc.skin_mats_buf));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(6, sc.normal_array));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(7, sc.pbr_albedo_array));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(8, sc.pbr_normal_array));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(9, sc.pbr_aux_array));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(10, sc.env_pmrem));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, sc.draw_meta_buf));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(12, prev_buf));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(13, sc.prev_skin_mats_buf));
+            bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.shadow_sampler));
+            bd.addItem(nvrhi::BindingSetItem::Sampler(1, sc.albedo_sampler));
+            bd.addItem(nvrhi::BindingSetItem::Sampler(2, sc.pbr_sampler));
+            bd.addItem(nvrhi::BindingSetItem::Sampler(3, sc.pbr_clamp_sampler));
+            populate_phase4_scene_bindings(ctx, sc, bd);
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(20, sc.foliage_stamp_tex[0]));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(22, get_phase6_cloud_shadow_tex(sc)));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(23, get_phase7_crater_tex(sc)));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(24, get_phase7_battle_scar_buf(sc)));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(27, sc.water_refract_hdr_tex));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(28, sc.water_refract_depth_tex, depth_srv_format(ctx)));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(29, get_terrain_vt_albedo_tex(sc)));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(30, get_terrain_vt_normal_tex(sc)));
+            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(31, get_terrain_vt_geom_tex(sc)));
+            return ctx.device->createBindingSet(bd, sc.bl_scene);
+        };
+        sc.bs_scene       = build_scene_bs_res(sc.instance_buf, sc.visible_idx_buf, sc.prev_instance_buf);
+        sc.bs_scene_pass2 = build_scene_bs_res(sc.instance_buf, sc.visible_idx_pass2_buf, sc.prev_instance_buf);
+        sc.bs_flora_draw  = build_scene_bs_res(get_gpu_flora_instance_buf(sc), sc.visible_idx_buf, get_gpu_flora_prev_mats_buf(sc));
+        if (!sc.bs_scene || !sc.bs_scene_pass2 || !sc.bs_flora_draw) return false;
+    }
     if (sc.bl_vbuf_shade && sc.p4 && sc.vbuf_tex && sc.foliage_stamp_tex[0]) {
         nvrhi::BindingSetDesc bd;
         bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
@@ -2911,6 +3795,9 @@ bool rebuild_scene_resolution_targets(
         bd.addItem(nvrhi::BindingSetItem::Texture_SRV(22, get_phase6_cloud_shadow_tex(sc)));
         bd.addItem(nvrhi::BindingSetItem::Texture_SRV(23, get_phase7_crater_tex(sc)));
         bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(24, get_phase7_battle_scar_buf(sc)));
+        bd.addItem(nvrhi::BindingSetItem::Texture_SRV(29, get_terrain_vt_albedo_tex(sc)));
+        bd.addItem(nvrhi::BindingSetItem::Texture_SRV(30, get_terrain_vt_normal_tex(sc)));
+        bd.addItem(nvrhi::BindingSetItem::Texture_SRV(31, get_terrain_vt_geom_tex(sc)));
         bd.addItem(nvrhi::BindingSetItem::Texture_UAV(0, sc.hdr_tex));
         bd.addItem(nvrhi::BindingSetItem::Texture_UAV(1, sc.motion_tex));
         bd.addItem(nvrhi::BindingSetItem::Texture_UAV(2, sc.reactive_tex));
@@ -2944,6 +3831,25 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.display_h = ctx.height;
     sc.hiz_prev_valid = false;
     sc.mesh_shader_ready = false;
+
+    // Phase 16: Initialize 64 MiB Placed D3D12 Texture Heap Pool & zero-overhead rdtsc Hitch Profiler
+    {
+        bool log_hitch = false;
+#ifdef _WIN32
+        char hb[8] = {};
+        if (GetEnvironmentVariableA("THREERT_HITCH_LOG", hb, sizeof(hb)) > 0 && hb[0] == '1') {
+            log_hitch = true;
+        }
+        if (ctx.caps.backend_id == TR_RHI_BACKEND_D3D12 && ctx.d3d_device) {
+            sc.placed_tex_pool.init(ctx.d3d_device.Get(), true);
+        }
+#endif
+        sc.phase16_cfg.hitch_log_stderr = log_hitch ? 1u : 0u;
+        sc.hitch.init(log_hitch, sc.phase16_cfg.hitch_threshold_ms);
+        sc.entity_hud_cpu.resize(TR_RHI_MAX_ENTITY_HUD);
+        sc.entity_hud_ul.resize(TR_RHI_MAX_ENTITY_HUD, 1u);
+        sc.entity_hud_spans_scratch.reserve(256u);
+    }
 
     // Default Phase 3 config: Upscaler OFF (bit-exact Phase 1/2 parity until enabled!)
     sc.temporal_cfg.upscaler_mode   = TR_RHI_UPSCALER_OFF;
@@ -3131,8 +4037,8 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     for (uint32_t m = 0u; m < TR_RHI_PMREM_MIPS; ++m)   sc.pmrem_cbs[m]       = make_cb(sizeof(GpuPmremParams), "PmremCB");
     for (int s = 0; s < 7; ++s)                         sc.bloom_cbs[s]       = make_cb(sizeof(GpuBloomParams), "BloomCB");
 
-    sc.instance_buf               = make_sb(sc.instance_cap, sizeof(TrRhiInstance), false, false, nvrhi::ResourceStates::ShaderResource, "InstancesSB");
-    sc.prev_instance_buf          = make_sb(sc.instance_cap, 64u, false, false, nvrhi::ResourceStates::ShaderResource, "PrevModelsSB");
+    sc.instance_buf               = make_sb(sc.instance_cap, sizeof(TrRhiInstance), true, false, nvrhi::ResourceStates::ShaderResource, "InstancesSB");
+    sc.prev_instance_buf          = make_sb(sc.instance_cap, 64u, true, false, nvrhi::ResourceStates::ShaderResource, "PrevModelsSB");
     sc.visible_idx_buf            = make_sb(sc.instance_cap, sizeof(uint32_t), true, false, nvrhi::ResourceStates::ShaderResource, "VisibleIdxSB");
     sc.visible_idx_pass2_buf      = make_sb(sc.instance_cap, sizeof(uint32_t), true, false, nvrhi::ResourceStates::ShaderResource, "VisibleIdxPass2SB");
     sc.occluded_idx_buf           = make_sb(sc.instance_cap, sizeof(uint32_t), true, false, nvrhi::ResourceStates::ShaderResource, "OccludedIdxSB");
@@ -3142,7 +4048,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.indirect_pass2_buf         = make_sb(TR_RHI_MAX_MESHES, sizeof(GpuDrawIndexedIndirectArgs), true, true, nvrhi::ResourceStates::IndirectArgument, "IndirectArgsPass2SB");
     sc.meshlet_indirect_buf       = make_sb(TR_RHI_MAX_MESHES, sizeof(GpuDispatchMeshIndirectArgs), true, true, nvrhi::ResourceStates::IndirectArgument, "MeshletIndirectSB");
     sc.meshlet_indirect_pass2_buf = make_sb(TR_RHI_MAX_MESHES, sizeof(GpuDispatchMeshIndirectArgs), true, true, nvrhi::ResourceStates::IndirectArgument, "MeshletIndirectPass2SB");
-    sc.lights_buf                 = make_sb(TR_RHI_MAX_LIGHTS, sizeof(TrRhiPointLight), false, false, nvrhi::ResourceStates::NonPixelShaderResource, "LightsSB");
+    sc.lights_buf                 = make_sb(TR_RHI_MAX_LIGHTS, sizeof(TrRhiPointLight), true, false, nvrhi::ResourceStates::NonPixelShaderResource, "LightsSB");
     sc.skin_mats_buf              = make_sb(static_cast<size_t>(TR_RHI_MAX_SKIN_SLOTS) * TR_RHI_MAX_BONES, 64u, true, false, nvrhi::ResourceStates::ShaderResource, "SkinMatsSB");
     sc.prev_skin_mats_buf         = make_sb(static_cast<size_t>(TR_RHI_MAX_SKIN_SLOTS) * TR_RHI_MAX_BONES, 64u, true, false, nvrhi::ResourceStates::ShaderResource, "PrevSkinMatsSB");
     sc.vfx_buf                    = make_sb(TR_RHI_MAX_VFX, sizeof(TrRhiVfxInstance), false, false, nvrhi::ResourceStates::ShaderResource, "VfxSB");
@@ -3151,24 +4057,31 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.line_verts_buf             = make_sb(TR_RHI_MAX_LINE_VERTS, sizeof(TrRhiLineVertex), false, false, nvrhi::ResourceStates::ShaderResource, "LineVertsSB");
     sc.overlay_verts_buf          = make_sb(TR_RHI_MAX_OVERLAY_VERTS, sizeof(TrRhiOverlayVertex), false, false, nvrhi::ResourceStates::ShaderResource, "OverlayVertsSB");
     sc.ui_prims_buf               = make_sb(TR_RHI_MAX_UI_PRIMS, sizeof(TrRhiUiPrim), false, false, nvrhi::ResourceStates::ShaderResource, "UiPrimsSB");
+    sc.host_ui_prims_buf          = make_sb(TR_RHI_MAX_HOST_UI_PRIMS, sizeof(TrRhiUiPrim), false, false, nvrhi::ResourceStates::ShaderResource, "HostUiPrimsSB");
     sc.draw_meta_buf              = make_sb(TR_RHI_MAX_MESHES, sizeof(GpuDrawMeta), false, false, nvrhi::ResourceStates::ShaderResource, "DrawMetaSB");
     sc.auto_exp_hist_buf          = make_sb(256u, sizeof(uint32_t), true, false, nvrhi::ResourceStates::UnorderedAccess, "AutoExpHistSB");
     sc.auto_exp_buf               = make_sb(1u, sizeof(float), true, false, nvrhi::ResourceStates::ShaderResource, "AutoExpSB");
-    // Phase 11.2: GPU-Driven ExecuteIndirect Multi-Draw-Indirect (MDI) Meshlet Buffers
+    // Phase 11.2 + 14.2: GPU-Driven ExecuteIndirect Multi-Draw-Indirect (MDI) Meshlet Buffers
     sc.mdi_bucket_entries_buf     = make_sb(TR_RHI_MAX_MESHES, 8u, false, false, nvrhi::ResourceStates::ShaderResource, "MdiBucketEntriesSB");
+    sc.mdi_vbuf_entries_buf       = make_sb(TR_RHI_MAX_MESHES, 8u, false, false, nvrhi::ResourceStates::ShaderResource, "MdiVbufEntriesSB");
     sc.mdi_meshlet_args_buf       = make_sb(static_cast<size_t>(SceneState::kMdiMaxBuckets) * SceneState::kMdiSlotStride, 16u, true, true, nvrhi::ResourceStates::IndirectArgument, "MdiMeshletArgsSB");
     sc.mdi_meshlet_counts_buf     = make_sb(SceneState::kMdiMaxBuckets, sizeof(uint32_t), true, true, nvrhi::ResourceStates::IndirectArgument, "MdiMeshletCountsSB");
     sc.mdi_pass2_args_buf         = make_sb(static_cast<size_t>(SceneState::kMdiMaxBuckets) * SceneState::kMdiSlotStride, 16u, true, true, nvrhi::ResourceStates::IndirectArgument, "MdiPass2ArgsSB");
     sc.mdi_pass2_counts_buf       = make_sb(SceneState::kMdiMaxBuckets, sizeof(uint32_t), true, true, nvrhi::ResourceStates::IndirectArgument, "MdiPass2CountsSB");
     sc.mdi_entries_scratch.reserve(static_cast<size_t>(TR_RHI_MAX_MESHES) * 2u);
+    // Phase 14.1: GPU Pose Snapshot Buffers (compact 64B TRS samples for zero-CPU free-running interpolation)
+    sc.pose_prev_buf              = make_sb(TR_RHI_MAX_POSE_INSTANCES, sizeof(TrRhiPoseSample), false, false, nvrhi::ResourceStates::ShaderResource, "Phase14_PosePrevSB");
+    sc.pose_curr_buf              = make_sb(TR_RHI_MAX_POSE_INSTANCES, sizeof(TrRhiPoseSample), false, false, nvrhi::ResourceStates::ShaderResource, "Phase14_PoseCurrSB");
+    // Phase 16: Persistent GPU Entity HUD + Ground AO SSBO (16,384 x 64B = 1 MiB, updated on dirty spans only)
+    sc.entity_hud_buf             = make_sb(TR_RHI_MAX_ENTITY_HUD, sizeof(TrRhiEntityHudState), false, false, nvrhi::ResourceStates::ShaderResource, "Phase16_EntityHudSB");
 
     if (!sc.scene_cb || !sc.upscale_cb || !sc.cull_cb || !sc.cull_cb_pass2 ||
         !sc.instance_buf || !sc.prev_instance_buf || !sc.visible_idx_buf || !sc.visible_idx_pass2_buf ||
         !sc.occluded_idx_buf || !sc.occluded_count_buf || !sc.cull_mesh_meta_buf ||
         !sc.indirect_buf || !sc.indirect_pass2_buf || !sc.meshlet_indirect_buf || !sc.meshlet_indirect_pass2_buf ||
         !sc.lights_buf || !sc.skin_mats_buf || !sc.prev_skin_mats_buf || !sc.vfx_buf ||
-        !sc.alpha_verts_buf || !sc.static_alpha_verts_buf || !sc.line_verts_buf || !sc.overlay_verts_buf || !sc.ui_prims_buf || !sc.draw_meta_buf || !sc.auto_exp_hist_buf || !sc.auto_exp_buf ||
-        !sc.mdi_bucket_entries_buf || !sc.mdi_meshlet_args_buf || !sc.mdi_meshlet_counts_buf || !sc.mdi_pass2_args_buf || !sc.mdi_pass2_counts_buf) {
+        !sc.alpha_verts_buf || !sc.static_alpha_verts_buf || !sc.line_verts_buf || !sc.overlay_verts_buf || !sc.ui_prims_buf || !sc.host_ui_prims_buf || !sc.draw_meta_buf || !sc.auto_exp_hist_buf || !sc.auto_exp_buf ||
+        !sc.mdi_bucket_entries_buf || !sc.mdi_vbuf_entries_buf || !sc.mdi_meshlet_args_buf || !sc.mdi_meshlet_counts_buf || !sc.mdi_pass2_args_buf || !sc.mdi_pass2_counts_buf) {
         return false;
     }
 
@@ -3194,7 +4107,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         cmd->writeBuffer(sc.auto_exp_buf, &init_exp, sizeof(init_exp));
         cmd->close();
         ctx.device->executeCommandList(cmd);
-        ctx.device->waitForIdle();
+        ++sc.deferred_release.wait_for_idle_avoided;
     }
 
     // 4b. Create Resolution-Dependent Targets (HDR MRT, Depth, Hi-Z, GTAO, Bloom, TAAU, Upscaled HDR, LDR)
@@ -3225,6 +4138,8 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.fs_vfx            = mk_sh(nvrhi::ShaderType::Pixel,   "fs_vfx",            g_vfx_fs,            sizeof(g_vfx_fs),            g_vfx_fs_spv,            sizeof(g_vfx_fs_spv));
     sc.vs_alpha          = mk_sh(nvrhi::ShaderType::Vertex,  "vs_alpha",          g_alpha_vs,          sizeof(g_alpha_vs),          g_alpha_vs_spv,          sizeof(g_alpha_vs_spv));
     sc.fs_alpha          = mk_sh(nvrhi::ShaderType::Pixel,   "fs_alpha",          g_alpha_fs,          sizeof(g_alpha_fs),          g_alpha_fs_spv,          sizeof(g_alpha_fs_spv));
+    sc.vs_alpha_inst     = mk_sh(nvrhi::ShaderType::Vertex,  "vs_alpha_inst",     g_alpha_inst_vs,     sizeof(g_alpha_inst_vs),     g_alpha_inst_vs_spv,     sizeof(g_alpha_inst_vs_spv));
+    sc.fs_alpha_inst     = mk_sh(nvrhi::ShaderType::Pixel,   "fs_alpha_inst",     g_alpha_inst_fs,     sizeof(g_alpha_inst_fs),     g_alpha_inst_fs_spv,     sizeof(g_alpha_inst_fs_spv));
     sc.vs_line           = mk_sh(nvrhi::ShaderType::Vertex,  "vs_line",           g_line_vs,           sizeof(g_line_vs),           g_line_vs_spv,           sizeof(g_line_vs_spv));
     sc.fs_line           = mk_sh(nvrhi::ShaderType::Pixel,   "fs_line",           g_line_fs,           sizeof(g_line_fs),           g_line_fs_spv,           sizeof(g_line_fs_spv));
     sc.cs_gtao           = mk_sh(nvrhi::ShaderType::Compute, "cs_gtao",           g_gtao_cs,           sizeof(g_gtao_cs),           g_gtao_cs_spv,           sizeof(g_gtao_cs_spv));
@@ -3243,12 +4158,20 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
     sc.fs_ui_vector        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_ui_vector",        g_ui_vector_fs,         sizeof(g_ui_vector_fs),         g_ui_vector_fs_spv,         sizeof(g_ui_vector_fs_spv));
     sc.cs_mdi_pack_meshlet = mk_sh(nvrhi::ShaderType::Compute, "cs_mdi_pack_meshlet", g_mdi_pack_meshlet_cs,  sizeof(g_mdi_pack_meshlet_cs),  g_mdi_pack_meshlet_cs_spv,  sizeof(g_mdi_pack_meshlet_cs_spv));
     sc.cs_vrs_rate         = mk_sh(nvrhi::ShaderType::Compute, "cs_vrs_rate_image",   g_vrs_rate_cs,          sizeof(g_vrs_rate_cs),          g_vrs_rate_cs_spv,          sizeof(g_vrs_rate_cs_spv));
+    sc.cs_interp_instances = mk_sh(nvrhi::ShaderType::Compute, "cs_interp_instances", g_interp_instances_cs,  sizeof(g_interp_instances_cs),  g_interp_instances_cs_spv,  sizeof(g_interp_instances_cs_spv));
+    sc.vs_entity_ao        = mk_sh(nvrhi::ShaderType::Vertex,  "vs_entity_ground_ao", g_entity_ao_vs,         sizeof(g_entity_ao_vs),         g_entity_ao_vs_spv,         sizeof(g_entity_ao_vs_spv));
+    sc.fs_entity_ao        = mk_sh(nvrhi::ShaderType::Pixel,   "fs_entity_ground_ao", g_entity_ao_fs,         sizeof(g_entity_ao_fs),         g_entity_ao_fs_spv,         sizeof(g_entity_ao_fs_spv));
+    sc.vs_entity_hud       = mk_sh(nvrhi::ShaderType::Vertex,  "vs_entity_hud_gpu",   g_entity_hud_vs,        sizeof(g_entity_hud_vs),        g_entity_hud_vs_spv,        sizeof(g_entity_hud_vs_spv));
+    sc.fs_entity_hud       = mk_sh(nvrhi::ShaderType::Pixel,   "fs_entity_hud_gpu",   g_entity_hud_fs,        sizeof(g_entity_hud_fs),        g_entity_hud_fs_spv,        sizeof(g_entity_hud_fs_spv));
+    sc.vs_ui_composite     = mk_sh(nvrhi::ShaderType::Vertex,  "vs_ui_composite",     g_ui_composite_vs,      sizeof(g_ui_composite_vs),      g_ui_composite_vs_spv,      sizeof(g_ui_composite_vs_spv));
+    sc.fs_ui_composite     = mk_sh(nvrhi::ShaderType::Pixel,   "fs_ui_composite",     g_ui_composite_fs,      sizeof(g_ui_composite_fs),      g_ui_composite_fs_spv,      sizeof(g_ui_composite_fs_spv));
+    sc.cs_reset_indirect   = mk_sh(nvrhi::ShaderType::Compute, "cs_reset_indirect",   g_reset_indirect_cs,    sizeof(g_reset_indirect_cs),    g_reset_indirect_cs_spv,    sizeof(g_reset_indirect_cs_spv));
 
     if (!sc.cs_cull || !sc.cs_cull_pass2 || !sc.cs_hiz_mip0 || !sc.cs_hiz_down || !sc.cs_pmrem ||
         !sc.vs_shadow || !sc.vs_shadow_skinned || !sc.vs_shadow_pbr ||
         !sc.vs_sky || !sc.fs_sky || !sc.vs_pbr || !sc.vs_pbr_skinned || !sc.fs_pbr ||
         !sc.vs_pbr_ext || !sc.fs_pbr_ext || !sc.vs_vfx || !sc.fs_vfx ||
-        !sc.vs_alpha || !sc.fs_alpha || !sc.vs_line || !sc.fs_line ||
+        !sc.vs_alpha || !sc.fs_alpha || !sc.vs_alpha_inst || !sc.fs_alpha_inst || !sc.vs_line || !sc.fs_line ||
         !sc.cs_gtao || !sc.cs_gtao_blur || !sc.cs_bloom ||
         !sc.cs_linear_depth || !sc.cs_taau || !sc.cs_rcas || !sc.vs_post || !sc.fs_post ||
         !sc.vs_overlay || !sc.fs_overlay || !sc.vs_ui_vector || !sc.fs_ui_vector) {
@@ -3446,43 +4369,18 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(22));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(23));
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(24));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(27));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(28));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(29));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(30));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(31));
         sc.bl_scene = ctx.device->createBindingLayout(ld);
 
         // Initialize Phase 6.3 Clouds & Phase 7 Destruction early so t22..t24 exist for bl_scene!
+        // Note: sc.bs_scene, sc.bs_scene_pass2, and sc.bs_flora_draw are created in rebuild_scene_resolution_targets
+        // once Phase 23 water_refract targets, terrain_vt, and gpu_flora buffers are initialized.
         if (!init_phase6_clouds(ctx)) return false;
         if (!init_phase7_destruction(ctx)) return false;
-
-        auto build_scene_bs = [&](nvrhi::IBuffer *vis_buf) {
-            nvrhi::BindingSetDesc bd;
-            bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
-            bd.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.instance_buf));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, vis_buf));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, sc.lights_buf));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(3, sc.shadow_tex, depth_srv_format(ctx)));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(4, sc.albedo_array));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, sc.skin_mats_buf));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(6, sc.normal_array));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(7, sc.pbr_albedo_array));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(8, sc.pbr_normal_array));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(9, sc.pbr_aux_array));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(10, sc.env_pmrem));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, sc.draw_meta_buf));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(12, sc.prev_instance_buf));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(13, sc.prev_skin_mats_buf));
-            bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.shadow_sampler));
-            bd.addItem(nvrhi::BindingSetItem::Sampler(1, sc.albedo_sampler));
-            bd.addItem(nvrhi::BindingSetItem::Sampler(2, sc.pbr_sampler));
-            bd.addItem(nvrhi::BindingSetItem::Sampler(3, sc.pbr_clamp_sampler));
-            populate_phase4_scene_bindings(ctx, sc, bd);
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(20, sc.foliage_stamp_tex[0]));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(22, get_phase6_cloud_shadow_tex(sc)));
-            bd.addItem(nvrhi::BindingSetItem::Texture_SRV(23, get_phase7_crater_tex(sc)));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(24, get_phase7_battle_scar_buf(sc)));
-            return ctx.device->createBindingSet(bd, sc.bl_scene);
-        };
-        sc.bs_scene       = build_scene_bs(sc.visible_idx_buf);
-        sc.bs_scene_pass2 = build_scene_bs(sc.visible_idx_pass2_buf);
     }
     {
         // Space 2: Unified mega-buffers + meshoptimizer meshlet tables + Hi-Z + Phase 6.1 Cluster LOD stats UAV
@@ -3527,6 +4425,9 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(22));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(23));
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(24));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(29));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(30));
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(31));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(2));
@@ -3571,6 +4472,25 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         bds.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, sc.line_verts_buf));
         bds.addItem(nvrhi::BindingSetItem::Sampler(0, sc.pbr_sampler));
         sc.bs_static_alpha = ctx.device->createBindingSet(bds, sc.bl_alpha);
+    }
+    {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::AllGraphics;
+        ld.setRegisterSpaceAndDescriptorSet(0u);
+        ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0));
+        ld.addItem(nvrhi::BindingLayoutItem::PushConstants(1, sizeof(uint32_t)));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1));
+        ld.addItem(nvrhi::BindingLayoutItem::Sampler(0));
+        sc.bl_alpha_inst = ctx.device->createBindingLayout(ld);
+
+        nvrhi::BindingSetDesc bd;
+        bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
+        bd.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(uint32_t)));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.instance_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, sc.draw_meta_buf));
+        bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.pbr_sampler));
+        sc.bs_alpha_inst = ctx.device->createBindingSet(bd, sc.bl_alpha_inst);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -3708,6 +4628,34 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         bd.addItem(nvrhi::BindingSetItem::PushConstants(1, 16u));
         bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.ui_prims_buf));
         sc.bs_ui_vector = ctx.device->createBindingSet(bd, sc.bl_ui_vector);
+
+        nvrhi::BindingSetDesc hbd;
+        hbd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
+        hbd.addItem(nvrhi::BindingSetItem::PushConstants(1, 16u));
+        hbd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.host_ui_prims_buf));
+        sc.bs_host_ui_vector = ctx.device->createBindingSet(hbd, sc.bl_ui_vector);
+    }
+    // Phase 16: Persistent GPU Entity HUD & World-Space Ground AO binding layout & set
+    if (sc.entity_hud_buf) {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::All;
+        ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0));
+        ld.addItem(nvrhi::BindingLayoutItem::PushConstants(1, sizeof(EntityOverlayPushCpu)));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+        sc.bl_entity_overlay = ctx.device->createBindingLayout(ld);
+
+        nvrhi::BindingSetDesc bd;
+        bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb));
+        bd.addItem(nvrhi::BindingSetItem::PushConstants(1, sizeof(EntityOverlayPushCpu)));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.entity_hud_buf));
+        sc.bs_entity_overlay = ctx.device->createBindingSet(bd, sc.bl_entity_overlay);
+    }
+    // Phase 17: Premultiplied-Alpha Fullscreen UI Composite binding layout (for HUD-less Frame Generation)
+    if (sc.vs_ui_composite && sc.fs_ui_composite) {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::Pixel;
+        ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
+        sc.bl_ui_composite = ctx.device->createBindingLayout(ld);
     }
     // Phase 11.2 MDI Pack & Phase 11.4 Tier-2 VRS Rate Image Binding Layouts
     if (sc.cs_mdi_pack_meshlet) {
@@ -3720,17 +4668,18 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1));
         sc.bl_mdi_pack = ctx.device->createBindingLayout(ld);
 
-        auto build_mdi_pack_bs = [&](nvrhi::IBuffer *src_args, nvrhi::IBuffer *dst_args, nvrhi::IBuffer *dst_cnts) {
+        auto build_mdi_pack_bs = [&](nvrhi::IBuffer *entries_buf, nvrhi::IBuffer *src_args, nvrhi::IBuffer *dst_args, nvrhi::IBuffer *dst_cnts) {
             nvrhi::BindingSetDesc bd;
             bd.addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(MdiPackPushCpu)));
-            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.mdi_bucket_entries_buf));
+            bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, entries_buf));
             bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, src_args));
             bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, dst_args));
             bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, dst_cnts));
             return ctx.device->createBindingSet(bd, sc.bl_mdi_pack);
         };
-        sc.bs_mdi_pack_pass1 = build_mdi_pack_bs(sc.meshlet_indirect_buf,       sc.mdi_meshlet_args_buf, sc.mdi_meshlet_counts_buf);
-        sc.bs_mdi_pack_pass2 = build_mdi_pack_bs(sc.meshlet_indirect_pass2_buf, sc.mdi_pass2_args_buf,   sc.mdi_pass2_counts_buf);
+        sc.bs_mdi_pack_vbuf  = build_mdi_pack_bs(sc.mdi_vbuf_entries_buf,   sc.meshlet_indirect_buf,       sc.mdi_meshlet_args_buf, sc.mdi_meshlet_counts_buf);
+        sc.bs_mdi_pack_pass1 = build_mdi_pack_bs(sc.mdi_bucket_entries_buf, sc.meshlet_indirect_buf,       sc.mdi_meshlet_args_buf, sc.mdi_meshlet_counts_buf);
+        sc.bs_mdi_pack_pass2 = build_mdi_pack_bs(sc.mdi_bucket_entries_buf, sc.meshlet_indirect_pass2_buf, sc.mdi_pass2_args_buf,   sc.mdi_pass2_counts_buf);
     }
     if (sc.cs_vrs_rate) {
         nvrhi::BindingLayoutDesc ld;
@@ -3741,231 +4690,317 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
         ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
         sc.bl_vrs_rate = ctx.device->createBindingLayout(ld);
     }
+    // Phase 14.1 GPU Pose Interpolation & Phase 14.2 GPU Indirect Reset Binding Layouts & Sets
+    if (sc.cs_interp_instances && sc.pose_prev_buf && sc.pose_curr_buf) {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::Compute;
+        ld.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(Phase14PushCpu)));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1));
+        sc.bl_interp_instances = ctx.device->createBindingLayout(ld);
+
+        nvrhi::BindingSetDesc bd;
+        bd.addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(Phase14PushCpu)));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.pose_prev_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, sc.pose_curr_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, sc.instance_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, sc.prev_instance_buf));
+        sc.bs_interp_instances = ctx.device->createBindingSet(bd, sc.bl_interp_instances);
+    }
+    if (sc.cs_reset_indirect) {
+        nvrhi::BindingLayoutDesc ld;
+        ld.visibility = nvrhi::ShaderType::Compute;
+        ld.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(Phase14PushCpu)));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
+        ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(6));
+        sc.bl_reset_indirect = ctx.device->createBindingLayout(ld);
+
+        nvrhi::BindingSetDesc bd;
+        bd.addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(Phase14PushCpu)));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, sc.cull_mesh_meta_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, sc.indirect_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, sc.meshlet_indirect_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, sc.indirect_pass2_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, sc.meshlet_indirect_pass2_buf));
+        bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(6, sc.occluded_count_buf));
+        sc.bs_reset_indirect = ctx.device->createBindingSet(bd, sc.bl_reset_indirect);
+    }
     // Phase 5: Initialize Hardware DXR 1.1 / RayQuery, DirectStorage Async Streaming & 1M GPU Compute VFX before building resolution bindings!
     if (!init_phase5_rt(ctx)) return false;
     if (!init_stream_queue(ctx)) return false;
     init_gpu_vfx_system(ctx);
     init_gpu_skin_system(ctx);
+    init_terrain_vt_system(ctx);
+    init_gpu_flora_system(ctx);
 
-    // Now populate all resolution-dependent binding sets (Bloom, LinearDepth, TAAU, RCAS, Post, Hi-Z, GTAO, Phase 4 & Phase 5 RT)
+    // Now populate all resolution-dependent binding sets (Scene, Flora, Bloom, LinearDepth, TAAU, RCAS, Post, Hi-Z, GTAO, Phase 4 & Phase 5 RT)
     if (!rebuild_scene_resolution_targets(ctx, ctx.width, ctx.height, ctx.width, ctx.height)) {
         return false;
     }
 
-    // 8. Compute, Graphics & SM 6.6 Hardware Meshlet Pipelines
+    // 8. Compute, Graphics & SM 6.6 Hardware Meshlet Pipelines (Phase 23: parallelized across worker threads on D3D12)
     {
-        nvrhi::ComputePipelineDesc cpd;
-        cpd.CS = sc.cs_cull;         cpd.bindingLayouts = { sc.bl_cull };         sc.pso_cull         = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_cull_pass2;   cpd.bindingLayouts = { sc.bl_cull_pass2 };   sc.pso_cull_pass2   = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_hiz_mip0;     cpd.bindingLayouts = { sc.bl_hiz };          sc.pso_hiz_mip0     = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_hiz_down;     cpd.bindingLayouts = { sc.bl_hiz };          sc.pso_hiz_down     = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_pmrem;        cpd.bindingLayouts = { sc.bl_pmrem };        sc.pso_pmrem        = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_gtao;         cpd.bindingLayouts = { sc.bl_gtao };         sc.pso_gtao         = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_gtao_blur;    cpd.bindingLayouts = { sc.bl_gtao_blur };    sc.pso_gtao_blur    = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_bloom;        cpd.bindingLayouts = { sc.bl_bloom };        sc.pso_bloom        = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_linear_depth; cpd.bindingLayouts = { sc.bl_linear_depth }; sc.pso_linear_depth = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_taau;         cpd.bindingLayouts = { sc.bl_taau };         sc.pso_taau         = ctx.device->createComputePipeline(cpd);
-        cpd.CS = sc.cs_rcas;         cpd.bindingLayouts = { sc.bl_rcas };         sc.pso_rcas         = ctx.device->createComputePipeline(cpd);
-        if (sc.cs_luma_hist && sc.bl_luma_hist) {
-            cpd.CS = sc.cs_luma_hist; cpd.bindingLayouts = { sc.bl_luma_hist }; sc.pso_luma_hist = ctx.device->createComputePipeline(cpd);
-        }
-        if (sc.cs_luma_adapt && sc.bl_luma_adapt) {
-            cpd.CS = sc.cs_luma_adapt; cpd.bindingLayouts = { sc.bl_luma_adapt }; sc.pso_luma_adapt = ctx.device->createComputePipeline(cpd);
-        }
+        const bool parallel_pso = (ctx.caps.backend_id == TR_RHI_BACKEND_D3D12);
+        ParallelPsoBatch pso_batch;
+        pso_batch.reserve(48u);
+
+        auto add_cs = [&](nvrhi::ComputePipelineHandle &dst, nvrhi::IShader *cs, std::initializer_list<nvrhi::BindingLayoutHandle> layouts) {
+            if (!cs) return;
+            nvrhi::ComputePipelineDesc cpd;
+            cpd.CS = cs;
+            for (const auto &bl : layouts) cpd.bindingLayouts.push_back(bl);
+            pso_batch.add([&ctx, &dst, cpd]() { dst = ctx.device->createComputePipeline(cpd); });
+        };
+        auto add_gfx = [&](nvrhi::GraphicsPipelineHandle &dst, nvrhi::GraphicsPipelineDesc gpd, const nvrhi::FramebufferInfo &fbi) {
+            pso_batch.add([&ctx, &dst, gpd, fbi]() { dst = ctx.device->createGraphicsPipeline(gpd, fbi); });
+        };
+        auto add_ml = [&](nvrhi::MeshletPipelineHandle &dst, nvrhi::MeshletPipelineDesc mpd, const nvrhi::FramebufferInfo &fbi) {
+            pso_batch.add([&ctx, &dst, mpd, fbi]() { dst = ctx.device->createMeshletPipeline(mpd, fbi); });
+        };
+
+        add_cs(sc.pso_cull,         sc.cs_cull,         { sc.bl_cull });
+        add_cs(sc.pso_cull_pass2,   sc.cs_cull_pass2,   { sc.bl_cull_pass2 });
+        add_cs(sc.pso_hiz_mip0,     sc.cs_hiz_mip0,     { sc.bl_hiz });
+        add_cs(sc.pso_hiz_down,     sc.cs_hiz_down,     { sc.bl_hiz });
+        add_cs(sc.pso_pmrem,        sc.cs_pmrem,        { sc.bl_pmrem });
+        add_cs(sc.pso_gtao,         sc.cs_gtao,         { sc.bl_gtao });
+        add_cs(sc.pso_gtao_blur,    sc.cs_gtao_blur,    { sc.bl_gtao_blur });
+        add_cs(sc.pso_bloom,        sc.cs_bloom,        { sc.bl_bloom });
+        add_cs(sc.pso_linear_depth, sc.cs_linear_depth, { sc.bl_linear_depth });
+        add_cs(sc.pso_taau,         sc.cs_taau,         { sc.bl_taau });
+        add_cs(sc.pso_rcas,         sc.cs_rcas,         { sc.bl_rcas });
+        if (sc.cs_luma_hist && sc.bl_luma_hist) add_cs(sc.pso_luma_hist, sc.cs_luma_hist, { sc.bl_luma_hist });
+        if (sc.cs_luma_adapt && sc.bl_luma_adapt) add_cs(sc.pso_luma_adapt, sc.cs_luma_adapt, { sc.bl_luma_adapt });
         if (sc.cs_vbuf_shade && sc.bl_vbuf_shade && sc.bl_bindless && sc.bl_meshlet_geom) {
-            cpd.CS = sc.cs_vbuf_shade;
-            cpd.bindingLayouts = { sc.bl_vbuf_shade, sc.bl_bindless, sc.bl_meshlet_geom };
-            sc.pso_vbuf_shade = ctx.device->createComputePipeline(cpd);
+            add_cs(sc.pso_vbuf_shade, sc.cs_vbuf_shade, { sc.bl_vbuf_shade, sc.bl_bindless, sc.bl_meshlet_geom });
         }
-        if (sc.cs_mdi_pack_meshlet && sc.bl_mdi_pack) {
-            cpd.CS = sc.cs_mdi_pack_meshlet;
-            cpd.bindingLayouts = { sc.bl_mdi_pack };
-            sc.pso_mdi_pack_meshlet = ctx.device->createComputePipeline(cpd);
-        }
-        if (sc.cs_vrs_rate && sc.bl_vrs_rate) {
-            cpd.CS = sc.cs_vrs_rate;
-            cpd.bindingLayouts = { sc.bl_vrs_rate };
-            sc.pso_vrs_rate = ctx.device->createComputePipeline(cpd);
-        }
-    }
-    {
+        if (sc.cs_mdi_pack_meshlet && sc.bl_mdi_pack) add_cs(sc.pso_mdi_pack_meshlet, sc.cs_mdi_pack_meshlet, { sc.bl_mdi_pack });
+        if (sc.cs_vrs_rate && sc.bl_vrs_rate) add_cs(sc.pso_vrs_rate, sc.cs_vrs_rate, { sc.bl_vrs_rate });
+        if (sc.cs_interp_instances && sc.bl_interp_instances) add_cs(sc.pso_interp_instances, sc.cs_interp_instances, { sc.bl_interp_instances });
+        if (sc.cs_reset_indirect && sc.bl_reset_indirect) add_cs(sc.pso_reset_indirect, sc.cs_reset_indirect, { sc.bl_reset_indirect });
+
         const auto &sh_fbi = sc.shadow_fbs[0]->getFramebufferInfo();
-        nvrhi::GraphicsPipelineDesc gpd;
-        gpd.primType = nvrhi::PrimitiveType::TriangleList;
-        gpd.bindingLayouts = { sc.bl_shadow };
-        gpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-        gpd.renderState.rasterState.depthBias = 2;
-        gpd.renderState.rasterState.slopeScaledDepthBias = 2.0f;
-        gpd.renderState.depthStencilState.depthTestEnable = true;
-        gpd.renderState.depthStencilState.depthWriteEnable = true;
-        gpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Less;
+        {
+            nvrhi::GraphicsPipelineDesc gpd;
+            gpd.primType = nvrhi::PrimitiveType::TriangleList;
+            gpd.bindingLayouts = { sc.bl_shadow };
+            gpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+            gpd.renderState.rasterState.depthBias = 2;
+            gpd.renderState.rasterState.slopeScaledDepthBias = 2.0f;
+            gpd.renderState.depthStencilState.depthTestEnable = true;
+            gpd.renderState.depthStencilState.depthWriteEnable = true;
+            gpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Less;
 
-        gpd.VS = sc.vs_shadow;         gpd.inputLayout = sc.il_rigid;   sc.pso_shadow         = ctx.device->createGraphicsPipeline(gpd, sh_fbi);
-        gpd.VS = sc.vs_shadow_skinned; gpd.inputLayout = sc.il_skinned; sc.pso_shadow_skinned = ctx.device->createGraphicsPipeline(gpd, sh_fbi);
-        gpd.VS = sc.vs_shadow_pbr;     gpd.inputLayout = sc.il_pbr_ext; sc.pso_shadow_pbr     = ctx.device->createGraphicsPipeline(gpd, sh_fbi);
-    }
-    {
+            gpd.VS = sc.vs_shadow;         gpd.inputLayout = sc.il_rigid;   add_gfx(sc.pso_shadow,         gpd, sh_fbi);
+            gpd.VS = sc.vs_shadow_skinned; gpd.inputLayout = sc.il_skinned; add_gfx(sc.pso_shadow_skinned, gpd, sh_fbi);
+            gpd.VS = sc.vs_shadow_pbr;     gpd.inputLayout = sc.il_pbr_ext; add_gfx(sc.pso_shadow_pbr,     gpd, sh_fbi);
+        }
+
         const auto &hdr_fbi = sc.hdr_fb->getFramebufferInfo();
+        {
+            // Sky
+            nvrhi::GraphicsPipelineDesc sky_d;
+            sky_d.VS = sc.vs_sky;
+            sky_d.PS = sc.fs_sky;
+            sky_d.primType = nvrhi::PrimitiveType::TriangleList;
+            sky_d.bindingLayouts = { sc.bl_scene };
+            sky_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+            sky_d.renderState.depthStencilState.depthTestEnable = true;
+            sky_d.renderState.depthStencilState.depthWriteEnable = false;
+            sky_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
+            add_gfx(sc.pso_sky, sky_d, hdr_fbi);
 
-        // Sky
-        nvrhi::GraphicsPipelineDesc sky_d;
-        sky_d.VS = sc.vs_sky;
-        sky_d.PS = sc.fs_sky;
-        sky_d.primType = nvrhi::PrimitiveType::TriangleList;
-        sky_d.bindingLayouts = { sc.bl_scene };
-        sky_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-        sky_d.renderState.depthStencilState.depthTestEnable = true;
-        sky_d.renderState.depthStencilState.depthWriteEnable = false;
-        sky_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
-        sc.pso_sky = ctx.device->createGraphicsPipeline(sky_d, hdr_fbi);
+            // Opaque PBR (rigid, skinned, extended)
+            nvrhi::GraphicsPipelineDesc pbr_d;
+            pbr_d.primType = nvrhi::PrimitiveType::TriangleList;
+            pbr_d.bindingLayouts = { sc.bl_scene, sc.bl_bindless };
+            pbr_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+            pbr_d.renderState.rasterState.frontCounterClockwise = true;
+            pbr_d.renderState.depthStencilState.depthTestEnable = true;
+            pbr_d.renderState.depthStencilState.depthWriteEnable = true;
+            pbr_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
 
-        // Opaque PBR (rigid, skinned, extended) with space 0 (scene) + space 1 (uncapped SM 6.6 bindless heap)
-        nvrhi::GraphicsPipelineDesc pbr_d;
-        pbr_d.primType = nvrhi::PrimitiveType::TriangleList;
-        pbr_d.bindingLayouts = { sc.bl_scene, sc.bl_bindless };
-        pbr_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-        pbr_d.renderState.rasterState.frontCounterClockwise = true;
-        pbr_d.renderState.depthStencilState.depthTestEnable = true;
-        pbr_d.renderState.depthStencilState.depthWriteEnable = true;
-        pbr_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
+            pbr_d.VS = sc.vs_pbr;         pbr_d.PS = sc.fs_pbr;     pbr_d.inputLayout = sc.il_rigid;   add_gfx(sc.pso_pbr,         pbr_d, hdr_fbi);
+            pbr_d.VS = sc.vs_pbr_skinned; pbr_d.PS = sc.fs_pbr;     pbr_d.inputLayout = sc.il_skinned; add_gfx(sc.pso_pbr_skinned, pbr_d, hdr_fbi);
+            pbr_d.VS = sc.vs_pbr_ext;     pbr_d.PS = sc.fs_pbr_ext; pbr_d.inputLayout = sc.il_pbr_ext; add_gfx(sc.pso_pbr_ext,     pbr_d, hdr_fbi);
 
-        pbr_d.VS = sc.vs_pbr;         pbr_d.PS = sc.fs_pbr;     pbr_d.inputLayout = sc.il_rigid;   sc.pso_pbr         = ctx.device->createGraphicsPipeline(pbr_d, hdr_fbi);
-        pbr_d.VS = sc.vs_pbr_skinned; pbr_d.PS = sc.fs_pbr;     pbr_d.inputLayout = sc.il_skinned; sc.pso_pbr_skinned = ctx.device->createGraphicsPipeline(pbr_d, hdr_fbi);
-        pbr_d.VS = sc.vs_pbr_ext;     pbr_d.PS = sc.fs_pbr_ext; pbr_d.inputLayout = sc.il_pbr_ext; sc.pso_pbr_ext     = ctx.device->createGraphicsPipeline(pbr_d, hdr_fbi);
+            // Hardware SM 6.6 Meshlet Pipelines (AS + MS + PS)
+            if (sc.as_meshlet && sc.ms_pbr_meshlet && sc.ms_pbr_ext_meshlet) {
+                nvrhi::MeshletPipelineDesc mpd;
+                mpd.primType = nvrhi::PrimitiveType::TriangleList;
+                mpd.AS = sc.as_meshlet;
+                mpd.bindingLayouts = { sc.bl_scene, sc.bl_bindless, sc.bl_meshlet_geom };
+                mpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                mpd.renderState.rasterState.frontCounterClockwise = true;
+                mpd.renderState.depthStencilState.depthTestEnable = true;
+                mpd.renderState.depthStencilState.depthWriteEnable = true;
+                mpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
 
-        // Hardware SM 6.6 Meshlet Pipelines (AS + MS + PS) when Mesh Shader Tier 1 is supported
-        if (sc.as_meshlet && sc.ms_pbr_meshlet && sc.ms_pbr_ext_meshlet) {
-            nvrhi::MeshletPipelineDesc mpd;
-            mpd.primType = nvrhi::PrimitiveType::TriangleList;
-            mpd.AS = sc.as_meshlet;
-            mpd.bindingLayouts = { sc.bl_scene, sc.bl_bindless, sc.bl_meshlet_geom };
-            mpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-            mpd.renderState.rasterState.frontCounterClockwise = true;
-            mpd.renderState.depthStencilState.depthTestEnable = true;
-            mpd.renderState.depthStencilState.depthWriteEnable = true;
-            mpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
+                mpd.MS = sc.ms_pbr_meshlet;     mpd.PS = sc.fs_pbr;     add_ml(sc.pso_meshlet_pbr,     mpd, hdr_fbi);
+                mpd.MS = sc.ms_pbr_ext_meshlet; mpd.PS = sc.fs_pbr_ext; add_ml(sc.pso_meshlet_pbr_ext, mpd, hdr_fbi);
 
-            mpd.MS = sc.ms_pbr_meshlet;     mpd.PS = sc.fs_pbr;     sc.pso_meshlet_pbr     = ctx.device->createMeshletPipeline(mpd, hdr_fbi);
-            mpd.MS = sc.ms_pbr_ext_meshlet; mpd.PS = sc.fs_pbr_ext; sc.pso_meshlet_pbr_ext = ctx.device->createMeshletPipeline(mpd, hdr_fbi);
+                mpd.renderState.depthStencilState.depthWriteEnable = false;
+                mpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Equal;
+                mpd.MS = sc.ms_pbr_meshlet;     mpd.PS = sc.fs_pbr;     add_ml(sc.pso_meshlet_pbr_earlyz,     mpd, hdr_fbi);
+                mpd.MS = sc.ms_pbr_ext_meshlet; mpd.PS = sc.fs_pbr_ext; add_ml(sc.pso_meshlet_pbr_ext_earlyz, mpd, hdr_fbi);
 
-            // Phase 1.4: Hardware Early-Z meshlet PSOs paired with bit-exact Mesh Shader Z-Prepass
-            mpd.renderState.depthStencilState.depthWriteEnable = false;
-            mpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Equal;
-            mpd.MS = sc.ms_pbr_meshlet;     mpd.PS = sc.fs_pbr;     sc.pso_meshlet_pbr_earlyz     = ctx.device->createMeshletPipeline(mpd, hdr_fbi);
-            mpd.MS = sc.ms_pbr_ext_meshlet; mpd.PS = sc.fs_pbr_ext; sc.pso_meshlet_pbr_ext_earlyz = ctx.device->createMeshletPipeline(mpd, hdr_fbi);
-
-            // Phase 5.2: 64-Bit Visibility Buffer Meshlet Pipelines (zero overdraw shading!)
-            if (sc.ms_vbuf_rigid && sc.ms_vbuf_pbr_ext && sc.ps_vbuf_opaque && sc.ps_vbuf_alpha && sc.vbuf_fb) {
-                nvrhi::MeshletPipelineDesc vpd;
-                vpd.primType = nvrhi::PrimitiveType::TriangleList;
-                vpd.AS = sc.as_meshlet;
-                vpd.bindingLayouts = { sc.bl_scene, sc.bl_bindless, sc.bl_meshlet_geom };
-                vpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-                vpd.renderState.rasterState.frontCounterClockwise = true;
-                vpd.renderState.depthStencilState.depthTestEnable = true;
-                vpd.renderState.depthStencilState.depthWriteEnable = true;
-                vpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
-                const auto &vb_fbi = sc.vbuf_fb->getFramebufferInfo();
-                vpd.MS = sc.ms_vbuf_rigid;   vpd.PS = sc.ps_vbuf_opaque; sc.pso_vbuf_rigid         = ctx.device->createMeshletPipeline(vpd, vb_fbi);
-                vpd.MS = sc.ms_vbuf_rigid;   vpd.PS = sc.ps_vbuf_alpha;  sc.pso_vbuf_rigid_alpha   = ctx.device->createMeshletPipeline(vpd, vb_fbi);
-                vpd.MS = sc.ms_vbuf_pbr_ext; vpd.PS = sc.ps_vbuf_opaque; sc.pso_vbuf_pbr_ext       = ctx.device->createMeshletPipeline(vpd, vb_fbi);
-                vpd.MS = sc.ms_vbuf_pbr_ext; vpd.PS = sc.ps_vbuf_alpha;  sc.pso_vbuf_pbr_ext_alpha = ctx.device->createMeshletPipeline(vpd, vb_fbi);
+                if (sc.ms_vbuf_rigid && sc.ms_vbuf_pbr_ext && sc.ps_vbuf_opaque && sc.ps_vbuf_alpha && sc.vbuf_fb) {
+                    nvrhi::MeshletPipelineDesc vpd;
+                    vpd.primType = nvrhi::PrimitiveType::TriangleList;
+                    vpd.AS = sc.as_meshlet;
+                    vpd.bindingLayouts = { sc.bl_scene, sc.bl_bindless, sc.bl_meshlet_geom };
+                    vpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                    vpd.renderState.rasterState.frontCounterClockwise = true;
+                    vpd.renderState.depthStencilState.depthTestEnable = true;
+                    vpd.renderState.depthStencilState.depthWriteEnable = true;
+                    vpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
+                    const auto &vb_fbi = sc.vbuf_fb->getFramebufferInfo();
+                    vpd.MS = sc.ms_vbuf_rigid;   vpd.PS = sc.ps_vbuf_opaque; add_ml(sc.pso_vbuf_rigid,         vpd, vb_fbi);
+                    vpd.MS = sc.ms_vbuf_rigid;   vpd.PS = sc.ps_vbuf_alpha;  add_ml(sc.pso_vbuf_rigid_alpha,   vpd, vb_fbi);
+                    vpd.MS = sc.ms_vbuf_pbr_ext; vpd.PS = sc.ps_vbuf_opaque; add_ml(sc.pso_vbuf_pbr_ext,       vpd, vb_fbi);
+                    vpd.MS = sc.ms_vbuf_pbr_ext; vpd.PS = sc.ps_vbuf_alpha;  add_ml(sc.pso_vbuf_pbr_ext_alpha, vpd, vb_fbi);
+                }
             }
 
-            sc.mesh_shader_ready = (sc.pso_meshlet_pbr != nullptr && sc.pso_meshlet_pbr_ext != nullptr);
+            // Additive HDR VFX
+            nvrhi::GraphicsPipelineDesc vfx_d;
+            vfx_d.VS = sc.vs_vfx;
+            vfx_d.PS = sc.fs_vfx;
+            vfx_d.primType = nvrhi::PrimitiveType::TriangleList;
+            vfx_d.bindingLayouts = { sc.bl_vfx };
+            vfx_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+            vfx_d.renderState.depthStencilState.depthTestEnable = true;
+            vfx_d.renderState.depthStencilState.depthWriteEnable = false;
+            vfx_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Less;
+            vfx_d.renderState.blendState.targets[0]
+                .enableBlend()
+                .setSrcBlend(nvrhi::BlendFactor::One)
+                .setDestBlend(nvrhi::BlendFactor::One)
+                .setBlendOp(nvrhi::BlendOp::Add)
+                .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                .setBlendOpAlpha(nvrhi::BlendOp::Add);
+            vfx_d.renderState.blendState.targets[1]
+                .disableBlend()
+                .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+            vfx_d.renderState.blendState.targets[2]
+                .enableBlend()
+                .setSrcBlend(nvrhi::BlendFactor::One)
+                .setDestBlend(nvrhi::BlendFactor::One)
+                .setBlendOp(nvrhi::BlendOp::Max)
+                .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                .setBlendOpAlpha(nvrhi::BlendOp::Max);
+            vfx_d.renderState.blendState.targets[3]
+                .disableBlend()
+                .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+            add_gfx(sc.pso_vfx, vfx_d, hdr_fbi);
+
+            // World-Space Alpha-Blended & Additive Triangles + Instanced Alpha + Lines
+            nvrhi::GraphicsPipelineDesc ab_d;
+            ab_d.VS = sc.vs_alpha;
+            ab_d.PS = sc.fs_alpha;
+            ab_d.primType = nvrhi::PrimitiveType::TriangleList;
+            ab_d.bindingLayouts = { sc.bl_alpha, sc.bl_bindless };
+            ab_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+            ab_d.renderState.depthStencilState.depthTestEnable = true;
+            ab_d.renderState.depthStencilState.depthWriteEnable = false;
+            ab_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
+            ab_d.renderState.blendState.targets[0]
+                .enableBlend()
+                .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
+                .setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
+                .setBlendOp(nvrhi::BlendOp::Add)
+                .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                .setDestBlendAlpha(nvrhi::BlendFactor::InvSrcAlpha)
+                .setBlendOpAlpha(nvrhi::BlendOp::Add);
+            ab_d.renderState.blendState.targets[1]
+                .disableBlend()
+                .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+            ab_d.renderState.blendState.targets[2]
+                .enableBlend()
+                .setSrcBlend(nvrhi::BlendFactor::One)
+                .setDestBlend(nvrhi::BlendFactor::One)
+                .setBlendOp(nvrhi::BlendOp::Max)
+                .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                .setBlendOpAlpha(nvrhi::BlendOp::Max);
+            ab_d.renderState.blendState.targets[3]
+                .disableBlend()
+                .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+            add_gfx(sc.pso_alpha_blend, ab_d, hdr_fbi);
+
+            nvrhi::GraphicsPipelineDesc aa_d = ab_d;
+            aa_d.renderState.blendState.targets[0]
+                .enableBlend()
+                .setSrcBlend(nvrhi::BlendFactor::One)
+                .setDestBlend(nvrhi::BlendFactor::One)
+                .setBlendOp(nvrhi::BlendOp::Add)
+                .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                .setBlendOpAlpha(nvrhi::BlendOp::Add);
+            add_gfx(sc.pso_alpha_add, aa_d, hdr_fbi);
+
+            nvrhi::GraphicsPipelineDesc aib_d = ab_d;
+            aib_d.VS = sc.vs_alpha_inst;
+            aib_d.PS = sc.fs_alpha_inst;
+            aib_d.inputLayout = sc.il_rigid;
+            aib_d.bindingLayouts = { sc.bl_alpha_inst, sc.bl_bindless };
+            add_gfx(sc.pso_alpha_inst_blend, aib_d, hdr_fbi);
+
+            nvrhi::GraphicsPipelineDesc aia_d = aa_d;
+            aia_d.VS = sc.vs_alpha_inst;
+            aia_d.PS = sc.fs_alpha_inst;
+            aia_d.inputLayout = sc.il_rigid;
+            aia_d.bindingLayouts = { sc.bl_alpha_inst, sc.bl_bindless };
+            add_gfx(sc.pso_alpha_inst_add, aia_d, hdr_fbi);
+
+            nvrhi::GraphicsPipelineDesc ln_d = ab_d;
+            ln_d.VS = sc.vs_line;
+            ln_d.PS = sc.fs_line;
+            ln_d.primType = nvrhi::PrimitiveType::LineList;
+            add_gfx(sc.pso_lines, ln_d, hdr_fbi);
+
+            if (sc.vs_entity_ao && sc.fs_entity_ao && sc.bl_entity_overlay) {
+                nvrhi::GraphicsPipelineDesc ao_d;
+                ao_d.VS = sc.vs_entity_ao;
+                ao_d.PS = sc.fs_entity_ao;
+                ao_d.primType = nvrhi::PrimitiveType::TriangleList;
+                ao_d.bindingLayouts = { sc.bl_entity_overlay };
+                ao_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                ao_d.renderState.depthStencilState.depthTestEnable = true;
+                ao_d.renderState.depthStencilState.depthWriteEnable = false;
+                ao_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
+                ao_d.renderState.blendState.targets[0]
+                    .enableBlend()
+                    .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
+                    .setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
+                    .setBlendOp(nvrhi::BlendOp::Add)
+                    .setSrcBlendAlpha(nvrhi::BlendFactor::Zero)
+                    .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                    .setBlendOpAlpha(nvrhi::BlendOp::Add);
+                ao_d.renderState.blendState.targets[1].disableBlend().setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+                ao_d.renderState.blendState.targets[2].disableBlend().setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+                ao_d.renderState.blendState.targets[3].disableBlend().setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
+                add_gfx(sc.pso_entity_ao, ao_d, hdr_fbi);
+            }
         }
 
-        // Additive HDR VFX (RT0 = additive HDR, RT1 = write-masked off to preserve opaque MVs, RT2 = max reactive mask)
-        nvrhi::GraphicsPipelineDesc vfx_d;
-        vfx_d.VS = sc.vs_vfx;
-        vfx_d.PS = sc.fs_vfx;
-        vfx_d.primType = nvrhi::PrimitiveType::TriangleList;
-        vfx_d.bindingLayouts = { sc.bl_vfx };
-        vfx_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-        vfx_d.renderState.depthStencilState.depthTestEnable = true;
-        vfx_d.renderState.depthStencilState.depthWriteEnable = false;
-        vfx_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Less;
-        vfx_d.renderState.blendState.targets[0]
-            .enableBlend()
-            .setSrcBlend(nvrhi::BlendFactor::One)
-            .setDestBlend(nvrhi::BlendFactor::One)
-            .setBlendOp(nvrhi::BlendOp::Add)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::One)
-            .setDestBlendAlpha(nvrhi::BlendFactor::One)
-            .setBlendOpAlpha(nvrhi::BlendOp::Add);
-        vfx_d.renderState.blendState.targets[1]
-            .disableBlend()
-            .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
-        vfx_d.renderState.blendState.targets[2]
-            .enableBlend()
-            .setSrcBlend(nvrhi::BlendFactor::One)
-            .setDestBlend(nvrhi::BlendFactor::One)
-            .setBlendOp(nvrhi::BlendOp::Max)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::One)
-            .setDestBlendAlpha(nvrhi::BlendFactor::One)
-            .setBlendOpAlpha(nvrhi::BlendOp::Max);
-        vfx_d.renderState.blendState.targets[3]
-            .disableBlend()
-            .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
-        sc.pso_vfx = ctx.device->createGraphicsPipeline(vfx_d, hdr_fbi);
+        const auto &ldr_fbi = sc.ldr_fb->getFramebufferInfo();
+        pso_batch.add([&ctx, &sc, ldr_fbi]() { sc.pso_post_ldr       = build_post_pipeline(ctx, ldr_fbi); });
+        pso_batch.add([&ctx, &sc, ldr_fbi]() { sc.pso_overlay_ldr    = build_overlay_pipeline(ctx, ldr_fbi); });
+        pso_batch.add([&ctx, &sc, ldr_fbi]() { sc.pso_ui_vector_ldr  = build_ui_vector_pipeline(ctx, ldr_fbi); });
+        pso_batch.add([&ctx, &sc, ldr_fbi]() { sc.pso_entity_hud_ldr = build_entity_hud_pipeline(ctx, ldr_fbi); });
 
-        // General World-Space Alpha-Blended Triangles (selection rings, water, smoke, clouds, hyperlanes)
-        nvrhi::GraphicsPipelineDesc ab_d;
-        ab_d.VS = sc.vs_alpha;
-        ab_d.PS = sc.fs_alpha;
-        ab_d.primType = nvrhi::PrimitiveType::TriangleList;
-        ab_d.bindingLayouts = { sc.bl_alpha, sc.bl_bindless };
-        ab_d.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
-        ab_d.renderState.depthStencilState.depthTestEnable = true;
-        ab_d.renderState.depthStencilState.depthWriteEnable = false;
-        ab_d.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
-        ab_d.renderState.blendState.targets[0]
-            .enableBlend()
-            .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
-            .setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
-            .setBlendOp(nvrhi::BlendOp::Add)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::One)
-            .setDestBlendAlpha(nvrhi::BlendFactor::InvSrcAlpha)
-            .setBlendOpAlpha(nvrhi::BlendOp::Add);
-        ab_d.renderState.blendState.targets[1]
-            .disableBlend()
-            .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
-        ab_d.renderState.blendState.targets[2]
-            .enableBlend()
-            .setSrcBlend(nvrhi::BlendFactor::One)
-            .setDestBlend(nvrhi::BlendFactor::One)
-            .setBlendOp(nvrhi::BlendOp::Max)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::One)
-            .setDestBlendAlpha(nvrhi::BlendFactor::One)
-            .setBlendOpAlpha(nvrhi::BlendOp::Max);
-        ab_d.renderState.blendState.targets[3]
-            .disableBlend()
-            .setColorWriteMask(static_cast<nvrhi::ColorMask>(0));
-        sc.pso_alpha_blend = ctx.device->createGraphicsPipeline(ab_d, hdr_fbi);
-
-        // General World-Space Additive HDR Triangles (shields, plumes, sparks, holograms, muzzle flashes)
-        nvrhi::GraphicsPipelineDesc aa_d = ab_d;
-        aa_d.renderState.blendState.targets[0]
-            .enableBlend()
-            .setSrcBlend(nvrhi::BlendFactor::One)
-            .setDestBlend(nvrhi::BlendFactor::One)
-            .setBlendOp(nvrhi::BlendOp::Add)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::One)
-            .setDestBlendAlpha(nvrhi::BlendFactor::One)
-            .setBlendOpAlpha(nvrhi::BlendOp::Add);
-        sc.pso_alpha_add = ctx.device->createGraphicsPipeline(aa_d, hdr_fbi);
-
-        // World-Space Tactical Lines (order lines, formation facing arrows, debug/wireframe)
-        nvrhi::GraphicsPipelineDesc ln_d = ab_d;
-        ln_d.VS = sc.vs_line;
-        ln_d.PS = sc.fs_line;
-        ln_d.primType = nvrhi::PrimitiveType::LineList;
-        sc.pso_lines = ctx.device->createGraphicsPipeline(ln_d, hdr_fbi);
+        pso_batch.run(parallel_pso);
+        sc.mesh_shader_ready = (sc.pso_meshlet_pbr != nullptr && sc.pso_meshlet_pbr_ext != nullptr);
     }
-
-    sc.pso_post_ldr      = build_post_pipeline(ctx, sc.ldr_fb->getFramebufferInfo());
-    sc.pso_overlay_ldr   = build_overlay_pipeline(ctx, sc.ldr_fb->getFramebufferInfo());
-    sc.pso_ui_vector_ldr = build_ui_vector_pipeline(ctx, sc.ldr_fb->getFramebufferInfo());
 
     // Initialize 3-frame non-blocking GPU pass timestamp query ring
     bool all_timers_ok = true;
@@ -3986,7 +5021,7 @@ bool init_scene_state(RhiContext &ctx, uint32_t instance_cap) {
            sc.pso_linear_depth && sc.pso_taau && sc.pso_rcas &&
            sc.pso_shadow && sc.pso_shadow_skinned && sc.pso_shadow_pbr &&
            sc.pso_sky && sc.pso_pbr && sc.pso_pbr_skinned && sc.pso_pbr_ext &&
-           sc.pso_vfx && sc.pso_alpha_blend && sc.pso_alpha_add && sc.pso_lines &&
+           sc.pso_vfx && sc.pso_alpha_blend && sc.pso_alpha_add && sc.pso_alpha_inst_blend && sc.pso_alpha_inst_add && sc.pso_lines &&
            sc.pso_post_ldr && sc.pso_overlay_ldr && sc.pso_ui_vector_ldr;
 }
 
@@ -4101,6 +5136,7 @@ uint32_t tr_rhi_set_mesh_material(
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->scene) return 0u;
     ctx->scene->meshes[slot].mat = *mat;
+    ++ctx->scene->mesh_meta_epoch;
     threert_rhi::rt_mark_mesh_info_dirty(*ctx);
     return 1u;
 }
@@ -4343,6 +5379,9 @@ uint32_t tr_rhi_set_static_instances(
     sc.static_mesh_counts.assign(mesh_counts, mesh_counts + n_m);
     sc.static_gpu_dirty = true;
     sc.static_tlas_dirty = true;
+    sc.cached_merged_valid = false;
+    sc.cached_fwd_opaque_valid = false;
+    sc.cached_alpha_lists_valid = false;
     return 1u;
 }
 
@@ -4356,6 +5395,9 @@ uint32_t tr_rhi_clear_static_instances(uint64_t handle) {
     sc.static_mesh_counts.clear();
     sc.static_gpu_dirty = false;
     sc.static_tlas_dirty = true;
+    sc.cached_merged_valid = false;
+    sc.cached_fwd_opaque_valid = false;
+    sc.cached_alpha_lists_valid = false;
     return 1u;
 }
 
@@ -4388,6 +5430,7 @@ uint32_t tr_rhi_render_scene_rgba8(
         instances, instance_count, mesh_offsets, mesh_offsets_len,
         mesh_counts, mesh_counts_len, lights, light_count,
         true, true, nullptr, nullptr, ctx->width, ctx->height, 0u);
+    threert_rhi::signal_frame_latency_fence(*ctx);
     ctx->device->waitForIdle();
     const uint64_t t1 = threert_rhi::now_us();
 
@@ -4473,6 +5516,7 @@ uint32_t tr_rhi_render_scene_present(
         return 0u;
     }
 
+    threert_rhi::wait_frame_latency_fence(*ctx);
     const uint64_t t0 = threert_rhi::now_us();
     const uint32_t idx = ctx->swapchain->GetCurrentBackBufferIndex();
     if (idx >= ctx->swapchain_fbs.size()) return 0u;
@@ -4483,26 +5527,28 @@ uint32_t tr_rhi_render_scene_present(
 
     const uint64_t fidx = ctx->scene->frame_index;
     threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_SUBMIT_START, fidx);
+    threert_rhi::fg_begin_frame(*ctx);
+    nvrhi::ITexture *bb_tex = (idx < ctx->swapchain_textures.size()) ? ctx->swapchain_textures[idx].Get() : nullptr;
     const uint32_t draws = threert_rhi::encode_scene_frame(
         *ctx, params, frustum_planes, frustum_planes_len,
         instances, instance_count, mesh_offsets, mesh_offsets_len,
         mesh_counts, mesh_counts_len, lights, light_count,
         false, true, ctx->swapchain_fbs[idx], ctx->scene->pso_post_surface,
-        ctx->surface_w, ctx->surface_h, output_mode);
+        ctx->surface_w, ctx->surface_h, output_mode, false, 1.0f, bb_tex);
     threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_SUBMIT_END, fidx);
+    threert_rhi::fg_xell_marker(*ctx, TR_RHI_REFLEX_MARKER_SUBMIT_END, fidx);
     const uint64_t t_enc = threert_rhi::now_us();
 
     UINT sync_interval = (ctx->surface_mode == TR_RHI_SURFACE_DCOMP) ? 0u : (ctx->surface_vsync ? 1u : 0u);
-    // With triple-buffered FLIP_DISCARD on DirectComposition, Present(0, 0) never blocks the UI thread
-    // and guarantees the latest 3D camera frame is never dropped by DXGI_ERROR_WAS_STILL_DRAWING.
+    const bool tearing_ok = (ctx->surface_mode == TR_RHI_SURFACE_HWND && sync_interval == 0u &&
+                             ctx->caps.tearing_supported && ctx->scene->phase17_cfg.allow_tearing != 0u);
     UINT present_flags = (ctx->surface_mode == TR_RHI_SURFACE_DCOMP)
         ? 0u
-        : ((ctx->surface_mode == TR_RHI_SURFACE_HWND && sync_interval == 0u && ctx->caps.tearing_supported)
-            ? DXGI_PRESENT_ALLOW_TEARING
-            : 0u);
+        : (tearing_ok ? DXGI_PRESENT_ALLOW_TEARING : 0u);
     threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_START, fidx);
+    threert_rhi::fg_xell_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_START, fidx);
     HRESULT hr = S_OK;
-    if (ctx->swapchain_occluded) {
+    if (ctx->swapchain_occluded && ctx->fg_proxy_kind == TR_RHI_FG_PROXY_RAW) {
         hr = ctx->swapchain->Present(0u, DXGI_PRESENT_TEST);
         if (hr != DXGI_STATUS_OCCLUDED) {
             ctx->swapchain_occluded = false;
@@ -4510,11 +5556,28 @@ uint32_t tr_rhi_render_scene_present(
         }
     } else {
         hr = ctx->swapchain->Present(sync_interval, present_flags);
-        if (hr == DXGI_STATUS_OCCLUDED) {
+        if (hr == DXGI_ERROR_INVALID_CALL && (present_flags & DXGI_PRESENT_ALLOW_TEARING) != 0u) {
+            present_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+            hr = ctx->swapchain->Present(sync_interval, present_flags);
+        }
+        if (hr == DXGI_STATUS_OCCLUDED && ctx->fg_proxy_kind == TR_RHI_FG_PROXY_RAW) {
             ctx->swapchain_occluded = true;
         }
     }
+    if (FAILED(hr) && ctx->fg_proxy_kind != TR_RHI_FG_PROXY_RAW) {
+        static uint32_t s_fg_present_logs = 0u;
+        if (s_fg_present_logs < 8u) {
+            ++s_fg_present_logs;
+            std::fprintf(stderr, "[threert_rhi][FG] Present(si=%u flags=0x%X proxy=%u) FAILED hr=0x%08X\n",
+                static_cast<unsigned>(sync_interval), static_cast<unsigned>(present_flags),
+                static_cast<unsigned>(ctx->fg_proxy_kind), static_cast<unsigned>(hr));
+            std::fflush(stderr);
+        }
+    }
     threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_END, fidx);
+    threert_rhi::fg_xell_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_END, fidx);
+    const bool presented_ok = SUCCEEDED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING;
+    threert_rhi::fg_post_present_sync(*ctx, fidx, presented_ok, hr == DXGI_STATUS_OCCLUDED);
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED) {
         // Window occluded or DWM flip queue throttled; skip Commit() so UI thread stays 100% responsive.
     } else if (FAILED(hr)) {
@@ -4522,14 +5585,52 @@ uint32_t tr_rhi_render_scene_present(
     } else if (ctx->dcomp_device) {
         ctx->dcomp_device->Commit();
     }
+    threert_rhi::signal_frame_latency_fence(*ctx);
     const uint64_t t1 = threert_rhi::now_us();
+    ctx->scene->hitch.last_bucket_us[threert_rhi::kHitchPresent] = static_cast<uint32_t>(t1 - t_enc);
+
+    // Phase 14.1: Snapshot last committed scene state so `tr_rhi_render_free_frame` can drive
+    // 200-360+ FPS free-running GPU interpolation & RawInput camera updates between JS ticks!
+    {
+        auto &sc = *ctx->scene;
+        sc.cached_params = *params;
+        if (frustum_planes && frustum_planes_len >= 24u) {
+            std::memcpy(sc.cached_frustum_planes, frustum_planes, 24u * sizeof(float));
+            sc.cached_has_frustum = true;
+        } else {
+            sc.cached_has_frustum = false;
+        }
+        const size_t n_l = (lights && light_count > 0u) ? std::min<size_t>(light_count, TR_RHI_MAX_LIGHTS) : 0u;
+        sc.cached_lights.assign(lights, lights + n_l);
+        const size_t n_m = std::min<size_t>({ mesh_offsets_len, mesh_counts_len, static_cast<size_t>(TR_RHI_MAX_MESHES) });
+        if (mesh_offsets && mesh_counts && n_m > 0u) {
+            sc.cached_mesh_offsets.assign(mesh_offsets, mesh_offsets + n_m);
+            sc.cached_mesh_counts.assign(mesh_counts, mesh_counts + n_m);
+        } else {
+            sc.cached_mesh_offsets.clear();
+            sc.cached_mesh_counts.clear();
+        }
+        const size_t n_st = std::min<size_t>(sc.static_instances_cpu.size(), sc.instance_cap);
+        const size_t reg_dyn = (!sc.retained_entities.empty() && sc.phase5_stats.retained_entities_active > 0u)
+            ? sc.merged_dyn_instances_scratch.size()
+            : std::min<size_t>(instance_count, sc.instance_cap - n_st);
+        if (!sc.retained_entities.empty() && sc.phase5_stats.retained_entities_active > 0u) {
+            sc.cached_mesh_offsets = sc.merged_dyn_offsets_scratch;
+            sc.cached_mesh_counts  = sc.merged_dyn_counts_scratch;
+        }
+        sc.cached_n_dyn = reg_dyn;
+        sc.cached_dyn_uses_poses = (sc.pose_snap_active && sc.pose_snap_count > 0u);
+        sc.free_frame_ready = true;
+    }
 
     if (stats_out) {
         stats_out->compute_render_us = t_enc - t0;
         stats_out->readback_us = 0u; // Zero CPU readback!
         stats_out->total_us = t1 - t0;
+        const size_t pose_n = (ctx->scene->pose_snap_active && ctx->scene->phase14_cfg.gpu_interp_enabled)
+            ? ctx->scene->pose_snap_count : 0u;
         stats_out->instance_count = static_cast<uint32_t>(std::min<size_t>(
-            ctx->scene->static_instances_cpu.size() + instance_count + ctx->scene->phase5_stats.retained_entities_active,
+            ctx->scene->static_instances_cpu.size() + instance_count + ctx->scene->phase5_stats.retained_entities_active + pose_n,
             ctx->scene->instance_cap));
         stats_out->draw_calls = draws;
         stats_out->backend_id = ctx->caps.backend_id;
@@ -4676,6 +5777,10 @@ uint32_t tr_rhi_reset_temporal_history(uint64_t handle) {
     ctx->scene->entity_history.clear();
     ctx->scene->foliage_stamps_reset = true;
     ctx->scene->staged_foliage_stamps.clear();
+    ctx->scene->cached_upscale_cb_valid = false;
+    ctx->scene->cached_lp_valid = false;
+    ctx->scene->cached_cull_cb_valid = false;
+    threert_rhi::upscaler_invalidate_caches(*ctx);
     threert_rhi::reset_phase4_history(*ctx);
     threert_rhi::reset_phase5_rt_history(*ctx);
     return 1u;
@@ -4692,13 +5797,16 @@ uint32_t tr_rhi_temporal_stats(uint64_t handle, TrRhiTemporalStats *stats_out) {
 uint32_t tr_rhi_reflex_sleep(uint64_t handle) {
     if (!handle) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (threert_rhi::fg_xell_sleep(*ctx)) return 1u;
     return threert_rhi::upscaler_reflex_sleep(*ctx) ? 1u : 0u;
 }
 
 uint32_t tr_rhi_reflex_set_fps_cap(uint64_t handle, uint32_t fps_cap) {
     if (!handle) return 0u;
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
-    return threert_rhi::upscaler_reflex_set_fps_cap(*ctx, fps_cap) ? 1u : 0u;
+    const bool x_ok = threert_rhi::fg_xell_set_fps_cap(*ctx, fps_cap);
+    const bool r_ok = threert_rhi::upscaler_reflex_set_fps_cap(*ctx, fps_cap);
+    return (x_ok || r_ok) ? 1u : 0u;
 }
 
 uint32_t tr_rhi_reflex_marker(uint64_t handle, uint32_t marker_kind) {
@@ -4706,6 +5814,7 @@ uint32_t tr_rhi_reflex_marker(uint64_t handle, uint32_t marker_kind) {
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     if (!ctx->scene) return 0u;
     threert_rhi::upscaler_reflex_marker(*ctx, marker_kind, ctx->scene->frame_index);
+    threert_rhi::fg_xell_marker(*ctx, marker_kind, ctx->scene->frame_index);
     return 1u;
 }
 
@@ -4739,7 +5848,7 @@ uint32_t tr_rhi_configure_nextgen(uint64_t handle, const TrRhiNextGenConfig *cfg
     if (!ctx->scene) return 0u;
     auto &sc = *ctx->scene;
     TrRhiNextGenConfig next = *cfg;
-    if (next.frame_gen_mode > TR_RHI_FG_FSR3) next.frame_gen_mode = TR_RHI_FG_OFF;
+    if (next.frame_gen_mode > TR_RHI_FG_XESS_FG) next.frame_gen_mode = TR_RHI_FG_OFF;
     if (next.max_smoke_domains == 0u || next.max_smoke_domains > TR_RHI_MAX_SMOKE_DOMAINS) {
         next.max_smoke_domains = TR_RHI_MAX_SMOKE_DOMAINS;
     }
@@ -4748,6 +5857,9 @@ uint32_t tr_rhi_configure_nextgen(uint64_t handle, const TrRhiNextGenConfig *cfg
     const bool rr_changed = (next.ray_reconstruction_mode != sc.nextgen_cfg.ray_reconstruction_mode);
     const bool scope_changed = (next.asset_override_max_scope != sc.nextgen_cfg.asset_override_max_scope);
     sc.nextgen_cfg = next;
+    if (fg_changed) {
+        sc.phase17_cfg.fg_mode = next.frame_gen_mode;
+    }
     if (scope_changed) {
         sc.asset_overrides_applied = 0u;
     }
@@ -5252,6 +6364,684 @@ uint32_t tr_rhi_phase11_stats(uint64_t handle, TrRhiPhase11Stats *stats_out) {
     sc.phase11_stats.pso_init_us      = ctx->pso_init_us;
     sc.phase11_stats.vrs_tier         = ctx->vrs_tier;
     *stats_out = sc.phase11_stats;
+    return 1u;
+}
+
+// ============================================================================
+// Phase 14: Free-Running Async Presentation, GPU Pose Interpolation,
+//           GPU TLAS Build/Refit & GPU Bolt Point Lights C-ABI
+// ============================================================================
+
+uint32_t tr_rhi_configure_phase14(uint64_t handle, const TrRhiPhase14Config *cfg) {
+    if (!handle || !cfg) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    TrRhiPhase14Config next = *cfg;
+    next.free_run_enabled        = next.free_run_enabled        ? 1u : 0u;
+    next.gpu_interp_enabled      = next.gpu_interp_enabled      ? 1u : 0u;
+    next.gpu_tlas_enabled        = next.gpu_tlas_enabled        ? 1u : 0u;
+    next.gpu_bolt_lights_enabled = next.gpu_bolt_lights_enabled ? 1u : 0u;
+    next.direct_bridge_enabled   = next.direct_bridge_enabled   ? 1u : 0u;
+    if (next.max_bolt_lights == 0u) next.max_bolt_lights = TR_RHI_MAX_GPU_BOLT_LIGHTS;
+    next.max_bolt_lights = std::clamp<uint32_t>(next.max_bolt_lights, 16u, TR_RHI_MAX_LIGHTS);
+    if (next.tlas_refit_interval == 0u) next.tlas_refit_interval = 32u;
+    next.tlas_refit_interval = std::clamp<uint32_t>(next.tlas_refit_interval, 1u, 256u);
+    sc.phase14_cfg = next;
+    if (next.free_run_enabled == 0u) {
+        sc.phase14_stats.free_run_active = 0u;
+    }
+    return 1u;
+}
+
+uint32_t tr_rhi_phase14_stats(uint64_t handle, TrRhiPhase14Stats *stats_out) {
+    if (!handle || !stats_out) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) {
+        *stats_out = {};
+        return 0u;
+    }
+    *stats_out = ctx->scene->phase14_stats;
+    return 1u;
+}
+
+uint32_t tr_rhi_set_sim_pose_snapshots(
+    uint64_t handle,
+    const TrRhiPoseSample *prev_poses,
+    const TrRhiPoseSample *curr_poses,
+    size_t count,
+    const uint32_t *mesh_offsets,
+    const uint32_t *mesh_counts,
+    size_t bucket_count,
+    float sim_dt_sec)
+{
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    if (!curr_poses || count == 0u || !mesh_offsets || !mesh_counts || bucket_count == 0u) {
+        sc.pose_snap_active = false;
+        sc.pose_snap_dirty = false;
+        sc.pose_snap_count = 0u;
+        sc.pose_mesh_offsets.clear();
+        sc.pose_mesh_counts.clear();
+        sc.phase14_stats.direct_bridge_active = 0u;
+        sc.phase14_stats.direct_bridge_instances = 0u;
+        return 1u;
+    }
+    const size_t n = std::min<size_t>(count, TR_RHI_MAX_POSE_INSTANCES);
+    const size_t bm = std::min<size_t>(bucket_count, static_cast<size_t>(TR_RHI_MAX_MESHES));
+    sc.pose_curr_cpu.assign(curr_poses, curr_poses + n);
+    if (prev_poses) {
+        sc.pose_prev_cpu.assign(prev_poses, prev_poses + n);
+    } else {
+        sc.pose_prev_cpu.assign(curr_poses, curr_poses + n);
+    }
+    sc.pose_mesh_offsets.assign(mesh_offsets, mesh_offsets + bm);
+    sc.pose_mesh_counts.assign(mesh_counts, mesh_counts + bm);
+    sc.pose_snap_count = n;
+    sc.pose_snap_sim_dt = (sim_dt_sec > 0.002f && sim_dt_sec < 0.5f) ? sim_dt_sec : 0.033333f;
+    sc.pose_snap_active = true;
+    sc.pose_snap_dirty = true;
+    sc.pose_snap_prev_alpha = 0.0f;
+    sc.cached_merged_valid = false;
+    sc.cached_fwd_opaque_valid = false;
+    sc.cached_alpha_lists_valid = false;
+    sc.phase14_stats.direct_bridge_active = 1u;
+    sc.phase14_stats.direct_bridge_instances = static_cast<uint32_t>(n);
+    return 1u;
+}
+
+uint32_t tr_rhi_clear_sim_pose_snapshots(uint64_t handle) {
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    sc.pose_snap_active = false;
+    sc.pose_snap_dirty = false;
+    sc.pose_snap_count = 0u;
+    sc.pose_prev_cpu.clear();
+    sc.pose_curr_cpu.clear();
+    sc.pose_mesh_offsets.clear();
+    sc.pose_mesh_counts.clear();
+    sc.cached_merged_valid = false;
+    sc.cached_fwd_opaque_valid = false;
+    sc.cached_alpha_lists_valid = false;
+    sc.phase14_stats.gpu_interp_active = 0u;
+    sc.phase14_stats.gpu_interp_instances = 0u;
+    sc.phase14_stats.direct_bridge_active = 0u;
+    sc.phase14_stats.direct_bridge_instances = 0u;
+    return 1u;
+}
+
+uint32_t tr_rhi_render_free_frame(
+    uint64_t handle,
+    float alpha,
+    float time_sec,
+    const TrRhiCameraOverride *cam_override,
+    TrRhiFrameStats *stats_out)
+{
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene || !ctx->scene->free_frame_ready || ctx->swapchain_fbs.empty() || !ctx->scene->pso_post_surface) {
+        return 0u;
+    }
+    auto &sc = *ctx->scene;
+    if (sc.phase14_cfg.free_run_enabled == 0u) return 0u;
+
+    TrRhiSceneParams p = sc.cached_params;
+    if (time_sec > 0.0f) {
+        p.time_sec = time_sec;
+    }
+    const float *frustum_ptr = sc.cached_has_frustum ? sc.cached_frustum_planes : nullptr;
+    size_t frustum_len = sc.cached_has_frustum ? 24u : 0u;
+    if (cam_override && cam_override->active != 0u) {
+        std::memcpy(p.view_proj, cam_override->view_proj, 16u * sizeof(float));
+        std::memcpy(p.inv_view_proj, cam_override->inv_view_proj, 16u * sizeof(float));
+        p.cam_pos[0] = cam_override->cam_pos[0];
+        p.cam_pos[1] = cam_override->cam_pos[1];
+        p.cam_pos[2] = cam_override->cam_pos[2];
+        if (cam_override->cam_pos[3] > 0.0f) {
+            p.cam_pos[3] = cam_override->cam_pos[3];
+        }
+        frustum_ptr = cam_override->frustum_planes;
+        frustum_len = 24u;
+    }
+
+    const float clamped_alpha = std::clamp(alpha, 0.0f, 1.0f);
+    if (ctx->caps.backend_id == TR_RHI_BACKEND_VULKAN) {
+        const uint64_t t0 = threert_rhi::now_us();
+        uint32_t idx = 0u;
+        if (!threert_rhi::vulkan_acquire_backbuffer(*ctx, idx)) return 0u;
+        uint32_t output_mode = (ctx->swapchain_nvrhi_fmt == nvrhi::Format::SRGBA8_UNORM ||
+                                ctx->swapchain_nvrhi_fmt == nvrhi::Format::SBGRA8_UNORM) ? 0u : 1u;
+        const uint32_t draws = threert_rhi::encode_scene_frame(
+            *ctx, &p, frustum_ptr, frustum_len,
+            nullptr, sc.cached_n_dyn,
+            sc.cached_mesh_offsets.empty() ? nullptr : sc.cached_mesh_offsets.data(), sc.cached_mesh_offsets.size(),
+            sc.cached_mesh_counts.empty() ? nullptr : sc.cached_mesh_counts.data(), sc.cached_mesh_counts.size(),
+            sc.cached_lights.empty() ? nullptr : sc.cached_lights.data(), sc.cached_lights.size(),
+            false, false, ctx->swapchain_fbs[idx], sc.pso_post_surface,
+            ctx->surface_w, ctx->surface_h, output_mode, true, clamped_alpha);
+        if (!threert_rhi::vulkan_present_backbuffer(*ctx, idx)) return 0u;
+        const uint64_t t1 = threert_rhi::now_us();
+        sc.phase14_stats.free_run_active = 1u;
+        ++sc.phase14_stats.free_run_frames;
+        if (stats_out) {
+            const size_t pose_n = (sc.pose_snap_active && sc.phase14_cfg.gpu_interp_enabled) ? sc.pose_snap_count : 0u;
+            stats_out->compute_render_us = t1 - t0;
+            stats_out->readback_us = 0u;
+            stats_out->total_us = t1 - t0;
+            stats_out->instance_count = static_cast<uint32_t>(std::min<size_t>(
+                sc.static_instances_cpu.size() + sc.cached_n_dyn + pose_n, sc.instance_cap));
+            stats_out->draw_calls = draws;
+            stats_out->backend_id = ctx->caps.backend_id;
+            stats_out->status = 0u;
+        }
+        return 1u;
+    }
+
+    if (!ctx->swapchain) return 0u;
+
+    threert_rhi::wait_frame_latency_fence(*ctx);
+    const uint64_t t0 = threert_rhi::now_us();
+    const uint32_t idx = ctx->swapchain->GetCurrentBackBufferIndex();
+    if (idx >= ctx->swapchain_fbs.size()) return 0u;
+
+    uint32_t output_mode = 1u;
+    if (ctx->swapchain_dxgi_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)     output_mode = 2u;
+    else if (ctx->swapchain_dxgi_fmt == DXGI_FORMAT_R10G10B10A2_UNORM) output_mode = 3u;
+
+    const uint64_t fidx = sc.frame_index;
+    threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_SUBMIT_START, fidx);
+    threert_rhi::fg_begin_frame(*ctx);
+    nvrhi::ITexture *bb_tex = (idx < ctx->swapchain_textures.size()) ? ctx->swapchain_textures[idx].Get() : nullptr;
+    const uint32_t draws = threert_rhi::encode_scene_frame(
+        *ctx, &p, frustum_ptr, frustum_len,
+        nullptr, sc.cached_n_dyn,
+        sc.cached_mesh_offsets.empty() ? nullptr : sc.cached_mesh_offsets.data(), sc.cached_mesh_offsets.size(),
+        sc.cached_mesh_counts.empty() ? nullptr : sc.cached_mesh_counts.data(), sc.cached_mesh_counts.size(),
+        sc.cached_lights.empty() ? nullptr : sc.cached_lights.data(), sc.cached_lights.size(),
+        false, false, ctx->swapchain_fbs[idx], sc.pso_post_surface,
+        ctx->surface_w, ctx->surface_h, output_mode, true, clamped_alpha, bb_tex);
+    threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_SUBMIT_END, fidx);
+    threert_rhi::fg_xell_marker(*ctx, TR_RHI_REFLEX_MARKER_SUBMIT_END, fidx);
+    const uint64_t t_enc = threert_rhi::now_us();
+
+    UINT sync_interval = (ctx->surface_mode == TR_RHI_SURFACE_DCOMP) ? 0u : (ctx->surface_vsync ? 1u : 0u);
+    const bool tearing_ok = (ctx->surface_mode == TR_RHI_SURFACE_HWND && sync_interval == 0u &&
+                             ctx->caps.tearing_supported && sc.phase17_cfg.allow_tearing != 0u);
+    UINT present_flags = (ctx->surface_mode == TR_RHI_SURFACE_DCOMP)
+        ? 0u
+        : (tearing_ok ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+    threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_START, fidx);
+    threert_rhi::fg_xell_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_START, fidx);
+    HRESULT hr = S_OK;
+    if (ctx->swapchain_occluded && ctx->fg_proxy_kind == TR_RHI_FG_PROXY_RAW) {
+        hr = ctx->swapchain->Present(0u, DXGI_PRESENT_TEST);
+        if (hr != DXGI_STATUS_OCCLUDED) {
+            ctx->swapchain_occluded = false;
+            hr = ctx->swapchain->Present(sync_interval, present_flags);
+        }
+    } else {
+        hr = ctx->swapchain->Present(sync_interval, present_flags);
+        if (hr == DXGI_ERROR_INVALID_CALL && (present_flags & DXGI_PRESENT_ALLOW_TEARING) != 0u) {
+            present_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
+            hr = ctx->swapchain->Present(sync_interval, present_flags);
+        }
+        if (hr == DXGI_STATUS_OCCLUDED && ctx->fg_proxy_kind == TR_RHI_FG_PROXY_RAW) {
+            ctx->swapchain_occluded = true;
+        }
+    }
+    if (FAILED(hr) && ctx->fg_proxy_kind != TR_RHI_FG_PROXY_RAW) {
+        static uint32_t s_fg_present_logs = 0u;
+        if (s_fg_present_logs < 8u) {
+            ++s_fg_present_logs;
+            std::fprintf(stderr, "[threert_rhi][FG] Present(si=%u flags=0x%X proxy=%u) FAILED hr=0x%08X\n",
+                static_cast<unsigned>(sync_interval), static_cast<unsigned>(present_flags),
+                static_cast<unsigned>(ctx->fg_proxy_kind), static_cast<unsigned>(hr));
+            std::fflush(stderr);
+        }
+    }
+    threert_rhi::upscaler_reflex_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_END, fidx);
+    threert_rhi::fg_xell_marker(*ctx, TR_RHI_REFLEX_MARKER_PRESENT_END, fidx);
+    const bool presented_ok = SUCCEEDED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING;
+    threert_rhi::fg_post_present_sync(*ctx, fidx, presented_ok, hr == DXGI_STATUS_OCCLUDED);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED) {
+    } else if (FAILED(hr)) {
+        return 0u;
+    } else if (ctx->dcomp_device) {
+        ctx->dcomp_device->Commit();
+    }
+    threert_rhi::signal_frame_latency_fence(*ctx);
+    const uint64_t t1 = threert_rhi::now_us();
+    ctx->scene->hitch.last_bucket_us[threert_rhi::kHitchPresent] = static_cast<uint32_t>(t1 - t_enc);
+
+    sc.phase14_stats.free_run_active = 1u;
+    ++sc.phase14_stats.free_run_frames;
+    if (stats_out) {
+        const size_t pose_n = (sc.pose_snap_active && sc.phase14_cfg.gpu_interp_enabled) ? sc.pose_snap_count : 0u;
+        stats_out->compute_render_us = t_enc - t0;
+        stats_out->readback_us = 0u;
+        stats_out->total_us = t1 - t0;
+        stats_out->instance_count = static_cast<uint32_t>(std::min<size_t>(
+            sc.static_instances_cpu.size() + sc.cached_n_dyn + pose_n, sc.instance_cap));
+        stats_out->draw_calls = draws;
+        stats_out->backend_id = ctx->caps.backend_id;
+        stats_out->status = 0u;
+    }
+    return 1u;
+}
+
+// ============================================================================
+// Phase 15: Host-Owned Analytic Vector Overlay & Scale Telemetry C-ABI
+// ============================================================================
+
+uint32_t tr_rhi_set_host_ui_primitives(uint64_t handle, const TrRhiUiPrim *prims, uint32_t count) {
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    if (!prims || count == 0u) {
+        sc.host_ui_prim_count = 0u;
+        sc.staged_host_ui_prims.clear();
+        sc.staged_host_ui_prims_dirty = false;
+        sc.phase15_stats.host_ui_active = 0u;
+        sc.phase15_stats.host_ui_prims_count = 0u;
+        sc.phase15_stats.host_ui_draw_calls = 0u;
+        return 1u;
+    }
+    const uint32_t n = std::min<uint32_t>(count, TR_RHI_MAX_HOST_UI_PRIMS);
+    sc.staged_host_ui_prims.assign(prims, prims + n);
+    sc.host_ui_prim_count = n;
+    sc.staged_host_ui_prims_dirty = true;
+    return 1u;
+}
+
+uint32_t tr_rhi_mark_direct_feed_frame(uint64_t handle, uint32_t pose_count, uint32_t vfx_count) {
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    ++sc.phase15_stats.direct_feed_frames;
+    sc.phase15_stats.direct_feed_poses = pose_count;
+    sc.phase15_stats.direct_feed_vfx   = vfx_count;
+    return 1u;
+}
+
+uint32_t tr_rhi_phase15_stats(uint64_t handle, TrRhiPhase15Stats *stats_out) {
+    if (!handle || !stats_out) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) {
+        *stats_out = {};
+        return 0u;
+    }
+    auto &sc = *ctx->scene;
+    sc.phase15_stats.instance_cap       = sc.instance_cap;
+    sc.phase15_stats.max_pose_instances = TR_RHI_MAX_POSE_INSTANCES;
+    sc.phase15_stats.max_vfx            = TR_RHI_MAX_VFX;
+    sc.phase15_stats.max_ui_prims       = TR_RHI_MAX_UI_PRIMS;
+    sc.phase15_stats.max_host_ui_prims  = TR_RHI_MAX_HOST_UI_PRIMS;
+    *stats_out = sc.phase15_stats;
+    return 1u;
+}
+
+// ============================================================================
+// Phase 16: Anti-Hitch DX12 Core & Persistent GPU Entity State SSBO C-ABI
+// ============================================================================
+
+uint32_t tr_rhi_configure_phase16(uint64_t handle, const TrRhiPhase16Config *cfg) {
+    if (!handle || !cfg) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+
+    TrRhiPhase16Config next = *cfg;
+    next.placed_tex_pool_enabled = next.placed_tex_pool_enabled ? 1u : 0u;
+    if (next.deferred_release_budget_us == 0u) next.deferred_release_budget_us = 1000u;
+    next.deferred_release_budget_us = std::clamp<uint32_t>(next.deferred_release_budget_us, 100u, 10000u);
+    next.hitch_profiler_enabled = next.hitch_profiler_enabled ? 1u : 0u;
+    next.hitch_log_stderr       = next.hitch_log_stderr ? 1u : 0u;
+    if (!(next.hitch_threshold_ms > 1.0f)) next.hitch_threshold_ms = 16.0f;
+    next.hitch_threshold_ms     = std::clamp(next.hitch_threshold_ms, 2.0f, 500.0f);
+    next.entity_hud_enabled     = next.entity_hud_enabled ? 1u : 0u;
+    next.ground_ao_enabled      = next.ground_ao_enabled ? 1u : 0u;
+    next.ground_ao_strength     = std::clamp(next.ground_ao_strength, 0.0f, 1.5f);
+    next.icon_cutoff_px         = std::clamp(next.icon_cutoff_px, 0.0f, 64.0f);
+    if (!(next.icon_cutoff_max_radius > 0.5f)) next.icon_cutoff_max_radius = 18.0f;
+    next.icon_cutoff_max_radius = std::clamp(next.icon_cutoff_max_radius, 1.0f, 250.0f);
+
+    sc.phase16_cfg = next;
+#ifdef _WIN32
+    sc.placed_tex_pool.set_enabled(next.placed_tex_pool_enabled != 0u);
+#endif
+    sc.hitch.enabled      = (next.hitch_profiler_enabled != 0u);
+    sc.hitch.log_stderr   = (next.hitch_log_stderr != 0u);
+    sc.hitch.threshold_ms = next.hitch_threshold_ms;
+    sc.cached_cull_cb_valid = false;
+    return 1u;
+}
+
+uint32_t tr_rhi_phase16_stats(uint64_t handle, TrRhiPhase16Stats *stats_out) {
+    if (!handle || !stats_out) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) {
+        *stats_out = {};
+        return 0u;
+    }
+    auto &sc = *ctx->scene;
+    auto &st = sc.phase16_stats;
+#ifdef _WIN32
+    const auto ps = sc.placed_tex_pool.stats();
+    st.placed_tex_pool_active  = sc.placed_tex_pool.is_enabled() ? 1u : 0u;
+    st.placed_tex_heaps        = ps.heap_count;
+    st.placed_tex_live_allocs  = ps.live_allocs;
+    st.placed_tex_total_allocs = ps.total_allocs;
+    st.placed_tex_total_frees  = ps.total_frees;
+    st.placed_tex_fallbacks    = ps.committed_fallbacks;
+    st.placed_tex_used_mb      = static_cast<uint32_t>((ps.used_bytes + (512ull * 1024ull)) / (1024ull * 1024ull));
+    st.placed_tex_cap_mb       = static_cast<uint32_t>(ps.capacity_bytes / (1024ull * 1024ull));
+#else
+    st.placed_tex_pool_active  = 0u;
+    st.placed_tex_heaps        = 0u;
+    st.placed_tex_live_allocs  = 0u;
+    st.placed_tex_total_allocs = 0u;
+    st.placed_tex_total_frees  = 0u;
+    st.placed_tex_fallbacks    = 0u;
+    st.placed_tex_used_mb      = 0u;
+    st.placed_tex_cap_mb       = 0u;
+#endif
+    st.deferred_pending           = static_cast<uint32_t>(sc.deferred_release.pending_count());
+    st.deferred_total_queued      = static_cast<uint32_t>(sc.deferred_release.total_queued);
+    st.deferred_total_freed       = static_cast<uint32_t>(sc.deferred_release.total_freed);
+    st.deferred_budget_deferrals  = sc.deferred_release.budget_deferrals;
+    st.wait_for_idle_avoided      = sc.deferred_release.wait_for_idle_avoided;
+
+    st.hitch_profiler_active        = sc.hitch.enabled ? 1u : 0u;
+    st.hitch_frames_over_16ms       = sc.hitch.frames_over_16ms;
+    st.hitch_frames_over_25ms       = sc.hitch.frames_over_25ms;
+    st.hitch_worst_frame_us         = sc.hitch.worst_frame_us;
+    st.hitch_worst_bucket           = sc.hitch.worst_bucket;
+    st.hitch_last_frame_us          = sc.hitch.last_frame_us;
+    st.hitch_last_submit_us         = sc.hitch.last_bucket_us[threert_rhi::kHitchSubmit];
+    st.hitch_last_present_us        = sc.hitch.last_bucket_us[threert_rhi::kHitchPresent];
+    st.hitch_last_deferred_free_us  = sc.hitch.last_bucket_us[threert_rhi::kHitchDeferredFree];
+
+    st.entity_hud_active_count = sc.entity_hud_active_count;
+    st.entity_hud_high_water   = sc.entity_hud_high_water;
+    *stats_out = st;
+    return 1u;
+}
+
+uint32_t tr_rhi_upsert_entity_hud_batch(uint64_t handle, const TrRhiEntityHudState *items, uint32_t count) {
+    if (!handle || !items || count == 0u) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    if (sc.entity_hud_cpu.size() < TR_RHI_MAX_ENTITY_HUD) {
+        sc.entity_hud_cpu.resize(TR_RHI_MAX_ENTITY_HUD);
+        sc.entity_hud_ul.resize(TR_RHI_MAX_ENTITY_HUD, 1u);
+    }
+
+    uint32_t updated = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const TrRhiEntityHudState &in = items[i];
+        if (in.entity_id == 0u) continue;
+        uint32_t slot = 0xFFFFFFFFu;
+        auto it = sc.entity_hud_id_to_slot.find(in.entity_id);
+        if (it != sc.entity_hud_id_to_slot.end()) {
+            slot = it->second;
+        } else {
+            if (!sc.entity_hud_free_slots.empty()) {
+                slot = sc.entity_hud_free_slots.back();
+                sc.entity_hud_free_slots.pop_back();
+                if (slot + 1u > sc.entity_hud_high_water) {
+                    sc.entity_hud_high_water = slot + 1u;
+                }
+            } else if (sc.entity_hud_high_water < TR_RHI_MAX_ENTITY_HUD) {
+                slot = sc.entity_hud_high_water++;
+            } else {
+                continue;
+            }
+            sc.entity_hud_id_to_slot[in.entity_id] = slot;
+        }
+        const auto &prev = sc.entity_hud_cpu[slot];
+        const bool was_active = (prev.flags & TR_RHI_ENTITY_HUD_ACTIVE) != 0u;
+        const bool was_ao     = was_active && ((prev.flags & TR_RHI_ENTITY_HUD_SHOW_GROUND_AO) != 0u);
+        TrRhiEntityHudState next = in;
+        next.flags |= TR_RHI_ENTITY_HUD_ACTIVE;
+        const bool now_ao = (next.flags & TR_RHI_ENTITY_HUD_SHOW_GROUND_AO) != 0u;
+
+        if (!was_active) ++sc.entity_hud_active_count;
+        if (!was_ao && now_ao) ++sc.entity_hud_ao_count;
+        else if (was_ao && !now_ao && sc.entity_hud_ao_count > 0u) --sc.entity_hud_ao_count;
+
+        if (!was_active || std::memcmp(&prev, &next, sizeof(TrRhiEntityHudState)) != 0) {
+            sc.entity_hud_cpu[slot] = next;
+            sc.entity_hud_ul.mark_dirty(slot);
+            ++updated;
+        }
+    }
+    return updated;
+}
+
+uint32_t tr_rhi_remove_entity_hud_batch(uint64_t handle, const uint32_t *entity_ids, uint32_t count) {
+    if (!handle || !entity_ids || count == 0u) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+
+    uint32_t removed = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        auto it = sc.entity_hud_id_to_slot.find(entity_ids[i]);
+        if (it == sc.entity_hud_id_to_slot.end()) continue;
+        const uint32_t slot = it->second;
+        sc.entity_hud_id_to_slot.erase(it);
+        if (slot < sc.entity_hud_cpu.size()) {
+            const uint32_t prev_flags = sc.entity_hud_cpu[slot].flags;
+            if ((prev_flags & TR_RHI_ENTITY_HUD_ACTIVE) != 0u && sc.entity_hud_active_count > 0u) {
+                --sc.entity_hud_active_count;
+            }
+            if ((prev_flags & TR_RHI_ENTITY_HUD_ACTIVE) != 0u &&
+                (prev_flags & TR_RHI_ENTITY_HUD_SHOW_GROUND_AO) != 0u &&
+                sc.entity_hud_ao_count > 0u) {
+                --sc.entity_hud_ao_count;
+            }
+            sc.entity_hud_cpu[slot] = {};
+            sc.entity_hud_ul.mark_dirty(slot);
+            sc.entity_hud_free_slots.push_back(slot);
+            ++removed;
+        }
+    }
+    // Trim trailing inactive slots from high_water to keep GPU instanced draw tight
+    while (sc.entity_hud_high_water > 0u &&
+           (sc.entity_hud_cpu[sc.entity_hud_high_water - 1u].flags & TR_RHI_ENTITY_HUD_ACTIVE) == 0u) {
+        --sc.entity_hud_high_water;
+    }
+    if (sc.entity_hud_high_water == 0u) {
+        sc.entity_hud_free_slots.clear();
+    }
+    return removed;
+}
+
+uint32_t tr_rhi_clear_entity_hud(uint64_t handle) {
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    if (sc.entity_hud_high_water > 0u) {
+        const size_t n = std::min<size_t>(sc.entity_hud_high_water, sc.entity_hud_cpu.size());
+        std::memset(sc.entity_hud_cpu.data(), 0, n * sizeof(TrRhiEntityHudState));
+    }
+    sc.entity_hud_id_to_slot.clear();
+    sc.entity_hud_free_slots.clear();
+    sc.entity_hud_ul.clear();
+    sc.entity_hud_high_water = 0u;
+    sc.entity_hud_active_count = 0u;
+    sc.entity_hud_ao_count = 0u;
+    sc.phase16_stats.entity_hud_active = 0u;
+    sc.phase16_stats.entity_hud_active_count = 0u;
+    sc.phase16_stats.entity_hud_high_water = 0u;
+    sc.phase16_stats.entity_hud_draw_calls = 0u;
+    sc.phase16_stats.ground_ao_draw_calls = 0u;
+    return 1u;
+}
+
+uint32_t tr_rhi_set_entity_hud_safe_rects(
+    uint64_t handle,
+    float top_left_x,
+    float top_left_y,
+    float bot_right_x,
+    float bot_right_y,
+    float cur_time_sec)
+{
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+    sc.entity_hud_safe_tl_x    = top_left_x;
+    sc.entity_hud_safe_tl_y    = top_left_y;
+    sc.entity_hud_safe_br_x    = bot_right_x;
+    sc.entity_hud_safe_br_y    = bot_right_y;
+    sc.entity_hud_cur_time_sec = cur_time_sec;
+    return 1u;
+}
+
+// ============================================================================
+// Phase 17: Real Native Frame Generation & HUD-Less / UI Split C-ABI
+// ============================================================================
+
+uint32_t tr_rhi_configure_phase17(uint64_t handle, const TrRhiPhase17Config *cfg) {
+    if (!handle || !cfg) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) return 0u;
+    auto &sc = *ctx->scene;
+
+    TrRhiPhase17Config next = *cfg;
+    if (next.fg_mode > TR_RHI_FG_XESS_FG) next.fg_mode = TR_RHI_FG_OFF;
+    if (next.fg_multiplier != 0u) {
+        next.fg_multiplier = std::clamp<uint32_t>(next.fg_multiplier, 2u, 4u);
+    }
+    next.hudless_ui_split    = next.hudless_ui_split ? 1u : 0u;
+    next.allow_async_fg      = next.allow_async_fg ? 1u : 0u;
+    next.auto_hwnd_swapchain = next.auto_hwnd_swapchain ? 1u : 0u;
+    next.allow_tearing       = next.allow_tearing ? 1u : 0u;
+
+    const bool mode_changed = (next.fg_mode != sc.phase17_cfg.fg_mode);
+    const bool mult_changed = (next.fg_multiplier != sc.phase17_cfg.fg_multiplier);
+    sc.phase17_cfg = next;
+    sc.nextgen_cfg.frame_gen_mode = next.fg_mode;
+
+    if (mode_changed || mult_changed) {
+        const uint32_t active_up = threert_rhi::select_active_upscaler(*ctx, sc.temporal_cfg.upscaler_mode);
+        threert_rhi::configure_upscaler_backend(
+            *ctx, active_up, sc.temporal_cfg.quality_mode,
+            sc.render_w, sc.render_h, sc.display_w, sc.display_h);
+    }
+
+    // If currently on an HWND swapchain and the desired FG proxy backend changed, seamlessly rebuild the HWND swapchain proxy.
+    if (ctx->surface_mode == TR_RHI_SURFACE_HWND && ctx->attached_hwnd_u64 != 0ull &&
+        ctx->surface_w > 0u && ctx->surface_h > 0u) {
+        const uint32_t want_fg = threert_rhi::fg_resolve_desired_backend(*ctx);
+        if (want_fg != ctx->fg_proxy_kind) {
+            tr_rhi_set_surface_mode(handle, TR_RHI_SURFACE_HWND, ctx->surface_vsync);
+        }
+    }
+
+    threert_rhi::upscaler_sync_nextgen_stats(*ctx);
+    threert_rhi::fg_sync_phase17_stats(*ctx);
+    return 1u;
+}
+
+uint32_t tr_rhi_phase17_stats(uint64_t handle, TrRhiPhase17Stats *stats_out) {
+    if (!handle || !stats_out) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene) {
+        *stats_out = {};
+        return 0u;
+    }
+    threert_rhi::fg_sync_phase17_stats(*ctx);
+    *stats_out = ctx->scene->phase17_stats;
+    return 1u;
+}
+
+uint32_t tr_rhi_copy_fg_surface_rgba8(
+    uint64_t handle,
+    uint32_t which_surface,
+    uint8_t *rgba_out,
+    size_t rgba_len)
+{
+    if (!handle || !rgba_out) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene || !ctx->device) return 0u;
+    auto &sc = *ctx->scene;
+    nvrhi::ITexture *src_tex = (which_surface == 1u) ? sc.fg_ui_tex.Get() : sc.fg_hudless_tex.Get();
+    if (!src_tex || sc.fg_tex_w == 0u || sc.fg_tex_h == 0u) return 0u;
+
+    const uint32_t w = sc.fg_tex_w;
+    const uint32_t h = sc.fg_tex_h;
+    const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    if (rgba_len < need) return 0u;
+
+    nvrhi::TextureDesc sd;
+    sd.width = w;
+    sd.height = h;
+    sd.format = sc.fg_tex_fmt;
+    sd.debugName = "Phase17_FgReadbackStaging";
+    nvrhi::StagingTextureHandle staging = ctx->device->createStagingTexture(sd, nvrhi::CpuAccessMode::Read);
+    if (!staging) return 0u;
+
+    threert_rhi::flush_upload_batch(*ctx);
+    ctx->device->waitForIdle();
+    auto *cmd = sc.upload_cmd.Get();
+    cmd->open();
+    nvrhi::TextureSlice sl;
+    sl.width = w;
+    sl.height = h;
+    cmd->copyTexture(staging, sl, src_tex, sl);
+    cmd->close();
+    ctx->device->executeCommandList(cmd);
+    ctx->device->waitForIdle();
+
+    size_t row_pitch = 0u;
+    void *mapped = ctx->device->mapStagingTexture(staging, sl, nvrhi::CpuAccessMode::Read, &row_pitch);
+    if (!mapped) return 0u;
+
+    const auto *src_bytes = static_cast<const uint8_t *>(mapped);
+    if (sc.fg_tex_fmt == nvrhi::Format::RGBA8_UNORM || sc.fg_tex_fmt == nvrhi::Format::SRGBA8_UNORM) {
+        const size_t dst_row = static_cast<size_t>(w) * 4u;
+        for (uint32_t y = 0u; y < h; ++y) {
+            std::memcpy(rgba_out + static_cast<size_t>(y) * dst_row, src_bytes + static_cast<size_t>(y) * row_pitch, dst_row);
+        }
+    } else if (sc.fg_tex_fmt == nvrhi::Format::BGRA8_UNORM || sc.fg_tex_fmt == nvrhi::Format::SBGRA8_UNORM) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *srow = src_bytes + static_cast<size_t>(y) * row_pitch;
+            uint8_t *drow = rgba_out + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+            for (uint32_t x = 0u; x < w; ++x) {
+                drow[x * 4u + 0u] = srow[x * 4u + 2u];
+                drow[x * 4u + 1u] = srow[x * 4u + 1u];
+                drow[x * 4u + 2u] = srow[x * 4u + 0u];
+                drow[x * 4u + 3u] = srow[x * 4u + 3u];
+            }
+        }
+    } else if (sc.fg_tex_fmt == nvrhi::Format::R10G10B10A2_UNORM) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            const auto *srow = reinterpret_cast<const uint32_t *>(src_bytes + static_cast<size_t>(y) * row_pitch);
+            uint8_t *drow = rgba_out + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+            for (uint32_t x = 0u; x < w; ++x) {
+                const uint32_t p = srow[x];
+                drow[x * 4u + 0u] = static_cast<uint8_t>(((p >>  0u) & 0x3FFu) >> 2u);
+                drow[x * 4u + 1u] = static_cast<uint8_t>(((p >> 10u) & 0x3FFu) >> 2u);
+                drow[x * 4u + 2u] = static_cast<uint8_t>(((p >> 20u) & 0x3FFu) >> 2u);
+                drow[x * 4u + 3u] = static_cast<uint8_t>(((p >> 30u) & 0x3u) * 85u);
+            }
+        }
+    } else {
+        ctx->device->unmapStagingTexture(staging);
+        return 0u;
+    }
+
+    ctx->device->unmapStagingTexture(staging);
     return 1u;
 }
 

@@ -349,7 +349,9 @@ void cs_rt_trace(uint3 dtid : SV_DispatchThreadID) {
     bool is_reset_all   = (rtp.rt_aux.y != 0u) || (scene.temporal_meta.w != 0u);
     bool cb_trace_px    = !phase11_cb_all || is_reset_all || (((dtid.x ^ dtid.y ^ rtp.rt_flags.w) & 1u) == 0u);
     float rt_shadow = 1.0;
-    if ((rtp.rt_flags.x & 2u) != 0u && dot(N, sun_dir) > 0.01) {
+    // Phase 25: Skip Land RT soft-shadow trace past 320u where 16K VSM already resolves distant shadows cleanly!
+    bool rt_shadow_in_range = !is_land_rt || (lin_z <= 320.0);
+    if ((rtp.rt_flags.x & 2u) != 0u && rt_shadow_in_range && dot(N, sun_dir) > 0.01) {
         if (!is_water_px && !cb_trace_px) {
             rt_shadow = -1.0;
         } else {
@@ -364,7 +366,7 @@ void cs_rt_trace(uint3 dtid : SV_DispatchThreadID) {
             sr.Origin    = world_pos + N * bias;
             sr.Direction = s_dir;
             sr.TMin      = 0.02;
-            sr.TMax      = max(rtp.rt_tuning.z, 120.0);
+            sr.TMax      = is_land_rt ? min(max(rtp.rt_tuning.z, 120.0), 220.0) : max(rtp.rt_tuning.z, 120.0);
             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
             sq.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, sr);
             sq.Proceed();
@@ -444,12 +446,16 @@ void cs_rt_trace(uint3 dtid : SV_DispatchThreadID) {
         }
         rt_gi = float4(safe_hdr3(refr_col, 16.0), 1.0);
     } else {
-        // Phase 11.3: Matte dielectric cutoff (matches cs_rt_composite smoothstep(0.06, 0.22)) + 2x1 checkerboard half-res RT reflections
+        // Phase 11.3 + Phase 25: Tight Land matte dielectric cutoff (zero wasted RT rays on dirt/grass/rock while
+        // preserving full RT reflections on water, rain puddles, glass, shields, polished plastoid & metallic hulls!)
         bool phase11_cb = (rtp.rt_flags.x & 256u) != 0u;
-        bool want_refl_ray = (rtp.rt_flags.x & 1u) != 0u && (
+        float eff_r_cut = is_land_rt ? min(rtp.rt_tuning.y, 0.48) : min(rtp.rt_tuning.y, 0.54);
+        float eff_m_min = is_land_rt ? 0.22 : 0.18;
+        float eff_d_cut = is_land_rt ? 0.26 : 0.26;
+        bool want_refl_ray = (rtp.rt_flags.x & 1u) != 0u && (!is_land_rt || lin_z <= 360.0) && (
             phase11_cb
-                ? ((metallic >= 0.12 && rough <= rtp.rt_tuning.y) || (rough <= 0.28))
-                : (rough <= rtp.rt_tuning.y || metallic >= 0.18)
+                ? ((metallic >= eff_m_min && rough <= eff_r_cut) || (rough <= eff_d_cut))
+                : (rough <= eff_r_cut || metallic >= 0.22)
         );
         bool is_reset_frame = (rtp.rt_aux.y != 0u) || (scene.temporal_meta.w != 0u);
         bool cb_trace_now = !phase11_cb || is_reset_frame || (((dtid.x ^ dtid.y ^ rtp.rt_flags.w) & 1u) == 0u);
@@ -466,7 +472,7 @@ void cs_rt_trace(uint3 dtid : SV_DispatchThreadID) {
                 rr.Origin    = world_pos + N * (bias * 1.15);
                 rr.Direction = R;
                 rr.TMin      = 0.03;
-                rr.TMax      = max(rtp.rt_tuning.z, 60.0);
+                rr.TMax      = is_land_rt ? min(max(rtp.rt_tuning.z, 60.0), 200.0) : min(max(rtp.rt_tuning.z, 60.0), 680.0);
                 RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                 rq.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, rr);
                 rq.Proceed();

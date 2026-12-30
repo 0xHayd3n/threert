@@ -169,7 +169,14 @@ void as_meshlet_cull(uint3 group_id : SV_GroupID, uint gtid : SV_GroupIndex) {
     }
 
     bool use_cluster_lod = ((scene.feature_flags & 16777216u) != 0u) && (scene.phase6_lod_hdr.x > 0.01);
-    float lod_thresh_px = max(scene.phase6_lod_hdr.x, 0.1);
+    bool is_space_lod = ((scene.feature_flags & 32u) != 0u) || ((scene.feature_flags & 256u) != 0u);
+    // Phase 13.2 + Phase 25: Adaptive screen-space error budget under massive swarms (>1,024 instances)
+    // AND distance-aware orbital cluster LOD (keeps close-up ships <320u 100% LOD0 crisp while collapsing
+    // distant mid/far hulls & asteroids onto seamless locked-border coarse clusters!).
+    float swarm_lod_boost = (scene.total_instances > 1024u)
+        ? (1.0 + saturate((float(scene.total_instances) - 1024.0) / 3072.0) * 2.4)
+        : 1.0;
+    float base_lod_thresh_px = max(scene.phase6_lod_hdr.x, 0.1) * swarm_lod_boost;
 
     uint ml_local = group_id.y * 32u + gtid;
     if (ml_local < cm.meshlet_count) {
@@ -187,8 +194,13 @@ void as_meshlet_cull(uint3 group_id : SV_GroupID, uint gtid : SV_GroupIndex) {
 
         bool visible = true;
 
-        // 0. Phase 6.1: Continuous Screen-Space Error Cluster LOD DAG Cut
+        // 0. Phase 6.1 + Phase 25: Continuous Screen-Space Error Cluster LOD DAG Cut
         if (use_cluster_lod) {
+            float lod_thresh_px = base_lod_thresh_px;
+            if (is_space_lod) {
+                float inst_dist = length(inst.m3.xyz - scene.cam_pos.xyz);
+                lod_thresh_px *= lerp(1.0, 2.85, smoothstep(320.0, 1450.0, inst_dist));
+            }
             float err_self = proj_cluster_error_px(ml.cluster_error, ml.group_center, ml.group_radius, model, scale);
             float err_parent = proj_cluster_error_px(ml.parent_error, ml.parent_center, ml.parent_radius, model, scale);
             if (!(err_self <= lod_thresh_px && err_parent > lod_thresh_px)) {

@@ -111,14 +111,17 @@ SkyPsOut fs_sky(SkyOut inp) {
             : float3(0.14, 0.30, 0.62);
         float neb_gain = (scene.atmo_mie_clouds.w > 0.01) ? scene.atmo_mie_clouds.w : 0.75;
 
-        // Tilted galactic plane + organic multi-octave fBM clouds & dark dust rifts
+        // Tilted galactic plane + seam-free 3D directional fBM clouds & dark dust rifts (zero atan2 seam!)
         float gal_y = d.y * 0.86 + d.x * 0.38 - d.z * 0.33;
         float band = exp(-abs(gal_y) * 3.8);
         float narrow_band = exp(-abs(gal_y) * 9.5);
-        float2 sky_p = float2(atan2(d.z, d.x) * 1.45, gal_y * 4.2);
-        float n1 = fbm2_cloud(sky_p * 1.35 + float2(1.7, -0.9));
-        float n2 = fbm2_cloud(sky_p * 3.10 + float2(n1 * 1.6, -n1 * 1.2));
-        float dust_rift = smoothstep(0.42, 0.76, fbm2_cloud(sky_p * 4.8 + float2(-2.3, 4.1)));
+        float3 sd0 = d * 2.65 + float3(1.7, -0.9, 2.3);
+        float n1 = vnoise3(sd0) * 0.52 + vnoise3(sd0 * 2.08 + float3(3.1, -2.4, 1.9)) * 0.31 + vnoise3(sd0 * 4.25 + float3(-1.8, 4.7, -3.2)) * 0.17;
+        float3 sd1 = d * 5.40 + float3(n1 * 1.45, -n1 * 1.15, n1 * 0.95);
+        float n2 = vnoise3(sd1) * 0.56 + vnoise3(sd1 * 2.12 + float3(-2.7, 1.8, 3.5)) * 0.29 + vnoise3(sd1 * 4.35 + float3(4.1, -3.3, 1.2)) * 0.15;
+        float3 sd2 = d * 8.20 + float3(-2.3, 4.1, -1.7);
+        float dr_n = vnoise3(sd2) * 0.58 + vnoise3(sd2 * 2.15 + float3(2.9, -1.4, 3.8)) * 0.42;
+        float dust_rift = smoothstep(0.42, 0.76, dr_n);
         float milky_mask = band * (0.45 + 0.55 * n1) * (1.0 - dust_rift * 0.62 * narrow_band);
 
         float3 deep_vac = float3(0.0004, 0.0007, 0.0018);
@@ -247,9 +250,10 @@ SkyPsOut fs_sky(SkyOut inp) {
             float3 venus_belt  = float3(0.42, 0.18, 0.44) * (pow(anti_mu, 2.0) * exp(-abs(h - 0.13) * 10.5) * 0.26 * twilight);
             float3 sky_air = air + sunset_band + venus_belt;
 
-            // Curved spherical cloud-shell projection (zero horizon compression or banding)
+            // Curved spherical cloud-shell projection (C1-smooth through horizon, zero kink or banding)
             float sh_r = 48.0;
-            float sh_dist = sqrt(sh_r * sh_r * h * h + 2.0 * sh_r + 1.0) - sh_r * h;
+            float h_cl = h + 0.008 * exp(-abs(dir.y) * 26.0);
+            float sh_dist = sqrt(sh_r * sh_r * h_cl * h_cl + 2.0 * sh_r + 1.0) - sh_r * h_cl;
             float2 sphere_uv = float2(dir.x, -dir.z) * (sh_dist * 0.205);
             float wind_stretch = 1.0 + min(max(scene.wx_optics.y, 1.0) - 1.0, 2.2) * 0.28;
             float2 flow = scene.wx_sky_flow.xy;
@@ -258,7 +262,7 @@ SkyPsOut fs_sky(SkyOut inp) {
             float3 morph = scene.wx_formation.xyz;
             float deck = scene.wx_formation.w;
             float cover = clamp(max(scene.wx_horizon.w, cov * 0.65) + 0.24 * deck + 0.08 * morph.y, 0.0, 0.94);
-            float horizon_vis = smoothstep(-0.06, 0.055, dir.y);
+            float horizon_vis = smoothstep(-0.025, 0.075, dir.y);
 
             // 5-slice volumetric cloud slab raymarch with self-shadowing storm bellies & silver linings
             float cloud_trans = 1.0;
@@ -388,9 +392,17 @@ SkyPsOut fs_sky(SkyOut inp) {
                     accents += m_tint * (m_ph * m_cr * (0.42 + 0.52 * star_vis) * m_vis);
                 }
             }
-            if (scene.wx_sky_flow.w > 0.01) {
-                float band = abs(dot(dir, normalize(float3(0.46, 0.81, 0.36))) - 0.17);
-                accents += float3(0.32, 0.28, 0.24) * (scene.wx_sky_flow.w * smoothstep(0.012, 0.019, band) * (1.0 - smoothstep(0.038, 0.052, band)) * smoothstep(0.0, 0.13, h) * (1.0 - cloud));
+            if (scene.wx_sky_flow.w > 0.01 && dir.y > 0.14) {
+                // Multi-band astronomical planetary ring arc — fades out cleanly into horizon haze so low sky stays spotless!
+                float ring_s = dot(dir, normalize(float3(0.46, 0.81, 0.36))) - 0.17;
+                float band = abs(ring_s);
+                float ring_env = smoothstep(0.056, 0.032, band) * smoothstep(0.010, 0.022, band);
+                float rf = saturate((band - 0.010) / 0.046);
+                float ringlets = 0.48 + 0.34 * sin(rf * 34.0 + 0.6) + 0.18 * cos(rf * 74.0 - 1.1);
+                float cassini = 1.0 - smoothstep(0.44, 0.50, rf) * (1.0 - smoothstep(0.56, 0.62, rf)) * 0.92;
+                float ring_vis = ring_env * ringlets * cassini * smoothstep(0.14, 0.40, h) * (1.0 - cloud * 0.94) * (1.0 - dust * 0.88);
+                float3 ring_col = lerp(float3(0.24, 0.22, 0.20), float3(0.34, 0.29, 0.24) * sun_tint, 0.45 + 0.40 * pow(mu, 2.0));
+                accents += ring_col * (scene.wx_sky_flow.w * ring_vis * 0.68);
             }
             float low = (1.0 - smoothstep(0.015, 0.28, h)) * smoothstep(-0.10, 0.025, dir.y);
             float shafts = scene.wx_phenomena.x * low * smoothstep(0.38, 0.74, body_n) * (0.22 + 0.46 * fine_n);
@@ -515,7 +527,7 @@ SkyPsOut fs_sky(SkyOut inp) {
                     float3 eye_c = lerp(float3(0.12, 1.25, 0.88), lerp(float3(1.22, 0.96, 0.32), float3(0.68, 0.36, 1.22), smoothstep(0.10, 0.22, max(arc1, arc2))), smoothstep(0.02, 0.11, max(arc1, arc2)));
                     accents += eye_c * (eye_s * eye_w * 1.75);
                 } else if (raw_aur > 1.5) {
-                    // Sith Force Vortex
+                    // Crimson Energy Vortex
                     float f_s = saturate((raw_aur - 1.5) * 2.0);
                     float f_m = f_s * max(curt1, curt2) * stria * smoothstep(0.02, 0.14, h);
                     float3 f_c = lerp(float3(0.98, 0.14, 0.34), float3(0.72, 0.16, 0.96), smoothstep(0.02, 0.18, max(arc1, arc2)));

@@ -60,7 +60,7 @@ float3 ycocg_to_rgb(float3 ycc) {
     return max(float3(r, g, b), float3(0.0, 0.0, 0.0));
 }
 
-// Karis reversible luminance compression so bright HDR sparks / blaster bolts never corrupt temporal weights.
+// Karis reversible luminance compression so bright HDR sparks / energy bolts never corrupt temporal weights.
 float3 hdr_compress(float3 c) {
     float lum = max(c.r, max(c.g, c.b));
     return c / (1.0 + lum);

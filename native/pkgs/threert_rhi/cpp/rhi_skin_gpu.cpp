@@ -1,8 +1,6 @@
-// Phase 12.2: GPU Compute Matrix-Palette Skinning (`cs_skin_pose`)
-// 100% game-agnostic skeletal rig, animation clip, and compute pose evaluation pipeline.
-// Evaluates keyframe interpolation, 2-clip cross-fade blending, bone hierarchy traversal,
-// and inverse-bind multiplication on GPU, writing directly into `sc.skin_mats_buf` &
-// `sc.prev_skin_mats_buf` for downstream rendering, VSM shadows, and DXR RT skinning.
+// Phase 12.2 + Phase 21.1: GPU Compute Matrix-Palette Skinning & Analytic Two-Bone IK (`cs_skin_pose`)
+// 100% game-agnostic skeletal rig, animation clip, analytic 2-bone leg IK, and compute
+// pose evaluation pipeline writing directly into `sc.skin_mats_buf` & `sc.prev_skin_mats_buf`.
 
 #include "rhi_internal.h"
 
@@ -39,9 +37,16 @@ struct GpuSkinPoseCB {
     uint32_t eval_count;
     uint32_t rig_count;
     uint32_t clip_count;
-    uint32_t pad0;
+    uint32_t ik_flags;
+    float    crater_bounds[4];
 };
-static_assert(sizeof(GpuSkinPoseCB) == 16u, "GpuSkinPoseCB ABI size mismatch");
+static_assert(sizeof(GpuSkinPoseCB) == 32u, "GpuSkinPoseCB ABI size mismatch");
+
+struct GpuSlotIkRange {
+    uint32_t offset;
+    uint32_t count;
+};
+static_assert(sizeof(GpuSlotIkRange) == 8u, "GpuSlotIkRange ABI size mismatch");
 
 constexpr uint32_t kInitialRigBonesCap  = 4096u;
 constexpr uint32_t kInitialBoneMapsCap  = 4096u;
@@ -76,6 +81,10 @@ struct GpuSkinState {
     nvrhi::BufferHandle clip_headers_buf;
     nvrhi::BufferHandle keyframes_buf;
     nvrhi::BufferHandle eval_reqs_buf;
+    nvrhi::BufferHandle ik_chains_buf;
+    nvrhi::BufferHandle slot_ik_range_buf;
+    nvrhi::TextureHandle fallback_crater_tex;
+    nvrhi::ITexture    *bound_crater_tex = nullptr;
 
     uint32_t rig_bones_cap  = 0u;
     uint32_t bone_maps_cap  = 0u;
@@ -87,6 +96,13 @@ struct GpuSkinState {
     std::vector<GpuSkinClipHeader>   cpu_clip_headers;
     std::vector<TrRhiSkinKeyframe>   cpu_keyframes;
     std::vector<TrRhiGpuSkinEvalReq> pending_evals;
+
+    // Phase 21.1: Bucketed per-slot analytic 2-bone IK chains
+    std::vector<TrRhiSkinIkChain>    packed_ik_chains;
+    std::vector<GpuSlotIkRange>      slot_ik_ranges;
+    bool ik_chains_dirty  = true;
+    uint32_t ik_chain_cnt = 0u;
+    uint32_t ik_slot_cnt  = 0u;
 
     bool rig_bones_dirty    = false;
     bool rig_headers_dirty  = false;
@@ -110,9 +126,14 @@ static bool rebuild_gpu_skin_binding_set(RhiContext &ctx, GpuSkinState &gs) {
     auto &sc = *ctx.scene;
     if (!sc.skin_mats_buf || !sc.prev_skin_mats_buf) return false;
     if (!gs.cb_params || !gs.rig_bones_buf || !gs.rig_headers_buf || !gs.bone_maps_buf ||
-        !gs.clip_headers_buf || !gs.keyframes_buf || !gs.eval_reqs_buf) {
+        !gs.clip_headers_buf || !gs.keyframes_buf || !gs.eval_reqs_buf ||
+        !gs.ik_chains_buf || !gs.slot_ik_range_buf) {
         return false;
     }
+    nvrhi::ITexture *crater_tex = get_phase7_crater_tex(sc);
+    if (!crater_tex) crater_tex = gs.fallback_crater_tex.Get();
+    if (!crater_tex || !sc.pbr_clamp_sampler) return false;
+
     nvrhi::BindingSetDesc bd;
     bd.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, gs.cb_params));
     bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, gs.rig_bones_buf));
@@ -121,9 +142,14 @@ static bool rebuild_gpu_skin_binding_set(RhiContext &ctx, GpuSkinState &gs) {
     bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, gs.clip_headers_buf));
     bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, gs.keyframes_buf));
     bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, gs.eval_reqs_buf));
+    bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, gs.ik_chains_buf));
+    bd.addItem(nvrhi::BindingSetItem::Texture_SRV(7, crater_tex));
+    bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, gs.slot_ik_range_buf));
+    bd.addItem(nvrhi::BindingSetItem::Sampler(0, sc.pbr_clamp_sampler));
     bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, sc.skin_mats_buf));
     bd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, sc.prev_skin_mats_buf));
     gs.bs_skin_pose = ctx.device->createBindingSet(bd, gs.bl_skin_pose);
+    gs.bound_crater_tex = crater_tex;
     gs.bs_dirty = (gs.bs_skin_pose == nullptr);
     return gs.bs_skin_pose != nullptr;
 }
@@ -148,6 +174,10 @@ bool init_gpu_skin_system(RhiContext &ctx) {
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(4));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(7));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8));
+    ld.addItem(nvrhi::BindingLayoutItem::Sampler(0));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1));
     gs->bl_skin_pose = ctx.device->createBindingLayout(ld);
@@ -170,24 +200,39 @@ bool init_gpu_skin_system(RhiContext &ctx) {
     gs->rig_bones_cap  = kInitialRigBonesCap;
     gs->bone_maps_cap  = kInitialBoneMapsCap;
     gs->keyframes_cap  = kInitialKeyframesCap;
-    gs->rig_bones_buf    = create_skin_sb(ctx.device, gs->rig_bones_cap, sizeof(TrRhiSkinRigBone), "GpuSkinRigBonesSB");
-    gs->rig_headers_buf  = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_RIGS, sizeof(GpuSkinRigHeader), "GpuSkinRigHeadersSB");
-    gs->bone_maps_buf    = create_skin_sb(ctx.device, gs->bone_maps_cap, sizeof(uint32_t), "GpuSkinBoneMapsSB");
-    gs->clip_headers_buf = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_CLIPS, sizeof(GpuSkinClipHeader), "GpuSkinClipHeadersSB");
-    gs->keyframes_buf    = create_skin_sb(ctx.device, gs->keyframes_cap, sizeof(TrRhiSkinKeyframe), "GpuSkinKeyframesSB");
-    gs->eval_reqs_buf    = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_SLOTS, sizeof(TrRhiGpuSkinEvalReq), "GpuSkinEvalReqsSB");
+    gs->rig_bones_buf     = create_skin_sb(ctx.device, gs->rig_bones_cap, sizeof(TrRhiSkinRigBone), "GpuSkinRigBonesSB");
+    gs->rig_headers_buf   = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_RIGS, sizeof(GpuSkinRigHeader), "GpuSkinRigHeadersSB");
+    gs->bone_maps_buf     = create_skin_sb(ctx.device, gs->bone_maps_cap, sizeof(uint32_t), "GpuSkinBoneMapsSB");
+    gs->clip_headers_buf  = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_CLIPS, sizeof(GpuSkinClipHeader), "GpuSkinClipHeadersSB");
+    gs->keyframes_buf     = create_skin_sb(ctx.device, gs->keyframes_cap, sizeof(TrRhiSkinKeyframe), "GpuSkinKeyframesSB");
+    gs->eval_reqs_buf     = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_SLOTS, sizeof(TrRhiGpuSkinEvalReq), "GpuSkinEvalReqsSB");
+    gs->ik_chains_buf     = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_IK_CHAINS, sizeof(TrRhiSkinIkChain), "GpuSkinIkChainsSB");
+    gs->slot_ik_range_buf = create_skin_sb(ctx.device, TR_RHI_MAX_SKIN_SLOTS, sizeof(GpuSlotIkRange), "GpuSkinSlotIkRangeSB");
+    {
+        nvrhi::TextureDesc td;
+        td.width = 1u;
+        td.height = 1u;
+        td.format = nvrhi::Format::RGBA16_FLOAT;
+        td.initialState = nvrhi::ResourceStates::ShaderResource;
+        td.keepInitialState = true;
+        td.debugName = "GpuSkinFallbackCraterTex";
+        gs->fallback_crater_tex = ctx.device->createTexture(td);
+    }
 
     if (!gs->cb_params || !gs->rig_bones_buf || !gs->rig_headers_buf || !gs->bone_maps_buf ||
-        !gs->clip_headers_buf || !gs->keyframes_buf || !gs->eval_reqs_buf) {
+        !gs->clip_headers_buf || !gs->keyframes_buf || !gs->eval_reqs_buf ||
+        !gs->ik_chains_buf || !gs->slot_ik_range_buf || !gs->fallback_crater_tex) {
         return false;
     }
 
     gs->cpu_rig_headers.assign(TR_RHI_MAX_SKIN_RIGS, GpuSkinRigHeader{});
     gs->cpu_clip_headers.assign(TR_RHI_MAX_SKIN_CLIPS, GpuSkinClipHeader{});
+    gs->slot_ik_ranges.assign(TR_RHI_MAX_SKIN_SLOTS, GpuSlotIkRange{ 0u, 0u });
     gs->cpu_rig_bones.reserve(kInitialRigBonesCap);
     gs->cpu_bone_maps.reserve(kInitialBoneMapsCap);
     gs->cpu_keyframes.reserve(kInitialKeyframesCap);
     gs->pending_evals.reserve(TR_RHI_MAX_SKIN_SLOTS);
+    gs->packed_ik_chains.reserve(256u);
 
     if (!rebuild_gpu_skin_binding_set(ctx, *gs)) return false;
 
@@ -221,12 +266,13 @@ void encode_gpu_skin_pose_pass(RhiContext &ctx, nvrhi::ICommandList *cmd) {
         sc.phase12_stats.gpu_skin_active = 0u;
         sc.phase12_stats.gpu_skin_slots_evaluated = 0u;
         sc.phase12_stats.gpu_skin_pass_us = 0u;
+        sc.phase21_stats.gpu_ik_active = 0u;
+        sc.phase21_stats.gpu_ik_pass_us = 0u;
         return;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    // Grow persistent GPU structured buffers if needed before writing dirty asset tables
     auto ensure_cap = [&](nvrhi::BufferHandle &buf, uint32_t &cap, size_t need, uint32_t stride, const char *name, bool &dirty) {
         if (need <= cap) return true;
         uint32_t next_cap = std::max<uint32_t>(cap * 2u, static_cast<uint32_t>(need + 256u));
@@ -242,6 +288,10 @@ void encode_gpu_skin_pose_pass(RhiContext &ctx, nvrhi::ICommandList *cmd) {
     if (!ensure_cap(gs.rig_bones_buf, gs.rig_bones_cap, gs.cpu_rig_bones.size(), sizeof(TrRhiSkinRigBone), "GpuSkinRigBonesSB", gs.rig_bones_dirty)) return;
     if (!ensure_cap(gs.bone_maps_buf, gs.bone_maps_cap, gs.cpu_bone_maps.size(), sizeof(uint32_t), "GpuSkinBoneMapsSB", gs.bone_maps_dirty)) return;
     if (!ensure_cap(gs.keyframes_buf, gs.keyframes_cap, gs.cpu_keyframes.size(), sizeof(TrRhiSkinKeyframe), "GpuSkinKeyframesSB", gs.keyframes_dirty)) return;
+
+    nvrhi::ITexture *want_crater = get_phase7_crater_tex(sc);
+    if (!want_crater) want_crater = gs.fallback_crater_tex.Get();
+    if (want_crater != gs.bound_crater_tex) gs.bs_dirty = true;
 
     if (gs.bs_dirty || !gs.bs_skin_pose) {
         if (!rebuild_gpu_skin_binding_set(ctx, gs)) return;
@@ -267,12 +317,33 @@ void encode_gpu_skin_pose_pass(RhiContext &ctx, nvrhi::ICommandList *cmd) {
         cmd->writeBuffer(gs.keyframes_buf, gs.cpu_keyframes.data(), gs.cpu_keyframes.size() * sizeof(TrRhiSkinKeyframe));
         gs.keyframes_dirty = false;
     }
+    if (gs.ik_chains_dirty) {
+        if (!gs.packed_ik_chains.empty()) {
+            cmd->writeBuffer(
+                gs.ik_chains_buf,
+                gs.packed_ik_chains.data(),
+                gs.packed_ik_chains.size() * sizeof(TrRhiSkinIkChain));
+        }
+        cmd->writeBuffer(
+            gs.slot_ik_range_buf,
+            gs.slot_ik_ranges.data(),
+            gs.slot_ik_ranges.size() * sizeof(GpuSlotIkRange));
+        gs.ik_chains_dirty = false;
+    }
+
+    const bool ik_enabled = (sc.phase21_cfg.gpu_ik_enabled != 0u) && (gs.ik_chain_cnt > 0u);
+    const bool crater_ok = ik_enabled && (sc.phase21_cfg.gpu_ik_crater_sample != 0u) &&
+        sc.crater_map_configured && (sc.phase7_cfg.crater_map_enabled != 0u) && (sc.crater_world_span > 1.0f);
 
     GpuSkinPoseCB cb = {};
     cb.eval_count = n_evals;
     cb.rig_count  = TR_RHI_MAX_SKIN_RIGS;
     cb.clip_count = TR_RHI_MAX_SKIN_CLIPS;
-    cb.pad0       = 0u;
+    cb.ik_flags   = (ik_enabled ? 1u : 0u) | (crater_ok ? 2u : 0u);
+    cb.crater_bounds[0] = sc.crater_world_min_x;
+    cb.crater_bounds[1] = sc.crater_world_min_z;
+    cb.crater_bounds[2] = (sc.crater_world_span > 1.0f) ? (1.0f / sc.crater_world_span) : 0.0f;
+    cb.crater_bounds[3] = crater_ok ? std::clamp(sc.phase7_cfg.crater_depth_scale, 0.0f, 4.0f) : 0.0f;
     cmd->writeBuffer(gs.cb_params, &cb, sizeof(cb));
     cmd->writeBuffer(gs.eval_reqs_buf, gs.pending_evals.data(), static_cast<size_t>(n_evals) * sizeof(TrRhiGpuSkinEvalReq));
 
@@ -292,6 +363,11 @@ void encode_gpu_skin_pose_pass(RhiContext &ctx, nvrhi::ICommandList *cmd) {
     sc.phase12_stats.gpu_skin_slots_evaluated = n_evals;
     sc.phase12_stats.gpu_skin_pass_us = elapsed_us;
     sc.phase12_stats.gpu_skin_total_evals += n_evals;
+
+    sc.phase21_stats.gpu_ik_active = ik_enabled ? 1u : 0u;
+    sc.phase21_stats.gpu_ik_chains_submitted = gs.ik_chain_cnt;
+    sc.phase21_stats.gpu_ik_slots_solved = ik_enabled ? gs.ik_slot_cnt : 0u;
+    sc.phase21_stats.gpu_ik_pass_us = ik_enabled ? elapsed_us : 0u;
 }
 
 } // namespace threert_rhi
@@ -316,7 +392,6 @@ uint32_t tr_rhi_register_skin_rig(
     auto &hdr = gs.cpu_rig_headers[rig_id];
     const bool was_registered = (hdr.bone_count > 0u);
 
-    // Append or reuse in-place if same/smaller bone_count
     uint32_t bone_off = 0u;
     if (was_registered && bone_count <= hdr.bone_count &&
         static_cast<size_t>(hdr.bone_offset) + bone_count <= gs.cpu_rig_bones.size())
@@ -388,7 +463,6 @@ uint32_t tr_rhi_register_skin_clip(
         key_off = hdr.key_offset;
         std::memcpy(gs.cpu_keyframes.data() + key_off, keyframes, expected * sizeof(TrRhiSkinKeyframe));
     } else {
-        // Hard guard against unbounded VRAM growth (max 16M keyframes = 512 MiB)
         if (gs.cpu_keyframes.size() + expected > 8388608u) return 0u;
         key_off = static_cast<uint32_t>(gs.cpu_keyframes.size());
         gs.cpu_keyframes.insert(gs.cpu_keyframes.end(), keyframes, keyframes + expected);
@@ -433,7 +507,7 @@ uint32_t tr_rhi_set_gpu_skin_evals(
         seen_eval[word] |= bit;
         TrRhiGpuSkinEvalReq copy = r;
         if (!sc.skin_slot_seen[r.skin_slot]) {
-            copy.flags |= 1u; // reset_prev on first frame seen so TAAU motion vectors start clean
+            copy.flags |= 1u;
             sc.skin_slot_seen[r.skin_slot] = true;
         }
         const uint16_t nb = static_cast<uint16_t>(
@@ -443,7 +517,6 @@ uint32_t tr_rhi_set_gpu_skin_evals(
         if (nb > sc.skin_slot_bone_count[r.skin_slot]) {
             sc.skin_slot_bone_count[r.skin_slot] = nb;
         }
-        // Prevent any stale CPU dirty bit from clobbering a GPU-evaluated skin slot
         sc.skin_slot_dirty_curr[word] &= ~bit;
         sc.skin_slot_dirty_prev[word] &= ~bit;
         sc.skin_slot_updated_frame[word] &= ~bit;
@@ -451,6 +524,74 @@ uint32_t tr_rhi_set_gpu_skin_evals(
         threert_rhi::rt_mark_skin_slot_dirty(*ctx, r.skin_slot);
         gs.pending_evals.push_back(copy);
     }
+    return 1u;
+}
+
+uint32_t tr_rhi_set_gpu_skin_ik_chains(
+    uint64_t handle,
+    const TrRhiSkinIkChain *chains,
+    uint32_t count)
+{
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (!ctx->scene || !ctx->scene->gpu_skin) return 0u;
+    auto &gs = *ctx->scene->gpu_skin;
+
+    gs.packed_ik_chains.clear();
+    std::fill(gs.slot_ik_ranges.begin(), gs.slot_ik_ranges.end(), threert_rhi::GpuSlotIkRange{ 0u, 0u });
+    gs.ik_chain_cnt = 0u;
+    gs.ik_slot_cnt = 0u;
+    gs.ik_chains_dirty = true;
+
+    if (!chains || count == 0u) {
+        ctx->scene->phase21_stats.gpu_ik_chains_submitted = 0u;
+        ctx->scene->phase21_stats.gpu_ik_slots_solved = 0u;
+        ctx->scene->phase21_stats.gpu_ik_active = 0u;
+        return 1u;
+    }
+
+    const uint32_t n = std::min<uint32_t>(count, TR_RHI_MAX_SKIN_IK_CHAINS);
+    gs.packed_ik_chains.reserve(n);
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto &c = chains[i];
+        if (c.skin_slot >= TR_RHI_MAX_SKIN_SLOTS) continue;
+        if ((c.flags & TR_RHI_SKIN_IK_FLAG_ACTIVE) == 0u || c.weight <= 0.001f) continue;
+        gs.packed_ik_chains.push_back(c);
+    }
+
+    if (gs.packed_ik_chains.empty()) {
+        ctx->scene->phase21_stats.gpu_ik_chains_submitted = 0u;
+        ctx->scene->phase21_stats.gpu_ik_slots_solved = 0u;
+        ctx->scene->phase21_stats.gpu_ik_active = 0u;
+        return 1u;
+    }
+
+    // Group contiguous chains by skin_slot so `cs_skin_pose` resolves per-slot chains in O(1)
+    std::stable_sort(
+        gs.packed_ik_chains.begin(),
+        gs.packed_ik_chains.end(),
+        [](const TrRhiSkinIkChain &a, const TrRhiSkinIkChain &b) {
+            return a.skin_slot < b.skin_slot;
+        });
+
+    uint32_t idx = 0u;
+    const uint32_t total = static_cast<uint32_t>(gs.packed_ik_chains.size());
+    uint32_t unique_slots = 0u;
+    while (idx < total) {
+        const uint32_t slot = gs.packed_ik_chains[idx].skin_slot;
+        const uint32_t start = idx;
+        while (idx < total && gs.packed_ik_chains[idx].skin_slot == slot) {
+            ++idx;
+        }
+        const uint32_t cnt = std::min<uint32_t>(idx - start, 16u);
+        gs.slot_ik_ranges[slot] = { start, cnt };
+        ++unique_slots;
+    }
+
+    gs.ik_chain_cnt = total;
+    gs.ik_slot_cnt = unique_slots;
+    ctx->scene->phase21_stats.gpu_ik_chains_submitted = total;
+    ctx->scene->phase21_stats.gpu_ik_slots_solved = unique_slots;
     return 1u;
 }
 
@@ -465,6 +606,11 @@ uint32_t tr_rhi_clear_gpu_skin_assets(uint64_t handle) {
     std::fill(gs.cpu_rig_headers.begin(), gs.cpu_rig_headers.end(), threert_rhi::GpuSkinRigHeader{});
     std::fill(gs.cpu_clip_headers.begin(), gs.cpu_clip_headers.end(), threert_rhi::GpuSkinClipHeader{});
     gs.pending_evals.clear();
+    gs.packed_ik_chains.clear();
+    std::fill(gs.slot_ik_ranges.begin(), gs.slot_ik_ranges.end(), threert_rhi::GpuSlotIkRange{ 0u, 0u });
+    gs.ik_chain_cnt = 0u;
+    gs.ik_slot_cnt = 0u;
+    gs.ik_chains_dirty = true;
     std::memset(ctx->scene->skin_slot_seen, 0, sizeof(ctx->scene->skin_slot_seen));
     gs.rigs_registered = 0u;
     gs.clips_registered = 0u;
@@ -477,6 +623,10 @@ uint32_t tr_rhi_clear_gpu_skin_assets(uint64_t handle) {
     ctx->scene->phase12_stats.gpu_skin_clips_registered = 0u;
     ctx->scene->phase12_stats.gpu_skin_slots_evaluated = 0u;
     ctx->scene->phase12_stats.gpu_skin_pass_us = 0u;
+    ctx->scene->phase21_stats.gpu_ik_active = 0u;
+    ctx->scene->phase21_stats.gpu_ik_chains_submitted = 0u;
+    ctx->scene->phase21_stats.gpu_ik_slots_solved = 0u;
+    ctx->scene->phase21_stats.gpu_ik_pass_us = 0u;
     return 1u;
 }
 

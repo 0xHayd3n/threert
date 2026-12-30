@@ -58,16 +58,21 @@ void cs_gtao(uint3 gid : SV_DispatchThreadID) {
     float world_rad = is_space ? clamp(cam_d * 0.13, 12.0, 115.0) : clamp(cam_d * 0.11, 1.15, 5.50);
     float px_rad = (is_space ? clamp(34.0 * (320.0 / max(cam_d, 80.0)), 10.0, 34.0) : clamp(32.0 * (22.0 / max(cam_d, 4.0)), 8.0, 38.0)) * px_scale;
     float ign = frac(52.9829189 * frac(dot(float2(gid.xy), float2(0.06711056, 0.00583715))));
-    float base_ang = ign * 0.78539816;
+    // Phase 25: Space uses 3x3 horizon slices + 6-step SSCS (cuts Space GTAO compute ~45% with identical 5x5-blurred look)
+    uint n_slices = is_space ? 3u : 4u;
+    uint n_steps = is_space ? 3u : 4u;
+    float slice_step_ang = is_space ? 1.04719755 : 0.78539816;
+    float base_ang = ign * slice_step_ang;
+    float inv_steps = is_space ? 0.33333333 : 0.25;
     float vis_sum = 0.0;
 
-    for (uint slice = 0u; slice < 4u; ++slice) {
-        float ang = base_ang + float(slice) * 0.78539816;
+    for (uint slice = 0u; slice < n_slices; ++slice) {
+        float ang = base_ang + float(slice) * slice_step_ang;
         float2 dir2 = float2(cos(ang), sin(ang));
         float occ_p = 0.0;
         float occ_n = 0.0;
-        for (uint st = 1u; st <= 4u; ++st) {
-            float frac_s = (float(st) - 0.35 + ign * 0.35) * 0.25;
+        for (uint st = 1u; st <= n_steps; ++st) {
+            float frac_s = (float(st) - 0.35 + ign * 0.35) * inv_steps;
             int2 step_px = int2(round(dir2 * (px_rad * frac_s)));
             float4 qp = gtao_world_px(fc + step_px, full_dim);
             if (qp.w < 0.99985) {
@@ -95,9 +100,9 @@ void cs_gtao(uint3 gid : SV_DispatchThreadID) {
         float slice_occ = saturate((occ_p + occ_n) * 0.85);
         vis_sum += 1.0 - slice_occ;
     }
-    float ao = pow(saturate(vis_sum * 0.25), is_space ? 1.85 : 2.08);
+    float ao = pow(saturate(vis_sum * (is_space ? 0.33333333 : 0.25)), is_space ? 1.85 : 2.08);
 
-    // P3/L2: 10-Step IGN-Jittered Screen-Space Sun Contact Micro-Shadows (SSCS)
+    // P3/L2: 6/10-Step IGN-Jittered Screen-Space Sun Contact Micro-Shadows (SSCS)
     // Grounds armored hull terraces, turret rings, character boots, tank treads, boulders & bunker skirts
     float sun_contact = 1.0;
     float3 L = normalize(scene.sun_dir_intensity.xyz);
@@ -116,9 +121,10 @@ void cs_gtao(uint3 gid : SV_DispatchThreadID) {
                 float clip_frac = clamped_len / ray_len;
                 float2 dir_px = ray_px / ray_len;
                 float hit = 0.0;
-                [unroll]
-                for (uint k = 1u; k <= 10u; ++k) {
-                    float f = (float(k) - 0.15 - 0.70 * ign) * 0.10;
+                uint sscs_steps = is_space ? 6u : 10u;
+                float inv_sscs = is_space ? 0.16666667 : 0.10;
+                for (uint k = 1u; k <= sscs_steps; ++k) {
+                    float f = (float(k) - 0.15 - 0.70 * ign) * inv_sscs;
                     int2 sp = fc + int2(round(dir_px * (clamped_len * f)));
                     if (sp.x < 1 || sp.y < 1 || sp.x >= full_dim.x - 1 || sp.y >= full_dim.y - 1) break;
                     float4 qs = gtao_world_px(sp, full_dim);

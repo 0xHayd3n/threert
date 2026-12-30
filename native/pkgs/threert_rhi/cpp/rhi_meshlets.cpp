@@ -249,8 +249,8 @@ void build_cluster_lod_dag_cpu(
     out_lod0_count = static_cast<uint32_t>(cur_level.size());
     if (cur_level.empty()) return;
 
-    // Build up to 3 coarser DAG levels (LOD1..LOD3) for meshes with >= 4 clusters using spatial Morton grouping + locked borders
-    constexpr uint32_t kMaxDagLevels = 4u;
+    // Build up to 4 coarser DAG levels (LOD1..LOD4) for meshes with >= 4 clusters using spatial Morton grouping + locked borders
+    constexpr uint32_t kMaxDagLevels = 5u;
     constexpr size_t   kGroupSize    = 8u;
     std::vector<int32_t> global_to_local;
     if (cur_level.size() >= 4u) {
@@ -556,13 +556,22 @@ bool ensure_mega_capacity(RhiContext &ctx, GrowableMegaBuffer &mb, uint32_t need
     if (!new_buf) return false;
 
     if (mb.buf && mb.count > 0u) {
+        ScopedHitch _h(&ctx.scene->hitch, kHitchMeshUpload);
         auto &cmd = ctx.scene->upload_cmd;
         cmd->open();
         cmd->copyBuffer(new_buf, 0u, mb.buf, 0u, static_cast<uint64_t>(mb.count) * mb.stride);
         cmd->close();
         ctx.device->executeCommandList(cmd);
-        ctx.device->waitForIdle();
-        ctx.device->runGarbageCollection();
+        if (ctx.frame_fence) {
+            DeferredReleaseEntry dre;
+            dre.fence_value = next_retire_fence(ctx);
+            dre.buf = std::move(mb.buf);
+            ctx.scene->deferred_release.enqueue(std::move(dre));
+            ++ctx.scene->deferred_release.wait_for_idle_avoided;
+        } else {
+            ctx.device->waitForIdle();
+            ctx.device->runGarbageCollection();
+        }
     }
 
     mb.buf = new_buf;
@@ -892,6 +901,7 @@ uint32_t upload_mesh_mega_impl(
     ms.skin_slot = skin_slot;
     ms.bound_radius = radius;
     ms.loaded = true;
+    ++sc.mesh_meta_epoch;
     rt_mark_mesh_blas_dirty(ctx, slot);
     return 1u;
 }
@@ -947,6 +957,7 @@ bool init_mega_mesh_system(RhiContext &ctx) {
     sc.lod_dag_meshes = 0u;
     sc.lod_dag_total_clusters = 0u;
     sc.meshlet_bs_dirty = true;
+    ++sc.mesh_meta_epoch;
     return true;
 }
 
@@ -1114,6 +1125,26 @@ void reset_mega_meshes(RhiContext &ctx) {
         ms.mat.base_color[2] = 1.0f;
         ms.mat.base_color[3] = 0.0f;
     }
+    ++sc.mesh_meta_epoch;
+    sc.cached_meta_epoch = 0ull;
+    sc.cached_mdi_epoch = 0ull;
+    sc.cached_vbuf_mdi_epoch = 0ull;
+    sc.cached_vbuf_mdi_entry_count = 0u;
+    sc.cached_alpha_lists_valid = false;
+    sc.cached_alpha_blend_meshes.clear();
+    sc.cached_alpha_add_meshes.clear();
+    sc.cached_fwd_opaque_valid = false;
+    sc.cached_fwd_opaque_meshes.clear();
+    sc.cached_merged_valid = false;
+    sc.cached_merged_n_meshes = 0u;
+    sc.cached_upscale_cb_valid = false;
+    sc.bloom_cbs_cached = false;
+    sc.cached_lp_valid = false;
+    sc.cached_cull_cb_valid = false;
+    sc.free_frame_ready = false;
+    sc.pose_snap_active = false;
+    sc.pose_snap_count = 0u;
+    upscaler_invalidate_caches(ctx);
     reset_phase5_rt_meshes(ctx);
 }
 

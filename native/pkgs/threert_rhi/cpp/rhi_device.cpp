@@ -11,10 +11,12 @@
 #include "g_phase0_cs_spv.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_set>
 
 namespace threert_rhi {
@@ -57,7 +59,7 @@ struct D3D12PsoCacheState {
         uint64_t payload_fnv1a;
     };
 
-    std::mutex mu;
+    std::shared_mutex mu;
     std::wstring cache_file_w;
     uint32_t vendor_id = 0u;
     uint32_t device_id = 0u;
@@ -70,8 +72,8 @@ struct D3D12PsoCacheState {
     ComPtr<ID3D12PipelineLibrary1> lib1;
     std::unordered_set<uint64_t> known_keys;
 
-    uint32_t hits = 0u;
-    uint32_t misses = 0u;
+    std::atomic<uint32_t> hits{ 0u };
+    std::atomic<uint32_t> misses{ 0u };
     uint32_t disk_kb = 0u;
     bool active = false;
     bool dirty = false;
@@ -170,7 +172,7 @@ struct D3D12PsoCacheState {
     }
 
     bool flush_to_disk() {
-        std::lock_guard<std::mutex> lk(mu);
+        std::unique_lock<std::shared_mutex> lk(mu);
         if (!active || !lib1 || !dirty || cache_file_w.empty()) return false;
         const size_t ser_sz = lib1->GetSerializedSize();
         if (ser_sz == 0u || ser_sz > (256u * 1024u * 1024u)) return false;
@@ -225,61 +227,61 @@ struct D3D12PsoCacheState {
     static bool cb_try_load_gfx(void *ud, uint64_t key, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12PipelineState **out) {
         auto *self = static_cast<D3D12PsoCacheState *>(ud);
         if (!self || !desc || !out) return false;
-        std::lock_guard<std::mutex> lk(self->mu);
+        std::shared_lock<std::shared_mutex> lk(self->mu);
         if (!self->active || !self->lib1 || self->known_keys.find(key) == self->known_keys.end()) {
-            ++self->misses;
+            self->misses.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         wchar_t name[24];
         format_key_name(key, name);
         if (SUCCEEDED(self->lib1->LoadGraphicsPipeline(name, desc, IID_PPV_ARGS(out))) && *out) {
-            ++self->hits;
+            self->hits.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
-        ++self->misses;
+        self->misses.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
 
     static bool cb_try_load_cs(void *ud, uint64_t key, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, ID3D12PipelineState **out) {
         auto *self = static_cast<D3D12PsoCacheState *>(ud);
         if (!self || !desc || !out) return false;
-        std::lock_guard<std::mutex> lk(self->mu);
+        std::shared_lock<std::shared_mutex> lk(self->mu);
         if (!self->active || !self->lib1 || self->known_keys.find(key) == self->known_keys.end()) {
-            ++self->misses;
+            self->misses.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         wchar_t name[24];
         format_key_name(key, name);
         if (SUCCEEDED(self->lib1->LoadComputePipeline(name, desc, IID_PPV_ARGS(out))) && *out) {
-            ++self->hits;
+            self->hits.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
-        ++self->misses;
+        self->misses.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
 
     static bool cb_try_load_stream(void *ud, uint64_t key, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, ID3D12PipelineState **out) {
         auto *self = static_cast<D3D12PsoCacheState *>(ud);
         if (!self || !desc || !out) return false;
-        std::lock_guard<std::mutex> lk(self->mu);
+        std::shared_lock<std::shared_mutex> lk(self->mu);
         if (!self->active || !self->lib1 || self->known_keys.find(key) == self->known_keys.end()) {
-            ++self->misses;
+            self->misses.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         wchar_t name[24];
         format_key_name(key, name);
         if (SUCCEEDED(self->lib1->LoadPipeline(name, desc, IID_PPV_ARGS(out))) && *out) {
-            ++self->hits;
+            self->hits.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
-        ++self->misses;
+        self->misses.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
 
     static void cb_store_pso(void *ud, uint64_t key, ID3D12PipelineState *pso) {
         auto *self = static_cast<D3D12PsoCacheState *>(ud);
         if (!self || !pso) return;
-        std::lock_guard<std::mutex> lk(self->mu);
+        std::unique_lock<std::shared_mutex> lk(self->mu);
         if (!self->active || !self->lib1) return;
         if (self->known_keys.find(key) != self->known_keys.end()) return;
         wchar_t name[24];
@@ -324,10 +326,10 @@ static std::wstring resolve_pso_cache_dir_w() {
 void query_pso_cache_stats(const RhiContext &ctx, uint32_t &active, uint32_t &hits, uint32_t &misses, uint32_t &cache_kb) {
     active = 0u; hits = 0u; misses = 0u; cache_kb = 0u;
     if (!ctx.pso_cache) return;
-    std::lock_guard<std::mutex> lk(ctx.pso_cache->mu);
+    std::shared_lock<std::shared_mutex> lk(ctx.pso_cache->mu);
     active   = ctx.pso_cache->active ? 1u : 0u;
-    hits     = ctx.pso_cache->hits;
-    misses   = ctx.pso_cache->misses;
+    hits     = ctx.pso_cache->hits.load(std::memory_order_relaxed);
+    misses   = ctx.pso_cache->misses.load(std::memory_order_relaxed);
     cache_kb = ctx.pso_cache->disk_kb;
 }
 
@@ -535,6 +537,7 @@ void flush_graphics_queue(RhiContext &ctx) {
 }
 
 void release_surface_resources(RhiContext &ctx) {
+    fg_before_surface_release(ctx);
     if (ctx.device) {
         ctx.device->waitForIdle();
     }
@@ -565,10 +568,12 @@ void detach_surface_internal(RhiContext &ctx) {
     ctx.dcomp_target.Reset();
     ctx.dcomp_device.Reset();
     ctx.swapchain.Reset();
+    fg_destroy_swapchain_proxy(ctx);
     ctx.surface_mode = TR_RHI_SURFACE_NONE;
     ctx.surface_w = 0u;
     ctx.surface_h = 0u;
     ctx.swapchain_dxgi_fmt = DXGI_FORMAT_UNKNOWN;
+    ctx.swapchain_occluded = false;
     ctx.caps.surface_mode = TR_RHI_SURFACE_NONE;
 }
 
@@ -953,6 +958,13 @@ uint64_t tr_rhi_create(uint32_t width, uint32_t height, uint32_t enable_validati
         return 0u;
     }
 
+    if (ctx->d3d_device) {
+        if (SUCCEEDED(ctx->d3d_device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ctx->frame_fence)))) {
+            ctx->frame_fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            ctx->frame_fence_value = 0ull;
+        }
+    }
+
     return reinterpret_cast<uint64_t>(ctx.release());
 }
 
@@ -992,10 +1004,18 @@ void tr_rhi_destroy(uint64_t handle) {
     auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
     threert_rhi::flush_pso_cache_internal(*ctx);
     threert_rhi::shutdown_meshlet_cache_writer();
+    if (ctx->caps.backend_id != TR_RHI_BACKEND_VULKAN) {
+        // Tear down HWND/DComp swapchains & Frame Generation proxies BEFORE unloading upscaler/FG DLLs!
+        threert_rhi::detach_surface_internal(*ctx);
+    }
+    threert_rhi::shutdown_gpu_flora_system(*ctx);
+    threert_rhi::shutdown_terrain_vt_system(*ctx);
     threert_rhi::shutdown_phase6_clouds(*ctx);
     threert_rhi::shutdown_gpu_skin_system(*ctx);
     threert_rhi::shutdown_gpu_vfx_system(*ctx);
     threert_rhi::shutdown_upscaler_system(*ctx);
+    threert_rhi::shutdown_bc7_encoder(*ctx);
+    threert_rhi::shutdown_sdf_generator(*ctx);
     threert_rhi::shutdown_stream_queue(*ctx);
     threert_rhi::shutdown_phase5_rt(*ctx);
     threert_rhi::shutdown_galaxy_renderer(*ctx);
@@ -1005,10 +1025,15 @@ void tr_rhi_destroy(uint64_t handle) {
         delete ctx;
         return;
     }
-    threert_rhi::detach_surface_internal(*ctx);
     if (ctx->device) {
         ctx->device->waitForIdle();
     }
+    threert_rhi::flush_all_deferred_and_pools(*ctx);
+    if (ctx->frame_fence_event) {
+        CloseHandle(ctx->frame_fence_event);
+        ctx->frame_fence_event = nullptr;
+    }
+    ctx->frame_fence.Reset();
     ctx->scene.reset();
     delete ctx;
 }
@@ -1122,13 +1147,22 @@ uint32_t tr_rhi_attach_hwnd(
     scd.Scaling = DXGI_SCALING_STRETCH;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    scd.Flags = ctx->caps.tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    const bool allow_tear = ctx->caps.tearing_supported && (!ctx->scene || ctx->scene->phase17_cfg.allow_tearing != 0u);
+    scd.Flags = allow_tear ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 
-    threert_rhi::ComPtr<IDXGISwapChain1> sc1;
     HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_u64));
-    HRESULT hr = ctx->dxgi_factory->CreateSwapChainForHwnd(ctx->graphics_queue.Get(), hwnd, &scd, nullptr, nullptr, &sc1);
-    if (FAILED(hr) || !sc1 || FAILED(sc1.As(&ctx->swapchain))) {
-        return 0u;
+    const uint32_t want_fg = threert_rhi::fg_resolve_desired_backend(*ctx);
+    bool created_fg_proxy = false;
+    if (want_fg != 0u) {
+        created_fg_proxy = threert_rhi::fg_create_hwnd_swapchain(*ctx, hwnd, scd, want_fg);
+    }
+    if (!created_fg_proxy) {
+        threert_rhi::ComPtr<IDXGISwapChain1> sc1;
+        HRESULT hr = ctx->dxgi_factory->CreateSwapChainForHwnd(ctx->graphics_queue.Get(), hwnd, &scd, nullptr, nullptr, &sc1);
+        if (FAILED(hr) || !sc1 || FAILED(sc1.As(&ctx->swapchain))) {
+            return 0u;
+        }
+        ctx->fg_proxy_kind = TR_RHI_FG_PROXY_RAW;
     }
     ctx->dxgi_factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
@@ -1156,6 +1190,7 @@ uint32_t tr_rhi_attach_hwnd(
         return 0u;
     }
     threert_rhi::refresh_display_hdr_caps(*ctx);
+    threert_rhi::fg_sync_phase17_stats(*ctx);
     return 1u;
 }
 
@@ -1279,9 +1314,11 @@ uint32_t tr_rhi_resize_surface(uint64_t handle, uint32_t width, uint32_t height,
     }
     if (!ctx->swapchain) return 0u;
 
+    threert_rhi::fg_before_swapchain_resize(*ctx);
     threert_rhi::release_surface_resources(*ctx);
 
-    UINT flags = (ctx->surface_mode == TR_RHI_SURFACE_HWND && ctx->caps.tearing_supported)
+    const bool allow_tear = ctx->caps.tearing_supported && (!ctx->scene || ctx->scene->phase17_cfg.allow_tearing != 0u);
+    UINT flags = (ctx->surface_mode == TR_RHI_SURFACE_HWND && allow_tear)
         ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
         : 0u;
     HRESULT hr = ctx->swapchain->ResizeBuffers(threert_rhi::kSwapchainBuffers, width, height, ctx->swapchain_dxgi_fmt, flags);
@@ -1291,10 +1328,44 @@ uint32_t tr_rhi_resize_surface(uint64_t handle, uint32_t width, uint32_t height,
     ctx->surface_h = height;
     ctx->surface_vsync = vsync;
     if (!threert_rhi::wrap_swapchain_backbuffers(*ctx)) return 0u;
+    threert_rhi::fg_after_swapchain_resize(*ctx);
     if (ctx->dcomp_device) {
         ctx->dcomp_device->Commit();
     }
     return 1u;
+}
+
+uint32_t tr_rhi_set_surface_mode(uint64_t handle, uint32_t surface_mode, uint32_t vsync) {
+    if (!handle) return 0u;
+    auto *ctx = reinterpret_cast<threert_rhi::RhiContext *>(handle);
+    if (ctx->caps.backend_id == TR_RHI_BACKEND_VULKAN) {
+        ctx->surface_vsync = vsync;
+        return 1u;
+    }
+    if (!ctx->attached_hwnd_u64 || ctx->surface_w == 0u || ctx->surface_h == 0u) {
+        return 0u;
+    }
+    const uint32_t want_mode = (surface_mode == TR_RHI_SURFACE_HWND) ? TR_RHI_SURFACE_HWND : TR_RHI_SURFACE_DCOMP;
+    const uint32_t want_fg = (want_mode == TR_RHI_SURFACE_HWND) ? threert_rhi::fg_resolve_desired_backend(*ctx) : 0u;
+    if (ctx->surface_mode == want_mode && ctx->fg_proxy_kind == want_fg) {
+        ctx->surface_vsync = vsync;
+        threert_rhi::fg_sync_phase17_stats(*ctx);
+        return 1u;
+    }
+    const uint64_t hwnd_u64 = ctx->attached_hwnd_u64;
+    const uint32_t w        = ctx->surface_w;
+    const uint32_t h        = ctx->surface_h;
+    const uint32_t hdr      = ctx->surface_hdr_mode;
+    const BOOL topmost      = ctx->dcomp_topmost ? TRUE : FALSE;
+
+    if (want_mode == TR_RHI_SURFACE_HWND) {
+        return tr_rhi_attach_hwnd(handle, hwnd_u64, w, h, hdr, vsync);
+    }
+    const uint32_t ok = attach_dcomp_hwnd_impl(handle, hwnd_u64, w, h, hdr, topmost);
+    if (ok) {
+        threert_rhi::fg_sync_phase17_stats(*ctx);
+    }
+    return ok;
 }
 
 void tr_rhi_detach_surface(uint64_t handle) {
@@ -1343,6 +1414,9 @@ uint32_t tr_rhi_set_surface_hdr_mode(uint64_t handle, uint32_t hdr_mode, uint32_
     }
 
     auto try_switch = [&](uint32_t want_mode) -> bool {
+        if (ctx->surface_mode == TR_RHI_SURFACE_HWND && ctx->attached_hwnd_u64) {
+            return tr_rhi_attach_hwnd(handle, ctx->attached_hwnd_u64, ctx->surface_w, ctx->surface_h, want_mode, ctx->surface_vsync) != 0u;
+        }
         DXGI_FORMAT dxgi_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         nvrhi::Format nvrhi_fmt = nvrhi::Format::RGBA8_UNORM;
         DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;

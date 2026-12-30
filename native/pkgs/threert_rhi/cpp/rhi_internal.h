@@ -1,6 +1,9 @@
 #pragma once
 
 #include "rhi_api.h"
+#include "rhi_hitch.h"
+#include "rhi_placed_heap.h"
+#include "rhi_update_list.h"
 
 #include <nvrhi/d3d12.h>
 #include <nvrhi/utils.h>
@@ -88,8 +91,12 @@ struct alignas(16) GpuSceneParamsV2 {
     // Phase 7 GPU Terrain Crater Displacement & Deferred Battle-Scar Decal Ring (+32B -> 944B total)
     float crater_map_bounds[4];    // x = world_min_x, y = world_min_z, z = inv_world_span, w = active_depth_scale (0=off)
     float phase7_scars[4];         // x = active_scar_count, y = scar_heat_scale, z = crater_tex_res, w = flags
+    // Phase 23 GPU Virtual Terrain Clipmap & True Refractive Water (+48B -> 992B total)
+    float phase23_vt_near[4];      // x = min_x, y = min_z, z = inv_span, w = active (0/1)
+    float phase23_vt_far[4];       // x = min_x, y = min_z, z = inv_span, w = active (0/1)
+    float phase23_water[4];        // x = refract_active (0/1), y = inv_render_w, z = inv_render_h, w = skirt_blend_enabled
 };
-static_assert(sizeof(GpuSceneParamsV2) == 944u, "GpuSceneParamsV2 size mismatch");
+static_assert(sizeof(GpuSceneParamsV2) == 992u, "GpuSceneParamsV2 size mismatch");
 
 struct alignas(16) GpuUpscaleParams {
     uint32_t render_w;
@@ -190,6 +197,16 @@ struct GalaxyDeleter {
 struct VulkanRuntimeState;
 struct VulkanRuntimeDeleter {
     void operator()(VulkanRuntimeState *p) const;
+};
+
+struct Bc7EncoderState;
+struct Bc7EncoderDeleter {
+    void operator()(Bc7EncoderState *p) const;
+};
+
+struct SdfGenState;
+struct SdfGenDeleter {
+    void operator()(SdfGenState *p) const;
 };
 
 struct PrevModelEntry {
@@ -367,6 +384,16 @@ struct GpuSkinDeleter {
     void operator()(GpuSkinState *p) const;
 };
 
+struct TerrainVtState;
+struct TerrainVtDeleter {
+    void operator()(TerrainVtState *p) const;
+};
+
+struct GpuFloraState;
+struct GpuFloraDeleter {
+    void operator()(GpuFloraState *p) const;
+};
+
 struct RetainedDynamicEntity {
     uint64_t      entity_id = 0ull;
     uint32_t      mesh_slot = 0u;
@@ -394,14 +421,14 @@ struct alignas(16) GpuDrawMeta {
 };
 static_assert(sizeof(GpuDrawMeta) == 80u, "GpuDrawMeta size mismatch");
 
-// Phase 2: Small 128-byte Cull CB (frustum planes + Hi-Z params) paired with unbounded StructuredBuffer<GpuCullMeshMeta>
+// Phase 2 + 16: Small 128-byte Cull CB (frustum planes + Hi-Z + strategic icon cutoff) paired with StructuredBuffer<GpuCullMeshMeta>
 struct alignas(16) GpuCullUniforms {
     float planes[6][4];
     float hiz_params[4]; // x=hiz_w, y=hiz_h, z=hiz_mips, w=use_hiz (0/1)
     uint32_t max_meshes;
-    uint32_t pass_index; // 0 = pass1 (prev Hi-Z), 1 = pass2 (current Hi-Z re-test)
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t pass_static;            // bit0 = pass_index (0/1), bits[1..31] = static_instance_count
+    float    icon_cutoff_px;         // Phase 16: >0 culls small dynamic 3D entities below px diameter
+    float    icon_cutoff_max_radius; // Phase 16: max world bound_radius eligible for icon cutoff
 };
 static_assert(sizeof(GpuCullUniforms) == 128u, "GpuCullUniforms size mismatch");
 
@@ -526,6 +553,10 @@ struct MeshSlot {
 
 struct BindlessTexEntry {
     nvrhi::TextureHandle texture;
+#ifdef _WIN32
+    ComPtr<ID3D12Resource> d3d_owned_res;
+#endif
+    PlacedTexAlloc placed_alloc;
     uint32_t format_id = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
@@ -561,6 +592,10 @@ struct GrowableMegaBuffer {
     const char *debug_name = "MegaBuf";
 };
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 struct SceneState {
     SceneState();
     ~SceneState();
@@ -764,6 +799,7 @@ struct SceneState {
     nvrhi::BufferHandle line_verts_buf;
     nvrhi::BufferHandle overlay_verts_buf;
     nvrhi::BufferHandle ui_prims_buf;
+    nvrhi::BufferHandle host_ui_prims_buf;
     nvrhi::BufferHandle draw_meta_buf;
     nvrhi::BufferHandle auto_exp_hist_buf;
     nvrhi::BufferHandle auto_exp_buf;
@@ -804,6 +840,8 @@ struct SceneState {
     nvrhi::ShaderHandle fs_vfx;
     nvrhi::ShaderHandle vs_alpha;
     nvrhi::ShaderHandle fs_alpha;
+    nvrhi::ShaderHandle vs_alpha_inst;
+    nvrhi::ShaderHandle fs_alpha_inst;
     nvrhi::ShaderHandle vs_line;
     nvrhi::ShaderHandle fs_line;
     nvrhi::ShaderHandle cs_gtao;
@@ -831,6 +869,7 @@ struct SceneState {
     nvrhi::BindingLayoutHandle bl_meshlet_geom;
     nvrhi::BindingLayoutHandle bl_vfx;
     nvrhi::BindingLayoutHandle bl_alpha;
+    nvrhi::BindingLayoutHandle bl_alpha_inst;
     nvrhi::BindingLayoutHandle bl_gtao;
     nvrhi::BindingLayoutHandle bl_gtao_blur;
     nvrhi::BindingLayoutHandle bl_bloom;
@@ -851,10 +890,19 @@ struct SceneState {
     nvrhi::BindingSetHandle bs_shadow[TR_RHI_CSM_CASCADES];
     nvrhi::BindingSetHandle bs_scene;
     nvrhi::BindingSetHandle bs_scene_pass2;
+    nvrhi::BindingSetHandle bs_flora_draw;
+    nvrhi::TextureHandle    water_refract_hdr_tex;
+    nvrhi::TextureHandle    water_refract_depth_tex;
+    TrRhiPhase23Config      phase23_cfg = { 1u, 1u, 1u, 1u, { 0u, 0u, 0u, 0u } };
+    TrRhiPhase23Stats       phase23_stats = {};
+    uint32_t                bindless_stream_commit_seq = 0u;
+    std::unique_ptr<TerrainVtState, TerrainVtDeleter> terrain_vt;
+    std::unique_ptr<GpuFloraState, GpuFloraDeleter>   gpu_flora;
     nvrhi::BindingSetHandle bs_meshlet_geom;
     nvrhi::BindingSetHandle bs_vfx;
     nvrhi::BindingSetHandle bs_alpha;
     nvrhi::BindingSetHandle bs_static_alpha;
+    nvrhi::BindingSetHandle bs_alpha_inst;
     nvrhi::BindingSetHandle bs_gtao;
     nvrhi::BindingSetHandle bs_gtao_async;
     nvrhi::BindingSetHandle bs_gtao_blur;
@@ -870,6 +918,7 @@ struct SceneState {
     nvrhi::BindingSetHandle bs_post_upscaled;
     nvrhi::BindingSetHandle bs_overlay;
     nvrhi::BindingSetHandle bs_ui_vector;
+    nvrhi::BindingSetHandle bs_host_ui_vector;
 
     // Pipelines
     nvrhi::ComputePipelineHandle pso_cull;
@@ -900,6 +949,8 @@ struct SceneState {
     nvrhi::GraphicsPipelineHandle pso_vfx;
     nvrhi::GraphicsPipelineHandle pso_alpha_blend;
     nvrhi::GraphicsPipelineHandle pso_alpha_add;
+    nvrhi::GraphicsPipelineHandle pso_alpha_inst_blend;
+    nvrhi::GraphicsPipelineHandle pso_alpha_inst_add;
     nvrhi::GraphicsPipelineHandle pso_lines;
     nvrhi::GraphicsPipelineHandle pso_post_ldr;
     nvrhi::GraphicsPipelineHandle pso_post_surface;
@@ -1004,6 +1055,11 @@ struct SceneState {
     uint32_t ui_prim_count = 0u;
     uint32_t ui_glyph_prim_count = 0u;
     bool     staged_ui_prims_dirty = false;
+    // Phase 15: Host-owned analytic vector overlay & scale telemetry
+    std::vector<TrRhiUiPrim> staged_host_ui_prims;
+    uint32_t host_ui_prim_count = 0u;
+    bool     staged_host_ui_prims_dirty = false;
+    TrRhiPhase15Stats phase15_stats = {};
     std::unordered_map<uint32_t, MeshCpuCacheEntry> mesh_cpu_cache;
     size_t mesh_cpu_cache_bytes = 0u;
 
@@ -1035,13 +1091,15 @@ struct SceneState {
     // 4 V-Buffer PSO buckets (rigid, rigid_alpha, pbr_ext, pbr_ext_alpha) + 4 Forward Meshlet PSO buckets
     static constexpr uint32_t kMdiMaxBuckets = 4u;
     static constexpr uint32_t kMdiSlotStride = TR_RHI_MAX_MESHES;
-    nvrhi::BufferHandle          mdi_bucket_entries_buf;   // TR_RHI_MAX_MESHES x { uint mesh_id, uint bucket_idx }
+    nvrhi::BufferHandle          mdi_bucket_entries_buf;   // TR_RHI_MAX_MESHES x { uint mesh_id, uint bucket_idx } (Forward / Pass 2)
+    nvrhi::BufferHandle          mdi_vbuf_entries_buf;     // Phase 14.2: Dedicated V-Buffer MDI entries buffer (zero cache thrash!)
     nvrhi::BufferHandle          mdi_meshlet_args_buf;     // (kMdiMaxBuckets * TR_RHI_MAX_MESHES) x 16B GpuMdiMeshletCmd
     nvrhi::BufferHandle          mdi_meshlet_counts_buf;   // kMdiMaxBuckets x uint32 (ExecuteIndirect count buffer)
     nvrhi::BufferHandle          mdi_pass2_args_buf;       // Separate args buffer for Hi-Z Pass 2
     nvrhi::BufferHandle          mdi_pass2_counts_buf;     // Separate counts buffer for Hi-Z Pass 2
     nvrhi::ShaderHandle          cs_mdi_pack_meshlet;
     nvrhi::BindingLayoutHandle   bl_mdi_pack;
+    nvrhi::BindingSetHandle      bs_mdi_pack_vbuf;
     nvrhi::BindingSetHandle      bs_mdi_pack_pass1;
     nvrhi::BindingSetHandle      bs_mdi_pack_pass2;
     nvrhi::ComputePipelineHandle pso_mdi_pack_meshlet;
@@ -1068,7 +1126,147 @@ struct SceneState {
     std::unique_ptr<GpuSkinState, GpuSkinDeleter> gpu_skin;
     TrRhiPhase12Config phase12_cfg = { 1u, { 0u, 0u, 0u, 0u, 0u, 0u, 0u } };
     TrRhiPhase12Stats  phase12_stats = {};
+
+    // Phase 14: Free-Running Presentation, GPU Pose Interpolation, GPU Indirect Reset,
+    //           GPU TLAS Build/Refit, GPU Bolt Point Lights & Sub-0.6ms CPU Encode Caching
+    TrRhiPhase14Config phase14_cfg = {
+        1u, 1u, 1u, 1u, 1u, TR_RHI_MAX_GPU_BOLT_LIGHTS, 32u, 0u
+    };
+    TrRhiPhase14Stats  phase14_stats = {};
+
+    // 14.1 GPU Pose Snapshot Buffers & Compute Shaders
+    nvrhi::BufferHandle          pose_prev_buf;
+    nvrhi::BufferHandle          pose_curr_buf;
+    nvrhi::ShaderHandle          cs_interp_instances;
+    nvrhi::ShaderHandle          cs_reset_indirect;
+    nvrhi::BindingLayoutHandle   bl_interp_instances;
+    nvrhi::BindingSetHandle      bs_interp_instances;
+    nvrhi::ComputePipelineHandle pso_interp_instances;
+    nvrhi::BindingLayoutHandle   bl_reset_indirect;
+    nvrhi::BindingSetHandle      bs_reset_indirect;
+    nvrhi::ComputePipelineHandle pso_reset_indirect;
+
+    // 14.1 Staged Pose Snapshots & Cached Scene State for Free-Running Frames
+    bool     pose_snap_active = false;
+    bool     pose_snap_dirty = false;
+    bool     pose_snap_reset_prev = true;
+    size_t   pose_snap_count = 0u;
+    float    pose_snap_sim_dt = 0.033333f;
+    float    pose_snap_prev_alpha = 0.0f;
+    std::vector<TrRhiPoseSample> pose_prev_cpu;
+    std::vector<TrRhiPoseSample> pose_curr_cpu;
+    std::vector<uint32_t>        pose_mesh_offsets;
+    std::vector<uint32_t>        pose_mesh_counts;
+
+    bool                         free_frame_ready = false;
+    TrRhiSceneParams             cached_params = {};
+    float                        cached_frustum_planes[24] = {};
+    bool                         cached_has_frustum = false;
+    std::vector<TrRhiPointLight> cached_lights;
+    std::vector<uint32_t>        cached_mesh_offsets;
+    std::vector<uint32_t>        cached_mesh_counts;
+    size_t                       cached_n_dyn = 0u;
+    bool                         cached_dyn_uses_poses = false;
+
+    // 14.2 Sub-0.6ms CPU Encode Dirty-Epoch Caches
+    uint64_t       mesh_meta_epoch = 1ull;
+    uint64_t       cached_meta_epoch = 0ull;
+    uint64_t       cached_meta_offsets_hash = 0ull;
+    size_t         cached_meta_upload_slots = 0u;
+    uint64_t       cached_mdi_epoch = 0ull;
+    uint64_t       cached_mdi_hash = 0ull;
+    uint32_t       cached_mdi_mode = 0u; // 0=none, 2=fwd, 3=pass2
+    uint32_t       cached_mdi_entry_count = 0u;
+    uint32_t       cached_mdi_bucket_counts[kMdiMaxBuckets] = {};
+    uint64_t       cached_vbuf_mdi_epoch = 0ull;
+    uint64_t       cached_vbuf_mdi_hash = 0ull;
+    uint32_t       cached_vbuf_mdi_entry_count = 0u;
+    uint32_t       cached_vbuf_mdi_bucket_caps[kMdiMaxBuckets] = {};
+    std::vector<uint32_t> cached_alpha_blend_meshes;
+    std::vector<uint32_t> cached_alpha_add_meshes;
+    bool           cached_alpha_lists_valid = false;
+    std::vector<uint32_t> cached_fwd_opaque_meshes;
+    bool           cached_fwd_opaque_valid = false;
+    bool           cached_merged_valid = false;
+    size_t         cached_merged_n_meshes = 0u;
+    uint32_t       cached_upscale_key[8] = {};
+    bool           cached_upscale_cb_valid = false;
+    GpuLightingParams cached_lp = {};
+    bool           cached_lp_valid = false;
+    GpuCullUniforms cached_cull_cb = {};
+    bool           cached_cull_cb_valid = false;
+    GpuBloomParams cached_bloom0 = {};
+    GpuBloomParams cached_bloom5 = {};
+    bool           bloom_cbs_cached = false;
+
+    // Phase 16: Anti-Hitch DX12 Core (Placed Texture Heaps, <=1ms Deferred Graveyard, rdtsc Hitch Profiler)
+    //           & Persistent GPU Entity State SSBO (Zero-CPU HUD, Ground AO Plates & Strategic Icon Cutoff)
+    TrRhiPhase16Config phase16_cfg = {
+        1u, 1000u, 1u, 0u, 16.0f, 1u, 1u, 0.85f, 0.0f, 18.0f, { 0u, 0u }
+    };
+    TrRhiPhase16Stats  phase16_stats = {};
+#ifdef _WIN32
+    PlacedTextureHeapPool placed_tex_pool;
+#endif
+    DeferredReleaseQueue deferred_release;
+    HitchTracker         hitch;
+
+    nvrhi::BufferHandle          entity_hud_buf;
+    nvrhi::ShaderHandle          vs_entity_ao;
+    nvrhi::ShaderHandle          fs_entity_ao;
+    nvrhi::ShaderHandle          vs_entity_hud;
+    nvrhi::ShaderHandle          fs_entity_hud;
+    nvrhi::BindingLayoutHandle   bl_entity_overlay;
+    nvrhi::BindingSetHandle      bs_entity_overlay;
+    nvrhi::GraphicsPipelineHandle pso_entity_ao;
+    nvrhi::GraphicsPipelineHandle pso_entity_hud_ldr;
+    nvrhi::GraphicsPipelineHandle pso_entity_hud_surface;
+
+    std::vector<TrRhiEntityHudState>        entity_hud_cpu;
+    std::unordered_map<uint32_t, uint32_t>  entity_hud_id_to_slot;
+    std::vector<uint32_t>                   entity_hud_free_slots;
+    DirtySpanUpdateList                     entity_hud_ul;
+    std::vector<std::pair<uint32_t, uint32_t>> entity_hud_spans_scratch;
+    uint32_t entity_hud_high_water = 0u;
+    uint32_t entity_hud_active_count = 0u;
+    uint32_t entity_hud_ao_count = 0u;
+    float    entity_hud_safe_tl_x = 0.0f;
+    float    entity_hud_safe_tl_y = 0.0f;
+    float    entity_hud_safe_br_x = 1e9f;
+    float    entity_hud_safe_br_y = 1e9f;
+    float    entity_hud_cur_time_sec = 0.0f;
+
+    // Phase 17: Real Native Frame Generation (DLSS-G / MFG, FSR 3.1/4 FI, XeSS-FG / XeLL)
+    //           & HUD-Less Color + Isolated Transparent UI Overlay Split
+    TrRhiPhase17Config phase17_cfg = {
+        TR_RHI_FG_OFF, 0u, 1u, 1u, 1u, 1u, { 0u, 0u }
+    };
+    TrRhiPhase17Stats phase17_stats = {};
+    nvrhi::TextureHandle          fg_hudless_tex;
+    nvrhi::TextureHandle          fg_ui_tex;
+    nvrhi::FramebufferHandle      fg_ui_fb;
+    nvrhi::ShaderHandle           vs_ui_composite;
+    nvrhi::ShaderHandle           fs_ui_composite;
+    nvrhi::BindingLayoutHandle    bl_ui_composite;
+    nvrhi::BindingSetHandle       bs_ui_composite;
+    nvrhi::GraphicsPipelineHandle pso_ui_composite_surface;
+    uint32_t                      fg_tex_w = 0u;
+    uint32_t                      fg_tex_h = 0u;
+    nvrhi::Format                 fg_tex_fmt = nvrhi::Format::UNKNOWN;
+
+    // Phase 20: GPU Compute Mipmap + BC7 Auto-Transcoder & Async Readback Ring
+    TrRhiPhase20Config phase20_cfg = { 1u, 128u, 1u, 1u, { 0u, 0u, 0u, 0u } };
+    TrRhiPhase20Stats  phase20_stats = {};
+    std::unique_ptr<Bc7EncoderState, Bc7EncoderDeleter> bc7_enc;
+
+    // Phase 21: GPU Compute Two-Bone IK, GPU SDF Surface Nets Organic Generator & Triplanar Relief
+    TrRhiPhase21Config phase21_cfg = { 1u, 1u, 1u, 1u, { 0u, 0u, 0u, 0u } };
+    TrRhiPhase21Stats  phase21_stats = {};
+    std::unique_ptr<SdfGenState, SdfGenDeleter> sdf_gen;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 struct D3D12PsoCacheState;
 struct D3D12PsoCacheDeleter {
@@ -1122,6 +1320,7 @@ struct RhiContext {
     bool swapchain_occluded = false;
     DXGI_FORMAT swapchain_dxgi_fmt = DXGI_FORMAT_UNKNOWN;
     nvrhi::Format swapchain_nvrhi_fmt = nvrhi::Format::RGBA8_UNORM;
+    uint32_t fg_proxy_kind = TR_RHI_FG_PROXY_RAW;
 
     ComPtr<IDXGISwapChain3> swapchain;
     ComPtr<IDCompositionDevice> dcomp_device;
@@ -1146,7 +1345,84 @@ struct RhiContext {
     uint32_t vrs_tier = 0u;
     uint32_t vrs_tile_size = 16u;
     uint32_t pso_init_us = 0u;
+
+    // Phase 14.1: Hard 2-frame-in-flight DX12 CPU-GPU latency fence (prevents unbounded DComp queue pileup,
+    // guarantees minimum input latency, and gates safe GPU BLAS/resource retirement!)
+    ComPtr<ID3D12Fence> frame_fence;
+    HANDLE frame_fence_event = nullptr;
+    uint64_t frame_fence_value = 0ull;
+    static constexpr uint64_t kMaxFramesInFlight = 2ull;
 };
+
+inline void wait_frame_latency_fence(RhiContext &ctx) {
+    if (!ctx.frame_fence || !ctx.frame_fence_event) return;
+    if (ctx.frame_fence_value >= RhiContext::kMaxFramesInFlight) {
+        const uint64_t target = ctx.frame_fence_value - RhiContext::kMaxFramesInFlight + 1ull;
+        if (ctx.frame_fence->GetCompletedValue() < target) {
+            if (SUCCEEDED(ctx.frame_fence->SetEventOnCompletion(target, ctx.frame_fence_event))) {
+                WaitForSingleObject(ctx.frame_fence_event, 2000u);
+            }
+        }
+    }
+}
+
+inline void signal_frame_latency_fence(RhiContext &ctx) {
+    if (!ctx.frame_fence || !ctx.graphics_queue) return;
+    const uint64_t next = ++ctx.frame_fence_value;
+    ctx.graphics_queue->Signal(ctx.frame_fence.Get(), next);
+}
+
+inline uint64_t next_retire_fence(const RhiContext &ctx) {
+    return ctx.frame_fence ? (ctx.frame_fence_value + RhiContext::kMaxFramesInFlight) : 0ull;
+}
+
+inline uint32_t drain_deferred_releases(RhiContext &ctx, uint32_t budget_us) {
+    if (!ctx.scene) return 0u;
+    auto &sc = *ctx.scene;
+    if (sc.deferred_release.pending_count() == 0u) return 0u;
+    const uint64_t completed = ctx.frame_fence ? ctx.frame_fence->GetCompletedValue() : UINT64_MAX;
+    const uint32_t freed = sc.deferred_release.drain(
+        completed,
+        budget_us,
+        []() -> uint64_t { return now_us(); },
+#ifdef _WIN32
+        &sc.placed_tex_pool,
+#endif
+        [&sc](uint32_t slot) {
+            if (slot >= 3u && slot < sc.bindless_entries.size()) {
+                sc.bindless_free_list.push_back(slot);
+            }
+        });
+    return freed;
+}
+
+inline void flush_all_deferred_and_pools(RhiContext &ctx) {
+    if (!ctx.scene) return;
+    auto &sc = *ctx.scene;
+    sc.deferred_release.flush_all(
+#ifdef _WIN32
+        &sc.placed_tex_pool,
+#endif
+        [&sc](uint32_t slot) {
+            if (slot >= 3u && slot < sc.bindless_entries.size()) {
+                sc.bindless_free_list.push_back(slot);
+            }
+        });
+    for (auto &e : sc.bindless_entries) {
+        e.texture = nullptr;
+#ifdef _WIN32
+        e.d3d_owned_res.Reset();
+        if (e.placed_alloc.valid()) {
+            sc.placed_tex_pool.free_allocation(e.placed_alloc);
+            e.placed_alloc.reset();
+        }
+#endif
+        e.alive = false;
+    }
+#ifdef _WIN32
+    sc.placed_tex_pool.shutdown();
+#endif
+}
 
 inline nvrhi::ShaderHandle create_dual_shader(
     RhiContext &ctx,
@@ -1206,8 +1482,34 @@ bool upscaler_rr_will_run(const RhiContext &ctx, bool any_rt_active);
 uint32_t upscaler_frame_gen_supported_mask(const RhiContext &ctx);
 uint32_t upscaler_frame_gen_active(const RhiContext &ctx);
 void upscaler_sync_nextgen_stats(RhiContext &ctx);
+void upscaler_invalidate_caches(RhiContext &ctx);
 bool rebuild_scene_resolution_targets(RhiContext &ctx, uint32_t render_w, uint32_t render_h, uint32_t display_w, uint32_t display_h);
 std::wstring find_upscaler_dll_path(const wchar_t *dll_name, const wchar_t *dev_subdir);
+
+// Phase 17 Frame Generation Swapchain & HUD-Less UI Split Hooks
+uint32_t fg_resolve_desired_backend(const RhiContext &ctx);
+bool fg_create_hwnd_swapchain(RhiContext &ctx, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &scd, uint32_t want_backend);
+void fg_before_swapchain_resize(RhiContext &ctx);
+void fg_after_swapchain_resize(RhiContext &ctx);
+void fg_destroy_swapchain_proxy(RhiContext &ctx);
+void fg_before_surface_release(RhiContext &ctx);
+bool fg_wants_hudless_ui_split(const RhiContext &ctx);
+bool fg_swapchain_composites_ui(const RhiContext &ctx);
+void fg_prepare_and_tag_frame(
+    RhiContext &ctx,
+    nvrhi::ICommandList *cmd,
+    const GpuSceneParamsV2 &sp,
+    bool reset_history,
+    nvrhi::ITexture *present_tex,
+    bool ui_drawn);
+void fg_post_present_sync(RhiContext &ctx, uint64_t frame_idx, bool present_succeeded, bool present_occluded = false);
+void fg_sync_phase17_stats(RhiContext &ctx);
+bool ensure_fg_split_targets(RhiContext &ctx, uint32_t w, uint32_t h, nvrhi::Format fmt);
+void release_fg_split_targets(RhiContext &ctx);
+bool fg_xell_sleep(RhiContext &ctx);
+void fg_begin_frame(RhiContext &ctx);
+void fg_xell_marker(RhiContext &ctx, uint32_t marker_kind, uint64_t frame_idx);
+bool fg_xell_set_fps_cap(RhiContext &ctx, uint32_t fps_cap);
 
 // Phase 4 VSM, Clustered Forward+ Lighting, Brixel GI & Froxel Volumetrics Hooks
 bool init_phase4_lighting(RhiContext &ctx);
@@ -1235,7 +1537,9 @@ void encode_phase4_pre_scene_passes(
     bool use_gi,
     bool skip_opaque_zprepass,
     uint32_t &out_vsm_draws,
-    bool &out_did_zprepass);
+    bool &out_did_zprepass,
+    bool is_free_frame = false,
+    bool cam_static = false);
 struct Phase4AsyncVolHandoff {
     static constexpr uint32_t kMaxSmokeDomains = TR_RHI_MAX_SMOKE_DOMAINS;
     bool run_vol_apply = false;
@@ -1280,7 +1584,9 @@ void encode_phase4_post_scene_volumetrics(
     const GpuLightingParams &lp,
     const TrRhiPointLight *lights,
     size_t light_count,
-    bool use_volumetrics);
+    bool use_volumetrics,
+    bool is_free_frame = false,
+    bool cam_static = false);
 void populate_phase4_scene_bindings(const RhiContext &ctx, const SceneState &sc, nvrhi::BindingSetDesc &bsd);
 void populate_phase4_scene_layout(nvrhi::BindingLayoutDesc &ld);
 void populate_phase4_post_bindings(const SceneState &sc, nvrhi::BindingSetDesc &bsd);
@@ -1308,7 +1614,13 @@ void encode_phase5_rt_passes(
     bool use_rt_refl,
     bool use_rt_shadows,
     bool use_rt_gi,
-    bool reset_history);
+    bool reset_history,
+    const uint32_t *eff_offsets = nullptr,
+    const uint32_t *eff_counts = nullptr,
+    size_t n_meshes = 0u,
+    bool gpu_interp_active = false,
+    bool is_free_frame = false);
+void poll_phase5_rt_stats(RhiContext &ctx);
 
 // Phase 5.3 GPU Compute Particle / Ribbon VFX Simulator Hooks
 bool init_gpu_vfx_system(RhiContext &ctx);
@@ -1353,11 +1665,27 @@ void populate_phase5_post_layout(nvrhi::BindingLayoutDesc &ld);
 
 // Bindless helpers for DirectStorage async slot reservation + descriptor swap
 uint32_t reserve_bindless_slot(RhiContext &ctx, uint32_t *out_generation = nullptr);
+uint32_t register_placed_bindless_texture(
+    RhiContext &ctx,
+    nvrhi::TextureHandle tex,
+#ifdef _WIN32
+    ComPtr<ID3D12Resource> d3d_owned_res,
+#endif
+    const PlacedTexAlloc &placed_alloc,
+    uint32_t format_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t mip_count,
+    uint64_t vram_bytes);
 bool bind_streamed_bindless_texture(
     RhiContext &ctx,
     uint32_t slot,
     uint32_t expected_generation,
     nvrhi::TextureHandle tex,
+#ifdef _WIN32
+    ComPtr<ID3D12Resource> d3d_owned_res,
+#endif
+    const PlacedTexAlloc &placed_alloc,
     uint32_t format_id,
     uint32_t width,
     uint32_t height,
@@ -1377,6 +1705,8 @@ bool parse_dds_header_info(
 
 bool init_stream_queue(RhiContext &ctx);
 void shutdown_stream_queue(RhiContext &ctx);
+void shutdown_bc7_encoder(RhiContext &ctx);
+void shutdown_sdf_generator(RhiContext &ctx);
 void flush_stream_submits(RhiContext &ctx);
 uint32_t poll_stream_queue_on_cmd(RhiContext &ctx, nvrhi::ICommandList *cmd);
 bool dstorage_runtime_available(const RhiContext &ctx);
@@ -1434,5 +1764,25 @@ bool init_galaxy_renderer(RhiContext &ctx);
 void shutdown_galaxy_renderer(RhiContext &ctx);
 void bake_galaxy_if_needed(RhiContext &ctx, nvrhi::ICommandList *cmd, const GpuSceneParamsV2 &sp);
 void encode_galaxy_passes(RhiContext &ctx, nvrhi::ICommandList *cmd, const nvrhi::Viewport &vp, uint32_t &out_draws);
+
+// Phase 23: GPU 2-Level Virtual Terrain Clipmap, True Refractive Water & GPU Compute Procedural Flora
+nvrhi::IBuffer *get_phase4_lighting_cb(const SceneState &sc);
+bool init_terrain_vt_system(RhiContext &ctx);
+void shutdown_terrain_vt_system(RhiContext &ctx);
+void invalidate_terrain_vt(RhiContext &ctx);
+nvrhi::ITexture *get_terrain_vt_albedo_tex(const SceneState &sc);
+nvrhi::ITexture *get_terrain_vt_normal_tex(const SceneState &sc);
+nvrhi::ITexture *get_terrain_vt_geom_tex(const SceneState &sc);
+void get_terrain_vt_focus(const SceneState &sc, float &out_x, float &out_z);
+void prepare_phase23_terrain_vt_params(RhiContext &ctx, GpuSceneParamsV2 &sp, size_t n_meshes, const uint32_t *eff_counts);
+void encode_phase23_terrain_vt_pass(RhiContext &ctx, nvrhi::ICommandList *cmd, const uint32_t *eff_offsets, const uint32_t *eff_counts, bool is_free_frame);
+
+bool init_gpu_flora_system(RhiContext &ctx);
+void shutdown_gpu_flora_system(RhiContext &ctx);
+nvrhi::IBuffer *get_gpu_flora_instance_buf(const SceneState &sc);
+nvrhi::IBuffer *get_gpu_flora_prev_mats_buf(const SceneState &sc);
+void encode_phase23_gpu_flora_scatter(RhiContext &ctx, nvrhi::ICommandList *cmd, const GpuSceneParamsV2 &sp, bool is_free_frame);
+void mark_gpu_flora_readback_event(RhiContext &ctx);
+void encode_phase23_gpu_flora_draw(RhiContext &ctx, nvrhi::ICommandList *cmd, const nvrhi::Viewport &vp, bool use_vrs, uint32_t &io_draws);
 
 } // namespace threert_rhi

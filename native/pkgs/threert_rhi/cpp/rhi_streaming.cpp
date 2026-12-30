@@ -143,6 +143,7 @@ struct PendingStreamItem {
     bool                     needs_srv_transition = false;
     bool                     cancelled = false;
     ComPtr<ID3D12Resource>   d3d_tex;
+    PlacedTexAlloc           placed_alloc;
     nvrhi::TextureHandle     nvrhi_tex;
     std::vector<uint8_t>     owned_src; // Keeps memory source alive until DirectStorage GPU fence completes
 };
@@ -212,23 +213,19 @@ D3D12_RESOURCE_DESC make_tex2d_desc(DXGI_FORMAT fmt, uint32_t width, uint32_t he
 }
 
 ComPtr<ID3D12Resource> create_d3d12_stream_texture(
-    ID3D12Device *dev,
+    RhiContext &ctx,
     DXGI_FORMAT fmt,
     uint32_t width,
     uint32_t height,
-    uint32_t mips)
+    uint32_t mips,
+    PlacedTexAlloc &out_alloc)
 {
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    out_alloc.reset();
+    if (!ctx.d3d_device || !ctx.scene) return nullptr;
+    ScopedHitch _h(&ctx.scene->hitch, kHitchTexCreate);
     D3D12_RESOURCE_DESC rd = make_tex2d_desc(fmt, width, height, mips);
-
-    ComPtr<ID3D12Resource> res;
-    if (FAILED(dev->CreateCommittedResource(
-            &hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res)))) {
-        return nullptr;
-    }
-    return res;
+    return ctx.scene->placed_tex_pool.create_texture(
+        ctx.d3d_device.Get(), rd, D3D12_RESOURCE_STATE_COMMON, out_alloc);
 }
 
 constexpr uint64_t kMaxDStorageTexStagingBytes = 60ull * 1024ull * 1024ull;
@@ -444,6 +441,12 @@ uint32_t finalize_completed_items(RhiContext &ctx, nvrhi::ICommandList *active_c
             item.bindless_slot >= sc.bindless_entries.size() ||
             !sc.bindless_entries[item.bindless_slot].alive ||
             sc.bindless_entries[item.bindless_slot].generation != item.slot_generation) {
+            item.nvrhi_tex = nullptr;
+            item.d3d_tex.Reset();
+            if (item.placed_alloc.valid()) {
+                sc.placed_tex_pool.free_allocation(item.placed_alloc);
+                item.placed_alloc.reset();
+            }
             ++sc.stream_stats.requests_completed;
             continue;
         }
@@ -473,11 +476,24 @@ uint32_t finalize_completed_items(RhiContext &ctx, nvrhi::ICommandList *active_c
         if (item.nvrhi_tex) {
             if (bind_streamed_bindless_texture(
                     ctx, item.bindless_slot, item.slot_generation, item.nvrhi_tex,
+                    std::move(item.d3d_tex), item.placed_alloc,
                     item.format_id, item.width, item.height, item.mip_count, item.vram_bytes)) {
+                item.placed_alloc.reset();
                 ++sc.stream_stats.requests_completed;
                 sc.stream_stats.bytes_streamed += item.vram_bytes;
                 ++bound_count;
+            } else {
+                item.nvrhi_tex = nullptr;
+                item.d3d_tex.Reset();
+                if (item.placed_alloc.valid()) {
+                    sc.placed_tex_pool.free_allocation(item.placed_alloc);
+                    item.placed_alloc.reset();
+                }
             }
+        } else if (item.placed_alloc.valid()) {
+            item.d3d_tex.Reset();
+            sc.placed_tex_pool.free_allocation(item.placed_alloc);
+            item.placed_alloc.reset();
         }
     }
 
@@ -692,7 +708,8 @@ uint32_t tr_rhi_stream_submit_file_dds(
 
     if (sq.dstorage_active && sq.factory && sq.file_queue && sq.mem_queue && ctx->d3d_device && mips <= 32u) {
         auto *ds_file = threert_rhi::open_dstorage_file_cached(sq, wpath);
-        auto d3d_tex = ds_file ? threert_rhi::create_d3d12_stream_texture(ctx->d3d_device.Get(), fi.dxgi_fmt, w, h, mips) : nullptr;
+        threert_rhi::PlacedTexAlloc pa;
+        auto d3d_tex = ds_file ? threert_rhi::create_d3d12_stream_texture(*ctx, fi.dxgi_fmt, w, h, mips, pa) : nullptr;
         if (ds_file && d3d_tex) {
             D3D12_RESOURCE_DESC rd = threert_rhi::make_tex2d_desc(fi.dxgi_fmt, w, h, mips);
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT layouts[32] = {};
@@ -772,6 +789,8 @@ uint32_t tr_rhi_stream_submit_file_dds(
 
                     const uint64_t file_fv = threert_rhi::signal_file_queue(*ctx, aligned_mips);
                     item.d3d_tex          = std::move(d3d_tex);
+                    item.placed_alloc     = pa;
+                    pa.reset();
                     item.file_fence_value = file_fv;
                     item.mem_fence_value  = tail_mem_fv;
                     sq.pending.push_back(std::move(item));
@@ -787,6 +806,8 @@ uint32_t tr_rhi_stream_submit_file_dds(
                 if (dt > sc.stream_stats.peak_submit_us) sc.stream_stats.peak_submit_us = dt;
                 return slot;
             }
+            d3d_tex.Reset();
+            if (pa.valid()) sc.placed_tex_pool.free_allocation(pa);
         }
     }
 
@@ -856,7 +877,8 @@ uint32_t tr_rhi_stream_submit_memory_texture(
     // Phase 2.3: Stream ALL mipmapped BC1-BC7/RGBA textures through DirectStorage 1.4.0 via a single
     // MULTIPLE_SUBRESOURCES request laid out with ID3D12Device::GetCopyableFootprints!
     if (sq.dstorage_active && sq.mem_queue && ctx->d3d_device && mips <= 32u) {
-        auto d3d_tex = threert_rhi::create_d3d12_stream_texture(ctx->d3d_device.Get(), fi.dxgi_fmt, width, height, mips);
+        threert_rhi::PlacedTexAlloc pa;
+        auto d3d_tex = threert_rhi::create_d3d12_stream_texture(*ctx, fi.dxgi_fmt, width, height, mips, pa);
         if (d3d_tex) {
             bool enqueued = false;
             uint64_t fp_bytes = 0u;
@@ -900,6 +922,8 @@ uint32_t tr_rhi_stream_submit_memory_texture(
             if (enqueued) {
                 const uint64_t fv = threert_rhi::signal_mem_queue(*ctx, 1u);
                 item.d3d_tex          = std::move(d3d_tex);
+                item.placed_alloc     = pa;
+                pa.reset();
                 item.mem_fence_value  = fv;
                 item.file_fence_value = 0u;
                 sq.pending.push_back(std::move(item));
@@ -916,6 +940,8 @@ uint32_t tr_rhi_stream_submit_memory_texture(
                 if (dt > sc.stream_stats.peak_submit_us) sc.stream_stats.peak_submit_us = dt;
                 return slot;
             }
+            d3d_tex.Reset();
+            if (pa.valid()) sc.placed_tex_pool.free_allocation(pa);
         }
     }
 
@@ -1029,12 +1055,17 @@ uint32_t tr_rhi_stream_submit_file_gdeflate(
     auto *ds_file = threert_rhi::open_dstorage_file_cached(sq, wpath);
     if (!ds_file) return 0u;
 
-    auto d3d_tex = threert_rhi::create_d3d12_stream_texture(ctx->d3d_device.Get(), fi.dxgi_fmt, width, height, mips);
+    threert_rhi::PlacedTexAlloc pa;
+    auto d3d_tex = threert_rhi::create_d3d12_stream_texture(*ctx, fi.dxgi_fmt, width, height, mips, pa);
     if (!d3d_tex) return 0u;
 
     uint32_t slot_gen = 0u;
     const uint32_t slot = threert_rhi::reserve_bindless_slot(*ctx, &slot_gen);
-    if (slot == 0u) return 0u;
+    if (slot == 0u) {
+        d3d_tex.Reset();
+        if (pa.valid()) sc.placed_tex_pool.free_allocation(pa);
+        return 0u;
+    }
 
     DSTORAGE_REQUEST req = {};
     req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
@@ -1059,6 +1090,7 @@ uint32_t tr_rhi_stream_submit_file_gdeflate(
     item.mip_count        = mips;
     item.vram_bytes       = threert_rhi::calc_texture_payload_bytes(fi, width, height, mips);
     item.d3d_tex          = std::move(d3d_tex);
+    item.placed_alloc     = pa;
     item.file_fence_value = fv;
     item.mem_fence_value  = 0u;
     sq.pending.push_back(std::move(item));

@@ -1,0 +1,746 @@
+/// QTPFS Adaptive Quad-Tree Land Pathfinding with O(dirty_rect) Localized Obstacle/Crater Repair
+/// and Selective Route Invalidation.
+/// Pure deterministic Blood: zero host imports, zero unsafe, zero per-call heap allocations.
+namespace threert_nav
+
+priv const QTPFS_STATE_INTERNAL: i32 = 0i32
+priv const QTPFS_STATE_PASSABLE: i32 = 1i32
+priv const QTPFS_STATE_BLOCKED:  i32 = 2i32
+priv const QTPFS_MAX_STACK:      u64 = 1024u64
+
+@inline(always)
+priv fn qtpfs_cell_passable(cx: i32, cy: i32, grid_n: i32, bits: [i32], mask: i32) -> bool {
+    if cx < 0i32 || cy < 0i32 || cx >= grid_n || cy >= grid_n {
+        return false
+    }
+    let b = bits[(cy * grid_n + cx).to_u64()]
+    (b & mask) == b
+}
+
+/// Checks if `[x0, x0+sz) x [y0, y0+sz)` clipped to `[0, grid_n)^2` is uniform.
+/// Returns `1` (all passable), `2` (all blocked), or `0` (mixed -> must subdivide).
+@overflow(wrap)
+priv fn qtpfs_region_uniformity(
+    x0: i32,
+    y0: i32,
+    sz: i32,
+    grid_n: i32,
+    bits: [i32],
+    mask: i32,
+) -> i32 {
+    if x0 >= grid_n || y0 >= grid_n {
+        return QTPFS_STATE_BLOCKED
+    }
+    let x1 = x0 + sz
+    let y1 = y0 + sz
+    let all_in_bounds = (x1 <= grid_n) && (y1 <= grid_n)
+    let cx1 = if x1 < grid_n { x1 } else { grid_n }
+    let cy1 = if y1 < grid_n { y1 } else { grid_n }
+
+    let has_pass = false
+    let has_block = !all_in_bounds
+
+    let y = y0
+    while y < cy1 {
+        let row = y * grid_n
+        let x = x0
+        while x < cx1 {
+            let b = bits[(row + x).to_u64()]
+            if (b & mask) == b {
+                has_pass = true
+            } else {
+                has_block = true
+            }
+            if has_pass && has_block {
+                return QTPFS_STATE_INTERNAL
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+    if has_pass && !has_block {
+        QTPFS_STATE_PASSABLE
+    } else {
+        QTPFS_STATE_BLOCKED
+    }
+}
+
+@overflow(wrap)
+priv fn qtpfs_paint_leaf(
+    leaf_id: i32,
+    x0: i32,
+    y0: i32,
+    sz: i32,
+    grid_n: i32,
+    mut cell_to_leaf: [i32],
+) {
+    if x0 >= grid_n || y0 >= grid_n {
+        return
+    }
+    let x1 = if x0 + sz < grid_n { x0 + sz } else { grid_n }
+    let y1 = if y0 + sz < grid_n { y0 + sz } else { grid_n }
+    let y = y0
+    while y < y1 {
+        let row = y * grid_n
+        let x = x0
+        while x < x1 {
+            cell_to_leaf[(row + x).to_u64()] = leaf_id
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+/// Builds a complete adaptive QTPFS Quad-Tree over `grid_n x grid_n` passability `bits`.
+///
+/// Layout:
+/// - `node_xywh`:     stride 4 i32 per node: `[x, y, size, state]` (`0=internal, 1=passable, 2=blocked`)
+/// - `node_children`: stride 4 i32 per node: `[c0, c1, c2, c3]` (`-1` for leaves)
+/// - `cell_to_leaf`:  `grid_n * grid_n` i32 mapping each cell `(x,y)` -> owning leaf node ID in O(1)
+/// - `meta`:          4 i32: `[node_count, leaf_count, passable_leaves, blocked_leaves]`
+/// Returns `node_count` (`0` on capacity overflow).
+@overflow(wrap)
+pub fn qtpfs_build_tree(
+    grid_n_u: u32,
+    mask: i32,
+    min_leaf_u: u32,
+    bits: [i32],
+    mut node_xywh: [i32],
+    mut node_children: [i32],
+    mut cell_to_leaf: [i32],
+    mut meta: [i32],
+) -> u32 {
+    let gn = grid_n_u.to_i32()
+    let cells = grid_n_u.to_u64() * grid_n_u.to_u64()
+    if gn <= 0i32 || bits.len() < cells || cell_to_leaf.len() < cells || meta.len() < 4u64 {
+        return 0u32
+    }
+    let max_nodes = (node_xywh.len() / 4u64).to_i32()
+    let max_ch = (node_children.len() / 4u64).to_i32()
+    let cap = if max_nodes < max_ch { max_nodes } else { max_ch }
+    if cap < 1i32 {
+        return 0u32
+    }
+
+    let min_leaf = if min_leaf_u < 1u32 { 1i32 } else { min_leaf_u.to_i32() }
+    let root_sz: i32 = 1i32
+    while root_sz < gn {
+        root_sz = root_sz * 2i32
+    }
+
+    // Root node = 0
+    node_xywh[0u64] = 0i32
+    node_xywh[1u64] = 0i32
+    node_xywh[2u64] = root_sz
+    node_xywh[3u64] = QTPFS_STATE_INTERNAL
+    node_children[0u64] = -1i32
+    node_children[1u64] = -1i32
+    node_children[2u64] = -1i32
+    node_children[3u64] = -1i32
+
+    let node_count: i32 = 1i32
+    let leaf_count: i32 = 0i32
+    let pass_leaves: i32 = 0i32
+    let block_leaves: i32 = 0i32
+
+    // Iterative BFS expansion over node array (zero recursion stack, cache-linear)
+    let cursor: i32 = 0i32
+    while cursor < node_count {
+        let bo = cursor.to_u64() * 4u64
+        let nx = node_xywh[bo + 0u64]
+        let ny = node_xywh[bo + 1u64]
+        let nsz = node_xywh[bo + 2u64]
+
+        let uni = qtpfs_region_uniformity(nx, ny, nsz, gn, bits, mask)
+        if uni != QTPFS_STATE_INTERNAL || nsz <= min_leaf || node_count + 4i32 > cap {
+            let final_st = if uni == QTPFS_STATE_PASSABLE {
+                QTPFS_STATE_PASSABLE
+            } else {
+                QTPFS_STATE_BLOCKED
+            }
+            node_xywh[bo + 3u64] = final_st
+            node_children[bo + 0u64] = -1i32
+            node_children[bo + 1u64] = -1i32
+            node_children[bo + 2u64] = -1i32
+            node_children[bo + 3u64] = -1i32
+            qtpfs_paint_leaf(cursor, nx, ny, nsz, gn, mut cell_to_leaf)
+            leaf_count = leaf_count + 1i32
+            if final_st == QTPFS_STATE_PASSABLE {
+                pass_leaves = pass_leaves + 1i32
+            } else {
+                block_leaves = block_leaves + 1i32
+            }
+        } else {
+            let half = nsz / 2i32
+            let c0 = node_count
+            node_xywh[bo + 3u64] = QTPFS_STATE_INTERNAL
+            node_children[bo + 0u64] = c0
+            node_children[bo + 1u64] = c0 + 1i32
+            node_children[bo + 2u64] = c0 + 2i32
+            node_children[bo + 3u64] = c0 + 3i32
+
+            let k: i32 = 0i32
+            while k < 4i32 {
+                let cid = c0 + k
+                let cbo = cid.to_u64() * 4u64
+                let ox = if (k & 1i32) != 0i32 { half } else { 0i32 }
+                let oy = if (k & 2i32) != 0i32 { half } else { 0i32 }
+                node_xywh[cbo + 0u64] = nx + ox
+                node_xywh[cbo + 1u64] = ny + oy
+                node_xywh[cbo + 2u64] = half
+                node_xywh[cbo + 3u64] = QTPFS_STATE_INTERNAL
+                node_children[cbo + 0u64] = -1i32
+                node_children[cbo + 1u64] = -1i32
+                node_children[cbo + 2u64] = -1i32
+                node_children[cbo + 3u64] = -1i32
+                k = k + 1i32
+            }
+            node_count = node_count + 4i32
+        }
+        cursor = cursor + 1i32
+    }
+
+    meta[0u64] = node_count
+    meta[1u64] = leaf_count
+    meta[2u64] = pass_leaves
+    meta[3u64] = block_leaves
+    node_count.to_u32()
+}
+
+/// Localized Dirty-Rect Crater / Building Collapse Incremental Re-Quad Repair!
+/// Touches ONLY quad-tree nodes intersecting `[dirty_x0..dirty_x1] x [dirty_y0..dirty_y1]`
+/// (inclusive cell bounds). Newly mixed leaves subdivide in-place; newly uniform subtrees
+/// collapse back into single coarse leaves, and `cell_to_leaf` updates ONLY inside touched regions.
+/// Returns number of nodes touched/repaired.
+@overflow(wrap)
+pub fn qtpfs_repair_dirty_rect(
+    grid_n_u: u32,
+    mask: i32,
+    min_leaf_u: u32,
+    dirty_x0: i32,
+    dirty_y0: i32,
+    dirty_x1: i32,
+    dirty_y1: i32,
+    bits: [i32],
+    mut node_xywh: [i32],
+    mut node_children: [i32],
+    mut cell_to_leaf: [i32],
+    mut meta: [i32],
+    mut work_stack: [i32],
+) -> u32 {
+    let gn = grid_n_u.to_i32()
+    let cells = grid_n_u.to_u64() * grid_n_u.to_u64()
+    if gn <= 0i32 || bits.len() < cells || cell_to_leaf.len() < cells || meta.len() < 4u64 {
+        return 0u32
+    }
+    let node_count = meta[0u64]
+    if node_count <= 0i32 || work_stack.len() < 64u64 {
+        return 0u32
+    }
+    let max_nodes = (node_xywh.len() / 4u64).to_i32()
+    let max_ch = (node_children.len() / 4u64).to_i32()
+    let cap = if max_nodes < max_ch { max_nodes } else { max_ch }
+    let min_leaf = if min_leaf_u < 1u32 { 1i32 } else { min_leaf_u.to_i32() }
+
+    let rx0 = if dirty_x0 < 0i32 { 0i32 } else { dirty_x0 }
+    let ry0 = if dirty_y0 < 0i32 { 0i32 } else { dirty_y0 }
+    let rx1 = if dirty_x1 >= gn { gn - 1i32 } else { dirty_x1 }
+    let ry1 = if dirty_y1 >= gn { gn - 1i32 } else { dirty_y1 }
+    if rx0 > rx1 || ry0 > ry1 {
+        return 0u32
+    }
+
+    let sp: u64 = 0u64
+    let stack_cap = work_stack.len()
+    work_stack[sp] = 0i32
+    sp = 1u64
+
+    let touched: u32 = 0u32
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let nid = work_stack[sp]
+        if nid < 0i32 || nid >= node_count {
+            continue
+        }
+        let bo = nid.to_u64() * 4u64
+        let nx = node_xywh[bo + 0u64]
+        let ny = node_xywh[bo + 1u64]
+        let nsz = node_xywh[bo + 2u64]
+
+        // Skip subtrees strictly outside the dirty crater/building rect
+        if nx + nsz - 1i32 < rx0 || nx > rx1 || ny + nsz - 1i32 < ry0 || ny > ry1 {
+            continue
+        }
+        touched = touched + 1u32
+
+        let uni = qtpfs_region_uniformity(nx, ny, nsz, gn, bits, mask)
+        if uni != QTPFS_STATE_INTERNAL || nsz <= min_leaf {
+            let final_st = if uni == QTPFS_STATE_PASSABLE {
+                QTPFS_STATE_PASSABLE
+            } else {
+                QTPFS_STATE_BLOCKED
+            }
+            node_xywh[bo + 3u64] = final_st
+            node_children[bo + 0u64] = -1i32
+            node_children[bo + 1u64] = -1i32
+            node_children[bo + 2u64] = -1i32
+            node_children[bo + 3u64] = -1i32
+            qtpfs_paint_leaf(nid, nx, ny, nsz, gn, mut cell_to_leaf)
+        } else {
+            let c0 = node_children[bo + 0u64]
+            if c0 < 0i32 {
+                // Subdivide former leaf in-place
+                if node_count + 4i32 > cap {
+                    node_xywh[bo + 3u64] = QTPFS_STATE_BLOCKED
+                    qtpfs_paint_leaf(nid, nx, ny, nsz, gn, mut cell_to_leaf)
+                    continue
+                }
+                let half = nsz / 2i32
+                c0 = node_count
+                node_xywh[bo + 3u64] = QTPFS_STATE_INTERNAL
+                node_children[bo + 0u64] = c0
+                node_children[bo + 1u64] = c0 + 1i32
+                node_children[bo + 2u64] = c0 + 2i32
+                node_children[bo + 3u64] = c0 + 3i32
+                let k: i32 = 0i32
+                while k < 4i32 {
+                    let cid = c0 + k
+                    let cbo = cid.to_u64() * 4u64
+                    let ox = if (k & 1i32) != 0i32 { half } else { 0i32 }
+                    let oy = if (k & 2i32) != 0i32 { half } else { 0i32 }
+                    node_xywh[cbo + 0u64] = nx + ox
+                    node_xywh[cbo + 1u64] = ny + oy
+                    node_xywh[cbo + 2u64] = half
+                    node_xywh[cbo + 3u64] = QTPFS_STATE_INTERNAL
+                    node_children[cbo + 0u64] = -1i32
+                    node_children[cbo + 1u64] = -1i32
+                    node_children[cbo + 2u64] = -1i32
+                    node_children[cbo + 3u64] = -1i32
+                    k = k + 1i32
+                }
+                node_count = node_count + 4i32
+            } else {
+                node_xywh[bo + 3u64] = QTPFS_STATE_INTERNAL
+            }
+            // Push all 4 children (even those partially outside dirty rect if newly created)
+            let k: i32 = 0i32
+            while k < 4i32 {
+                let cid = node_children[bo + k.to_u64()]
+                if cid >= 0i32 && sp < stack_cap {
+                    let cbo = cid.to_u64() * 4u64
+                    let cx = node_xywh[cbo + 0u64]
+                    let cy = node_xywh[cbo + 1u64]
+                    let csz = node_xywh[cbo + 2u64]
+                    // If child is outside dirty rect AND was just newly spawned (state==INTERNAL, c0==-1), paint its uniform state immediately!
+                    let outside = (cx + csz - 1i32 < rx0 || cx > rx1 || cy + csz - 1i32 < ry0 || cy > ry1)
+                    if outside && node_xywh[cbo + 3u64] == QTPFS_STATE_INTERNAL && node_children[cbo + 0u64] < 0i32 {
+                        let cu = qtpfs_region_uniformity(cx, cy, csz, gn, bits, mask)
+                        let cst = if cu == QTPFS_STATE_PASSABLE { QTPFS_STATE_PASSABLE } else { QTPFS_STATE_BLOCKED }
+                        node_xywh[cbo + 3u64] = cst
+                        qtpfs_paint_leaf(cid, cx, cy, csz, gn, mut cell_to_leaf)
+                    } else if !outside {
+                        work_stack[sp] = cid
+                        sp = sp + 1u64
+                    }
+                }
+                k = k + 1i32
+            }
+        }
+    }
+
+    meta[0u64] = node_count
+    touched
+}
+
+@inline(always)
+priv fn qtpfs_heap_push(
+    mut heap: [i32],
+    heap_sz_in: i32,
+    nid: i32,
+    f_arr: [f64],
+) -> i32 {
+    let heap_sz = heap_sz_in
+    let idx = heap_sz
+    heap[idx.to_u64()] = nid
+    heap_sz = heap_sz + 1i32
+    while idx > 0i32 {
+        let par = (idx - 1i32) / 2i32
+        let p_id = heap[par.to_u64()]
+        let c_id = heap[idx.to_u64()]
+        let fp = f_arr[p_id.to_u64()]
+        let fc = f_arr[c_id.to_u64()]
+        if fc < fp || (fc == fp && c_id < p_id) {
+            heap[par.to_u64()] = c_id
+            heap[idx.to_u64()] = p_id
+            idx = par
+        } else {
+            break
+        }
+    }
+    heap_sz
+}
+
+@inline(always)
+priv fn qtpfs_heap_pop(
+    mut heap: [i32],
+    heap_sz_in: i32,
+    f_arr: [f64],
+) -> (i32, i32) {
+    let heap_sz = heap_sz_in
+    let top = heap[0u64]
+    heap_sz = heap_sz - 1i32
+    if heap_sz <= 0i32 {
+        return (top, 0i32)
+    }
+    heap[0u64] = heap[heap_sz.to_u64()]
+    let idx: i32 = 0i32
+    while true {
+        let l = idx * 2i32 + 1i32
+        let r = l + 1i32
+        let best = idx
+        if l < heap_sz {
+            let bl = heap[l.to_u64()]
+            let bb = heap[best.to_u64()]
+            let fl = f_arr[bl.to_u64()]
+            let fb = f_arr[bb.to_u64()]
+            if fl < fb || (fl == fb && bl < bb) {
+                best = l
+            }
+        }
+        if r < heap_sz {
+            let br = heap[r.to_u64()]
+            let bb = heap[best.to_u64()]
+            let fr = f_arr[br.to_u64()]
+            let fb = f_arr[bb.to_u64()]
+            if fr < fb || (fr == fb && br < bb) {
+                best = r
+            }
+        }
+        if best == idx {
+            break
+        }
+        let tmp = heap[idx.to_u64()]
+        heap[idx.to_u64()] = heap[best.to_u64()]
+        heap[best.to_u64()] = tmp
+        idx = best
+    }
+    (top, heap_sz)
+}
+
+@inline(always)
+priv fn qtpfs_leaf_center(nid: i32, node_xywh: [i32], grid_n: i32) -> (f64, f64) {
+    let bo = nid.to_u64() * 4u64
+    let x0 = node_xywh[bo + 0u64]
+    let y0 = node_xywh[bo + 1u64]
+    let sz = node_xywh[bo + 2u64]
+    let x1 = if x0 + sz < grid_n { x0 + sz } else { grid_n }
+    let y1 = if y0 + sz < grid_n { y0 + sz } else { grid_n }
+    ((x0 + x1).to_f64() * 0.5f64, (y0 + y1).to_f64() * 0.5f64)
+}
+
+/// Adaptive Quad-Tree A* path search over `cell_to_leaf` without requiring a neighbor CSR!
+/// Evaluates neighbors along the 4 edges of each visited quad leaf in O(neighbor_count) hops
+/// by advancing across each neighbor leaf's span directly.
+///
+/// Writes cell-space waypoints `[x0, y0, x1, y1, ...]` into `out_pts_xy` (max `max_pts` pairs).
+/// Writes `[nodes_expanded, path_len_pts]` into `out_stats` (len >= 2).
+/// Returns number of waypoints written (`0` if unreachable).
+@overflow(wrap)
+pub fn qtpfs_search_path(
+    grid_n_u: u32,
+    node_count_u: u32,
+    start_x: i32,
+    start_y: i32,
+    goal_x: i32,
+    goal_y: i32,
+    node_xywh: [i32],
+    cell_to_leaf: [i32],
+    mut scratch_g: [f64],
+    mut scratch_f: [f64],
+    mut scratch_parent: [i32],
+    mut scratch_stamp: [i32],
+    mut scratch_heap: [i32],
+    mut stamp_box: [i32],
+    mut out_pts_xy: [f64],
+    max_pts_u: u32,
+    mut out_stats: [u32],
+) -> u32 {
+    let gn = grid_n_u.to_i32()
+    let nc = node_count_u.to_u64()
+    let cells = grid_n_u.to_u64() * grid_n_u.to_u64()
+    if gn <= 0i32 || nc == 0u64 || cell_to_leaf.len() < cells || node_xywh.len() < nc * 4u64 {
+        return 0u32
+    }
+    if scratch_g.len() < nc || scratch_f.len() < nc || scratch_parent.len() < nc ||
+       scratch_stamp.len() < nc || scratch_heap.len() < nc || stamp_box.len() < 1u64 ||
+       out_stats.len() < 2u64 || max_pts_u < 2u32 || out_pts_xy.len() < max_pts_u.to_u64() * 2u64 {
+        return 0u32
+    }
+    out_stats[0u64] = 0u32
+    out_stats[1u64] = 0u32
+    if start_x < 0i32 || start_y < 0i32 || start_x >= gn || start_y >= gn {
+        return 0u32
+    }
+    if goal_x < 0i32 || goal_y < 0i32 || goal_x >= gn || goal_y >= gn {
+        return 0u32
+    }
+
+    let start_leaf = cell_to_leaf[(start_y * gn + start_x).to_u64()]
+    let goal_leaf = cell_to_leaf[(goal_y * gn + goal_x).to_u64()]
+    if start_leaf < 0i32 || goal_leaf < 0i32 || start_leaf.to_u64() >= nc || goal_leaf.to_u64() >= nc {
+        return 0u32
+    }
+    if node_xywh[start_leaf.to_u64() * 4u64 + 3u64] != QTPFS_STATE_PASSABLE ||
+       node_xywh[goal_leaf.to_u64() * 4u64 + 3u64] != QTPFS_STATE_PASSABLE {
+        return 0u32
+    }
+
+    // Same quad leaf -> direct unobstructed straight line in O(1)!
+    if start_leaf == goal_leaf {
+        out_pts_xy[0u64] = start_x.to_f64() + 0.5f64
+        out_pts_xy[1u64] = start_y.to_f64() + 0.5f64
+        out_pts_xy[2u64] = goal_x.to_f64() + 0.5f64
+        out_pts_xy[3u64] = goal_y.to_f64() + 0.5f64
+        out_stats[0u64] = 1u32
+        out_stats[1u64] = 2u32
+        return 2u32
+    }
+
+    // Stamp-based O(1) visited/closed clear (stamp_open = cur, stamp_closed = cur + 1)
+    let cur_stamp = stamp_box[0u64] + 2i32
+    if cur_stamp <= 0i32 || cur_stamp > 2000000000i32 {
+        let zi: u64 = 0u64
+        while zi < nc {
+            scratch_stamp[zi] = 0i32
+            zi = zi + 1u64
+        }
+        cur_stamp = 2i32
+    }
+    stamp_box[0u64] = cur_stamp
+    let closed_stamp = cur_stamp + 1i32
+
+    let (gx_c, gy_c) = qtpfs_leaf_center(goal_leaf, node_xywh, gn)
+    let (sx_c, sy_c) = qtpfs_leaf_center(start_leaf, node_xywh, gn)
+    let h0 = std.f64.hypot(gx_c - sx_c, gy_c - sy_c)
+
+    let su = start_leaf.to_u64()
+    scratch_g[su] = 0.0f64
+    scratch_f[su] = h0
+    scratch_parent[su] = -1i32
+    scratch_stamp[su] = cur_stamp
+
+    let heap_sz: i32 = 0i32
+    heap_sz = qtpfs_heap_push(mut scratch_heap, heap_sz, start_leaf, scratch_f)
+    let heap_cap = scratch_heap.len().to_i32()
+    let expanded: u32 = 0u32
+    let found = false
+
+    while heap_sz > 0i32 {
+        let (cur, next_hsz) = qtpfs_heap_pop(mut scratch_heap, heap_sz, scratch_f)
+        heap_sz = next_hsz
+        let cu = cur.to_u64()
+        if scratch_stamp[cu] == closed_stamp {
+            continue
+        }
+        scratch_stamp[cu] = closed_stamp
+        expanded = expanded + 1u32
+        if cur == goal_leaf {
+            found = true
+            break
+        }
+
+        let bo = cu * 4u64
+        let nx = node_xywh[bo + 0u64]
+        let ny = node_xywh[bo + 1u64]
+        let nsz = node_xywh[bo + 2u64]
+        let nx1 = if nx + nsz < gn { nx + nsz } else { gn }
+        let ny1 = if ny + nsz < gn { ny + nsz } else { gn }
+        let (cx, cy) = qtpfs_leaf_center(cur, node_xywh, gn)
+        let cur_g = scratch_g[cu]
+
+        // 4 cardinal perimeter sweeps, skipping along neighbor leaf spans in O(1) jumps
+        let side: i32 = 0i32
+        while side < 4i32 {
+            let valid_side = if side == 0i32 { nx > 0i32 }
+                else if side == 1i32 { nx1 < gn }
+                else if side == 2i32 { ny > 0i32 }
+                else { ny1 < gn }
+
+            if valid_side {
+                let p = if side < 2i32 { ny } else { nx }
+                let p_end = if side < 2i32 { ny1 } else { nx1 }
+                while p < p_end {
+                    let qx = if side == 0i32 { nx - 1i32 } else if side == 1i32 { nx1 } else { p }
+                    let qy = if side == 2i32 { ny - 1i32 } else if side == 3i32 { ny1 } else { p }
+                    let nb = cell_to_leaf[(qy * gn + qx).to_u64()]
+                    let step_p: i32 = 1i32
+                    if nb >= 0i32 && nb.to_u64() < nc {
+                        let nbo = nb.to_u64() * 4u64
+                        let nb_x = node_xywh[nbo + 0u64]
+                        let nb_y = node_xywh[nbo + 1u64]
+                        let nb_sz = node_xywh[nbo + 2u64]
+                        // Jump p directly past the end of this neighbor leaf along this edge
+                        let nb_end = if side < 2i32 { nb_y + nb_sz } else { nb_x + nb_sz }
+                        step_p = if nb_end > p { nb_end - p } else { 1i32 }
+
+                        if node_xywh[nbo + 3u64] == QTPFS_STATE_PASSABLE && scratch_stamp[nb.to_u64()] != closed_stamp {
+                            let (nbx, nby) = qtpfs_leaf_center(nb, node_xywh, gn)
+                            let ng = cur_g + std.f64.hypot(nbx - cx, nby - cy)
+                            let nbu = nb.to_u64()
+                            if scratch_stamp[nbu] != cur_stamp || ng < scratch_g[nbu] {
+                                scratch_g[nbu] = ng
+                                scratch_f[nbu] = ng + std.f64.hypot(gx_c - nbx, gy_c - nby)
+                                scratch_parent[nbu] = cur
+                                scratch_stamp[nbu] = cur_stamp
+                                if heap_sz < heap_cap {
+                                    heap_sz = qtpfs_heap_push(mut scratch_heap, heap_sz, nb, scratch_f)
+                                }
+                            }
+                        }
+                    }
+                    p = p + step_p
+                }
+            }
+            side = side + 1i32
+        }
+    }
+
+    out_stats[0u64] = expanded
+    if !found {
+        return 0u32
+    }
+
+    // Reconstruct leaf chain in reverse using scratch_heap as temporary node stack
+    let rev_len: i32 = 0i32
+    let walk = goal_leaf
+    let max_chain = max_pts_u.to_i32() - 1i32
+    while walk >= 0i32 && rev_len < max_chain && rev_len < heap_cap {
+        scratch_heap[rev_len.to_u64()] = walk
+        rev_len = rev_len + 1i32
+        walk = scratch_parent[walk.to_u64()]
+    }
+
+    // Emit start -> intermediate leaf centers -> exact goal
+    let out_cnt: u64 = 0u64
+    let max_p = max_pts_u.to_u64()
+    out_pts_xy[0u64] = start_x.to_f64() + 0.5f64
+    out_pts_xy[1u64] = start_y.to_f64() + 0.5f64
+    out_cnt = 1u64
+
+    let k = rev_len - 2i32
+    while k >= 1i32 && out_cnt + 1u64 < max_p {
+        let nid = scratch_heap[k.to_u64()]
+        let (px, py) = qtpfs_leaf_center(nid, node_xywh, gn)
+        out_pts_xy[out_cnt * 2u64 + 0u64] = px
+        out_pts_xy[out_cnt * 2u64 + 1u64] = py
+        out_cnt = out_cnt + 1u64
+        k = k - 1i32
+    }
+    out_pts_xy[out_cnt * 2u64 + 0u64] = goal_x.to_f64() + 0.5f64
+    out_pts_xy[out_cnt * 2u64 + 1u64] = goal_y.to_f64() + 0.5f64
+    out_cnt = out_cnt + 1u64
+
+    out_stats[1u64] = out_cnt.to_u32()
+    out_cnt.to_u32()
+}
+
+/// Selectively marks which active routes intersect a dirty crater/building rectangle `[x0..x1] x [y0..y1]`.
+/// `route_starts`: `n_routes + 1` prefix sums into `route_xy` (pairs of cell-space f64 `[x, y]`).
+/// Writes `1u8` into `out_dirty[r]` if route `r` intersects the dirty rect, else `0u8`.
+/// Returns total count of affected routes that need re-pathing.
+@overflow(wrap)
+pub fn qtpfs_check_routes_dirty(
+    n_routes_u: u32,
+    dirty_x0: f64,
+    dirty_y0: f64,
+    dirty_x1: f64,
+    dirty_y1: f64,
+    route_starts: [i32],
+    route_xy: [f64],
+    mut out_dirty: [u8],
+) -> u32 {
+    let nr = n_routes_u.to_u64()
+    if nr == 0u64 || route_starts.len() < nr + 1u64 || out_dirty.len() < nr {
+        return 0u32
+    }
+    let xy_pts = route_xy.len() / 2u64
+    let hit_routes: u32 = 0u32
+    let r: u64 = 0u64
+    while r < nr {
+        let s0 = route_starts[r]
+        let s1 = route_starts[r + 1u64]
+        let dirty: u8 = 0u8
+        if s0 >= 0i32 && s1 > s0 && s1.to_u64() <= xy_pts {
+            let p = s0.to_u64()
+            let pe = s1.to_u64()
+            while p < pe {
+                let x = route_xy[p * 2u64]
+                let y = route_xy[p * 2u64 + 1u64]
+                if x >= dirty_x0 && x <= dirty_x1 && y >= dirty_y0 && y <= dirty_y1 {
+                    dirty = 1u8
+                    break
+                }
+                if p + 1u64 < pe {
+                    let nx = route_xy[(p + 1u64) * 2u64]
+                    let ny = route_xy[(p + 1u64) * 2u64 + 1u64]
+                    let bx0 = if x < nx { x } else { nx }
+                    let bx1 = if x > nx { x } else { nx }
+                    let by0 = if y < ny { y } else { ny }
+                    let by1 = if y > ny { y } else { ny }
+                    if bx1 >= dirty_x0 && bx0 <= dirty_x1 && by1 >= dirty_y0 && by0 <= dirty_y1 {
+                        // Midpoint + quarter checks for segment-vs-rect
+                        let mx = (x + nx) * 0.5f64
+                        let my = (y + ny) * 0.5f64
+                        if mx >= dirty_x0 && mx <= dirty_x1 && my >= dirty_y0 && my <= dirty_y1 {
+                            dirty = 1u8
+                            break
+                        }
+                        // Exact Liang-Barsky slab intersection
+                        let dx = nx - x
+                        let dy = ny - y
+                        let t0: f64 = 0.0f64
+                        let t1: f64 = 1.0f64
+                        let ok = true
+                        if std.f64.abs(dx) < 1.0e-9f64 {
+                            if x < dirty_x0 || x > dirty_x1 { ok = false }
+                        } else {
+                            let inv = 1.0f64 / dx
+                            let tx0 = (dirty_x0 - x) * inv
+                            let tx1 = (dirty_x1 - x) * inv
+                            let lo = if tx0 < tx1 { tx0 } else { tx1 }
+                            let hi = if tx0 > tx1 { tx0 } else { tx1 }
+                            if lo > t0 { t0 = lo }
+                            if hi < t1 { t1 = hi }
+                            if t0 > t1 { ok = false }
+                        }
+                        if ok {
+                            if std.f64.abs(dy) < 1.0e-9f64 {
+                                if y < dirty_y0 || y > dirty_y1 { ok = false }
+                            } else {
+                                let inv = 1.0f64 / dy
+                                let ty0 = (dirty_y0 - y) * inv
+                                let ty1 = (dirty_y1 - y) * inv
+                                let lo = if ty0 < ty1 { ty0 } else { ty1 }
+                                let hi = if ty0 > ty1 { ty0 } else { ty1 }
+                                if lo > t0 { t0 = lo }
+                                if hi < t1 { t1 = hi }
+                                if t0 > t1 { ok = false }
+                            }
+                        }
+                        if ok {
+                            dirty = 1u8
+                            break
+                        }
+                    }
+                }
+                p = p + 1u64
+            }
+        }
+        out_dirty[r] = dirty
+        if dirty != 0u8 {
+            hit_routes = hit_routes + 1u32
+        }
+        r = r + 1u64
+    }
+    hit_routes
+}

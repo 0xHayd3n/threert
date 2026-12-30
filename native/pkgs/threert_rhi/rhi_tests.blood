@@ -838,7 +838,7 @@ test "Phase 2 FNV-1a-64 asset key/hash override table isolates Stock, Remaster, 
 
         let h1 = threert_rhi.hash_asset_key("Data\\Art\\Models\\EV_CapitalShip.ALO")
         let h2 = threert_rhi.hash_asset_key("data/art/models/ev_capitalship.alo")
-        let h3 = threert_rhi.hash_asset_key("data/art/models/rv_xwing.alo")
+        let h3 = threert_rhi.hash_asset_key("data/art/models/craft_alpha.mesh")
         assert h1 != 0u64 && h1 == h2 && h1 != h3
 
         assert r.register_asset_override(threert_rhi.AssetOverride {
@@ -1339,7 +1339,7 @@ test "Phase 4 16K Virtual Shadow Maps (depth-driven paging, static cache hits & 
             threert_rhi.VertexGpu { pos: [ 12.0f32, 0.0f32,  12.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 1.0f32] },
             threert_rhi.VertexGpu { pos: [-12.0f32, 0.0f32,  12.0f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 1.0f32] },
         ]
-        // Mesh 1: Elevated horizontal shadow-casting canopy / TIE wing (3.4 x 3.4 at local y = 0)
+        // Mesh 1: Elevated horizontal shadow-casting canopy / overhang plate (3.4 x 3.4 at local y = 0)
         let cv: [threert_rhi.VertexGpu; 4] = [
             threert_rhi.VertexGpu { pos: [-1.7f32, 0.0f32, -1.7f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [0.0f32, 0.0f32] },
             threert_rhi.VertexGpu { pos: [ 1.7f32, 0.0f32, -1.7f32], normal: [0.0f32, 1.0f32, 0.0f32], uv: [1.0f32, 0.0f32] },
@@ -1446,7 +1446,7 @@ test "Phase 4 16K Virtual Shadow Maps (depth-driven paging, static cache hits & 
     }
 }
 
-test "Phase 4 4,096 Clustered Forward+ Lights (1,024+ turbolasers & explosions exceed legacy 128 cap)" {
+test "Phase 4 4,096 Clustered Forward+ Lights (1,024+ plasma projectiles & explosions exceed legacy 128 cap)" {
     provide { threert_rhi.RhiHost } {
         let rw: u32 = 192u32
         let rh: u32 = 128u32

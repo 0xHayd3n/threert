@@ -159,6 +159,8 @@ threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vfx.hlsl"       "vs_vfx"           
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vfx.hlsl"       "fs_vfx"            "ps_6_6" "g_vfx_fs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha.hlsl"     "vs_alpha"          "vs_6_6" "g_alpha_vs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha.hlsl"     "fs_alpha"          "ps_6_6" "g_alpha_fs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha_inst.hlsl" "vs_alpha_inst"    "vs_6_6" "g_alpha_inst_vs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha_inst.hlsl" "fs_alpha_inst"    "ps_6_6" "g_alpha_inst_fs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha.hlsl"     "vs_line"           "vs_6_6" "g_line_vs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/alpha.hlsl"     "fs_line"           "ps_6_6" "g_line_fs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/gtao.hlsl"      "cs_gtao"           "cs_6_6" "g_gtao_cs")
@@ -190,6 +192,7 @@ threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "vs_zpre_ski
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vsm.hlsl"              "vs_zpre_pbr"              "vs_6_6" "g_zpre_pbr_vs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/clustered_lights.hlsl" "cs_cluster_build_aabb"    "cs_6_6" "g_cluster_aabb_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/clustered_lights.hlsl" "cs_cluster_cull_lights"   "cs_6_6" "g_cluster_cull_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/clustered_lights.hlsl" "cs_cluster_cull_scars"    "cs_6_6" "g_cluster_cull_scars_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/brixel_gi.hlsl"        "cs_gi_clear"              "cs_6_6" "g_gi_clear_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/brixel_gi.hlsl"        "cs_gi_splat_instances"    "cs_6_6" "g_gi_splat_inst_cs")
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/brixel_gi.hlsl"        "cs_gi_splat_lights"       "cs_6_6" "g_gi_splat_lgt_cs")
@@ -259,6 +262,36 @@ threert_compile_hlsl_dual("${SHADER_SRC_DIR}/vrs_rate.hlsl"            "cs_vrs_r
 # Phase 12: GPU Compute Matrix-Palette Skinning (1 entry point)
 threert_compile_hlsl_dual("${SHADER_SRC_DIR}/skin_pose.hlsl"           "cs_skin_pose"             "cs_6_6" "g_skin_pose_cs")
 
+# Phase 14: GPU Pose Interpolation, GPU Indirect Reset, GPU TLAS Build & GPU Bolt Point Lights (4 entry points)
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/interp_instances.hlsl"    "cs_interp_instances"      "cs_6_6" "g_interp_instances_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/interp_instances.hlsl"    "cs_reset_indirect"        "cs_6_6" "g_reset_indirect_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/tlas_build.hlsl"          "cs_tlas_build"            "cs_6_6" "g_tlas_build_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/clustered_lights.hlsl"    "cs_emit_bolt_lights"      "cs_6_6" "g_emit_bolt_lights_cs")
+
+# Phase 16: GPU-Driven Entity State Overlays (World-Space Ground AO Plates + Projected HUD Bars & Strategic SDF Icons, 4 entry points)
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/entity_overlay.hlsl"      "vs_entity_ground_ao"      "vs_6_6" "g_entity_ao_vs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/entity_overlay.hlsl"      "fs_entity_ground_ao"      "ps_6_6" "g_entity_ao_fs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/entity_overlay.hlsl"      "vs_entity_hud_gpu"        "vs_6_6" "g_entity_hud_vs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/entity_overlay.hlsl"      "fs_entity_hud_gpu"        "ps_6_6" "g_entity_hud_fs")
+
+# Phase 17: Premultiplied-Alpha Fullscreen UI Composite for HUD-Less Frame Generation (2 entry points)
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/ui_composite.hlsl"        "vs_ui_composite"          "vs_6_6" "g_ui_composite_vs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/ui_composite.hlsl"        "fs_ui_composite"          "ps_6_6" "g_ui_composite_fs")
+
+# Phase 20: GPU Compute Mipmap Generator & BC7 Block Encoder (2 entry points -> DXIL + Vulkan 1.3 SPIR-V)
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/bc7_encode.hlsl"          "cs_bc7_downsample"        "cs_6_6" "g_bc7_downsample_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/bc7_encode.hlsl"          "cs_bc7_encode"            "cs_6_6" "g_bc7_encode_cs")
+
+# Phase 21: GPU Compute SDF + Surface Nets Organic Mesh Generator (3 entry points -> DXIL + Vulkan 1.3 SPIR-V)
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/sdf_surfacenets.hlsl"     "cs_sdf_eval_grid"         "cs_6_6" "g_sdf_eval_grid_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/sdf_surfacenets.hlsl"     "cs_surfacenets_verts"     "cs_6_6" "g_sdf_sn_verts_cs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/sdf_surfacenets.hlsl"     "cs_surfacenets_quads"     "cs_6_6" "g_sdf_sn_quads_cs")
+
+# Phase 23: GPU 2-Level Virtual Terrain Clipmap Ortho Baker & GPU Compute Procedural Flora Scatter (3 entry points -> DXIL + SPIR-V)
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/terrain_vt_bake.hlsl"     "vs_terrain_vt_bake"       "vs_6_6" "g_terrain_vt_bake_vs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/terrain_vt_bake.hlsl"     "fs_terrain_vt_bake"       "ps_6_6" "g_terrain_vt_bake_fs")
+threert_compile_hlsl_dual("${SHADER_SRC_DIR}/flora_scatter.hlsl"       "cs_flora_scatter"         "cs_6_6" "g_flora_scatter_cs")
+
 add_custom_target(threert_rhi_shaders DEPENDS ${THREERT_SHADER_OUTPUTS})
 
 # ---------------------------------------------------------------------------
@@ -267,10 +300,18 @@ add_custom_target(threert_rhi_shaders DEPENDS ${THREERT_SHADER_OUTPUTS})
 add_library(threert_rhi_core STATIC
     rhi_api.h
     rhi_internal.h
+    rhi_hitch.h
+    rhi_placed_heap.h
+    rhi_pso_parallel.h
+    rhi_update_list.h
     rhi_device.cpp
     rhi_vulkan.cpp
     rhi_textures.cpp
     rhi_bindless.cpp
+    rhi_bc7.cpp
+    rhi_sdf.cpp
+    rhi_terrain_vt.cpp
+    rhi_flora_gpu.cpp
     rhi_meshlets.cpp
     rhi_upscaler.cpp
     rhi_lighting.cpp
@@ -289,8 +330,11 @@ target_include_directories(threert_rhi_core
         "${SHADER_GEN_DIR}"
         "${THREERT_THIRD_PARTY}/fidelityfx/api/include"
         "${THREERT_THIRD_PARTY}/fidelityfx/upscalers/include"
+        "${THREERT_THIRD_PARTY}/fidelityfx/framegeneration/include"
         "${THREERT_THIRD_PARTY}/streamline/include"
         "${THREERT_THIRD_PARTY}/xess/inc"
+        "${THREERT_THIRD_PARTY}/xess/inc/xess_fg"
+        "${THREERT_THIRD_PARTY}/xess/inc/xell"
         "${THREERT_THIRD_PARTY}/dstorage/include"
 )
 target_compile_definitions(threert_rhi_core PRIVATE

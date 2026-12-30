@@ -29,10 +29,10 @@ struct UiPrim {
     float border_px;
     uint  fill_rgba;
     uint  stroke_rgba;
-    uint  kind;   // 0=rounded_rect, 1=bevel_rect, 2=capsule_line, 3=circle_ring, 4=gradient_rect
+    uint  kind;   // 0=rounded_rect, 1=bevel_rect, 2=capsule_line, 3=circle_ring, 4=gradient_rect, 5=sparkline_col
     uint  flags;  // bit0=top_highlight, bit1=soft_glow, bit2=glyph_stroke
     float param0; // AA softness multiplier (default 1.0)
-    float param1; // reserved / extra bevel ratio
+    float param1; // extra bevel ratio / sparkline top-edge thickness (px)
 };
 
 StructuredBuffer<UiPrim> ui_prims : register(t0);
@@ -162,6 +162,32 @@ float4 fs_ui_vector(UiOut i) : SV_Target0 {
     float2 half_ext = max(0.5 * (p1 - p0), float2(0.5, 0.5));
     float2 local = i.px_pos - center;
     grad_t = saturate((i.px_pos.y - p0.y) / max(p1.y - p0.y, 1.0));
+
+    if (p.kind == 5u) {
+        // Sparkline vertical area column: crisp top trace line + soft downward gradient fade
+        float d_box = sd_rounded_box(local, half_ext, p.radius);
+        float cov = smoothstep(aa, -aa, d_box);
+        float dy = i.px_pos.y - p0.y;
+        float top_thick = max(p.param1, 1.5);
+        float4 line_c = (stroke_c.a > 0.001) ? stroke_c : fill_c;
+        float body_fade = pow(saturate(1.0 - grad_t), 1.45);
+        float4 out_col = float4(fill_c.rgb, fill_c.a * body_fade * cov);
+        float line_cov = smoothstep(aa, -aa, abs(dy - top_thick * 0.5) - top_thick * 0.5) * cov;
+        if (line_cov > 0.001) {
+            out_col.rgb = lerp(out_col.rgb, line_c.rgb, line_cov);
+            out_col.a = max(out_col.a, line_c.a * line_cov);
+        }
+        if ((p.flags & 2u) != 0u) {
+            float top_glow = exp(-abs(dy) * 0.42) * line_c.a * 0.32 *
+                             smoothstep(aa + 1.0, -aa, abs(local.x) - half_ext.x);
+            if (top_glow > out_col.a) {
+                out_col.rgb = line_c.rgb;
+                out_col.a = top_glow;
+            }
+        }
+        if (out_col.a <= 0.002) discard;
+        return ui_encode_output(out_col);
+    }
 
     if (p.kind == 1u) {
         d = sd_chamfer_box(local, half_ext, p.radius);

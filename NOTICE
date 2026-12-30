@@ -19,6 +19,11 @@ Upstream Source Attribution:
   Copyright (c) 2021 Advanced Micro Devices, Inc.
   License: MIT License (full notice preserved in src/spatial_upscale.mjs).
 
+- GPU Compute BC7 Mode 5 / Mode 6 Block Encoding in native/pkgs/threert_rhi/cpp/shaders/bc7_encode.hlsl
+  Repository: https://github.com/IanCadle/synth-6k
+  Copyright (c) 2026 Ian Cadle
+  License: MIT License (adapted Mode 6 4D PCA + 1-step LS refinement + 4 p-bit search and Mode 5 channel rotations).
+
 Language & Verification Toolchain Reference:
 - Anthropic Rattle & AnTT
   Repository: https://github.com/anthropics/rattle

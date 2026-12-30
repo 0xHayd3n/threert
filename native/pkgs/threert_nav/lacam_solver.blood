@@ -1,0 +1,643 @@
+/// LaCAM (Lazy Constraints Addition Search) Multi-Step Bottleneck Solver (Keisuke Okumura, AAAI 2023).
+/// Pure deterministic Blood: zero host imports, zero unsafe, zero string hashing.
+namespace threert_nav
+
+priv fn lacam_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn lacam_manhattan(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+    lacam_abs_i32(ax - bx) + lacam_abs_i32(ay - by)
+}
+
+priv fn lacam_dir_dx(d: u32) -> i32 {
+    if d == 0u32 { 1i32 }
+    else if d == 1u32 { -1i32 }
+    else { 0i32 }
+}
+
+priv fn lacam_dir_dy(d: u32) -> i32 {
+    if d == 2u32 { 1i32 }
+    else if d == 3u32 { -1i32 }
+    else { 0i32 }
+}
+
+/// Compact low-level partial constraint (bounded to depth <= 2, matching JS `Math.min(N, 2)`).
+struct LaCamLowConstraint {
+    depth: u32
+    cnt: u32
+    a0: u32
+    x0: i32
+    y0: i32
+    a1: u32
+    x1: i32
+    y1: i32
+}
+
+struct LaCamHlNode {
+    cfg_x: Vec<i32>
+    cfg_y: Vec<i32>
+    parent: i32
+    depth: u32
+    h: i32
+    order: Vec<u32>
+    low_queue: Vec<LaCamLowConstraint>
+    low_head: u64
+    hash: u64
+}
+
+@overflow(wrap)
+priv fn lacam_cfg_hash(xs: Vec<i32>, ys: Vec<i32>, n: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < n {
+        let kx = xs[i].to_u32().to_u64()
+        let ky = ys[i].to_u32().to_u64()
+        h = (h ^ kx) * 1099511628211u64
+        h = (h ^ ky) * 1099511628211u64
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn lacam_cfg_eq(ax: Vec<i32>, ay: Vec<i32>, bx: Vec<i32>, by: Vec<i32>, n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if ax[i] != bx[i] || ay[i] != by[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn lacam_is_passable(passable: [u8], w: i32, h: i32, cx: i32, cy: i32) -> bool {
+    if cx < 0i32 || cy < 0i32 || cx >= w || cy >= h { return false }
+    let idx = (cy * w + cx).to_u64()
+    idx < passable.len() && passable[idx] != 0u8
+}
+
+@overflow(wrap)
+priv fn lacam_heuristic(xs: Vec<i32>, ys: Vec<i32>, gx: [i32], gy: [i32], n: u64) -> i32 {
+    let sum: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        sum = sum + lacam_manhattan(xs[i], ys[i], gx[i], gy[i])
+        i = i + 1u64
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn lacam_is_goal(xs: Vec<i32>, ys: Vec<i32>, gx: [i32], gy: [i32], n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if xs[i] != gx[i] || ys[i] != gy[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn lacam_make_hl_node(
+    move cfg_x: Vec<i32>,
+    move cfg_y: Vec<i32>,
+    gx: [i32],
+    gy: [i32],
+    parent: i32,
+    depth: u32,
+    n: u64,
+) -> LaCamHlNode {
+    let h = lacam_heuristic(cfg_x, cfg_y, gx, gy, n)
+    let order = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i.to_u32())
+        i = i + 1u64
+    }
+    // Insertion sort descending by Manhattan distance to goal, tie-break ascending agent index
+    let si: u64 = 1u64
+    while si < n {
+        let key = order[si]
+        let kd = lacam_manhattan(cfg_x[key.to_u64()], cfg_y[key.to_u64()], gx[key.to_u64()], gy[key.to_u64()])
+        let j = si
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let pd = lacam_manhattan(cfg_x[prev.to_u64()], cfg_y[prev.to_u64()], gx[prev.to_u64()], gy[prev.to_u64()])
+            if pd < kd || (pd == kd && prev > key) {
+                order[j] = prev
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = key
+        si = si + 1u64
+    }
+    let lq = Vec.with_capacity<LaCamLowConstraint>(8u64)
+    lq.push(LaCamLowConstraint {
+        depth: 0u32, cnt: 0u32,
+        a0: 0u32, x0: 0i32, y0: 0i32,
+        a1: 0u32, x1: 0i32, y1: 0i32,
+    })
+    let hash = lacam_cfg_hash(cfg_x, cfg_y, n)
+    LaCamHlNode {
+        cfg_x: move cfg_x,
+        cfg_y: move cfg_y,
+        parent,
+        depth,
+        h,
+        order: move order,
+        low_queue: move lq,
+        low_head: 0u64,
+        hash,
+    }
+}
+
+@overflow(wrap)
+priv fn lacam_pibt(
+    idx: u64,
+    forbid_cell: i32,
+    depth: u32,
+    n: u64,
+    w: i32,
+    h: i32,
+    passable: [u8],
+    cur_x: Vec<i32>,
+    cur_y: Vec<i32>,
+    gx: [i32],
+    gy: [i32],
+    occ_now: Vec<i32>,
+    mut occ_next: Vec<i32>,
+    mut assigned: Vec<u8>,
+    mut next_x: Vec<i32>,
+    mut next_y: Vec<i32>,
+) -> bool {
+    if assigned[idx] != 0u8 { return true }
+    if depth > n.to_u32() + 2u32 { return false }
+
+    let cx = cur_x[idx]
+    let cy = cur_y[idx]
+    let my_cell = cy * w + cx
+
+    let c_x: [i32; 5] = [0i32; 5]
+    let c_y: [i32; 5] = [0i32; 5]
+    let c_cell: [i32; 5] = [0i32; 5]
+    let c_score: [f64; 5] = [0.0f64; 5]
+    let c_cnt: u64 = 0u64
+
+    let d: u32 = 0u32
+    while d < 5u32 {
+        let nx = cx + lacam_dir_dx(d)
+        let ny = cy + lacam_dir_dy(d)
+        if lacam_is_passable(passable, w, h, nx, ny) {
+            let cell = ny * w + nx
+            if cell != forbid_cell {
+                let occ = occ_now[cell.to_u64()]
+                let occ_pen = if occ >= 0i32 && occ.to_u64() != idx { 0.25f64 } else { 0.0f64 }
+                let stay_pen = if d == 4u32 { 0.1f64 } else { 0.0f64 }
+                let sc = lacam_manhattan(nx, ny, gx[idx], gy[idx]).to_f64() + occ_pen + stay_pen
+                c_x[c_cnt] = nx
+                c_y[c_cnt] = ny
+                c_cell[c_cnt] = cell
+                c_score[c_cnt] = sc
+                c_cnt = c_cnt + 1u64
+            }
+        }
+        d = d + 1u32
+    }
+
+    // Sort candidates ascending by (score, cx, cy)
+    let si: u64 = 1u64
+    while si < c_cnt {
+        let kx = c_x[si]
+        let ky = c_y[si]
+        let kc = c_cell[si]
+        let ks = c_score[si]
+        let j = si
+        while j > 0u64 {
+            let ps = c_score[j - 1u64]
+            let px = c_x[j - 1u64]
+            let py = c_y[j - 1u64]
+            let swap = if ps > ks { true }
+                else if ps == ks {
+                    if px > kx { true }
+                    else if px == kx { py > ky }
+                    else { false }
+                } else { false }
+            if swap {
+                c_x[j] = px
+                c_y[j] = py
+                c_cell[j] = c_cell[j - 1u64]
+                c_score[j] = ps
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        c_x[j] = kx
+        c_y[j] = ky
+        c_cell[j] = kc
+        c_score[j] = ks
+        si = si + 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < c_cnt {
+        let nx = c_x[ci]
+        let ny = c_y[ci]
+        let cell = c_cell[ci]
+        if occ_next[cell.to_u64()] >= 0i32 {
+            ci = ci + 1u64
+            continue
+        }
+        let blocker = occ_now[cell.to_u64()]
+        if blocker >= 0i32 && blocker.to_u64() != idx && assigned[blocker.to_u64()] != 0u8 {
+            if next_x[blocker.to_u64()] == cx && next_y[blocker.to_u64()] == cy {
+                ci = ci + 1u64
+                continue
+            }
+        }
+
+        assigned[idx] = 1u8
+        next_x[idx] = nx
+        next_y[idx] = ny
+        occ_next[cell.to_u64()] = idx.to_i32()
+
+        if blocker >= 0i32 && blocker.to_u64() != idx && assigned[blocker.to_u64()] == 0u8 {
+            let ok = lacam_pibt(
+                blocker.to_u64(), my_cell, depth + 1u32, n, w, h, passable,
+                cur_x, cur_y, gx, gy, occ_now, mut occ_next, mut assigned, mut next_x, mut next_y,
+            )
+            if !ok {
+                occ_next[cell.to_u64()] = -1i32
+                assigned[idx] = 0u8
+                ci = ci + 1u64
+                continue
+            }
+        }
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn lacam_generate_constrained_config(
+    cur_x: Vec<i32>,
+    cur_y: Vec<i32>,
+    gx: [i32],
+    gy: [i32],
+    priorities: [f64],
+    low: LaCamLowConstraint,
+    w: i32,
+    h: i32,
+    passable: [u8],
+    n: u64,
+    mut occ_now: Vec<i32>,
+    mut occ_next: Vec<i32>,
+) -> Option<(Vec<i32>, Vec<i32>)> {
+    let assigned = Vec.with_capacity<u8>(n)
+    let next_x = Vec.with_capacity<i32>(n)
+    let next_y = Vec.with_capacity<i32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        assigned.push(0u8)
+        next_x.push(0i32)
+        next_y.push(0i32)
+        let c = cur_y[i] * w + cur_x[i]
+        if c >= 0i32 && c.to_u64() < occ_now.len() {
+            occ_now[c.to_u64()] = i.to_i32()
+        }
+        i = i + 1u64
+    }
+
+    let ok_all = true
+    // Apply explicit constraints (0..low.cnt, max 2)
+    let ci: u32 = 0u32
+    while ci < low.cnt && ok_all {
+        let a_idx = (if ci == 0u32 { low.a0 } else { low.a1 }).to_u64()
+        let tx = if ci == 0u32 { low.x0 } else { low.x1 }
+        let ty = if ci == 0u32 { low.y0 } else { low.y1 }
+        if !lacam_is_passable(passable, w, h, tx, ty) {
+            ok_all = false
+        } else {
+            let cell = ty * w + tx
+            if occ_next[cell.to_u64()] >= 0i32 {
+                ok_all = false
+            } else {
+                let blocker = occ_now[cell.to_u64()]
+                if blocker >= 0i32 && blocker.to_u64() != a_idx && assigned[blocker.to_u64()] != 0u8 {
+                    if next_x[blocker.to_u64()] == cur_x[a_idx] && next_y[blocker.to_u64()] == cur_y[a_idx] {
+                        ok_all = false
+                    }
+                }
+                if ok_all {
+                    assigned[a_idx] = 1u8
+                    next_x[a_idx] = tx
+                    next_y[a_idx] = ty
+                    occ_next[cell.to_u64()] = a_idx.to_i32()
+                }
+            }
+        }
+        ci = ci + 1u32
+    }
+
+    // Displaced constrained targets move first via PIBT
+    if ok_all {
+        let di: u32 = 0u32
+        while di < low.cnt && ok_all {
+            let c_idx = (if di == 0u32 { low.a0 } else { low.a1 }).to_u64()
+            let tx = if di == 0u32 { low.x0 } else { low.x1 }
+            let ty = if di == 0u32 { low.y0 } else { low.y1 }
+            let cell = ty * w + tx
+            let displaced = occ_now[cell.to_u64()]
+            if displaced >= 0i32 && displaced.to_u64() != c_idx && assigned[displaced.to_u64()] == 0u8 {
+                let c_orig = cur_y[c_idx] * w + cur_x[c_idx]
+                if !lacam_pibt(
+                    displaced.to_u64(), c_orig, 0u32, n, w, h, passable,
+                    cur_x, cur_y, gx, gy, occ_now, mut occ_next, mut assigned, mut next_x, mut next_y,
+                ) {
+                    ok_all = false
+                }
+            }
+            di = di + 1u32
+        }
+    }
+
+    // Remaining unassigned agents in descending priority order
+    if ok_all {
+        let order = Vec.with_capacity<u64>(n)
+        let oi: u64 = 0u64
+        while oi < n {
+            if assigned[oi] == 0u8 { order.push(oi) }
+            oi = oi + 1u64
+        }
+        let si: u64 = 1u64
+        while si < order.len() {
+            let key = order[si]
+            let kp = priorities[key]
+            let j = si
+            while j > 0u64 {
+                let prev = order[j - 1u64]
+                let pp = priorities[prev]
+                if pp < kp || (pp == kp && prev > key) {
+                    order[j] = prev
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            order[j] = key
+            si = si + 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < order.len() && ok_all {
+            let aid = order[pi]
+            if assigned[aid] == 0u8 {
+                if !lacam_pibt(
+                    aid, -1i32, 0u32, n, w, h, passable,
+                    cur_x, cur_y, gx, gy, occ_now, mut occ_next, mut assigned, mut next_x, mut next_y,
+                ) {
+                    ok_all = false
+                }
+            }
+            pi = pi + 1u64
+        }
+    }
+
+    // Clean up sparse entries in occ_now & occ_next so next call starts all -1 in O(N)
+    let ri: u64 = 0u64
+    while ri < n {
+        let c0 = cur_y[ri] * w + cur_x[ri]
+        if c0 >= 0i32 && c0.to_u64() < occ_now.len() { occ_now[c0.to_u64()] = -1i32 }
+        if assigned[ri] != 0u8 {
+            let c1 = next_y[ri] * w + next_x[ri]
+            if c1 >= 0i32 && c1.to_u64() < occ_next.len() { occ_next[c1.to_u64()] = -1i32 }
+        }
+        ri = ri + 1u64
+    }
+
+    if !ok_all { return .None }
+    .Some((move next_x, move next_y))
+}
+
+/// Bounded LaCAM multi-step bottleneck solver over a local grid `(w x h)` in local cell coords.
+/// - `start_x`, `start_y`, `goal_x`, `goal_y`: local grid coords for `n_agents` agents.
+/// - `priorities`: per-agent priority floats.
+/// - `passable`: `w * h` bytes (`1` = passable, `0` = blocked).
+/// - `out_steps`: flat `[step0_a0_x, step0_a0_y, ..., stepK_aN_x, stepK_aN_y]` (local coords).
+/// - `out_meta`: `[solved (0|1), step_count, expanded, best_depth]`.
+/// Returns `step_count` on success, `0` if invalid/overflow.
+@overflow(wrap)
+pub fn lacam_solve_bottleneck(
+    n_agents: u32,
+    w: i32,
+    h: i32,
+    max_expansions: u32,
+    max_depth: u32,
+    start_x: [i32],
+    start_y: [i32],
+    goal_x: [i32],
+    goal_y: [i32],
+    priorities: [f64],
+    passable: [u8],
+    mut out_steps: [i32],
+    mut out_meta: [i32],
+) -> u32 {
+    if out_meta.len() < 4u64 { return 0u32 }
+    if n_agents == 0u32 {
+        out_meta[0u64] = 1i32
+        out_meta[1u64] = 0i32
+        out_meta[2u64] = 0i32
+        out_meta[3u64] = 0i32
+        return 0u32
+    }
+    let n = n_agents.to_u64()
+    if w <= 0i32 || h <= 0i32 || start_x.len() < n || start_y.len() < n
+        || goal_x.len() < n || goal_y.len() < n || priorities.len() < n
+    {
+        return 0u32
+    }
+    let grid_total = (w * h).to_u64()
+    if passable.len() < grid_total { return 0u32 }
+
+    let max_exp = if max_expansions < 32u32 { 32u32 } else { max_expansions }
+    let max_d = if max_depth < 4u32 { 4u32 } else { max_depth }
+    let low_cap = if n < 2u64 { n.to_u32() } else { 2u32 }
+
+    let init_x = Vec.with_capacity<i32>(n)
+    let init_y = Vec.with_capacity<i32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        init_x.push(start_x[i])
+        init_y.push(start_y[i])
+        i = i + 1u64
+    }
+
+    let occ_now = Vec.with_capacity<i32>(grid_total)
+    let occ_next = Vec.with_capacity<i32>(grid_total)
+    let gi: u64 = 0u64
+    while gi < grid_total {
+        occ_now.push(-1i32)
+        occ_next.push(-1i32)
+        gi = gi + 1u64
+    }
+
+    let nodes = Vec.with_capacity<LaCamHlNode>((max_exp + 2u32).to_u64())
+    nodes.push(lacam_make_hl_node(move init_x, move init_y, goal_x, goal_y, -1i32, 0u32, n))
+
+    // Open-addressing visited hash table storing node indices (size = power of 2 >= 4 * max_exp)
+    let hcap: u64 = 256u64
+    while hcap < (max_exp.to_u64() + 4u64) * 4u64 { hcap = hcap * 2u64 }
+    let hmask = hcap - 1u64
+    let vis_slots = Vec.with_capacity<i32>(hcap)
+    let vi: u64 = 0u64
+    while vi < hcap { vis_slots.push(-1i32); vi = vi + 1u64 }
+    vis_slots[nodes[0u64].hash & hmask] = 0i32
+
+    let open = Vec.with_capacity<u64>((max_exp + 2u32).to_u64())
+    open.push(0u64)
+    let best_idx: u64 = 0u64
+    let expanded: u32 = 0u32
+
+    while open.len() > 0u64 && expanded < max_exp {
+        // Pick lowest (depth * 0.45 + h) from open
+        let best_pos: u64 = 0u64
+        let best_sc = nodes[open[0u64]].depth.to_f64() * 0.45f64 + nodes[open[0u64]].h.to_f64()
+        let oi: u64 = 1u64
+        while oi < open.len() {
+            let nid = open[oi]
+            let sc = nodes[nid].depth.to_f64() * 0.45f64 + nodes[nid].h.to_f64()
+            if sc < best_sc {
+                best_sc = sc
+                best_pos = oi
+            }
+            oi = oi + 1u64
+        }
+        let nid = open[best_pos]
+
+        if lacam_is_goal(nodes[nid].cfg_x, nodes[nid].cfg_y, goal_x, goal_y, n) {
+            best_idx = nid
+            break
+        }
+
+        if nodes[nid].low_head >= nodes[nid].low_queue.len() || nodes[nid].depth >= max_d {
+            // Splice best_pos out preserving relative order (exact match to JS `open.splice(bestIdx, 1)`)
+            let si = best_pos
+            while si + 1u64 < open.len() {
+                open[si] = open[si + 1u64]
+                si = si + 1u64
+            }
+            let _ = open.pop() ?? 0u64
+            continue
+        }
+
+        let lh = nodes[nid].low_head
+        let low = nodes[nid].low_queue[lh]
+        nodes[nid].low_head = lh + 1u64
+        expanded = expanded + 1u32
+
+        if low.depth < low_cap {
+            let a_idx = nodes[nid].order[low.depth.to_u64()]
+            let acx = nodes[nid].cfg_x[a_idx.to_u64()]
+            let acy = nodes[nid].cfg_y[a_idx.to_u64()]
+            let d: u32 = 0u32
+            while d < 5u32 {
+                let nx = acx + lacam_dir_dx(d)
+                let ny = acy + lacam_dir_dy(d)
+                if lacam_is_passable(passable, w, h, nx, ny) {
+                    let nc = if low.cnt == 0u32 {
+                        LaCamLowConstraint {
+                            depth: low.depth + 1u32, cnt: 1u32,
+                            a0: a_idx, x0: nx, y0: ny,
+                            a1: 0u32, x1: 0i32, y1: 0i32,
+                        }
+                    } else if low.a0 == a_idx {
+                        LaCamLowConstraint {
+                            depth: low.depth + 1u32, cnt: 1u32,
+                            a0: a_idx, x0: nx, y0: ny,
+                            a1: 0u32, x1: 0i32, y1: 0i32,
+                        }
+                    } else {
+                        LaCamLowConstraint {
+                            depth: low.depth + 1u32, cnt: 2u32,
+                            a0: low.a0, x0: low.x0, y0: low.y0,
+                            a1: a_idx, x1: nx, y1: ny,
+                        }
+                    }
+                    nodes[nid].low_queue.push(nc)
+                }
+                d = d + 1u32
+            }
+        }
+
+        let gen = lacam_generate_constrained_config(
+            nodes[nid].cfg_x, nodes[nid].cfg_y, goal_x, goal_y, priorities, low, w, h, passable, n,
+            mut occ_now, mut occ_next,
+        )
+        match move gen {
+            .None => continue
+            .Some((nx_vec, ny_vec)) => {
+                let chash = lacam_cfg_hash(nx_vec, ny_vec, n)
+                let slot = chash & hmask
+                let dup = false
+                while vis_slots[slot] >= 0i32 {
+                    let prev_id = vis_slots[slot].to_u64()
+                    if nodes[prev_id].hash == chash && lacam_cfg_eq(nodes[prev_id].cfg_x, nodes[prev_id].cfg_y, nx_vec, ny_vec, n) {
+                        dup = true
+                        break
+                    }
+                    slot = (slot + 1u64) & hmask
+                }
+                if dup { continue }
+
+                let child_id = nodes.len()
+                let child_depth = nodes[nid].depth + 1u32
+                let child = lacam_make_hl_node(move nx_vec, move ny_vec, goal_x, goal_y, nid.to_i32(), child_depth, n)
+                let child_h = child.h
+                let reached = lacam_is_goal(child.cfg_x, child.cfg_y, goal_x, goal_y, n)
+                nodes.push(move child)
+                vis_slots[slot] = child_id.to_i32()
+                open.push(child_id)
+
+                if child_h < nodes[best_idx].h || (child_h == nodes[best_idx].h && child_depth < nodes[best_idx].depth) {
+                    best_idx = child_id
+                }
+                if reached {
+                    best_idx = child_id
+                    break
+                }
+            }
+        }
+    }
+
+    // Reconstruct chain from best_idx back to root
+    let chain = Vec.with_capacity<u64>((max_d + 2u32).to_u64())
+    let cur = best_idx.to_i32()
+    while cur >= 0i32 {
+        chain.push(cur.to_u64())
+        cur = nodes[cur.to_u64()].parent
+    }
+    let step_count = chain.len()
+    let needed = step_count * n * 2u64
+    if out_steps.len() < needed { return 0u32 }
+
+    let si: u64 = 0u64
+    while si < step_count {
+        let nid = chain[step_count - 1u64 - si]
+        let ai: u64 = 0u64
+        while ai < n {
+            let off = (si * n + ai) * 2u64
+            out_steps[off] = nodes[nid].cfg_x[ai]
+            out_steps[off + 1u64] = nodes[nid].cfg_y[ai]
+            ai = ai + 1u64
+        }
+        si = si + 1u64
+    }
+
+    let solved = lacam_is_goal(nodes[best_idx].cfg_x, nodes[best_idx].cfg_y, goal_x, goal_y, n)
+    out_meta[0u64] = if solved { 1i32 } else { 0i32 }
+    out_meta[1u64] = step_count.to_i32()
+    out_meta[2u64] = expanded.to_i32()
+    out_meta[3u64] = nodes[best_idx].depth.to_i32()
+    step_count.to_u32()
+}

@@ -7,6 +7,7 @@
 //   3. Real-Time 2-Cascade Compute SDF & Radiance Brick GI (Brixelizer architecture, zero RT HW needed)
 //   4. 160x90x64 Temporal Froxel Volumetric Fog, Battle Smoke & Space Nebulae (VSM god rays + lights)
 #include "rhi_internal.h"
+#include "rhi_pso_parallel.h"
 #ifdef _WIN32
 #include <nvrhi/d3d12.h>
 #endif
@@ -28,6 +29,8 @@
 
 #include "g_cluster_aabb_cs_dxil.h"
 #include "g_cluster_cull_cs_dxil.h"
+#include "g_cluster_cull_scars_cs_dxil.h"
+#include "g_emit_bolt_lights_cs_dxil.h"
 
 #include "g_gi_clear_cs_dxil.h"
 #include "g_gi_splat_inst_cs_dxil.h"
@@ -60,6 +63,8 @@
 
 #include "g_cluster_aabb_cs_spv.h"
 #include "g_cluster_cull_cs_spv.h"
+#include "g_cluster_cull_scars_cs_spv.h"
+#include "g_emit_bolt_lights_cs_spv.h"
 
 #include "g_gi_clear_cs_spv.h"
 #include "g_gi_splat_inst_cs_spv.h"
@@ -244,10 +249,24 @@ struct Phase4State {
     std::vector<uint32_t> vsm_mdi_entries_scratch;
     uint32_t vsm_static_pages_saved_total = 0u;
 
-    // --- 2. 4,096+ Clustered Forward+ Lighting ---
-    nvrhi::BufferHandle cluster_aabb_buf;      // 3,456 x GpuClusterAabb
-    nvrhi::BufferHandle cluster_grid_buf;      // 3,456 x uint2
-    nvrhi::BufferHandle cluster_indices_buf;   // 3,456 * 128 x uint32
+    // --- 2. 4,096+ Clustered Forward+ Lighting, Phase 13 Clustered Scars & Phase 14 GPU Bolt Point Lights ---
+    nvrhi::BufferHandle cluster_aabb_buf;         // 3,456 x GpuClusterAabb
+    nvrhi::BufferHandle cluster_grid_buf;         // 3,456 x uint2
+    nvrhi::BufferHandle cluster_indices_buf;      // 3,456 * 128 x uint32
+    nvrhi::BufferHandle scar_cluster_grid_buf;    // 3,456 x uint2 (Phase 13.1 O(1) battle scars)
+    nvrhi::BufferHandle scar_cluster_indices_buf; // 3,456 * 32 x uint32
+    nvrhi::BufferHandle gpu_light_count_buf;      // 4 x uint32 ([0]=total_lights, [1]=gpu_bolts_emitted)
+    nvrhi::BufferHandle bolt_count_staging[2];    // 2-slot non-blocking readback ring
+    nvrhi::EventQueryHandle bolt_count_event[2];
+    bool                bolt_count_in_flight[2] = { false, false };
+    uint32_t            bolt_count_write_idx = 0u;
+    int32_t             bolt_count_pending_slot = -1;
+    bool                scar_cluster_dirty_clear = false;
+    bool                cluster_valid = false;
+    bool                froxel_valid = false;
+    bool                cached_lp_valid = false;
+    GpuLightingParams   cached_lp = {};
+    Phase4AsyncVolHandoff cached_vol_handoff = {};
 
     // --- 3. 2-Cascade Compute Brixel GI ---
     nvrhi::BufferHandle gi_accum_buf;          // 16,384 x uint4 atomic accumulator
@@ -293,7 +312,7 @@ struct Phase4State {
     nvrhi::ShaderHandle cs_vsm_scroll, cs_vsm_mark, cs_vsm_alloc, cs_vsm_build, cs_mdi_pack_indexed;
     nvrhi::ShaderHandle vs_vsm_clear, vs_vsm_clear_static, ps_vsm_copy_static, vs_vsm_rigid, vs_vsm_skinned, vs_vsm_pbr;
     nvrhi::ShaderHandle vs_zpre_rigid, vs_zpre_skinned, vs_zpre_pbr;
-    nvrhi::ShaderHandle cs_cluster_aabb, cs_cluster_cull;
+    nvrhi::ShaderHandle cs_cluster_aabb, cs_cluster_cull, cs_cluster_scars, cs_emit_bolt_lights;
     nvrhi::ShaderHandle cs_gi_clear, cs_gi_splat_inst, cs_gi_splat_lgt, cs_gi_prop;
     nvrhi::ShaderHandle cs_froxel_inject, cs_froxel_int, cs_vol_apply;
     nvrhi::ShaderHandle cs_smoke_advect, cs_smoke_div, cs_smoke_jacobi, cs_smoke_proj, cs_smoke_comp;
@@ -301,7 +320,7 @@ struct Phase4State {
     // Binding Layouts
     nvrhi::BindingLayoutHandle bl_vsm_scroll, bl_vsm_mark, bl_vsm_alloc, bl_vsm_build, bl_vsm_mdi_pack;
     nvrhi::BindingLayoutHandle bl_vsm_clear, bl_vsm_copy_static, bl_vsm_rast, bl_zpre;
-    nvrhi::BindingLayoutHandle bl_cluster_aabb, bl_cluster_cull;
+    nvrhi::BindingLayoutHandle bl_cluster_aabb, bl_cluster_cull, bl_emit_bolt_lights;
     nvrhi::BindingLayoutHandle bl_gi_clear, bl_gi_splat_inst, bl_gi_splat_lgt, bl_gi_prop;
     nvrhi::BindingLayoutHandle bl_froxel_inject, bl_froxel_int, bl_vol_apply;
     nvrhi::BindingLayoutHandle bl_smoke_advect, bl_smoke_div, bl_smoke_jacobi, bl_smoke_proj, bl_smoke_comp;
@@ -309,7 +328,7 @@ struct Phase4State {
     // Binding Sets
     nvrhi::BindingSetHandle bs_vsm_scroll[2], bs_vsm_mark[2], bs_vsm_alloc[2], bs_vsm_build, bs_vsm_mdi_pack;
     nvrhi::BindingSetHandle bs_vsm_clear, bs_vsm_copy_static, bs_vsm_rast, bs_zpre;
-    nvrhi::BindingSetHandle bs_cluster_aabb, bs_cluster_cull;
+    nvrhi::BindingSetHandle bs_cluster_aabb, bs_cluster_cull, bs_cluster_scars, bs_emit_bolt_lights;
     nvrhi::BindingSetHandle bs_gi_clear, bs_gi_splat_inst, bs_gi_splat_lgt;
     nvrhi::BindingSetHandle bs_gi_prop[2][2];  // [cascade][write_idx]
     nvrhi::BindingSetHandle bs_froxel_inject[2][2][2]; // [vsm_pt][gi_rad][frox_write] -> simplified: rebuild or index [frox_write] after copying? Wait: we only need [2] if we copy or [8]! 8 tiny binding sets is <2KB and ZERO per-frame allocation!
@@ -323,7 +342,7 @@ struct Phase4State {
     nvrhi::GraphicsPipelineHandle pso_vsm_clear, pso_vsm_clear_static, pso_vsm_copy_static, pso_vsm_rigid, pso_vsm_skinned, pso_vsm_pbr;
     nvrhi::GraphicsPipelineHandle pso_zpre_rigid, pso_zpre_skinned, pso_zpre_pbr;
     nvrhi::MeshletPipelineHandle pso_zpre_meshlet_pbr, pso_zpre_meshlet_pbr_ext;
-    nvrhi::ComputePipelineHandle pso_cluster_aabb, pso_cluster_cull;
+    nvrhi::ComputePipelineHandle pso_cluster_aabb, pso_cluster_cull, pso_cluster_scars, pso_emit_bolt_lights;
     nvrhi::ComputePipelineHandle pso_gi_clear, pso_gi_splat_inst, pso_gi_splat_lgt, pso_gi_prop;
     nvrhi::ComputePipelineHandle pso_froxel_inject, pso_froxel_int, pso_vol_apply;
     nvrhi::ComputePipelineHandle pso_smoke_advect, pso_smoke_div, pso_smoke_jacobi, pso_smoke_proj, pso_smoke_comp;
@@ -470,9 +489,26 @@ bool init_phase4_lighting(RhiContext &ctx) {
             bd.debugName = name;
             return ctx.device->createBuffer(bd);
         };
-        p.cluster_grid_buf    = make_cluster_shared_buf(kClusterTotal * 8u, 8u, "ClusterLightGrid");
-        p.cluster_indices_buf = make_cluster_shared_buf(kClusterTotal * TR_RHI_CLUSTER_MAX_LIGHTS * 4u, 4u, "ClusterLightIndices");
-        if (!p.cluster_aabb_buf || !p.cluster_grid_buf || !p.cluster_indices_buf) return false;
+        p.cluster_grid_buf         = make_cluster_shared_buf(kClusterTotal * 8u, 8u, "ClusterLightGrid");
+        p.cluster_indices_buf      = make_cluster_shared_buf(kClusterTotal * TR_RHI_CLUSTER_MAX_LIGHTS * 4u, 4u, "ClusterLightIndices");
+        p.scar_cluster_grid_buf    = make_cluster_shared_buf(kClusterTotal * 8u, 8u, "ClusterScarGrid");
+        p.scar_cluster_indices_buf = make_cluster_shared_buf(kClusterTotal * 32u * 4u, 4u, "ClusterScarIndices");
+        p.gpu_light_count_buf      = make_cluster_shared_buf(16u, 4u, "GpuLightCountBuf");
+        {
+            nvrhi::BufferDesc bstg;
+            bstg.byteSize = 16u;
+            bstg.cpuAccess = nvrhi::CpuAccessMode::Read;
+            for (int i = 0; i < 2; ++i) {
+                bstg.debugName = (i == 0) ? "GpuBoltLightCountStaging0" : "GpuBoltLightCountStaging1";
+                p.bolt_count_staging[i] = ctx.device->createBuffer(bstg);
+                p.bolt_count_event[i]   = ctx.device->createEventQuery();
+                p.bolt_count_in_flight[i] = false;
+            }
+            p.bolt_count_write_idx = 0u;
+            p.bolt_count_pending_slot = -1;
+        }
+        if (!p.cluster_aabb_buf || !p.cluster_grid_buf || !p.cluster_indices_buf ||
+            !p.scar_cluster_grid_buf || !p.scar_cluster_indices_buf || !p.gpu_light_count_buf) return false;
 
         // 4. 2-Cascade Brixel GI Buffers & 3D Textures (32x16x32 RGBA16F)
         p.gi_accum_buf = make_rw_buf(kGiVoxelsPerCascade * 16u, 16u, false, "GiVoxelAccum");
@@ -576,9 +612,12 @@ bool init_phase4_lighting(RhiContext &ctx) {
         cmd->writeBuffer(p.vsm_phys_owner_buf, z_own.data(), z_own.size() * 4u);
         std::vector<uint32_t> z_grid(kClusterTotal * 2u, 0u);
         cmd->writeBuffer(p.cluster_grid_buf, z_grid.data(), z_grid.size() * 4u);
+        cmd->writeBuffer(p.scar_cluster_grid_buf, z_grid.data(), z_grid.size() * 4u);
+        uint32_t z4[4] = { 0u, 0u, 0u, 0u };
+        cmd->writeBuffer(p.gpu_light_count_buf, z4, sizeof(z4));
         cmd->close();
         ctx.device->executeCommandList(cmd);
-        ctx.device->waitForIdle();
+        ++sc.deferred_release.wait_for_idle_avoided;
     }
 
     // 6. Create Dual SM 6.6 Shaders (DXIL on DX12, Vulkan 1.3 SPIR-V on Vulkan)
@@ -604,8 +643,10 @@ bool init_phase4_lighting(RhiContext &ctx) {
     p.vs_zpre_skinned = mk_vs(g_zpre_skinned_vs,sizeof(g_zpre_skinned_vs),g_zpre_skinned_vs_spv,sizeof(g_zpre_skinned_vs_spv),"vs_zpre_skinned");
     p.vs_zpre_pbr     = mk_vs(g_zpre_pbr_vs,   sizeof(g_zpre_pbr_vs),   g_zpre_pbr_vs_spv,   sizeof(g_zpre_pbr_vs_spv),   "vs_zpre_pbr");
 
-    p.cs_cluster_aabb = mk_cs(g_cluster_aabb_cs, sizeof(g_cluster_aabb_cs), g_cluster_aabb_cs_spv, sizeof(g_cluster_aabb_cs_spv), "cs_cluster_build_aabb");
-    p.cs_cluster_cull = mk_cs(g_cluster_cull_cs, sizeof(g_cluster_cull_cs), g_cluster_cull_cs_spv, sizeof(g_cluster_cull_cs_spv), "cs_cluster_cull_lights");
+    p.cs_cluster_aabb     = mk_cs(g_cluster_aabb_cs,       sizeof(g_cluster_aabb_cs),       g_cluster_aabb_cs_spv,       sizeof(g_cluster_aabb_cs_spv),       "cs_cluster_build_aabb");
+    p.cs_cluster_cull     = mk_cs(g_cluster_cull_cs,       sizeof(g_cluster_cull_cs),       g_cluster_cull_cs_spv,       sizeof(g_cluster_cull_cs_spv),       "cs_cluster_cull_lights");
+    p.cs_cluster_scars    = mk_cs(g_cluster_cull_scars_cs, sizeof(g_cluster_cull_scars_cs), g_cluster_cull_scars_cs_spv, sizeof(g_cluster_cull_scars_cs_spv), "cs_cluster_cull_scars");
+    p.cs_emit_bolt_lights = mk_cs(g_emit_bolt_lights_cs,   sizeof(g_emit_bolt_lights_cs),   g_emit_bolt_lights_cs_spv,   sizeof(g_emit_bolt_lights_cs_spv),   "cs_emit_bolt_lights");
 
     p.cs_gi_clear      = mk_cs(g_gi_clear_cs,      sizeof(g_gi_clear_cs),      g_gi_clear_cs_spv,      sizeof(g_gi_clear_cs_spv),      "cs_gi_clear");
     p.cs_gi_splat_inst = mk_cs(g_gi_splat_inst_cs, sizeof(g_gi_splat_inst_cs), g_gi_splat_inst_cs_spv, sizeof(g_gi_splat_inst_cs_spv), "cs_gi_splat_instances");
@@ -625,7 +666,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
     if (!p.cs_vsm_scroll || !p.cs_vsm_mark || !p.cs_vsm_alloc || !p.cs_vsm_build ||
         !p.vs_vsm_clear || !p.vs_vsm_rigid || !p.vs_vsm_skinned || !p.vs_vsm_pbr ||
         !p.vs_zpre_rigid || !p.vs_zpre_skinned || !p.vs_zpre_pbr ||
-        !p.cs_cluster_aabb || !p.cs_cluster_cull ||
+        !p.cs_cluster_aabb || !p.cs_cluster_cull || !p.cs_cluster_scars ||
         !p.cs_gi_clear || !p.cs_gi_splat_inst || !p.cs_gi_splat_lgt || !p.cs_gi_prop ||
         !p.cs_froxel_inject || !p.cs_froxel_int || !p.cs_vol_apply) {
         return false;
@@ -650,8 +691,19 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::Texture_SRV(2))
           .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
         p.bl_vsm_mark = ctx.device->createBindingLayout(ld);
-        p.pso_vsm_mark = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_vsm_mark).addBindingLayout(p.bl_vsm_mark));
     }
+    ParallelPsoBatch p4_pso;
+    p4_pso.reserve(28u);
+    auto p4_add_cs = [&](nvrhi::ComputePipelineHandle &dst, nvrhi::IShader *cs, nvrhi::IBindingLayout *bl) {
+        if (!cs || !bl) return;
+        nvrhi::ComputePipelineDesc cpd;
+        cpd.setComputeShader(cs).addBindingLayout(bl);
+        p4_pso.add([&ctx, &dst, cpd]() { dst = ctx.device->createComputePipeline(cpd); });
+    };
+    auto p4_add_gfx = [&](nvrhi::GraphicsPipelineHandle &dst, nvrhi::GraphicsPipelineDesc gpd, const nvrhi::FramebufferInfo &fbi) {
+        p4_pso.add([&ctx, &dst, gpd, fbi]() { dst = ctx.device->createGraphicsPipeline(gpd, fbi); });
+    };
+    p4_add_cs(p.pso_vsm_mark, p.cs_vsm_mark, p.bl_vsm_mark);
     {
         nvrhi::BindingLayoutDesc ld;
         ld.setVisibility(nvrhi::ShaderType::Compute)
@@ -661,7 +713,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
         p.bl_vsm_alloc = ctx.device->createBindingLayout(ld);
-        p.pso_vsm_alloc = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_vsm_alloc).addBindingLayout(p.bl_vsm_alloc));
+        p4_add_cs(p.pso_vsm_alloc, p.cs_vsm_alloc, p.bl_vsm_alloc);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -678,7 +730,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
         p.bl_vsm_build = ctx.device->createBindingLayout(ld);
-        p.pso_vsm_build = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_vsm_build).addBindingLayout(p.bl_vsm_build));
+        p4_add_cs(p.pso_vsm_build, p.cs_vsm_build, p.bl_vsm_build);
     }
     if (p.cs_mdi_pack_indexed) {
         nvrhi::BindingLayoutDesc ld;
@@ -689,8 +741,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2));
         p.bl_vsm_mdi_pack = ctx.device->createBindingLayout(ld);
-        p.pso_vsm_mdi_pack = ctx.device->createComputePipeline(
-            nvrhi::ComputePipelineDesc().setComputeShader(p.cs_mdi_pack_indexed).addBindingLayout(p.bl_vsm_mdi_pack));
+        p4_add_cs(p.pso_vsm_mdi_pack, p.cs_mdi_pack_indexed, p.bl_vsm_mdi_pack);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -706,11 +757,11 @@ bool init_phase4_lighting(RhiContext &ctx) {
         gpd.renderState.depthStencilState.depthTestEnable = true;
         gpd.renderState.depthStencilState.depthWriteEnable = true;
         gpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::Always;
-        p.pso_vsm_clear = ctx.device->createGraphicsPipeline(gpd, p.vsm_phys_fb->getFramebufferInfo());
+        p4_add_gfx(p.pso_vsm_clear, gpd, p.vsm_phys_fb->getFramebufferInfo());
 
         if (p.vs_vsm_clear_static) {
             gpd.VS = p.vs_vsm_clear_static;
-            p.pso_vsm_clear_static = ctx.device->createGraphicsPipeline(gpd, p.vsm_static_fb->getFramebufferInfo());
+            p4_add_gfx(p.pso_vsm_clear_static, gpd, p.vsm_static_fb->getFramebufferInfo());
         }
         if (p.ps_vsm_copy_static) {
             nvrhi::BindingLayoutDesc cld;
@@ -723,7 +774,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
             cgpd.VS = p.vs_vsm_clear;
             cgpd.PS = p.ps_vsm_copy_static;
             cgpd.bindingLayouts = { p.bl_vsm_copy_static };
-            p.pso_vsm_copy_static = ctx.device->createGraphicsPipeline(cgpd, p.vsm_phys_fb->getFramebufferInfo());
+            p4_add_gfx(p.pso_vsm_copy_static, cgpd, p.vsm_phys_fb->getFramebufferInfo());
         }
     }
     {
@@ -740,7 +791,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(11));
         p.bl_vsm_rast = ctx.device->createBindingLayout(ld);
 
-        auto mk_vsm_pso = [&](nvrhi::IShader *vs, nvrhi::IInputLayout *il) {
+        auto add_vsm_pso = [&](nvrhi::GraphicsPipelineHandle &dst, nvrhi::IShader *vs, nvrhi::IInputLayout *il) {
             nvrhi::GraphicsPipelineDesc gpd;
             gpd.VS = vs;
             gpd.inputLayout = il;
@@ -752,11 +803,11 @@ bool init_phase4_lighting(RhiContext &ctx) {
             gpd.renderState.depthStencilState.depthTestEnable = true;
             gpd.renderState.depthStencilState.depthWriteEnable = true;
             gpd.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
-            return ctx.device->createGraphicsPipeline(gpd, p.vsm_phys_fb->getFramebufferInfo());
+            p4_add_gfx(dst, gpd, p.vsm_phys_fb->getFramebufferInfo());
         };
-        p.pso_vsm_rigid   = mk_vsm_pso(p.vs_vsm_rigid,   sc.il_rigid);
-        p.pso_vsm_skinned = mk_vsm_pso(p.vs_vsm_skinned, sc.il_skinned);
-        p.pso_vsm_pbr     = mk_vsm_pso(p.vs_vsm_pbr,     sc.il_pbr_ext);
+        add_vsm_pso(p.pso_vsm_rigid,   p.vs_vsm_rigid,   sc.il_rigid);
+        add_vsm_pso(p.pso_vsm_skinned, p.vs_vsm_skinned, sc.il_skinned);
+        add_vsm_pso(p.pso_vsm_pbr,     p.vs_vsm_pbr,     sc.il_pbr_ext);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -778,7 +829,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(2))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
         p.bl_cluster_aabb = ctx.device->createBindingLayout(ld);
-        p.pso_cluster_aabb = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_cluster_aabb).addBindingLayout(p.bl_cluster_aabb));
+        p4_add_cs(p.pso_cluster_aabb, p.cs_cluster_aabb, p.bl_cluster_aabb);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -786,10 +837,23 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1))
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2));
         p.bl_cluster_cull = ctx.device->createBindingLayout(ld);
-        p.pso_cluster_cull = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_cluster_cull).addBindingLayout(p.bl_cluster_cull));
+        p4_add_cs(p.pso_cluster_cull,  p.cs_cluster_cull,  p.bl_cluster_cull);
+        p4_add_cs(p.pso_cluster_scars, p.cs_cluster_scars, p.bl_cluster_cull);
+    }
+    if (p.cs_emit_bolt_lights) {
+        nvrhi::BindingLayoutDesc ld;
+        ld.setVisibility(nvrhi::ShaderType::Compute)
+          .addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0))
+          .addItem(nvrhi::BindingLayoutItem::PushConstants(1, 16u))
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3))
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3))
+          .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4));
+        p.bl_emit_bolt_lights = ctx.device->createBindingLayout(ld);
+        p4_add_cs(p.pso_emit_bolt_lights, p.cs_emit_bolt_lights, p.bl_emit_bolt_lights);
     }
 
     // Brixel GI Layouts & Pipelines
@@ -798,7 +862,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
         ld.setVisibility(nvrhi::ShaderType::Compute)
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
         p.bl_gi_clear = ctx.device->createBindingLayout(ld);
-        p.pso_gi_clear = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_gi_clear).addBindingLayout(p.bl_gi_clear));
+        p4_add_cs(p.pso_gi_clear, p.cs_gi_clear, p.bl_gi_clear);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -811,7 +875,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
         p.bl_gi_splat_inst = ctx.device->createBindingLayout(ld);
-        p.pso_gi_splat_inst = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_gi_splat_inst).addBindingLayout(p.bl_gi_splat_inst));
+        p4_add_cs(p.pso_gi_splat_inst, p.cs_gi_splat_inst, p.bl_gi_splat_inst);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -822,7 +886,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3))
           .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
         p.bl_gi_splat_lgt = ctx.device->createBindingLayout(ld);
-        p.pso_gi_splat_lgt = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_gi_splat_lgt).addBindingLayout(p.bl_gi_splat_lgt));
+        p4_add_cs(p.pso_gi_splat_lgt, p.cs_gi_splat_lgt, p.bl_gi_splat_lgt);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -836,7 +900,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::Sampler(0))
           .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
         p.bl_gi_prop = ctx.device->createBindingLayout(ld);
-        p.pso_gi_prop = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_gi_prop).addBindingLayout(p.bl_gi_prop));
+        p4_add_cs(p.pso_gi_prop, p.cs_gi_prop, p.bl_gi_prop);
     }
 
     // Froxel Volumetrics Layouts & Pipelines (with 4-domain Navier-Stokes smoke injection at b3, t12..t15)
@@ -863,7 +927,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::Sampler(1))
           .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
         p.bl_froxel_inject = ctx.device->createBindingLayout(ld);
-        p.pso_froxel_inject = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_froxel_inject).addBindingLayout(p.bl_froxel_inject));
+        p4_add_cs(p.pso_froxel_inject, p.cs_froxel_inject, p.bl_froxel_inject);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -872,7 +936,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::Texture_SRV(9))
           .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
         p.bl_froxel_int = ctx.device->createBindingLayout(ld);
-        p.pso_froxel_int = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_froxel_int).addBindingLayout(p.bl_froxel_int));
+        p4_add_cs(p.pso_froxel_int, p.cs_froxel_int, p.bl_froxel_int);
     }
     {
         nvrhi::BindingLayoutDesc ld;
@@ -884,7 +948,7 @@ bool init_phase4_lighting(RhiContext &ctx) {
           .addItem(nvrhi::BindingLayoutItem::Sampler(1))
           .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2));
         p.bl_vol_apply = ctx.device->createBindingLayout(ld);
-        p.pso_vol_apply = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_vol_apply).addBindingLayout(p.bl_vol_apply));
+        p4_add_cs(p.pso_vol_apply, p.cs_vol_apply, p.bl_vol_apply);
     }
 
     // D4: 3D Navier-Stokes Fluid Smoke Layouts & Pipelines
@@ -898,28 +962,28 @@ bool init_phase4_lighting(RhiContext &ctx) {
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1)));
-        p.pso_smoke_advect = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_smoke_advect).addBindingLayout(p.bl_smoke_advect));
+        p4_add_cs(p.pso_smoke_advect, p.cs_smoke_advect, p.bl_smoke_advect);
 
         p.bl_smoke_div = ctx.device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3)));
-        p.pso_smoke_div = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_smoke_div).addBindingLayout(p.bl_smoke_div));
+        p4_add_cs(p.pso_smoke_div, p.cs_smoke_div, p.bl_smoke_div);
 
         p.bl_smoke_jacobi = ctx.device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(3))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3)));
-        p.pso_smoke_jacobi = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_smoke_jacobi).addBindingLayout(p.bl_smoke_jacobi));
+        p4_add_cs(p.pso_smoke_jacobi, p.cs_smoke_jacobi, p.bl_smoke_jacobi);
 
         p.bl_smoke_proj = ctx.device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(3))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0)));
-        p.pso_smoke_proj = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_smoke_proj).addBindingLayout(p.bl_smoke_proj));
+        p4_add_cs(p.pso_smoke_proj, p.cs_smoke_proj, p.bl_smoke_proj);
 
         p.bl_smoke_comp = ctx.device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
@@ -930,7 +994,12 @@ bool init_phase4_lighting(RhiContext &ctx) {
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(4)));
-        p.pso_smoke_comp = ctx.device->createComputePipeline(nvrhi::ComputePipelineDesc().setComputeShader(p.cs_smoke_comp).addBindingLayout(p.bl_smoke_comp));
+        p4_add_cs(p.pso_smoke_comp, p.cs_smoke_comp, p.bl_smoke_comp);
+    }
+
+    p4_pso.run(ctx.caps.backend_id == TR_RHI_BACKEND_D3D12);
+
+    if (p.cs_smoke_advect && p.cs_smoke_div && p.cs_smoke_jacobi && p.cs_smoke_proj && p.cs_smoke_comp) {
 
         for (uint32_t d = 0u; d < Phase4State::kSmokeDomains; ++d) {
             auto &dom = p.smoke_domains[d];
@@ -1058,9 +1127,20 @@ bool init_phase4_lighting(RhiContext &ctx) {
         .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
         .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, sc.lights_buf))
         .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, p.cluster_aabb_buf))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, p.gpu_light_count_buf))
         .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, p.cluster_grid_buf))
         .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, p.cluster_indices_buf)),
         p.bl_cluster_cull);
+
+    if (p.bl_emit_bolt_lights) {
+        p.bs_emit_bolt_lights = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
+            .addItem(nvrhi::BindingSetItem::PushConstants(1, 16u))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, sc.vfx_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, sc.lights_buf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, p.gpu_light_count_buf)),
+            p.bl_emit_bolt_lights);
+    }
 
     p.bs_gi_clear = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
         .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, p.gi_accum_buf)),
@@ -1194,6 +1274,9 @@ bool rebuild_phase4_resolution_bindings(RhiContext &ctx) {
 
     p.vsm_valid = false;
     p.gi_reset_pending = true;
+    p.cluster_valid = false;
+    p.froxel_valid = false;
+    p.cached_lp_valid = false;
     for (uint32_t d = 0u; d < Phase4State::kSmokeDomains; ++d) {
         p.smoke_domains[d].initialized = false;
     }
@@ -1204,6 +1287,9 @@ void reset_phase4_history(RhiContext &ctx) {
     if (!ctx.scene || !ctx.scene->p4) return;
     ctx.scene->p4->vsm_valid = false;
     ctx.scene->p4->gi_reset_pending = true;
+    ctx.scene->p4->cluster_valid = false;
+    ctx.scene->p4->froxel_valid = false;
+    ctx.scene->p4->cached_lp_valid = false;
     for (uint32_t d = 0u; d < Phase4State::kSmokeDomains; ++d) {
         ctx.scene->p4->smoke_domains[d].initialized = false;
         ctx.scene->p4->smoke_domains[d].cooldown_sec = 0.0f;
@@ -1233,6 +1319,10 @@ void shutdown_phase4_lighting(RhiContext &ctx) {
     ctx.scene->p4.reset();
 }
 
+nvrhi::IBuffer *get_phase4_lighting_cb(const SceneState &sc) {
+    return (sc.p4 && sc.p4->lighting_cb) ? sc.p4->lighting_cb.Get() : nullptr;
+}
+
 void populate_phase4_scene_layout(nvrhi::BindingLayoutDesc &ld) {
     ld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(2))
       .addItem(nvrhi::BindingLayoutItem::Texture_SRV(14))
@@ -1240,7 +1330,9 @@ void populate_phase4_scene_layout(nvrhi::BindingLayoutDesc &ld) {
       .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(16))
       .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(17))
       .addItem(nvrhi::BindingLayoutItem::Texture_SRV(18))
-      .addItem(nvrhi::BindingLayoutItem::Texture_SRV(19));
+      .addItem(nvrhi::BindingLayoutItem::Texture_SRV(19))
+      .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(25))
+      .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(26));
 }
 
 void populate_phase4_scene_bindings(const RhiContext &ctx, const SceneState &sc, nvrhi::BindingSetDesc &bsd) {
@@ -1253,7 +1345,9 @@ void populate_phase4_scene_bindings(const RhiContext &ctx, const SceneState &sc,
        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(16, p.cluster_grid_buf))
        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(17, p.cluster_indices_buf))
        .addItem(nvrhi::BindingSetItem::Texture_SRV(18, p.gi_rad_tex[0][0]))
-       .addItem(nvrhi::BindingSetItem::Texture_SRV(19, p.gi_rad_tex[1][0]));
+       .addItem(nvrhi::BindingSetItem::Texture_SRV(19, p.gi_rad_tex[1][0]))
+       .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(25, p.scar_cluster_grid_buf))
+       .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(26, p.scar_cluster_indices_buf));
 }
 
 void populate_phase4_post_layout(nvrhi::BindingLayoutDesc &ld) {
@@ -1388,7 +1482,8 @@ void prepare_phase4_frame_params(
     const bool split_enabled = (sc.phase11_cfg.vsm_static_split != 0u);
     const float rigid_move_thresh = split_enabled ? 0.045f : 0.008f;
     sc.moving_spheres_scratch.clear();
-    if (!sun_moved && instances && n_inst > 0u) {
+    const bool vsm_active_prep = ((sp.base.feature_flags & TR_RHI_FEAT_VSM) != 0u);
+    if (vsm_active_prep && !sun_moved && instances && n_inst > 0u) {
         for (size_t i = 0u; i < n_inst && sc.moving_spheres_scratch.size() < 512u; ++i) {
             const float *cm = instances[i].model;
             const float *pm = sc.prev_models_scratch.data() + i * 16u;
@@ -1538,7 +1633,9 @@ void encode_phase4_pre_scene_passes(
     bool use_gi,
     bool skip_opaque_zprepass,
     uint32_t &out_vsm_draws,
-    bool &out_did_zprepass)
+    bool &out_did_zprepass,
+    bool is_free_frame,
+    bool cam_static)
 {
     auto &sc = *ctx.scene;
     auto &p = *sc.p4;
@@ -1546,10 +1643,16 @@ void encode_phase4_pre_scene_passes(
     out_did_zprepass = false;
     sc.phase11_stats.mdi_vsm_calls = 0u;
     sc.phase11_stats.vsm_static_split_active = 0u;
-    poll_vsm_counters_internal(ctx);
+    if (!is_free_frame || (sc.frame_index & 15u) == 0u) {
+        poll_vsm_counters_internal(ctx);
+    }
 
     const uint64_t tp0 = now_us();
-    cmd->writeBuffer(p.lighting_cb, &lp, sizeof(lp));
+    if (!p.cached_lp_valid || std::memcmp(&lp, &p.cached_lp, sizeof(lp)) != 0) {
+        cmd->writeBuffer(p.lighting_cb, &lp, sizeof(lp));
+        p.cached_lp = lp;
+        p.cached_lp_valid = true;
+    }
 
     // Lazy-build depth-only Hardware Mesh Shader Z-prepass PSOs once sc.mesh_shader_ready is true.
     // Using identical AS + MS geometry guarantees bit-exact depth matching Pass 3 for hardware Early-Z!
@@ -1617,7 +1720,7 @@ void encode_phase4_pre_scene_passes(
                 const auto &ms = sc.meshes[m];
                 if (!ms.loaded || mesh_counts[m] == 0u || ms.index_count == 0u) continue;
                 // Skip alpha-tested foliage & shallow-discard water in Z-prepass so cutout edges render cleanly in main pass
-                if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_WATER)) != 0u) continue;
+                if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE)) != 0u) continue;
 
                 const uint32_t mid = static_cast<uint32_t>(m);
                 if (ms_zpre_ok && ms.meshlet_count > 0u && ms.mesh_kind != 1u) {
@@ -1731,11 +1834,15 @@ void encode_phase4_pre_scene_passes(
         const float ah = static_cast<float>(TR_RHI_VSM_PHYS_PAGES_Y * TR_RHI_VSM_PAGE_SIZE);
         nvrhi::Viewport avp(aw, ah);
 
+        const bool is_open_space_vsm = ((sp.base.feature_flags & TR_RHI_FEAT_SPACE_SKY) != 0u) &&
+                                       ((sp.base.feature_flags & (TR_RHI_FEAT_ATMO_SKY | TR_RHI_FEAT_LOW_ORBIT | TR_RHI_FEAT_STUDIO_SKY)) == 0u);
         auto is_vsm_caster_mesh = [&](size_t m) -> bool {
             const auto &ms = sc.meshes[m];
             if (!ms.loaded || m >= n_meshes || mesh_counts[m] == 0u || ms.index_count == 0u) return false;
             if (m == 4u && (sp.base.feature_flags & TR_RHI_FEAT_GRID) != 0u) return false;
-            if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL)) != 0u) return false;
+            if ((ms.mat.pbr_flags & (TR_RHI_PBR_FLAG_TERRAIN_SPLAT | TR_RHI_PBR_FLAG_WATER | TR_RHI_PBR_FLAG_FOLIAGE | TR_RHI_PBR_FLAG_PLANET_ORBITAL | TR_RHI_PBR_FLAG_ALPHA_BLEND | TR_RHI_PBR_FLAG_ADDITIVE)) != 0u) return false;
+            // Phase 13.1: In open space scenes, exclude tiny fighter/debris meshes from 16K VSM casters!
+            if (is_open_space_vsm && ms.bound_radius > 0.0f && ms.bound_radius < 8.0f) return false;
             return true;
         };
 
@@ -1952,28 +2059,121 @@ void encode_phase4_pre_scene_passes(
 
     // ------------------------------------------------------------------------
     // 2. 4,096+ Clustered Forward+ Lighting (16x9x24 frustum clusters)
+    //    + Phase 14 GPU Bolt Point Lights (zero-CPU emission directly from sc.vfx_buf!)
     // ------------------------------------------------------------------------
-    if (use_clustered) {
-        {
-            nvrhi::ComputeState cs;
-            cs.pipeline = p.pso_cluster_aabb;
-            cs.bindings = { p.bs_cluster_aabb };
-            cmd->setComputeState(cs);
-            cmd->dispatch((kClusterTotal + 63u) / 64u, 1u, 1u);
+    const bool sample_bolt_stats = (!is_free_frame || (sc.frame_index & 15u) == 0u);
+    if (sample_bolt_stats) {
+        for (uint32_t off = 0u; off < 2u; ++off) {
+            const uint32_t slot = (p.bolt_count_write_idx + off) & 1u;
+            if (p.bolt_count_in_flight[slot] && p.bolt_count_event[slot] && p.bolt_count_staging[slot]) {
+                if (ctx.device->pollEventQuery(p.bolt_count_event[slot])) {
+                    if (const auto *m = static_cast<const uint32_t *>(ctx.device->mapBuffer(p.bolt_count_staging[slot], nvrhi::CpuAccessMode::Read))) {
+                        const uint32_t cap = sc.phase14_cfg.max_bolt_lights ? sc.phase14_cfg.max_bolt_lights : TR_RHI_MAX_GPU_BOLT_LIGHTS;
+                        sc.phase14_stats.gpu_bolt_lights_emitted = std::min<uint32_t>(m[1], cap);
+                        ctx.device->unmapBuffer(p.bolt_count_staging[slot]);
+                    }
+                    ctx.device->resetEventQuery(p.bolt_count_event[slot]);
+                    p.bolt_count_in_flight[slot] = false;
+                }
+            }
         }
-        {
-            nvrhi::ComputeState cs;
-            cs.pipeline = p.pso_cluster_cull;
-            cs.bindings = { p.bs_cluster_cull };
-            cmd->setComputeState(cs);
-            cmd->dispatch(kClusterTotal, 1u, 1u);
+    }
+    if (use_clustered) {
+        const bool use_gpu_bolts =
+            (sc.phase14_cfg.gpu_bolt_lights_enabled != 0u) &&
+            ((sp.base.feature_flags & TR_RHI_FEAT_GPU_BOLT_LIGHTS) != 0u) &&
+            (sc.vfx_count > 0u) &&
+            (p.pso_emit_bolt_lights != nullptr) &&
+            (p.bs_emit_bolt_lights != nullptr);
+        sc.phase14_stats.gpu_bolt_lights_active = use_gpu_bolts ? 1u : 0u;
+        if (!use_gpu_bolts) {
+            sc.phase14_stats.gpu_bolt_lights_emitted = 0u;
+        }
+
+        // Phase 14.2: On static-camera free-run frames, vfx_buf, lights_buf, and frustum cluster AABBs are
+        // bit-for-bit identical to the last committed frame -> reuse cluster_grid_buf + scar_cluster_grid_buf with 0 dispatches!
+        const bool reuse_clusters = is_free_frame && cam_static && p.cluster_valid;
+        if (!reuse_clusters) {
+            const uint32_t base_lc = std::min<uint32_t>(sp.base.light_count, TR_RHI_MAX_LIGHTS);
+            uint32_t init_lc[4] = { base_lc, 0u, 0u, 0u };
+            cmd->writeBuffer(p.gpu_light_count_buf, init_lc, sizeof(init_lc));
+
+            if (use_gpu_bolts) {
+                struct BoltLightPushCpu {
+                    uint32_t vfx_count;
+                    uint32_t base_light_count;
+                    uint32_t max_bolt_lights;
+                    uint32_t max_total_lights;
+                } bp = {
+                    sc.vfx_count,
+                    base_lc,
+                    std::clamp<uint32_t>(sc.phase14_cfg.max_bolt_lights ? sc.phase14_cfg.max_bolt_lights : TR_RHI_MAX_GPU_BOLT_LIGHTS, 16u, TR_RHI_MAX_LIGHTS),
+                    TR_RHI_MAX_LIGHTS
+                };
+                nvrhi::ComputeState cs;
+                cs.pipeline = p.pso_emit_bolt_lights;
+                cs.bindings = { p.bs_emit_bolt_lights };
+                cmd->setComputeState(cs);
+                cmd->setPushConstants(&bp, sizeof(bp));
+                cmd->dispatch((sc.vfx_count + 63u) / 64u, 1u, 1u);
+
+                if (sample_bolt_stats) {
+                    const uint32_t bslot = p.bolt_count_write_idx & 1u;
+                    if (!p.bolt_count_in_flight[bslot] && p.bolt_count_staging[bslot]) {
+                        cmd->copyBuffer(p.bolt_count_staging[bslot], 0u, p.gpu_light_count_buf, 0u, 16u);
+                        p.bolt_count_pending_slot = static_cast<int32_t>(bslot);
+                    }
+                }
+            }
+
+            {
+                nvrhi::ComputeState cs;
+                cs.pipeline = p.pso_cluster_aabb;
+                cs.bindings = { p.bs_cluster_aabb };
+                cmd->setComputeState(cs);
+                cmd->dispatch((kClusterTotal + 63u) / 64u, 1u, 1u);
+            }
+            {
+                nvrhi::ComputeState cs;
+                cs.pipeline = p.pso_cluster_cull;
+                cs.bindings = { p.bs_cluster_cull };
+                cmd->setComputeState(cs);
+                cmd->dispatch(kClusterTotal, 1u, 1u);
+            }
+            // Phase 13.1: Parallel 3D Frustum-Cluster Culling of Deferred Battle Scars (O(0..4) per pixel vs O(1,024)!)
+            if (sp.phase7_scars[0] > 0.5f && p.pso_cluster_scars) {
+                nvrhi::IBuffer *scar_buf = get_phase7_battle_scar_buf(sc);
+                if (scar_buf && !p.bs_cluster_scars) {
+                    p.bs_cluster_scars = ctx.device->createBindingSet(nvrhi::BindingSetDesc()
+                        .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, sc.scene_cb))
+                        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, scar_buf))
+                        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, p.cluster_aabb_buf))
+                        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, p.gpu_light_count_buf))
+                        .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(1, p.scar_cluster_grid_buf))
+                        .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, p.scar_cluster_indices_buf)),
+                        p.bl_cluster_cull);
+                }
+                if (p.bs_cluster_scars) {
+                    nvrhi::ComputeState cs;
+                    cs.pipeline = p.pso_cluster_scars;
+                    cs.bindings = { p.bs_cluster_scars };
+                    cmd->setComputeState(cs);
+                    cmd->dispatch(kClusterTotal, 1u, 1u);
+                    p.scar_cluster_dirty_clear = true;
+                }
+            } else if (p.scar_cluster_dirty_clear && p.scar_cluster_grid_buf) {
+                cmd->clearBufferUInt(p.scar_cluster_grid_buf, 0u);
+                p.scar_cluster_dirty_clear = false;
+            }
+            p.cluster_valid = true;
         }
     }
 
     // ------------------------------------------------------------------------
     // 3. Real-Time 2-Cascade Compute Brixel GI (Near 2u + Far 8u cascades -> canonical [0])
+    //    Phase 14.2: Reuse fresh 60 Hz voxel radiance field on free-running frames (10x fewer dispatches & zero visual loss!)
     // ------------------------------------------------------------------------
-    if (use_gi) {
+    if (use_gi && (!is_free_frame || p.gi_reset_pending)) {
         for (uint32_t c = 0u; c < 2u; ++c) {
             // Copy previous canonical [0] -> [1] so cs_gi_propagate reads [1] and writes canonical [0]!
             cmd->copyTexture(p.gi_rad_tex[c][1], nvrhi::TextureSlice(), p.gi_rad_tex[c][0], nvrhi::TextureSlice());
@@ -2015,7 +2215,7 @@ void encode_phase4_pre_scene_passes(
 
     sc.lighting_stats.vsm_active = use_vsm ? 1u : 0u;
     sc.lighting_stats.clustered_active = use_clustered ? 1u : 0u;
-    sc.lighting_stats.active_lights = sp.base.light_count;
+    sc.lighting_stats.active_lights = sp.base.light_count + (sc.phase14_stats.gpu_bolt_lights_active ? sc.phase14_stats.gpu_bolt_lights_emitted : 0u);
     sc.lighting_stats.gi_active = use_gi ? 1u : 0u;
     sc.lighting_stats.vsm_draws = out_vsm_draws;
     sc.lighting_stats.lighting_pass_us = now_us() - tp0;
@@ -2364,10 +2564,27 @@ void encode_phase4_post_scene_volumetrics(
     const GpuLightingParams &,
     const TrRhiPointLight *lights,
     size_t light_count,
-    bool use_volumetrics)
+    bool use_volumetrics,
+    bool is_free_frame,
+    bool cam_static)
 {
+    auto &sc = *ctx.scene;
+    auto &p = *sc.p4;
+    if (!use_volumetrics) {
+        sc.lighting_stats.volumetrics_active = 0u;
+        sc.nextgen_stats.smoke_active_domains = 0u;
+        sc.nextgen_stats.smoke_froxel_injected = 0u;
+        return;
+    }
+    if (is_free_frame && cam_static && p.froxel_valid) {
+        sc.lighting_stats.volumetrics_active = 1u;
+        encode_phase4_composite_volumetrics(ctx, cmd, p.cached_vol_handoff);
+        return;
+    }
     Phase4AsyncVolHandoff handoff = {};
     if (encode_phase4_async_volumetrics(ctx, cmd, sp, lights, light_count, use_volumetrics, handoff)) {
+        p.cached_vol_handoff = handoff;
+        p.froxel_valid = true;
         encode_phase4_composite_volumetrics(ctx, cmd, handoff);
     }
 }
@@ -2383,6 +2600,15 @@ void flush_phase4_post_execute(RhiContext &ctx) {
             p.vsm_counters_write_idx = slot ^ 1u;
         }
         p.vsm_counters_pending_slot = -1;
+    }
+    if (p.bolt_count_pending_slot >= 0) {
+        const uint32_t slot = static_cast<uint32_t>(p.bolt_count_pending_slot) & 1u;
+        if (p.bolt_count_event[slot]) {
+            ctx.device->setEventQuery(p.bolt_count_event[slot], nvrhi::CommandQueue::Graphics);
+            p.bolt_count_in_flight[slot] = true;
+            p.bolt_count_write_idx = slot ^ 1u;
+        }
+        p.bolt_count_pending_slot = -1;
     }
 }
 

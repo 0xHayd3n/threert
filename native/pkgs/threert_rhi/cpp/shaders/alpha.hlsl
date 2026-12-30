@@ -79,7 +79,11 @@ float alpha_fbm3(float3 p) {
 AlphaOut vs_alpha(uint vid : SV_VertexID) {
     AlphaVertex v = alpha_verts[alpha_push.base_vert + vid];
     AlphaOut o;
-    o.clip_pos  = mul_col(scene.view_proj, float4(v.pos, 1.0));
+    float4 cp = mul_col(scene.view_proj, float4(v.pos, 1.0));
+    if ((v.flags & 32u) != 0u) {
+        cp.z = max(0.0, cp.z - 0.00012 * cp.w);
+    }
+    o.clip_pos  = cp;
     o.uv        = v.uv;
     o.color     = unpack_rgba8_unorm(v.color);
     o.tex_id    = v.tex_id;
@@ -120,7 +124,7 @@ AlphaPsOut fs_alpha(AlphaOut inp) {
     }
 
     float3 rgb = tex.rgb * inp.color.rgb;
-    float a = tex.a * inp.color.a;
+    float a = ((inp.flags & 32u) != 0u) ? inp.color.a : (tex.a * inp.color.a);
     float t = scene.time_sec;
 
     if (proc_mode == 0u) {
@@ -491,7 +495,7 @@ AlphaPsOut fs_alpha(AlphaOut inp) {
             float2 uv_a = q * 0.72 + float2(ph * 3.1 + t * 0.10, ph * 5.3 - t * 0.06);
             float2 uv_b = q * 1.55 + float2(-ph * 4.2 - t * 0.15, ph * 2.7 - t * 0.11);
             float cloud = alpha_fbm2(uv_a) * 0.64 + alpha_noise2(uv_b) * 0.36;
-            float ground_soft = smoothstep(-0.98, -0.40, q.y);
+            float ground_soft = smoothstep(-0.96, -0.35, q.y) * smoothstep(0.96, 0.30, q.y);
             float radial = (1.0 - smoothstep(0.16, 0.98, r + (cloud - 0.5) * 0.44)) * ground_soft;
             float dens = smoothstep(0.18, 0.74, cloud * 0.72 + radial * 0.56) * radial;
             float sun_rim = saturate(0.42 + 0.58 * (q.y * 0.55 + (cloud - 0.45) * 0.85));
@@ -712,16 +716,27 @@ AlphaPsOut fs_alpha(AlphaOut inp) {
         float energy = 0.0;
         float crest_mix = 0.0;
         float core_mix = 0.0;
+        // Phase 24: Detect strained low-integrity shield tint (violet/amber shift) for harmonic instability crackle
+        float strain_sig = saturate((inp.color.r - inp.color.g * 0.62) * 1.65);
+        // Project impact-crest micro-hex cell wave strictly along expanding shockwave front (zero idle dome grid!)
+        float3 an_s = abs(N);
+        float2 hex_p = ((an_s.y > 0.65) ? inp.world_pos.xz : ((an_s.x > an_s.z) ? inp.world_pos.zy : inp.world_pos.xy)) * (w_scale * 4.8);
+        float2 hr = float2(1.0, 1.7320508);
+        float2 hh = hr * 0.5;
+        float2 ha = (hex_p - hr * floor(hex_p / hr)) - hh;
+        float2 hb = ((hex_p - hh) - hr * floor((hex_p - hh) / hr)) - hh;
+        float2 hgv = (dot(ha, ha) < dot(hb, hb)) ? ha : hb;
+        float h_edge = smoothstep(0.39, 0.485, max(abs(hgv.x), dot(abs(hgv), normalize(hr))));
         if (inp.uv.x < -0.1) {
             // Full-bubble wispy sputtering collapse dissipation across entire 3D hull cocoon
             float collapse = saturate(inp.uv.y);
             float sputter = 0.35 + 0.65 * smoothstep(-0.3, 0.35, sin(t * 48.0 + wispA * 9.0));
             float c_fade = (1.0 - smoothstep(0.10, 1.0, collapse)) * sputter;
             float c_streak = smoothstep(0.48, 0.88, wispB) * (0.45 + 0.65 * fresnel);
-            energy = (0.28 * fresnel + 0.46 * filament * (0.28 + 0.72 * fresnel) + 0.72 * c_streak) * c_fade;
-            crest_mix = saturate(c_streak * 0.55 + rim_edge * 0.45);
+            energy = (0.28 * fresnel + 0.46 * filament * (0.28 + 0.72 * fresnel) + 0.72 * c_streak + h_edge * c_streak * 0.55) * c_fade;
+            crest_mix = saturate(c_streak * 0.55 + rim_edge * 0.45 + h_edge * 0.35);
         } else {
-            // Strictly localized concentric fluid-plasma ripples on the struck region of the 3D shield cocoon
+            // Strictly localized concentric fluid-plasma ripples + crest-riding energy cell harmonics on the struck 3D cocoon
             float nd = inp.uv.x + (wispB - 0.5) * 0.095;
             if (nd > 1.28) discard;
             float age = saturate(inp.uv.y);
@@ -733,12 +748,14 @@ AlphaPsOut fs_alpha(AlphaOut inp) {
             float lead = exp(-pow((nd - front) / lerp(0.085, 0.048, age), 2.0));
             float core = exp(-nd * nd * 24.0) * exp(-4.8 * age);
             float ridge = 1.0 - abs(wispB * 2.0 - 1.0);
-            float arcs = pow(saturate(ridge), 7.5) * exp(-pow((nd - front * 0.92) * 7.5, 2.0)) * 1.25;
+            float arcs = pow(saturate(ridge), 7.5) * exp(-pow((nd - front * 0.92) * 7.5, 2.0)) * (1.25 + strain_sig * 0.75);
+            float hex_crest = h_edge * (lead * 0.78 + conc * 0.35 + core * 0.55) * patch_m * life_f;
+            float strain_flick = 1.0 - strain_sig * 0.28 * step(0.58, frac(sin(t * 27.0 + wispA * 14.0) * 43758.5453));
             float mist = patch_m * (0.14 + 0.42 * filament) * (0.45 + 0.55 * exp(-2.2 * age));
             float ripple = (lead * (0.58 + 0.42 * filament) + conc * (0.42 + 0.36 * wispB)) * patch_m * life_f;
             float local_e = patch_m * life_f * (fresnel * (0.36 + 0.44 * filament) + rim_edge * 0.78);
-            energy = clamp(ripple * 0.78 + arcs * patch_m * life_f * 0.75 + mist * life_f * 0.24 + local_e * 0.62 + core * 1.28, 0.0, 1.35) * inp.color.a;
-            crest_mix = saturate(ripple * 0.52 + arcs * 0.72 + local_e * 0.30);
+            energy = clamp((ripple * 0.78 + hex_crest * 0.62 + arcs * patch_m * life_f * 0.78 + mist * life_f * 0.24 + local_e * 0.62 + core * 1.32) * strain_flick, 0.0, 1.42) * inp.color.a;
+            crest_mix = saturate(ripple * 0.52 + hex_crest * 0.65 + arcs * 0.72 + local_e * 0.30);
             core_mix = saturate(core * 0.92 + arcs * 0.38);
         }
         if (energy < 0.012) discard;
@@ -1024,7 +1041,7 @@ AlphaPsOut fs_alpha(AlphaOut inp) {
         rgb = col_s * hot_lift;
         a = min(tot_a, 0.90);
     } else if (proc_mode == 11u) {
-        // L2: Lightsaber Volumetric Plasma Blades (sub 0) & Sweeping Swing Ribbons (sub 1) (`lightsaber-fx.js`)
+        // L2: Volumetric Plasma Energy Blades (sub 0) & Sweeping Swing Ribbons (sub 1)
         if (sub_mode == 0u) {
             float ax = abs(inp.uv.x * 2.0 - 1.0);
             float along = saturate(inp.uv.y);
