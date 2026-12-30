@@ -1,4 +1,4 @@
-import * as THREE from './threejs_shim.mjs';
+import { Frustum } from './math_ext.mjs';
 
 // GPU-driven frustum + distance-LOD culling and indirect draw compaction for WebGPU.
 // Operates directly on the renderer's DrawIndexedIndirect buffer (5 u32 per slot)
@@ -89,7 +89,34 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // Per-instance GPU stream compaction for dense instanced scenery (trees, rocks, debris).
 // Uses workgroup shared-memory compaction (64x fewer global atomic ops than per-thread atomics)
 // and keeps uniform control flow across every workgroupBarrier() for strict WebGPU compliance.
-export const COMPACT_WGSL = `
+// WGSL ballots have up to 128 bits. Unlike GLSL, WebGPU has no ballot count builtins.
+const BALLOT_HELPERS = `enable subgroups;
+fn subgroupBallotBitCount(mask: vec4u) -> u32 {
+  return dot(countOneBits(mask), vec4u(1u));
+}
+fn subgroupBallotExclusiveBitCount(mask: vec4u, lane: u32) -> u32 {
+  let word = lane >> 5u;
+  let earlier = vec4u(0u, 1u, 2u, 3u) < vec4u(word);
+  var prefix = select(vec4u(0u), vec4u(0xffffffffu), earlier);
+  prefix[word] = (1u << (lane & 31u)) - 1u;
+  return subgroupBallotBitCount(mask & prefix);
+}`;
+
+const SUBGROUP_RESERVE = `let ballot = subgroupBallot(visible);
+  let total = subgroupBallotBitCount(ballot);
+  var base = 0u;
+  if (subgroupElect() && total != 0u) {
+    base = atomicAdd(&wgCount, total);
+  }
+  let localIdx = subgroupBroadcastFirst(base) + subgroupBallotExclusiveBitCount(ballot, lane);`;
+
+const LANE_RESERVE = `var localIdx = 0u;
+  if (visible) {
+    localIdx = atomicAdd(&wgCount, 1u);
+  }`;
+
+function compactShader(subgroups) {
+  return `${subgroups ? BALLOT_HELPERS : ''}
 struct CompactUniforms {
   planes: array<vec4f, 6>,
   cameraCount: vec4f,
@@ -114,7 +141,7 @@ var<workgroup> wgBase: u32;
 @compute @workgroup_size(64)
 fn main(
   @builtin(global_invocation_id) gid: vec3u,
-  @builtin(local_invocation_id) lid: vec3u
+  @builtin(local_invocation_id) lid: vec3u${subgroups ? ',\n  @builtin(subgroup_invocation_id) lane: u32' : ''}
 ) {
   if (lid.x == 0u) {
     atomicStore(&wgCount, 0u);
@@ -146,10 +173,7 @@ fn main(
     }
   }
 
-  var localIdx = 0u;
-  if (visible) {
-    localIdx = atomicAdd(&wgCount, 1u);
-  }
+  ${subgroups ? SUBGROUP_RESERVE : LANE_RESERVE}
   workgroupBarrier();
 
   if (lid.x == 0u) {
@@ -166,6 +190,10 @@ fn main(
   }
 }
 `;
+}
+
+export const COMPACT_WGSL = compactShader(false);
+export const COMPACT_SUBGROUPS_WGSL = compactShader(true);
 
 // Two-tier GPU LOD stream compaction (near detail vs far proxy) in one workgroup-compacted pass.
 // lodParams: (projScaleY, minPixelRadius, lodSplitDistSq, maxDistSq)
@@ -264,12 +292,20 @@ fn main(
 }
 `;
 
-const _projScreen = new THREE.Matrix4();
-const _frustum = new THREE.Frustum();
+const _projScreen = { elements: new Float64Array(16) };
+const _frustum = new Frustum();
 
-// Extract 6 normalized frustum planes (nx, ny, nz, d) into a Float32Array (24 floats).
-export function extractFrustumPlanes(camera, out = new Float32Array(24)) {
-  _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+// Extract 6 normalized frustum planes and optionally keep the same VP for Hi-Z.
+// Accept matrix-like objects without pulling Matrix4 (and its scene graph) into gpu-cull.
+export function extractFrustumPlanes(camera, out = new Float32Array(24), viewProjection = null) {
+  const a = camera.projectionMatrix.elements, b = camera.matrixWorldInverse.elements;
+  const vp = _projScreen.elements;
+  for (let c = 0; c < 16; c += 4) {
+    for (let r = 0; r < 4; r++) {
+      vp[c + r] = a[r] * b[c] + a[4 + r] * b[c + 1] + a[8 + r] * b[c + 2] + a[12 + r] * b[c + 3];
+    }
+  }
+  viewProjection?.set(vp);
   _frustum.setFromProjectionMatrix(_projScreen, camera?.depthClip);
   for (let i = 0; i < 6; i++) {
     const p = _frustum.planes[i];
@@ -328,6 +364,7 @@ export class GPUCuller {
     this.capacity = Math.max(64, capacity | 0);
     this.disposed = false;
     this.enabled = false;
+    this.usesSubgroups = false;
     this.uniformData = new Float32Array(CULL_UNIFORM_BYTES / 4);
     this.compactUniformData = new Float32Array(CULL_UNIFORM_BYTES / 4);
     this.boundsData = new Float32Array(this.capacity * BOUNDS_STRIDE_FLOATS);
@@ -389,11 +426,32 @@ export class GPUCuller {
           { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }
         ]
       });
-      this.compactPipe = d.createComputePipeline({
-        label: 'gpu-compact-pipe',
-        layout: d.createPipelineLayout({ bindGroupLayouts: [this.compactLayout] }),
-        compute: { module: d.createShaderModule({ label: 'gpu-compact-wgsl', code: COMPACT_WGSL }), entryPoint: 'main' }
+      const compactLayout = d.createPipelineLayout({ bindGroupLayouts: [this.compactLayout] });
+      const makeCompact = code => d.createComputePipeline({
+        label: 'gpu-compact-pipe', layout: compactLayout,
+        compute: { module: d.createShaderModule({ label: 'gpu-compact-wgsl', code }), entryPoint: 'main' }
       });
+      const hasSubgroups = Boolean(this.device?.features?.has?.('subgroups'));
+      const usePortable = () => {
+        this.usesSubgroups = false;
+        this.compactPipe = makeCompact(COMPACT_WGSL);
+      };
+      if (hasSubgroups) {
+        // Browser WebGPU normally reports invalid shaders via validation scopes,
+        // not exceptions. Handle both without changing the synchronous init API.
+        const scoped = d.pushErrorScope && d.popErrorScope;
+        if (scoped) d.pushErrorScope('validation');
+        try {
+          this.compactPipe = makeCompact(COMPACT_SUBGROUPS_WGSL);
+          this.usesSubgroups = true;
+        } catch {
+          this.usesSubgroups = false;
+        }
+        if (scoped) d.popErrorScope().then(error => {
+          if (error && this.usesSubgroups && !this.disposed) usePortable();
+        }).catch(() => this.dispose());
+      }
+      if (!this.usesSubgroups) usePortable();
       this.compactLodLayout = d.createBindGroupLayout({
         label: 'gpu-compact-lod-layout',
         entries: [
@@ -619,6 +677,7 @@ export class GPUCuller {
   dispose() {
     this.disposed = true;
     this.enabled = false;
+    this.usesSubgroups = false;
     this.uniformBuf?.destroy();
     this.compactUniformBuf?.destroy();
     this.boundsBuf?.destroy();

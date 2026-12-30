@@ -17,6 +17,8 @@ export interface LightingComputeOptions {
   resetHistory?: boolean;
   quality?: 'high' | 'balanced' | 'performance';
   space?: boolean;
+  /** Built-in zero-to-one scene projection and SSR without a weather mask. */
+  scenePbr?: boolean;
   wetFactor?: number;
   nightFactor?: number;
   waterLevel?: number;
@@ -66,6 +68,8 @@ export class WebGpuLightingCompute {
   giViews?: unknown[] | null;
   denoiseTex: unknown;
   outputView: unknown;
+  readonly aoGiView: unknown;
+  composite(encoder: unknown, target: { hdr: unknown; msaa?: unknown }, settings: { indirectGiStrength?: number; ssrStrength?: number }): void;
   ssrTex: unknown; ssrPrevTex: unknown;
   ssrViews?: unknown[] | null;
   ssrView: unknown; ssrPrevView: unknown;

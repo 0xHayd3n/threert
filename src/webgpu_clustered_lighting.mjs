@@ -2,7 +2,8 @@
 // 3D Clustered Projected PBR Decals (up to 128 OBB surface decals).
 // Shares one 16 x 9 x 24 frustum cluster grid assigned in a single compute pass
 // with zero atomic contention and O(cluster-local) fragment shading cost.
-import { Matrix4, Quaternion, Vector3 } from './threejs_shim.mjs';
+import { Matrix4, Quaternion, Vector3 } from './scene.impl.mjs';
+import { forwardBindings, forwardShader } from './webgpu_forward_pbr.mjs';
 
 export const CLUSTER_X = 16;
 export const CLUSTER_Y = 9;
@@ -44,6 +45,7 @@ struct ClusterDecal {
 fn unprojectAtDepth(nx: f32, ny: f32, depth: f32) -> vec3f {
   let clip = U.invProj * vec4f(nx, ny, -1.0, 1.0);
   let ray = clip.xyz / max(abs(clip.w), 1e-6) * sign(clip.w);
+  if (U.invProj[2].w == 0.) { return vec3f(ray.xy,-depth); }
   let rz = min(ray.z, -1e-4);
   return ray * (depth / (-rz));
 }
@@ -280,6 +282,8 @@ export function makeProjectedDecal({
 }
 
 export class ClusteredForwardSystem {
+  _forwardBindings = forwardBindings;
+  _forwardShader = forwardShader;
   constructor(device) {
     this.device = device;
     this.enabled = false;

@@ -84,6 +84,10 @@ export class WebGPURenderer extends RendererSettings {
   createStorageBuffer(...args) { return this.impl.createStorageBuffer(...args); }
   writeBuffer(...args) { return this.impl.writeBuffer(...args); }
   dispatchCompute(...args) { return this.impl.dispatchCompute(...args); }
+  attachGpuDrivenScene(scene,meshes,options) {
+    if (!this.impl?.attachGpuDrivenScene || this.isDisposed) throw new Error('GPU scenes require an initialized WebGPU renderer');
+    return this.impl.attachGpuDrivenScene(scene,meshes,options);
+  }
   attachGpuCuller(culler,mesh,options) {
     if (!this.impl?.attachGpuCuller || this.isDisposed) throw new Error('GPU culling requires an initialized WebGPU renderer');
     return this.impl.attachGpuCuller(culler,mesh,options);

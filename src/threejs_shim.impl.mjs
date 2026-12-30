@@ -203,6 +203,8 @@ export function createWalker(material) {
   mesh.animate(0); return mesh;
 }
 
+// CoreRenderer forwards attachGpuDrivenScene and passes this facade as the
+// live settings object, including caller-owned csm/oit/taa and lighting systems.
 export class WebGPURenderer extends CoreRenderer {
   constructor(options = {}) {
     super(options);

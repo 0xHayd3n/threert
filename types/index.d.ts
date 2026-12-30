@@ -2225,6 +2225,9 @@ export type ToneMapping = typeof NoToneMapping | typeof LinearToneMapping | type
   | typeof CineonToneMapping | typeof ACESFilmicToneMapping | typeof AgXToneMapping;
 export interface ComposerOptions {
   shadows?: boolean;
+  applyIndirectGi?: boolean;
+  indirectGiStrength?: number;
+  ssrStrength?: number;
   pmrem?: boolean;
   ssao?: boolean;
   bloom?: boolean;
@@ -2240,6 +2243,10 @@ export type Backend = 'webgpu' | 'webgl2';
 export interface ShadowMapSettings { enabled: boolean; type: 0 | 1 | 2 | 3; autoUpdate: boolean; needsUpdate: boolean }
 /** Caller-owned systems; detaching or disposing a renderer does not dispose them. */
 export interface WebGPUSubsystems {
+  csm?: import('./webgpu_csm.js').CascadedShadowSystem | null;
+  taa?: import('./webgpu_taa.js').WebGpuTaaSystem | null;
+  oit?: import('./webgpu_oit.js').WebGpuOitSystem | null;
+  worldSdf?: import('./webgpu_world_sdf.js').WorldSdfLighting | null;
   clusteredLighting?: import('./webgpu_clustered_lighting.js').ClusteredForwardSystem | null;
   hiz?: import('./webgpu_hiz.js').HiZOcclusionSystem | null;
   lightingCompute?: import('./webgpu_lighting_compute.js').WebGpuLightingCompute | null;
@@ -2346,10 +2353,17 @@ export interface GpuCullerAttachOptions {
   projScaleY?: number; minPixelRadius?: number; forceDispatch?: boolean;
   timestampWrites?: unknown;
 }
+export type GpuArchetypeMesh = InstancedMesh | { geometry: BufferGeometry; material: Material };
+export interface GpuArchetypeEntry { archetypeId: number; mesh: GpuArchetypeMesh }
+export type GpuArchetypeMeshes = readonly GpuArchetypeEntry[] | ReadonlyMap<number, GpuArchetypeMesh | GpuArchetypeEntry> |
+  Readonly<Record<number, GpuArchetypeMesh | GpuArchetypeEntry>>;
 /** WebGPU only. Check the selected backend before using the auto renderer's compute methods. */
 export interface ComputeRenderer extends WebGPUSubsystems {
   addComputeHook(stage: ComputeHookStage, fn: ComputeHook): this;
   removeComputeHook(fn: ComputeHook): this;
+  /** The scene and Hi-Z remain caller-owned; the returned function detaches without disposing either. */
+  attachGpuDrivenScene(scene: import('./webgpu_gpu_driven.js').GpuDrivenScene, meshes: GpuArchetypeMeshes,
+    opts?: { hiz?: import('./webgpu_hiz.js').HiZOcclusionSystem | null }): () => void;
   attachGpuCuller(culler: import('./webgpu_cull.js').GPUCuller, mesh: InstancedMesh, opts?: GpuCullerAttachOptions): () => void;
   createStorageBuffer(byteLength: number, extraUsage?: number): StorageBuffer;
   writeBuffer(buffer: StorageBuffer, data: AssetBytes, offset?: number): void;

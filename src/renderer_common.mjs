@@ -21,7 +21,7 @@ export function normalizeCanvasOptions(opts = {}) {
 }
 
 export const MAX_LIGHTS = 8, MAX_FACES = 6*MAX_LIGHTS, SHADOW_SIZE = 2048;
-const LIGHT_FLOATS = 28, PROBE = 44+LIGHT_FLOATS*MAX_LIGHTS, ATLAS = PROBE+36, MATRICES = ATLAS+4;
+export const LIGHT_FLOATS = 28, PROBE = 44+LIGHT_FLOATS*MAX_LIGHTS, ATLAS = PROBE+36, MATRICES = ATLAS+4;
 export const FRAME_FLOATS = MATRICES+16*MAX_FACES, OBJECT_FLOATS = 132;
 // 12 fragment maps + shadow, prefiltered or custom cube, BRDF LUT and scene copy
 // fit the 16-texture baseline. Displacement and morphs are vertex-stage only.
@@ -57,7 +57,7 @@ export class GpuMedian {
     this.ms = (sorted[i]+sorted[(sorted.length-1)>>1])*.5;
   }
 }
-export const composerKeys = ['shadows','pmrem','ssao','bloom','computeBloom','fxaa','bloomStrength','bloomThreshold','toneMapping','exposure'];
+export const composerKeys = ['shadows','pmrem','ssao','bloom','computeBloom','fxaa','bloomStrength','bloomThreshold','toneMapping','exposure','applyIndirectGi','indirectGiStrength','ssrStrength'];
 export class RendererSettings {
   isDisposed = false;
   isContextLost = false;
@@ -88,7 +88,10 @@ export class RendererSettings {
     this.pmrem = toggle('pmrem',true); this.ssao = toggle('ssao',true); this.bloom = toggle('bloom',true);
     this.computeBloom = toggle('computeBloom',false);
     // Optional, caller-owned systems. The renderer only records their work.
-    for (const name of ['clusteredLighting','hiz','lightingCompute','volumetricFog']) this[name] = options[name] ?? null;
+    for (const name of ['clusteredLighting','hiz','lightingCompute','volumetricFog','csm','oit','taa','worldSdf']) this[name] = options[name] ?? null;
+    this.applyIndirectGi = options.applyIndirectGi ?? true;
+    this.indirectGiStrength = options.indirectGiStrength ?? .75;
+    this.ssrStrength = options.ssrStrength ?? 1;
     this.fxaa = toggle('fxaa',options.antialias === false);
     this.bloomStrength = options.bloomStrength ?? .45; this.bloomThreshold = options.bloomThreshold ?? 1;
     this.toneMapping = options.toneMapping ?? query.get('tonemap') ?? 'aces';
@@ -236,7 +239,7 @@ export class RendererSettings {
   _requiresDirect(f,settings) {
     // Attachment selection is a property of the frame, never of its materials.
     if (this._target || this._inFrame || f.target || f.explicitFrame) return true;
-    if (this.sampleCount > 1 || settings.ssao || settings.fxaa || settings.toneMapping !== 'none' ||
+    if (settings.taa || settings.oit || this.sampleCount > 1 || settings.ssao || settings.fxaa || settings.toneMapping !== 'none' ||
         (settings.bloom && settings.bloomStrength > 0)) return false;
     // compileAsync sees the traversal result before grouped draws are prepared.
     return !(f.hasTransmission ?? (f._hasTransmission || f.groupedDraws?.some(d => d.material.transmission > 0)));
@@ -247,6 +250,7 @@ export class RendererSettings {
     else this.setAnimationLoop(null);
     this._lost.clear(); this._restored.clear(); this._computeHooks = null;
     this.clusteredLighting = this.hiz = this.lightingCompute = this.volumetricFog = null;
+    this.csm = this.taa = this.oit = this.worldSdf = null;
   }
   get shadowMapType() { return this.shadowMap.type; }
   set shadowMapType(type) { this.shadowMap.type = type; }
@@ -633,7 +637,7 @@ function meshInFrustum(o, geometry, material, planes) {
   }
   return true;
 }
-export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, deferHooks = false, programmableOnly = false) {
+export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, deferHooks = false, programmableOnly = false, gpuTemplates = null) {
   if (scene.matrixWorldAutoUpdate !== false) scene.updateMatrixWorld();
   if (!camera.parent) camera.updateMatrixWorld();
   else if (camera.parent !== scene) camera.updateWorldMatrix(true,false);
@@ -663,6 +667,7 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
     const ch = o.children;
     for (let ci = ch.length - 1; ci >= 0; ci--) if (ch[ci].visible !== false) traverseStack.push(ch[ci]);
     if (o.layers && (o.layers.mask & camMask) === 0) continue;
+    if (gpuTemplates?.has(o)) continue; // drawn indirectly; no CPU culling, instance upload or double counting
     if (o.isMesh || o.isPoints || o.isLine || o.isLineLoop || o.isSprite) {
       const {material,geometry} = o;
       if (!material || material.isDisposed || material.visible === false || geometry?.isDisposed) continue;

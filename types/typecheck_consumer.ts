@@ -39,6 +39,10 @@ import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, mulMat4B
 import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
 import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
 import { BpackArchive, encodeBpack, fnv1a64Path } from 'three-rattle/bpack';
+import { CascadedShadowSystem } from 'three-rattle/csm';
+import { WebGpuOitSystem } from 'three-rattle/oit';
+import { WebGpuTaaSystem } from 'three-rattle/taa';
+import { GpuDrivenScene } from 'three-rattle/gpu-driven';
 import { GPUCuller, cullSphereCPU, extractFrustumPlanes } from 'three-rattle/gpu-cull';
 import { HiZOcclusionSystem, computeHiZMipDims } from 'three-rattle/hiz';
 import { ClusteredForwardSystem, makeProjectedDecal } from 'three-rattle/clustered-lighting';
@@ -204,6 +208,16 @@ export async function rendererExamples(a: HTMLCanvasElement, b: HTMLCanvasElemen
     gpu.clusteredLighting = new ClusteredForwardSystem(gpu.device);
     gpu.hiz = new HiZOcclusionSystem(gpu.device);
     gpu.lightingCompute = new Lighting.WebGpuLightingCompute(gpu.device);
+    gpu.csm = CascadedShadowSystem.enable(gpu, { cascades: 4, pcss: true });
+    gpu.oit = WebGpuOitSystem.enable(gpu);
+    gpu.taa = WebGpuTaaSystem.enable(gpu, { renderScale: .67 });
+    gpu.setComposerOptions({ applyIndirectGi: true, indirectGiStrength: .7, ssrStrength: .9 });
+    const resident = new GpuDrivenScene(gpu.device, { capacity: 100000 });
+    resident.registerArchetype(0, { indexCount: 36 });
+    const mesh = { geometry: new BoxGeometry(), material: new MeshStandardMaterial() };
+    const detach = gpu.attachGpuDrivenScene(resident, [{ archetypeId: 0, mesh }], { hiz: gpu.hiz });
+    gpu.render(scene, camera);
+    detach(); resident.dispose(); mesh.geometry.dispose(); mesh.material.dispose();
     gpu.volumetricFog = new Fog.WebGpuVolumetricFog(gpu.device);
     const hook: T.ComputeHook = ({ frame, scene }) => console.log(frame, scene.children.length);
     gpu.addComputeHook('preOpaque', hook).addComputeHook('postComposite', hook).removeComputeHook(hook);
@@ -228,6 +242,7 @@ export async function rendererExamples(a: HTMLCanvasElement, b: HTMLCanvasElemen
   const trackball = new TrackballControls(camera, b);
   const fly = new FlyControls(camera, a);
   fly.update(1 / 60); trackball.update();
+  gpu.csm?.dispose(); gpu.oit?.dispose(); gpu.taa?.dispose(); gpu.worldSdf?.dispose();
   gpu.clusteredLighting?.dispose(); gpu.hiz?.dispose(); gpu.lightingCompute?.dispose(); gpu.volumetricFog?.dispose();
   fly.dispose(); trackball.dispose(); gl.dispose(); gpu.dispose(); auto.dispose();
 }

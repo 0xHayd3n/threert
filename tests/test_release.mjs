@@ -47,7 +47,7 @@ function declaredValues(source) {
 
 test('every JS entry declares exactly its runtime values', async () => {
   const entries = Object.entries(manifest.exports).filter(([, entry]) => entry.import);
-  assert.equal(entries.length, 40);
+  assert.equal(entries.length, 44);
   for (const [path, entry] of entries) {
     const specifier = manifest.name + path.slice(1);
     assert.match(entry.types, /\.d\.ts$/, specifier);

@@ -101,7 +101,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // Screen-space radius scaled cleanly for RTS tactical camera altitude.
   let modeBits = u32(round(U.flags.w));
   let isSpace = (modeBits & 1u) != 0u;
-  let qTier = modeBits >> 1u; // 0=high/ultra (4 slices, 10 SSCS), 1=balanced (3 slices, 6 SSCS), 2=performance (2 slices, 4 SSCS)
+  let qTier = (modeBits >> 1u) & 3u; // 0=high/ultra (4 slices, 10 SSCS), 1=balanced (3 slices, 6 SSCS), 2=performance (2 slices, 4 SSCS)
   let maxSpan = max(4.0, U.terrainMask.y);
   let worldRadius = clamp(z0 * select(0.048, 0.032, isSpace), select(2.4, 6.0, isSpace), select(34.0, 95.0, isSpace));
   let pxRadius = clamp(worldRadius / max(z0 * U.projParams.w * 2.0 / f32(fullDim.y), 1e-4), 4.0, maxSpan * 1.65);
@@ -240,7 +240,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let tAlpha = clamp(U.flags.y, 0.0, 0.82);
   if (tAlpha > 0.001) {
     let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let worldH = U.invViewProj * vec4f(ndc, d0 * 2.0 - 1.0, 1.0);
+    let clipZ = select(d0 * 2.0 - 1.0, d0, (modeBits & 8u) != 0u);
+    let worldH = U.invViewProj * vec4f(ndc, clipZ, 1.0);
     let worldP = worldH.xyz / max(abs(worldH.w), 1e-5);
     let prevClip = U.prevViewProj * vec4f(worldP, 1.0);
     if (prevClip.w > U.projParams.x) {
@@ -390,7 +391,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let z0 = linZ(d0);
   let farZ = U.projParams.y;
-  let isSpace = (u32(round(U.flags.w)) & 1u) != 0u;
+  let modes = u32(round(U.flags.w));
+  let isSpace = (modes & 1u) != 0u;
+  let scenePbr = (modes & 8u) != 0u;
   let maxDist = select(580.0, 1400.0, isSpace);
   if (z0 >= maxDist || z0 >= farZ * 0.94) {
     textureStore(ssrOut, vec2i(gid.xy), vec4f(0.0));
@@ -423,7 +426,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   // World-space height check for shoreline/water reflection eligibility.
   let ndc0 = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-  let worldH0 = U.invViewProj * vec4f(ndc0, d0 * 2.0 - 1.0, 1.0);
+  let worldH0 = U.invViewProj * vec4f(ndc0, select(d0 * 2.0 - 1.0,d0,scenePbr), 1.0);
   let worldP0 = worldH0.xyz / max(abs(worldH0.w), 1e-5);
   let aboveWater = worldP0.z - U.terrainMask.z;
   // Strictly gate Land SSR to actual water/shoreline (within 2.8u of water plane) or rain-soaked puddles.
@@ -435,7 +438,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let surfaceReflect = select(
     max(rainPuddle * 0.62, max(nearWater * 0.78, U.flags.z * smoothstep(0.65, 0.92, puddleWave) * 0.24)),
     hullGlint,
-    isSpace
+    isSpace || scenePbr
   );
   if (surfaceReflect <= 0.03) {
     textureStore(ssrOut, vec2i(gid.xy), vec4f(0.0));
@@ -633,7 +636,54 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
 }
 `;
 
+// Blend straight indirect radiance over the live target without sampling it.
+// Destination RGB is multiplied by AO visibility, destination alpha preserved.
+const INDIRECT_WGSL = /* wgsl */ `
+@group(0) @binding(0) var gi:texture_2d<f32>;
+@group(0) @binding(1) var ssr:texture_2d<f32>;
+@group(0) @binding(2) var linearClamp:sampler;
+@group(0) @binding(3) var<uniform> gains:vec4f;
+struct Vertex { @builtin(position) p:vec4f, @location(0) uv:vec2f }
+@vertex fn vs(@builtin(vertex_index) i:u32) -> Vertex {
+  let uv = vec2f(vec2u((i<<1u)&2u,i&2u));
+  return Vertex(vec4f(uv*2.-1.,0.,1.),vec2f(uv.x,1.-uv.y));
+}
+@fragment fn fs(v:Vertex) -> @location(0) vec4f {
+  let bounce = textureSample(gi,linearClamp,v.uv);
+  let reflection = textureSample(ssr,linearClamp,v.uv);
+  return vec4f(bounce.rgb*gains.x+reflection.rgb*(gains.y*reflection.a),saturate((1.-bounce.a)*gains.x));
+}`;
+
 export class WebGpuLightingCompute {
+  get aoGiView() { return this.outputView; }
+
+  composite(enc,{hdr,msaa},{indirectGiStrength=.75,ssrStrength=1}) {
+    if (!this.aoGiView || !this.ssrView) return;
+    const d = this.device, samples = msaa ? 4 : 1;
+    if (!this._gains) {
+      this._gains = d.createBuffer({label:'indirect-gains',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+      this._linear = d.createSampler({magFilter:'linear',minFilter:'linear'});
+      const visibility = GPUShaderStage.FRAGMENT;
+      this._blendLayout = d.createBindGroupLayout({entries:[{texture:{}},{texture:{}},{sampler:{}},{buffer:{}}]
+        .map((entry,binding) => ({...entry,binding,visibility}))});
+      this._blendPipes = new Map();
+    }
+    let pipe = this._blendPipes.get(samples);
+    if (!pipe) {
+      const module = d.createShaderModule({label:'indirect-composite',code:INDIRECT_WGSL});
+      pipe = d.createRenderPipeline({label:'indirect-composite',layout:d.createPipelineLayout({bindGroupLayouts:[this._blendLayout]}),
+        vertex:{module,entryPoint:'vs'},multisample:{count:samples},fragment:{module,entryPoint:'fs',targets:[{format:'rgba16float',
+          blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'zero',dstFactor:'one'}}}]}});
+      this._blendPipes.set(samples,pipe);
+    }
+    this._blendGroup ??= d.createBindGroup({layout:this._blendLayout,
+      entries:[this.aoGiView,this.ssrView,this._linear,{buffer:this._gains}].map((resource,binding)=>({binding,resource}))});
+    d.queue.writeBuffer(this._gains,0,new Float32Array([indirectGiStrength,ssrStrength,0,0]));
+    const pass = enc.beginRenderPass({label:'indirect-composite',colorAttachments:[{
+      view:msaa || hdr,resolveTarget:msaa ? hdr : undefined,loadOp:'load',storeOp:'store'}]});
+    pass.setPipeline(pipe); pass.setBindGroup(0,this._blendGroup); pass.draw(3); pass.end();
+  }
+
   constructor(device) {
     this.device = device;
     this.enabled = false;
@@ -956,7 +1006,8 @@ export class WebGpuLightingCompute {
     u[52] = allowTemporal ? (this.frameIdx++ % 64) : 0;
     u[53] = (!allowTemporal || camCut) ? 0.0 : (opts.temporalAlpha ?? 0.72);
     u[54] = nightFactor;
-    u[55] = (isSpace ? 1 : 0) + (qTier << 1);
+    // Built-in PBR supplies zero-to-one matrices and has no weather mask.
+    u[55] = (isSpace ? 1 : 0) + (qTier << 1) + (opts.scenePbr ? 8 : 0);
     u[56] = opts.terrainContactMask ?? 1;
     u[57] = opts.maxSpanPx ?? 16;
     u[58] = waterLevel;
@@ -997,7 +1048,7 @@ export class WebGpuLightingCompute {
     // 3. Adaptive Compute SSR with exact early-out when guaranteed zero (space & dry daytime maps)
     //    and stable ssrView + cached bind group.
     if (opts.ssr !== false && u[59] > 0.001) {
-      const ssrActive = !isSpace && (wet >= 0.12 || waterLevel > -1e6 || nightFactor >= 0.05);
+      const ssrActive = opts.scenePbr || !isSpace && (wet >= 0.12 || waterLevel > -1e6 || nightFactor >= 0.05);
       const ssrCadence = Math.max(1, (opts.ssrCadence ?? (qTier >= 1 ? 2 : 1)) | 0);
       if (ssrActive) {
         const runSsr = camCut || !this._ssrValid || (this._ssrFrame % ssrCadence) === 0;
@@ -1048,6 +1099,7 @@ export class WebGpuLightingCompute {
   }
 
   _destroyTextures() {
+    this._blendGroup = null;
     this.giTex?.[0]?.destroy();
     this.giTex?.[1]?.destroy();
     this.denoiseTex?.destroy();
@@ -1067,6 +1119,7 @@ export class WebGpuLightingCompute {
     this.uniformBuf?.destroy();
     this.histBuf?.destroy();
     this.exposureBuf?.destroy();
+    this._gains?.destroy(); this._gains = null; this._blendPipes?.clear();
     this.uniformBuf = this.histBuf = this.exposureBuf = this.adaptBG = null;
     this.gtaoPipes.clear();
     this.denoisePipes.clear();

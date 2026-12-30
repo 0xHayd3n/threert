@@ -1,4 +1,5 @@
 import { Matrix3, Vector2, Vector4 } from './math_ext.mjs';
+import { webgpuOffscreen } from './webgpu_offscreen.mjs';
 import { UnsignedShortType, UnsignedIntType, UnsignedInt248Type } from './three_constants.mjs';
 
 // Concrete formats use GPUTextureFormat spellings; generic depth requests leave precision to the backend.
@@ -287,6 +288,7 @@ function targetTexture(kind,width,height,depth) {
   return new Texture({width,height});
 }
 export class RenderTarget extends Disposable {
+  _webgpuOffscreen(context) { return webgpuOffscreen(context); }
   isRenderTarget = true; version = 0;
   get texture() { return this.textures[0]; }
   set texture(value) { this.textures[0] = value; }

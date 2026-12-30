@@ -7,9 +7,10 @@ export declare const BOUNDS_STRIDE_BYTES: 32;
 export declare const CULL_UNIFORM_BYTES: 128;
 export declare const CULL_WGSL: string;
 export declare const COMPACT_WGSL: string;
+export declare const COMPACT_SUBGROUPS_WGSL: string;
 export declare const COMPACT_LOD_WGSL: string;
 
-export declare function extractFrustumPlanes(camera: Camera, out?: Float32Array): Float32Array;
+export declare function extractFrustumPlanes(camera: Camera, out?: Float32Array, viewProjection?: Float32Array | Float64Array | null): Float32Array;
 export declare function cullSphereCPU(planes: Float32Array, cx: number, cy: number, cz: number, r: number): boolean;
 export interface SplitLodResult {
   near: number[];
@@ -26,6 +27,7 @@ export declare class GPUCuller {
   device: unknown;
   capacity: number;
   enabled: boolean;
+  readonly usesSubgroups: boolean;
   disposed: boolean;
   boundsBuf: unknown;
   boundsData: Float32Array;
