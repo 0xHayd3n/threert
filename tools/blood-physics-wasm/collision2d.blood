@@ -1,0 +1,182 @@
+namespace threert_physics_wasm
+
+priv struct Collision2DBundle {
+    cw: fletch_physics2d.CollisionWorld2D
+    ids: Vec<fletch_physics2d.Collider2DId>
+}
+
+@export("col2d_create")
+pub fn col2d_create(max_colliders: u32) -> u64 {
+    let cap = std.num.clamp(max_colliders.to_u64(), 1u64, 65536u64)
+    let b = Collision2DBundle {
+        cw: fletch_physics2d.CollisionWorld2D.new(cap),
+        ids: Vec.filled(cap, fletch_physics2d.Collider2DId.NONE),
+    }
+    std.hot.box_new(move b)
+}
+
+@export("col2d_destroy")
+pub fn col2d_destroy(h: u64) -> i32 {
+    ok(std.hot.try_box_drop<Collision2DBundle>(h))
+}
+
+@export("col2d_clear")
+pub fn col2d_clear(h: u64) -> i32 {
+    std.hot.try_with_box_mut<Collision2DBundle, i32>(h) { mut b =>
+        b.cw.clear()
+        1i32
+    } ?? 0i32
+}
+
+@export("col2d_collider_count")
+pub fn col2d_collider_count(h: u64) -> u32 {
+    std.hot.try_with_box<Collision2DBundle, u32>(h) { b =>
+        b.cw.collider_count().to_u32()
+    } ?? 0u32
+}
+
+@export("col2d_register_poly")
+pub fn col2d_register_poly(h: u64, pts_xy: [f32], radius: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let pts = points2(pts_xy)
+        let .Some(poly) = fletch_physics2d.ConvexPoly2D.from_points(pts, radius) else { return 0u64 }
+        let id = b.cw.register_poly(move poly)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_register_chain")
+pub fn col2d_register_chain(h: u64, pts_xy: [f32], closed: u32, one_sided: u32) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let id = register_chain(mut b.cw, pts_xy, closed, one_sided)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_spawn_circle")
+pub fn col2d_spawn_circle(h: u64, x: f32, y: f32, r: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Collider2DDef.static_circle(math.Vec2.new(x, y), r)
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_spawn_box")
+pub fn col2d_spawn_box(h: u64, x: f32, y: f32, hx: f32, hy: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Collider2DDef.static_box(math.Vec2.new(x, y), hx, hy)
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_spawn_capsule")
+pub fn col2d_spawn_capsule(h: u64, x: f32, y: f32, r: f32, half_h: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Collider2DDef.static_capsule(math.Vec2.new(x, y), r, half_h)
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_spawn_poly")
+pub fn col2d_spawn_poly(h: u64, asset: u64, x: f32, y: f32, angle: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Collider2DDef.static_poly(math.Vec2.new(x, y), poly2(asset))
+        let id = b.cw.spawn(def.with_rotation(angle))
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_spawn_chain")
+pub fn col2d_spawn_chain(h: u64, asset: u64) -> u64 {
+    std.hot.try_with_box_mut<Collision2DBundle, u64>(h) { mut b =>
+        let id = b.cw.spawn(fletch_physics2d.Collider2DDef.static_chain(chain2(asset)))
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col2d_despawn")
+pub fn col2d_despawn(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<Collision2DBundle, i32>(h) { mut b =>
+        ok(b.cw.despawn(collider2(id)))
+    } ?? 0i32
+}
+
+@export("col2d_set_transform")
+pub fn col2d_set_transform(h: u64, id: u64, x: f32, y: f32, angle: f32) -> i32 {
+    std.hot.try_with_box_mut<Collision2DBundle, i32>(h) { mut b =>
+        ok(b.cw.set_transform(collider2(id), math.Vec2.new(x, y), angle))
+    } ?? 0i32
+}
+
+@export("col2d_sync")
+pub fn col2d_sync(h: u64) -> i32 {
+    std.hot.try_with_box_mut<Collision2DBundle, i32>(h) { mut b =>
+        b.cw.sync_broadphase()
+        1i32
+    } ?? 0i32
+}
+
+priv fn pack_colliders2(ids: [fletch_physics2d.Collider2DId], n: u64, mut out: [u64]) -> u32 {
+    if n > ids.len() { return 0u32 }
+    let count = std.num.min(n, out.len())
+    for i in 0..count { out[i] = pack(ids[i].id, ids[i].gen) }
+    count.to_u32()
+}
+
+@export("col2d_overlap_aabb")
+pub fn col2d_overlap_aabb(
+    h: u64, minx: f32, miny: f32, maxx: f32, maxy: f32, mut out_ids: [u64],
+) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Collision2DBundle>(h) else { return 0u32 }
+    let lo = math.Vec2.new(minx, miny)
+    let hi = math.Vec2.new(maxx, maxy)
+    b.cw.sync_broadphase()
+    let n = b.cw.overlap_aabb_into(lo, hi, fletch_physics2d.QueryFilter2D.default(), mut b.ids)
+    let count = pack_colliders2(b.ids, n, mut out_ids)
+    let _ = std.hot.try_box_put<Collision2DBundle>(h, move b)
+    count
+}
+
+@export("col2d_trace_ray")
+pub fn col2d_trace_ray(
+    h: u64, ox: f32, oy: f32, dx: f32, dy: f32, max_dist: f32, mut out: [f32],
+) -> u64 {
+    let .Some(b) = std.hot.try_box_take<Collision2DBundle>(h) else { return 0u64 }
+    b.cw.sync_broadphase()
+    let tr = b.cw.trace_ray(math.Vec2.new(ox, oy), math.Vec2.new(dx, dy), max_dist, fletch_physics2d.QueryFilter2D.default())
+    let _ = std.hot.try_box_put<Collision2DBundle>(h, move b)
+    write_hit2(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}
+
+@export("col2d_point_project")
+pub fn col2d_point_project(h: u64, px: f32, py: f32, mut out: [f32]) -> u64 {
+    let .Some(b) = std.hot.try_box_take<Collision2DBundle>(h) else { return 0u64 }
+    b.cw.sync_broadphase()
+    let tr = b.cw.point_project(math.Vec2.new(px, py), fletch_physics2d.QueryFilter2D.default())
+    let _ = std.hot.try_box_put<Collision2DBundle>(h, move b)
+    write_hit2(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}
+
+@export("col2d_trace_hull")
+pub fn col2d_trace_hull(
+    h: u64, shape_kind: u32, p0: f32, p1: f32, sx: f32, sy: f32, angle: f32, dx: f32, dy: f32,
+    mut out: [f32],
+) -> u64 {
+    let shape: fletch_physics2d.SubShape2D = match shape_kind {
+        0u32 => .Circle { radius: p0 },
+        1u32 => .Box { half_w: p0, half_h: p1 },
+        2u32 => .Capsule { radius: p0, half_height: p1 },
+        _ => return 0u64,
+    }
+    let .Some(b) = std.hot.try_box_take<Collision2DBundle>(h) else { return 0u64 }
+    b.cw.sync_broadphase()
+    let tr = b.cw.trace_hull(
+        shape, math.Vec2.new(sx, sy), angle,
+        math.Vec2.new(dx, dy), fletch_physics2d.QueryFilter2D.default(),
+    )
+    let _ = std.hot.try_box_put<Collision2DBundle>(h, move b)
+    write_hit2(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}

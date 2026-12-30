@@ -1,0 +1,145 @@
+namespace threert_physics_wasm
+
+// Fletch accepts per-particle mass through unpin. Set it before applying the pin pattern.
+priv fn cloth_mass(mut cloth: fletch_physics3d.Cloth3D, total: f32) -> f32 {
+    let n = cloth.particle_count()
+    if n == 0u64 || !std.f32.is_finite(total) || total <= 0.0f32 { return 0.0f32 }
+    let mass = std.f32.clamp(total / n.to_f32(), 0.001f32, 1e6f32)
+    for i in 0..n { let _ = cloth.unpin(i, mass) }
+    mass
+}
+
+priv fn cloth_live(b: view World3DBundle, slot: u32) -> bool {
+    slot > 0u32 && slot.to_u64() <= b.cloths.len() && b.cloths[slot.to_u64() - 1u64].cloth.particle_count() > 0u64
+}
+
+@export("phys3d_cloth_create_grid")
+pub fn phys3d_cloth_create_grid(
+    h: u64, ox: f32, oy: f32, oz: f32, cols: u32, rows: u32, spacing: f32, total_mass: f32,
+    pin_mode: u32,
+) -> u32 {
+    std.hot.try_with_box_mut<World3DBundle, u32>(h) { mut b =>
+        if pin_mode > 3u32 { return 0u32 }
+        let cloth = fletch_physics3d.Cloth3D.grid(
+            cols, rows, spacing, math.Vec3.new(ox, oy, oz), math.Vec3.X, math.Vec3.Y.scale(-1.0f32),
+            0.0f32, 1e-6f32, 1e-4f32,
+        )
+        let mass = cloth_mass(mut cloth, total_mass)
+        if mass == 0.0f32 { return 0u32 }
+        if pin_mode == 1u32 { cloth.pin_top_row() }
+        if pin_mode == 2u32 { cloth.pin_corners() }
+        if pin_mode == 3u32 { cloth.pin_left_edge() }
+        b.cloths.push(ClothSlot { cloth, particle_mass: mass })
+        b.cloths.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_cloth_create_rope")
+pub fn phys3d_cloth_create_rope(
+    h: u64, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, segments: u32,
+    total_mass: f32, pin_start: u32,
+) -> u32 {
+    std.hot.try_with_box_mut<World3DBundle, u32>(h) { mut b =>
+        let start = math.Vec3.new(x0, y0, z0)
+        let delta = math.Vec3.new(x1, y1, z1).sub(start)
+        let cloth = fletch_physics3d.Cloth3D.rope(segments, delta.length(), start, delta, 0.0f32, 1e-4f32)
+        let mass = cloth_mass(mut cloth, total_mass)
+        if mass == 0.0f32 { return 0u32 }
+        if pin_start != 0u32 { let _ = cloth.pin(0u64) }
+        b.cloths.push(ClothSlot { cloth, particle_mass: mass })
+        b.cloths.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_cloth_pin")
+pub fn phys3d_cloth_pin(h: u64, slot: u32, idx: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !cloth_live(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        ok(b.cloths[i].cloth.pin(idx.to_u64()))
+    } ?? 0i32
+}
+
+@export("phys3d_cloth_unpin")
+pub fn phys3d_cloth_unpin(h: u64, slot: u32, idx: u32, mass: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !cloth_live(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        ok(b.cloths[i].cloth.unpin(idx.to_u64(), mass))
+    } ?? 0i32
+}
+
+@export("phys3d_cloth_set_pinned_pos")
+pub fn phys3d_cloth_set_pinned_pos(h: u64, slot: u32, idx: u32, x: f32, y: f32, z: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !cloth_live(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        ok(b.cloths[i].cloth.set_pinned_pos(idx.to_u64(), math.Vec3.new(x, y, z)))
+    } ?? 0i32
+}
+
+@export("phys3d_cloth_attach_pin_to_body")
+pub fn phys3d_cloth_attach_pin_to_body(
+    h: u64, slot: u32, idx: u32, body_id: u64, ox: f32, oy: f32, oz: f32,
+) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !cloth_live(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        let body = body3(body_id)
+        if !b.pw.is_alive(body) { return 0i32 }
+        ok(b.cloths[i].cloth.attach_pin_to_body(idx.to_u64(), body, math.Vec3.new(ox, oy, oz)))
+    } ?? 0i32
+}
+
+@export("phys3d_cloth_destroy")
+pub fn phys3d_cloth_destroy(h: u64, slot: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !cloth_live(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        b.cloths[i].cloth = fletch_physics3d.Cloth3D.empty()
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_cloth_step")
+pub fn phys3d_cloth_step(
+    h: u64, slot: u32, dt: f32, gx: f32, gy: f32, gz: f32, wind_x: f32, wind_y: f32,
+    wind_z: f32, substeps: u32, collide_world: u32,
+) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !cloth_live(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        if !std.f32.is_finite(dt) || dt <= 0.0f32 { return 0i32 }
+        let cfg = fletch_physics3d.ClothConfig3D {
+            gravity: math.Vec3.new(gx, gy, gz), wind: math.Vec3.new(wind_x, wind_y, wind_z), substeps,
+        }
+        if collide_world != 0u32 {
+            sync_mirrors3(mut b)
+            let mass = b.cloths[i].particle_mass
+            b.cloths[i].cloth.step_in_physics_world(dt, cfg, mut b.pw, b.cw, fletch_physics3d.QueryFilter3D.default(), mass)
+        } else {
+            b.cloths[i].cloth.sync_body_pins(b.pw)
+            let empty: [fletch_physics3d.ClothCollider3D; 0] = []
+            b.cloths[i].cloth.step(dt, cfg, empty)
+        }
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_cloth_particle_count")
+pub fn phys3d_cloth_particle_count(h: u64, slot: u32) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b =>
+        if !cloth_live(b, slot) { return 0u32 }
+        b.cloths[slot.to_u64() - 1u64].cloth.particle_count().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_cloth_read_positions")
+pub fn phys3d_cloth_read_positions(h: u64, slot: u32, mut out_xyz: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u32 }
+    let result = if cloth_live(b, slot) {
+        pack_cloth_positions(b.cloths[slot.to_u64() - 1u64].cloth, mut out_xyz)
+    } else { 0u32 }
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    result
+}

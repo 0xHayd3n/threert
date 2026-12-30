@@ -1,0 +1,91 @@
+namespace threert_physics_wasm
+
+priv fn pack_bodies2(ids: [fletch_physics2d.Body2DId], n: u64, mut out: [u64]) -> u32 {
+    if n > ids.len() { return 0u32 }
+    let count = std.num.min(n, out.len())
+    for i in 0..count { out[i] = pack(ids[i].id, ids[i].gen) }
+    count.to_u32()
+}
+
+@export("phys2d_query_aabb")
+pub fn phys2d_query_aabb(h: u64, minx: f32, miny: f32, maxx: f32, maxy: f32, mut out_ids: [u64]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0u32 }
+    let lo = math.Vec2.new(minx, miny)
+    let hi = math.Vec2.new(maxx, maxy)
+    while b.ids.len() < b.pw.live_count() { b.ids.push(fletch_physics2d.Body2DId.NONE) }
+    let n = b.pw.query_aabb(lo, hi, 0xFFFFFFFFu32, mut b.ids)
+    let count = pack_bodies2(b.ids, n, mut out_ids)
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    count
+}
+
+priv fn write_hit2(hit: bool, id: u64, dist: f32, p: math.Vec2, normal: math.Vec2, kind: f32, mut out: [f32]) -> u64 {
+    if out.len() < 7u64 { return 0u64 }
+    if !hit {
+        for i in 0..7u64 { out[i] = 0.0f32 }
+        return 0u64
+    }
+    out[0u64] = 1.0f32
+    out[1u64] = dist
+    out[2u64] = p.x
+    out[3u64] = p.y
+    out[4u64] = normal.x
+    out[5u64] = normal.y
+    out[6u64] = kind
+    id
+}
+
+// Body-owned query mirrors must never change the public type of a hit.
+priv fn closest2(body: fletch_physics2d.RayHit2D, tr: fletch_physics2d.TraceResult2D, mut out: [f32]) -> u64 {
+    if body.hit && (!tr.hit || body.distance <= tr.distance) {
+        return write_hit2(true, pack(body.body.id, body.body.gen), body.distance, body.point, body.normal, 1.0f32, mut out)
+    }
+    if !tr.body.is_none() {
+        return write_hit2(tr.hit, pack(tr.body.id, tr.body.gen), tr.distance, tr.point, tr.normal, 1.0f32, mut out)
+    }
+    write_hit2(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}
+
+@export("phys2d_raycast")
+pub fn phys2d_raycast(h: u64, ox: f32, oy: f32, dx: f32, dy: f32, max_dist: f32, mut out: [f32]) -> u64 {
+    let origin = math.Vec2.new(ox, oy)
+    let dir = math.Vec2.new(dx, dy).normalize_or_zero()
+    if !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 || dir.length_sq() == 0.0f32 {
+        return write_hit2(false, 0u64, 0.0f32, math.Vec2.ZERO, math.Vec2.ZERO, 0.0f32, mut out)
+    }
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0u64 }
+    if b.mirrors.len() > 0u64 { let _ = b.cw.sync_from_physics2d(b.pw) }
+    b.cw.sync_broadphase()
+    let body = b.pw.raycast(origin, dir, max_dist, 0xFFFFFFFFu32)
+    let tr = b.cw.trace_ray(origin, dir, max_dist, fletch_physics2d.QueryFilter2D.default())
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    closest2(body, tr, mut out)
+}
+
+@export("phys2d_circle_cast")
+pub fn phys2d_circle_cast(
+    h: u64, ox: f32, oy: f32, r: f32, dx: f32, dy: f32, max_dist: f32, mut out: [f32],
+) -> u64 {
+    let origin = math.Vec2.new(ox, oy)
+    let dir = math.Vec2.new(dx, dy).normalize_or_zero()
+    if !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 || dir.length_sq() == 0.0f32 {
+        return write_hit2(false, 0u64, 0.0f32, math.Vec2.ZERO, math.Vec2.ZERO, 0.0f32, mut out)
+    }
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0u64 }
+    if b.mirrors.len() > 0u64 { let _ = b.cw.sync_from_physics2d(b.pw) }
+    b.cw.sync_broadphase()
+    let body = b.pw.circle_cast(origin, dir, r, max_dist, 0xFFFFFFFFu32)
+    let tr = b.cw.trace_hull(
+        .Circle { radius: r }, origin, 0.0f32, dir.scale(max_dist), fletch_physics2d.QueryFilter2D.default(),
+    )
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    closest2(body, tr, mut out)
+}
+
+@export("phys2d_query_point")
+pub fn phys2d_query_point(h: u64, x: f32, y: f32) -> u64 {
+    std.hot.try_with_box<World2DBundle, u64>(h) { b =>
+        let id = b.pw.query_point(math.Vec2.new(x, y), 0xFFFFFFFFu32) ?? fletch_physics2d.Body2DId.NONE
+        pack(id.id, id.gen)
+    } ?? 0u64
+}

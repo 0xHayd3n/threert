@@ -35,6 +35,12 @@ import { NavMeshBuilder, NavCrowd } from 'three-rattle/nav';
 import { AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK } from 'three-rattle/animgraph';
 import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'three-rattle/vfx';
 import { SoftBodyLattice, XpbdSolver } from 'three-rattle/softbody';
+import {
+  BodyKind, ClothPinMode, CollisionWorld2D, CollisionWorld3D, DofLock, HitKind,
+  PhysicsWorld2D, PhysicsWorld3D, SweepShapeKind, ensureCompiledPhysicsModule,
+  getCompiledPhysicsModule, initPhysicsEngine, isPhysicsReady,
+  type CharacterState2D, type CharacterState3D, type Cloth3D, type Ragdoll3D,
+} from 'three-rattle/physics';
 import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, mulMat4Batch, packTrsMatrices, radixSortU32, stepParticlesSoA } from 'three-rattle/blood';
 import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
 import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
@@ -716,6 +722,44 @@ export function rigExample(device: T.WebGPUDevice | null, encoder: unknown, bone
     damping: Rig.SUSPENSION_PROFILES.tracked.pz, shader: Rig.WEBGPU_ANIM_COMPUTE_WGSL };
 }
 
+export async function physicsSubpathExample(mesh: Mesh) {
+  await initPhysicsEngine();
+  const ready: boolean = isPhysicsReady();
+  const mod: WebAssembly.Module | null = getCompiledPhysicsModule() ?? await ensureCompiledPhysicsModule();
+  const w3 = new PhysicsWorld3D({ gravity: new Vector3(0, -9.81, 0), sleepEnabled: true });
+  const floor = w3.addBox({ position: [0, -0.5, 0], halfExtents: [8, 0.5, 8], kind: BodyKind.STATIC });
+  const hullSlot: number = w3.registerConvexHull(new Float32Array([1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1]));
+  const body = w3.addConvexHull(hullSlot, { position: [0, 2, 0], mass: 1, bullet: true, angularDofLock: DofLock.NONE });
+  w3.step(1 / 60, 8);
+  w3.syncObject3Ds([body], [mesh]);
+  const hit = w3.raycast([0, 5, 0], [0, -1, 0], 20);
+  const hitKind: number = hit ? hit.kind : HitKind.NONE;
+  const ch3: CharacterState3D = w3.createCharacter({ position: [0, 1, 0] });
+  ch3.step({ moveX: 1, moveZ: 0, jump: true }, 1 / 60);
+  const rag: Ragdoll3D = w3.spawnHumanoidRagdoll({ position: [0, 3, 0] });
+  rag.readLimbTransforms();
+  const cloth: Cloth3D = w3.createClothGrid({ pinMode: ClothPinMode.TOP_ROW });
+  cloth.step(1 / 60, { wind: [0, 0, 2] });
+  const snap3: Uint8Array = w3.captureSnapshot();
+  const sum3: bigint = w3.stateChecksum();
+  const restored3: boolean = w3.restoreSnapshot(snap3);
+  ch3.dispose(); rag.dispose(); cloth.dispose(); w3.dispose();
+  const c3 = new CollisionWorld3D();
+  c3.traceHull({ kind: SweepShapeKind.SPHERE, radius: 0.5 }, [0, 3, 0], [0, -3, 0]);
+  c3.dispose();
+  const w2 = new PhysicsWorld2D({ gravity: [0, -9.81] });
+  const b2 = w2.addCircle({ position: [0, 2], radius: 0.5, mass: 1 });
+  const ch2: CharacterState2D = w2.createCharacter({ position: [2, 1] });
+  ch2.step({ moveX: 1, jump: false }, 1 / 60);
+  const snap2: Uint8Array = w2.captureSnapshot();
+  w2.restoreSnapshot(snap2);
+  ch2.dispose(); w2.dispose();
+  const c2 = new CollisionWorld2D();
+  c2.traceRay([0, 2], [0, -1], 10);
+  c2.dispose();
+  return { ready, mod, floor, hitKind, sum3, restored3, b2 };
+}
+
 // Negative checks prevent accidentally widening the public contracts to untyped objects.
 function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   // @ts-expect-error Blood does not expose the Rattle allocator.
@@ -750,6 +794,8 @@ function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   type VfxScene = typeof import('three-rattle/vfx').Scene;
   // @ts-expect-error Soft bodies do not export Scene.
   type SoftBodyScene = typeof import('three-rattle/softbody').Scene;
+  // @ts-expect-error Physics does not export Scene.
+  type PhysicsScene = typeof import('three-rattle/physics').Scene;
   // @ts-expect-error Unsupported rotation order.
   new T.Euler(0, 0, 0, 'XXZ');
   // @ts-expect-error A typed uniform retains the value kind.

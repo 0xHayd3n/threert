@@ -1,0 +1,97 @@
+namespace threert_physics_wasm
+
+@export("phys3d_ragdoll_spawn_humanoid")
+pub fn phys3d_ragdoll_spawn_humanoid(h: u64, x: f32, y: f32, z: f32, scale: f32) -> u32 {
+    std.hot.try_with_box_mut<World3DBundle, u32>(h) { mut b =>
+        let rag = fletch_physics3d.Ragdoll3D.spawn_humanoid_preset(
+            mut b.pw, math.Vec3.new(x, y, z), math.Quat.IDENTITY, scale, true,
+        )
+        if !rag.is_alive(b.pw) || rag.joint_count() != rag.configured_joint_count() {
+            let _ = rag.despawn(mut b.pw)
+            return 0u32
+        }
+        b.mirrors_dirty = true
+        b.ragdolls.push(move rag)
+        b.ragdolls.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_ragdoll_limb_count")
+pub fn phys3d_ragdoll_limb_count(h: u64, slot: u32) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0u32 }
+        let i = slot.to_u64() - 1u64
+        b.ragdolls[i].limb_count().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_ragdoll_joint_count")
+pub fn phys3d_ragdoll_joint_count(h: u64, slot: u32) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0u32 }
+        let i = slot.to_u64() - 1u64
+        b.ragdolls[i].joint_count().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_ragdoll_is_alive")
+pub fn phys3d_ragdoll_is_alive(h: u64, slot: u32) -> i32 {
+    std.hot.try_with_box<World3DBundle, i32>(h) { b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        ok(b.ragdolls[i].is_alive(b.pw))
+    } ?? 0i32
+}
+
+@export("phys3d_ragdoll_activate_dynamic")
+pub fn phys3d_ragdoll_activate_dynamic(h: u64, slot: u32, inherit_vel: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        ok(b.ragdolls[i].activate_dynamic(mut b.pw, inherit_vel != 0u32))
+    } ?? 0i32
+}
+
+@export("phys3d_ragdoll_deactivate_kinematic")
+pub fn phys3d_ragdoll_deactivate_kinematic(h: u64, slot: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        if !b.ragdolls[i].is_alive(b.pw) { return 0i32 }
+        b.ragdolls[i].deactivate_kinematic(mut b.pw)
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_ragdoll_apply_limb_impulse")
+pub fn phys3d_ragdoll_apply_limb_impulse(
+    h: u64, slot: u32, limb_idx: u32, ix: f32, iy: f32, iz: f32,
+) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        let id = b.ragdolls[i].limb_id(limb_idx.to_u64())
+        let .Some(p) = b.pw.position(id) else { return 0i32 }
+        b.ragdolls[i].apply_limb_impulse(mut b.pw, limb_idx.to_u64(), math.Vec3.new(ix, iy, iz), p)
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_ragdoll_despawn")
+pub fn phys3d_ragdoll_despawn(h: u64, slot: u32) -> u32 {
+    std.hot.try_with_box_mut<World3DBundle, u32>(h) { mut b =>
+        if slot == 0u32 || slot.to_u64() > b.ragdolls.len() { return 0u32 }
+        let i = slot.to_u64() - 1u64
+        b.ragdolls[i].despawn(mut b.pw)
+    } ?? 0u32
+}
+
+@export("phys3d_ragdoll_read_limb_transforms")
+pub fn phys3d_ragdoll_read_limb_transforms(h: u64, slot: u32, mut out: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u32 }
+    let result = if slot > 0u32 && slot.to_u64() <= b.ragdolls.len() {
+        pack_limb_transforms(b.pw, b.ragdolls[slot.to_u64() - 1u64], mut out)
+    } else { 0u32 }
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    result
+}

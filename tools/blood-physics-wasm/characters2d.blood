@@ -1,0 +1,118 @@
+namespace threert_physics_wasm
+
+priv fn mirror_bodies2(
+    pw: view fletch_physics2d.PhysicsWorld2D, mut cw: fletch_physics2d.CollisionWorld2D,
+    mut mirrors: Vec<fletch_physics2d.Collider2DId>,
+) {
+    let bodies: [fletch_physics2d.Body2D] = pw.bodies
+    for i in 0..bodies.len() {
+        if !bodies[i].alive { continue }
+        let id = fletch_physics2d.Body2DId { id: i.to_u32(), gen: bodies[i].gen }
+        let mirror = cw.spawn_from_body2d(pw, id, fletch_core.CollisionFilter.prop(), fletch_core.SurfacePropId.DEFAULT)
+        if !mirror.is_none() { mirrors.push(mirror) }
+    }
+}
+
+// Body pairs are solved directly. Only controller queries need owner mirrors.
+// Rebuild on topology changes, not every step; Fletch retires despawned owners on sync.
+priv fn sync_mirrors2(mut b: World2DBundle) {
+    if b.mirrors_dirty {
+        for id in b.mirrors { let _ = b.cw.despawn(id) }
+        b.mirrors.clear()
+        mirror_bodies2(b.pw, mut b.cw, mut b.mirrors)
+        b.mirrors_dirty = false
+    }
+    let _ = b.cw.sync_from_physics2d(b.pw)
+    b.cw.sync_broadphase()
+}
+
+priv fn char_live2(b: view World2DBundle, slot: u32) -> bool {
+    slot > 0u32 && slot.to_u64() <= b.characters.len() && b.characters[slot.to_u64() - 1u64].live
+}
+
+@export("phys2d_char_create")
+pub fn phys2d_char_create(
+    h: u64, x: f32, y: f32, radius: f32, height: f32, max_slope_deg: f32, snap_distance: f32,
+    jump_speed: f32, move_speed: f32, gravity: f32,
+) -> u32 {
+    std.hot.try_with_box_mut<World2DBundle, u32>(h) { mut b =>
+        if !math.Vec2.new(x, y).is_finite() || radius <= 0.0f32 || height < radius * 2.0f32 { return 0u32 }
+        let half_height = height * 0.5f32 - radius
+        let cfg = fletch_physics2d.CharacterConfig2D {
+            radius, half_height, crouch_half_height: half_height * 0.4f32, max_slope_deg, snap_distance,
+            jump_speed, gravity, up_y: if b.pw.gravity.y < 0.0f32 { 1.0f32 } else { -1.0f32 },
+        }
+        let state = fletch_physics2d.CharacterState2D.at(math.Vec2.new(x, y))
+        b.characters.push(Character2 { state, config: cfg, speed: move_speed, live: true })
+        b.characters.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys2d_char_set_position")
+pub fn phys2d_char_set_position(h: u64, slot: u32, x: f32, y: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        if !char_live2(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        if !math.Vec2.new(x, y).is_finite() { return 0i32 }
+        b.characters[i].state.pos = math.Vec2.new(x, y)
+        1i32
+    } ?? 0i32
+}
+
+@export("phys2d_char_destroy")
+pub fn phys2d_char_destroy(h: u64, slot: u32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        if !char_live2(b, slot) { return 0i32 }
+        let i = slot.to_u64() - 1u64
+        b.characters[i].live = false
+        1i32
+    } ?? 0i32
+}
+
+priv fn write_char2(b: view World2DBundle, slot: u32, mut out: [f32]) -> i32 {
+    if slot == 0u32 || out.len() < 7u64 { return 0i32 }
+    let i = slot.to_u64() - 1u64
+    let chars: [Character2] = b.characters
+    if i >= chars.len() || !chars[i].live { return 0i32 }
+    let st = chars[i].state
+    out[0u64] = st.pos.x
+    out[1u64] = st.pos.y
+    out[2u64] = st.vel.x
+    out[3u64] = st.vel.y
+    out[4u64] = flag(st.grounded)
+    out[5u64] = flag(st.grounded && std.f32.abs(st.ground_normal.y) < 0.9999f32)
+    out[6u64] = flag(st.crouching)
+    1i32
+}
+
+@export("phys2d_char_get_state")
+pub fn phys2d_char_get_state(h: u64, slot: u32, mut out: [f32]) -> i32 {
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0i32 }
+    let result = write_char2(b, slot, mut out)
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    result
+}
+
+@export("phys2d_char_step")
+pub fn phys2d_char_step(
+    h: u64, slot: u32, move_x: f32, jump: u32, crouch: u32, dt: f32, mut out: [f32],
+) -> i32 {
+    if out.len() < 7u64 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return 0i32 }
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0i32 }
+    if char_live2(b, slot) {
+        sync_mirrors2(mut b)
+        let i = slot.to_u64() - 1u64
+        let cfg = b.characters[i].config
+        let st = b.characters[i].state
+        let qf = fletch_physics2d.QueryFilter2D.player_solid()
+        let input = fletch_physics2d.CharacterInput2D {
+            move_x: move_x * b.characters[i].speed, jump_pressed: jump != 0u32,
+            jump_held: jump != 0u32, crouch_held: crouch != 0u32,
+        }
+        st.step(cfg, input, b.cw, qf, dt)
+        b.characters[i].state = st
+    }
+    let result = write_char2(b, slot, mut out)
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    result
+}

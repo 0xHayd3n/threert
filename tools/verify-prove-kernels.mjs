@@ -3,8 +3,9 @@
  * Repeatable `blood profile --prove` static bounds-check elimination CI gate.
  *
  * Verifies every kernel listed in:
- *   - tools/blood-wasm-poc/prove_kernels.txt  (--target wasm32-unknown-unknown)
- *   - native/prove_kernels.txt                (native host target)
+ *   - tools/blood-wasm-poc/prove_kernels.txt     (--target wasm32-unknown-unknown)
+ *   - tools/blood-physics-wasm/prove_kernels.txt (--target wasm32-unknown-unknown)
+ *   - native/prove_kernels.txt                   (native host target)
  *
  * Fails if any listed kernel is missing, has `proved === 0`, has `checked > 0`,
  * or if its source file contains an `unsafe` block/token.
@@ -17,7 +18,9 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = new Set(process.argv.slice(2));
 const wasmOnly = args.has('--wasm-only');
+const physicsOnly = args.has('--physics-only');
 const nativeOnly = args.has('--native-only');
+const filterSelected = wasmOnly || physicsOnly || nativeOnly;
 const jsonOut = args.has('--json');
 const verbose = args.has('--verbose');
 
@@ -176,7 +179,7 @@ if (!blood) {
 }
 
 const suites = [];
-if (!nativeOnly) {
+if (!filterSelected || wasmOnly) {
   suites.push({
     name: 'wasm32',
     cwd: join(ROOT, 'tools', 'blood-wasm-poc'),
@@ -184,7 +187,15 @@ if (!nativeOnly) {
     extraArgs: ['--target', 'wasm32-unknown-unknown'],
   });
 }
-if (!wasmOnly) {
+if (!filterSelected || physicsOnly) {
+  suites.push({
+    name: 'physics-wasm32',
+    cwd: join(ROOT, 'tools', 'blood-physics-wasm'),
+    manifestPath: join(ROOT, 'tools', 'blood-physics-wasm', 'prove_kernels.txt'),
+    extraArgs: ['--target', 'wasm32-unknown-unknown'],
+  });
+}
+if (!filterSelected || nativeOnly) {
   suites.push({
     name: 'native',
     cwd: join(ROOT, 'native'),

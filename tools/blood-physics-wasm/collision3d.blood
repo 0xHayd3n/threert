@@ -1,0 +1,211 @@
+namespace threert_physics_wasm
+
+priv struct Collision3DBundle {
+    cw: fletch_physics3d.CollisionWorld3D
+    ids: Vec<fletch_physics3d.Collider3DId>
+}
+
+@export("col3d_create")
+pub fn col3d_create(max_colliders: u32) -> u64 {
+    let cap = std.num.clamp(max_colliders.to_u64(), 16u64, 65536u64)
+    let b = Collision3DBundle {
+        cw: fletch_physics3d.CollisionWorld3D.new(cap),
+        ids: Vec.filled(cap, fletch_physics3d.Collider3DId.NONE),
+    }
+    std.hot.box_new(move b)
+}
+
+@export("col3d_destroy")
+pub fn col3d_destroy(h: u64) -> i32 {
+    ok(std.hot.try_box_drop<Collision3DBundle>(h))
+}
+
+@export("col3d_clear")
+pub fn col3d_clear(h: u64) -> i32 {
+    std.hot.try_with_box_mut<Collision3DBundle, i32>(h) { mut b =>
+        b.cw.clear()
+        1i32
+    } ?? 0i32
+}
+
+@export("col3d_collider_count")
+pub fn col3d_collider_count(h: u64) -> u32 {
+    std.hot.try_with_box<Collision3DBundle, u32>(h) { b =>
+        b.cw.collider_count().to_u32()
+    } ?? 0u32
+}
+
+@export("col3d_register_hull")
+pub fn col3d_register_hull(h: u64, pts_xyz: [f32]) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let pts = points3(pts_xyz)
+        let .Some(hull) = fletch_physics3d.ConvexHull3D.from_points(pts) else { return 0u64 }
+        let id = b.cw.register_hull(move hull)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_register_trimesh")
+pub fn col3d_register_trimesh(h: u64, verts_xyz: [f32], indices: [u32]) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let id = register_mesh(mut b.cw, verts_xyz, indices)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_register_heightfield")
+pub fn col3d_register_heightfield(
+    h: u64, cols: u32, rows: u32, cell_size: f32, heights: [f32], ox: f32, oy: f32, oz: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let field = fletch_3d.TerrainField.new(cols, rows, cell_size, math.Vec3.new(ox, oy, oz), heights)
+        let id = b.cw.register_heightfield(move field)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_spawn_sphere")
+pub fn col3d_spawn_sphere(h: u64, x: f32, y: f32, z: f32, r: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Collider3DDef.static_sphere(math.Vec3.new(x, y, z), r)
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_spawn_box")
+pub fn col3d_spawn_box(h: u64, x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Collider3DDef.static_box(math.Vec3.new(x, y, z), math.Vec3.new(hx, hy, hz))
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_spawn_capsule")
+pub fn col3d_spawn_capsule(h: u64, x: f32, y: f32, z: f32, r: f32, half_h: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Collider3DDef.static_capsule(math.Vec3.new(x, y, z), r, half_h)
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_spawn_hull")
+pub fn col3d_spawn_hull(
+    h: u64, asset: u64, x: f32, y: f32, z: f32, qx: f32, qy: f32, qz: f32, qw: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Collider3DDef.static_hull(math.Vec3.new(x, y, z), hull3(asset))
+        let id = b.cw.spawn(def.with_rotation(math.Quat.from_xyzw(qx, qy, qz, qw).normalize_or_identity()))
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_spawn_trimesh")
+pub fn col3d_spawn_trimesh(
+    h: u64, asset: u64, x: f32, y: f32, z: f32, qx: f32, qy: f32, qz: f32, qw: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Collider3DDef.static_trimesh(math.Vec3.new(x, y, z), mesh3(asset))
+        let id = b.cw.spawn(def.with_rotation(math.Quat.from_xyzw(qx, qy, qz, qw).normalize_or_identity()))
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_spawn_heightfield")
+pub fn col3d_spawn_heightfield(h: u64, asset: u64, x: f32, y: f32, z: f32) -> u64 {
+    std.hot.try_with_box_mut<Collision3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Collider3DDef.static_heightfield(math.Vec3.new(x, y, z), field3(asset))
+        let id = b.cw.spawn(def)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("col3d_despawn")
+pub fn col3d_despawn(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<Collision3DBundle, i32>(h) { mut b =>
+        ok(b.cw.despawn(collider3(id)))
+    } ?? 0i32
+}
+
+@export("col3d_set_transform")
+pub fn col3d_set_transform(
+    h: u64, id: u64, x: f32, y: f32, z: f32, qx: f32, qy: f32, qz: f32, qw: f32,
+) -> i32 {
+    std.hot.try_with_box_mut<Collision3DBundle, i32>(h) { mut b =>
+        ok(b.cw.set_transform(collider3(id), math.Vec3.new(x, y, z), math.Quat.from_xyzw(qx, qy, qz, qw).normalize_or_identity()))
+    } ?? 0i32
+}
+
+@export("col3d_sync")
+pub fn col3d_sync(h: u64) -> i32 {
+    std.hot.try_with_box_mut<Collision3DBundle, i32>(h) { mut b =>
+        b.cw.sync_broadphase()
+        1i32
+    } ?? 0i32
+}
+
+priv fn pack_colliders3(ids: [fletch_physics3d.Collider3DId], n: u64, mut out: [u64]) -> u32 {
+    if n > ids.len() { return 0u32 }
+    let count = std.num.min(n, out.len())
+    for i in 0..count { out[i] = pack(ids[i].id, ids[i].gen) }
+    count.to_u32()
+}
+
+@export("col3d_overlap_aabb")
+pub fn col3d_overlap_aabb(
+    h: u64, minx: f32, miny: f32, minz: f32, maxx: f32, maxy: f32, maxz: f32,
+    mut out_ids: [u64],
+) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Collision3DBundle>(h) else { return 0u32 }
+    let lo = math.Vec3.new(minx, miny, minz)
+    let hi = math.Vec3.new(maxx, maxy, maxz)
+    b.cw.sync_broadphase()
+    let n = b.cw.overlap_aabb_into(lo, hi, fletch_physics3d.QueryFilter3D.default(), mut b.ids)
+    let count = pack_colliders3(b.ids, n, mut out_ids)
+    let _ = std.hot.try_box_put<Collision3DBundle>(h, move b)
+    count
+}
+
+@export("col3d_trace_ray")
+pub fn col3d_trace_ray(
+    h: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, max_dist: f32,
+    mut out: [f32],
+) -> u64 {
+    let .Some(b) = std.hot.try_box_take<Collision3DBundle>(h) else { return 0u64 }
+    b.cw.sync_broadphase()
+    let tr = b.cw.trace_ray(math.Vec3.new(ox, oy, oz), math.Vec3.new(dx, dy, dz), max_dist, fletch_physics3d.QueryFilter3D.default())
+    let _ = std.hot.try_box_put<Collision3DBundle>(h, move b)
+    write_hit3(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}
+
+@export("col3d_point_project")
+pub fn col3d_point_project(h: u64, px: f32, py: f32, pz: f32, mut out: [f32]) -> u64 {
+    let .Some(b) = std.hot.try_box_take<Collision3DBundle>(h) else { return 0u64 }
+    b.cw.sync_broadphase()
+    let tr = b.cw.point_project(math.Vec3.new(px, py, pz), fletch_physics3d.QueryFilter3D.default())
+    let _ = std.hot.try_box_put<Collision3DBundle>(h, move b)
+    write_hit3(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}
+
+@export("col3d_trace_hull")
+pub fn col3d_trace_hull(
+    h: u64, shape_kind: u32, p0: f32, p1: f32, p2: f32, sx: f32, sy: f32, sz: f32, qx: f32,
+    qy: f32, qz: f32, qw: f32, dx: f32, dy: f32, dz: f32, mut out: [f32],
+) -> u64 {
+    let shape: fletch_physics3d.SubShape3D = match shape_kind {
+        0u32 => .Sphere { radius: p0 },
+        1u32 => .Box { half_extents: math.Vec3.new(p0, p1, p2) },
+        2u32 => .Capsule { radius: p0, half_height: p1 },
+        _ => return 0u64,
+    }
+    let .Some(b) = std.hot.try_box_take<Collision3DBundle>(h) else { return 0u64 }
+    b.cw.sync_broadphase()
+    let tr = b.cw.trace_hull(
+        shape, math.Vec3.new(sx, sy, sz), math.Quat.from_xyzw(qx, qy, qz, qw).normalize_or_identity(),
+        math.Vec3.new(dx, dy, dz), fletch_physics3d.QueryFilter3D.default(),
+    )
+    let _ = std.hot.try_box_put<Collision3DBundle>(h, move b)
+    write_hit3(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}

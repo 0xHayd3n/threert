@@ -1,0 +1,42 @@
+# Blood 0.0.22, wasm32-unknown-unknown: 32 targets, 211 proved, 0 checked.
+# Each target must independently report a nonempty proof and zero residual checks.
+
+# Bulk transforms, cloth and both snapshot formats
+threert_physics_wasm.pack_transforms3
+threert_physics_wasm.pack_transforms2
+threert_physics_wasm.pack_limb_transforms
+threert_physics_wasm.pack_cloth_positions
+threert_physics_wasm.copy_snapshot
+
+# Hull, polygon, chain and indexed triangle builders
+threert_physics_wasm.points3
+threert_physics_wasm.points2
+threert_physics_wasm.mesh_vertices
+threert_physics_wasm.mesh_indices
+
+# Body/collider queries, hit and state rows
+threert_physics_wasm.pack_bodies3
+threert_physics_wasm.pack_bodies2
+threert_physics_wasm.pack_colliders3
+threert_physics_wasm.pack_colliders2
+threert_physics_wasm.phys3d_query_aabb
+threert_physics_wasm.phys2d_query_aabb
+threert_physics_wasm.col3d_overlap_aabb
+threert_physics_wasm.col2d_overlap_aabb
+threert_physics_wasm.write_hit3
+threert_physics_wasm.write_hit2
+threert_physics_wasm.write_body3
+threert_physics_wasm.write_body2
+threert_physics_wasm.write_char3
+threert_physics_wasm.write_char2
+threert_physics_wasm.step_world3
+threert_physics_wasm.step_world2
+
+# World mirrors, particle mass, reset and wake loops
+threert_physics_wasm.mirror_bodies3
+threert_physics_wasm.mirror_bodies2
+threert_physics_wasm.sync_mirrors3
+threert_physics_wasm.sync_mirrors2
+threert_physics_wasm.cloth_mass
+threert_physics_wasm.reset_bodies2
+threert_physics_wasm.wake_all2

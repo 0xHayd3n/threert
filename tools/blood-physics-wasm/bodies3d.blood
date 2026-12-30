@@ -1,0 +1,247 @@
+namespace threert_physics_wasm
+
+priv fn spawn3(
+    mut b: World3DBundle, def: fletch_physics3d.Body3DDef, kind: u32, bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    if kind > 2u32 || (kind == 0u32 && (!std.f32.is_finite(def.mass) || def.mass <= 0.0f32)) { return 0u64 }
+    let desc = def
+    if kind == 1u32 { desc.kind = .Static }
+    if kind == 2u32 { desc.kind = .Kinematic }
+    desc.is_bullet = bullet != 0u32
+    desc.friction = friction
+    desc.restitution = restitution
+    let id = b.pw.spawn(desc)
+    if !id.is_none() { b.mirrors_dirty = true }
+    pack(id.id, id.gen)
+}
+
+@export("phys3d_spawn_sphere")
+pub fn phys3d_spawn_sphere(
+    h: u64, x: f32, y: f32, z: f32, r: f32, mass: f32, kind: u32, bullet: u32, friction: f32,
+    restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Body3DDef.sphere(math.Vec3.new(x, y, z), r, mass)
+        spawn3(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys3d_spawn_box")
+pub fn phys3d_spawn_box(
+    h: u64, x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32, mass: f32, kind: u32,
+    bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Body3DDef.box_dyn(math.Vec3.new(x, y, z), math.Vec3.new(hx, hy, hz), mass)
+        spawn3(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys3d_spawn_capsule")
+pub fn phys3d_spawn_capsule(
+    h: u64, x: f32, y: f32, z: f32, r: f32, half_h: f32, mass: f32, kind: u32, bullet: u32,
+    friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Body3DDef.capsule(math.Vec3.new(x, y, z), r, half_h, mass)
+        spawn3(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys3d_spawn_cylinder")
+pub fn phys3d_spawn_cylinder(
+    h: u64, x: f32, y: f32, z: f32, r: f32, half_h: f32, mass: f32, kind: u32, bullet: u32,
+    friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let def = fletch_physics3d.Body3DDef.cylinder(math.Vec3.new(x, y, z), r, half_h, mass)
+        spawn3(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys3d_spawn_convex_hull")
+pub fn phys3d_spawn_convex_hull(
+    h: u64, hull_slot: u32, x: f32, y: f32, z: f32, mass: f32, kind: u32, bullet: u32,
+    friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        if hull_slot == 0u32 || hull_slot.to_u64() > b.hulls.len() { return 0u64 }
+        let i = hull_slot.to_u64() - 1u64
+        let def = fletch_physics3d.Body3DDef.convex_hull(math.Vec3.new(x, y, z), b.hulls[i].pw, mass)
+        spawn3(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys3d_despawn")
+pub fn phys3d_despawn(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        ok(b.pw.despawn(body3(id)))
+    } ?? 0i32
+}
+
+@export("phys3d_is_alive")
+pub fn phys3d_is_alive(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box<World3DBundle, i32>(h) { b =>
+        ok(b.pw.is_alive(body3(id)))
+    } ?? 0i32
+}
+
+@export("phys3d_is_sleeping")
+pub fn phys3d_is_sleeping(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box<World3DBundle, i32>(h) { b =>
+        ok(b.pw.is_body_sleeping(body3(id)))
+    } ?? 0i32
+}
+
+@export("phys3d_set_bullet")
+pub fn phys3d_set_bullet(h: u64, id: u64, en: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.set_body_bullet(body3(id), en != 0u32)
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_position")
+pub fn phys3d_set_position(h: u64, id: u64, x: f32, y: f32, z: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.set_position(body3(id), math.Vec3.new(x, y, z))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_velocity")
+pub fn phys3d_set_velocity(h: u64, id: u64, vx: f32, vy: f32, vz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.set_velocity(body3(id), math.Vec3.new(vx, vy, vz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_angular_velocity")
+pub fn phys3d_set_angular_velocity(h: u64, id: u64, wx: f32, wy: f32, wz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.set_angular_velocity(body3(id), math.Vec3.new(wx, wy, wz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_wake_body")
+pub fn phys3d_wake_body(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.wake_body(body3(id))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_apply_force")
+pub fn phys3d_apply_force(h: u64, id: u64, fx: f32, fy: f32, fz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.apply_force(body3(id), math.Vec3.new(fx, fy, fz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_apply_impulse")
+pub fn phys3d_apply_impulse(h: u64, id: u64, ix: f32, iy: f32, iz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.apply_impulse(body3(id), math.Vec3.new(ix, iy, iz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_apply_torque")
+pub fn phys3d_apply_torque(h: u64, id: u64, tx: f32, ty: f32, tz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.apply_torque(body3(id), math.Vec3.new(tx, ty, tz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_rotation")
+pub fn phys3d_set_rotation(h: u64, id: u64, qx: f32, qy: f32, qz: f32, qw: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.set_rotation(body3(id), math.Quat.from_xyzw(qx, qy, qz, qw).normalize_or_identity())
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_gravity_scale")
+pub fn phys3d_set_gravity_scale(h: u64, id: u64, scale: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.set_gravity_scale(body3(id), scale)
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_dof_locks")
+pub fn phys3d_set_dof_locks(h: u64, id: u64, linear: u32, angular: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        ok(b.pw.set_body_dof_locks(body3(id), (linear & 7u32).to_u8(), (angular & 7u32).to_u8()))
+    } ?? 0i32
+}
+
+@export("phys3d_apply_torque_impulse")
+pub fn phys3d_apply_torque_impulse(h: u64, id: u64, ix: f32, iy: f32, iz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.apply_torque_impulse(body3(id), math.Vec3.new(ix, iy, iz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_apply_impulse_at_point")
+pub fn phys3d_apply_impulse_at_point(
+    h: u64, id: u64, ix: f32, iy: f32, iz: f32, px: f32, py: f32, pz: f32,
+) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        if !b.pw.is_alive(body3(id)) { return 0i32 }
+        b.pw.apply_impulse_at_point(body3(id), math.Vec3.new(ix, iy, iz), math.Vec3.new(px, py, pz))
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_get_body_state")
+pub fn phys3d_get_body_state(h: u64, id: u64, mut out: [f32]) -> i32 {
+    let body = std.hot.try_with_box<World3DBundle, Option<fletch_physics3d.Body3D>>(h) { b =>
+        b.pw.body(body3(id))
+    } ?? .None
+    let .Some(v) = body else { return 0i32 }
+    write_body3(v, mut out)
+}
+
+priv fn write_body3(v: view fletch_physics3d.Body3D, mut out: [f32]) -> i32 {
+    if out.len() < 14u64 { return 0i32 }
+    out[0u64] = v.pos.x
+    out[1u64] = v.pos.y
+    out[2u64] = v.pos.z
+    out[3u64] = v.rot.x
+    out[4u64] = v.rot.y
+    out[5u64] = v.rot.z
+    out[6u64] = v.rot.w
+    out[7u64] = v.vel.x
+    out[8u64] = v.vel.y
+    out[9u64] = v.vel.z
+    out[10u64] = v.ang_vel.x
+    out[11u64] = v.ang_vel.y
+    out[12u64] = v.ang_vel.z
+    out[13u64] = flag(v.is_sleeping)
+    1i32
+}
+
+@export("phys3d_read_transforms")
+pub fn phys3d_read_transforms(h: u64, body_ids: [u64], mut out: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u32 }
+    let result = pack_transforms3(b.pw, body_ids, mut out)
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    result
+}

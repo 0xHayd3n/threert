@@ -1,0 +1,166 @@
+namespace threert_physics_wasm
+
+@overflow(wrap)
+priv fn points3(xyz: [f32]) -> Vec<math.Vec3> {
+    let n = xyz.len() / 3u64
+    let pts: Vec<math.Vec3> = Vec.with_capacity(n)
+    if xyz.len() % 3u64 != 0u64 { return pts }
+    for i in 0..n {
+        let k = i * 3u64
+        let p = math.Vec3.new(xyz[k], xyz[k + 1u64], xyz[k + 2u64])
+        if !p.is_finite() { return [] }
+        pts.push(p)
+    }
+    pts
+}
+
+@overflow(wrap)
+priv fn points2(xy: [f32]) -> Vec<math.Vec2> {
+    let n = xy.len() / 2u64
+    let pts: Vec<math.Vec2> = Vec.with_capacity(n)
+    if xy.len() % 2u64 != 0u64 { return pts }
+    for i in 0..n {
+        let k = i * 2u64
+        let p = math.Vec2.new(xy[k], xy[k + 1u64])
+        if !p.is_finite() { return [] }
+        pts.push(p)
+    }
+    pts
+}
+
+@overflow(wrap)
+priv fn mesh_vertices(xyz: [f32]) -> Vec<fletch_3d.Vertex3D> {
+    let n = xyz.len() / 3u64
+    let verts: Vec<fletch_3d.Vertex3D> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = i * 3u64
+        let p = math.Vec3.new(xyz[k], xyz[k + 1u64], xyz[k + 2u64])
+        if !p.is_finite() { return [] }
+        verts.push(fletch_3d.Vertex3D.new(p, math.Vec3.Y, math.Vec2.ZERO, fletch_core.WHITE))
+    }
+    verts
+}
+
+priv fn mesh_indices(indices: [u32], count: u64) -> Vec<u32> {
+    let dst: Vec<u32> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() {
+        let idx = indices[i]
+        if idx.to_u64() >= count { return [] }
+        dst.push(idx)
+    }
+    dst
+}
+
+priv fn register_mesh(mut cw: fletch_physics3d.CollisionWorld3D, xyz: [f32], indices: [u32]) -> fletch_physics3d.TriMesh3DId {
+    if xyz.len() < 9u64 || xyz.len() % 3u64 != 0u64 || indices.len() < 3u64 || indices.len() % 3u64 != 0u64 {
+        return fletch_physics3d.TriMesh3DId.NONE
+    }
+    let vertices = mesh_vertices(xyz)
+    let triangles = mesh_indices(indices, vertices.len())
+    if triangles.len() == 0u64 { return fletch_physics3d.TriMesh3DId.NONE }
+    let mesh = fletch_3d.Mesh3D { vertices, indices: triangles }
+    cw.register_trimesh_from_mesh(mesh)
+}
+
+priv fn register_chain(mut cw: fletch_physics2d.CollisionWorld2D, xy: [f32], closed: u32, one_sided: u32) -> fletch_physics2d.Chain2DId {
+    let pts = points2(xy)
+    let chain = if closed != 0u32 {
+        fletch_physics2d.Chain2D.closed_loop(pts, one_sided != 0u32)
+    } else {
+        fletch_physics2d.Chain2D.open(pts, one_sided != 0u32)
+    }
+    let .Some(asset) = move chain else { return fletch_physics2d.Chain2DId.NONE }
+    cw.register_chain(move asset)
+}
+
+@export("phys3d_register_convex_hull")
+pub fn phys3d_register_convex_hull(h: u64, pts_xyz: [f32]) -> u32 {
+    std.hot.try_with_box_mut<World3DBundle, u32>(h) { mut b =>
+        let pts = points3(pts_xyz)
+        let .Some(hull) = fletch_physics3d.ConvexHull3D.from_points(pts) else { return 0u32 }
+        let other = hull.duplicate()
+        let pw = b.pw.register_convex_hull(move hull)
+        if pw.is_none() { return 0u32 }
+        let cw = b.cw.register_hull(move other)
+        if cw.is_none() {
+            let _ = b.pw.unregister_convex_hull(pw)
+            return 0u32
+        }
+        b.hulls.push(HullPair { pw, cw })
+        b.hulls.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_add_trimesh")
+pub fn phys3d_add_trimesh(
+    h: u64, verts_xyz: [f32], indices: [u32], px: f32, py: f32, pz: f32,
+    qx: f32, qy: f32, qz: f32, qw: f32,
+) -> u64 {
+    add_mesh3(h, verts_xyz, indices, math.Vec3.new(px, py, pz), math.Quat.from_xyzw(qx, qy, qz, qw))
+}
+
+priv fn add_mesh3(h: u64, verts_xyz: [f32], indices: [u32], pos: math.Vec3, rot: math.Quat) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let mesh = register_mesh(mut b.cw, verts_xyz, indices)
+        if mesh.is_none() { return 0u64 }
+        let def = fletch_physics3d.Collider3DDef.static_trimesh(pos, mesh)
+        let id = b.cw.spawn(def.with_rotation(rot.normalize_or_identity()))
+        if id.is_none() {
+            let _ = b.cw.unregister_trimesh(mesh)
+            return 0u64
+        }
+        b.meshes.push(mesh)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_heightfield")
+pub fn phys3d_add_heightfield(
+    h: u64, cols: u32, rows: u32, cell_size: f32, heights: [f32], ox: f32, oy: f32, oz: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let field = fletch_3d.TerrainField.new(cols, rows, cell_size, math.Vec3.new(ox, oy, oz), heights)
+        let asset = b.cw.register_heightfield(move field)
+        if asset.is_none() { return 0u64 }
+        let id = b.cw.spawn(fletch_physics3d.Collider3DDef.static_heightfield(math.Vec3.ZERO, asset))
+        if id.is_none() {
+            let _ = b.cw.unregister_heightfield(asset)
+            return 0u64
+        }
+        b.fields.push(asset)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys2d_register_poly")
+pub fn phys2d_register_poly(h: u64, pts_xy: [f32], radius: f32) -> u32 {
+    std.hot.try_with_box_mut<World2DBundle, u32>(h) { mut b =>
+        let pts = points2(pts_xy)
+        let .Some(poly) = fletch_physics2d.ConvexPoly2D.from_points(pts, radius) else { return 0u32 }
+        let other = poly
+        let pw = b.pw.register_poly(move poly)
+        if pw.is_none() { return 0u32 }
+        let cw = b.cw.register_poly(move other)
+        if cw.is_none() {
+            let _ = b.pw.unregister_poly(pw)
+            return 0u32
+        }
+        b.polys.push(PolyPair { pw, cw })
+        b.polys.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys2d_add_chain")
+pub fn phys2d_add_chain(h: u64, pts_xy: [f32], closed: u32, one_sided: u32) -> u64 {
+    std.hot.try_with_box_mut<World2DBundle, u64>(h) { mut b =>
+        let asset = register_chain(mut b.cw, pts_xy, closed, one_sided)
+        if asset.is_none() { return 0u64 }
+        let id = b.cw.spawn(fletch_physics2d.Collider2DDef.static_chain(asset))
+        if id.is_none() {
+            let _ = b.cw.unregister_chain(asset)
+            return 0u64
+        }
+        b.chains.push(asset)
+        pack(id.id, id.gen)
+    } ?? 0u64
+}

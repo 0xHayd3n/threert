@@ -2,6 +2,9 @@
 *.tgz
 tools/rt2rs/out/
 tools/blood-wasm-poc/out/
+tools/blood-wasm-poc/.blood/
+tools/blood-physics-wasm/out/
+tools/blood-physics-wasm/.blood/
 native/third_party/
 native/pkgs/*/vendor/
 native/out/

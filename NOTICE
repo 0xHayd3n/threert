@@ -24,6 +24,12 @@ Upstream Source Attribution:
   Copyright (c) 2026 Ian Cadle
   License: MIT License (adapted Mode 6 4D PCA + 1-step LS refinement + 4 p-bit search and Mode 5 channel rotations).
 
+- Fletch 3D & 2D Physics Engine in tools/blood-physics-wasm/ and wasm/threert_physics.wasm
+  Repository: https://github.com/jonathanperis/fletch
+  Tag / Commit pinned: v0.1.0-beta.18 (a9c2123854b850b80b00e73265e8d0e8bb8b5610)
+  Copyright (c) 2026 Jonathan Peris
+  License: MIT License (pure-Blood `caps: []` packages `fletch_physics3d`, `fletch_physics2d`, `fletch_core`, `fletch_3d`).
+
 Language & Verification Toolchain Reference:
 - Anthropic Rattle & AnTT
   Repository: https://github.com/anthropics/rattle

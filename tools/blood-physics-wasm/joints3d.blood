@@ -1,0 +1,105 @@
+namespace threert_physics_wasm
+
+@export("phys3d_add_distance_joint")
+pub fn phys3d_add_distance_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+    rest_length: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_distance_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz), rest_length,
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_spring_joint")
+pub fn phys3d_add_spring_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+    rest_length: f32, stiffness: f32, damping: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_spring_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz), rest_length, stiffness, damping,
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_ball_socket_joint")
+pub fn phys3d_add_ball_socket_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_ball_socket_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz),
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_hinge_joint")
+pub fn phys3d_add_hinge_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+    axis_a_x: f32, axis_a_y: f32, axis_a_z: f32, axis_b_x: f32, axis_b_y: f32, axis_b_z: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_hinge_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz), math.Vec3.new(axis_a_x, axis_a_y, axis_a_z), math.Vec3.new(axis_b_x, axis_b_y, axis_b_z),
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_fixed_joint")
+pub fn phys3d_add_fixed_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_fixed_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz),
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_slider_joint")
+pub fn phys3d_add_slider_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+    axis_x: f32, axis_y: f32, axis_z: f32, lower: f32, upper: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_slider_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz), math.Vec3.new(axis_x, axis_y, axis_z), lower, upper,
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_add_swing_twist_joint")
+pub fn phys3d_add_swing_twist_joint(
+    h: u64, body_a: u64, body_b: u64, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32,
+    axis_x: f32, axis_y: f32, axis_z: f32, swing_y: f32, swing_z: f32, twist_lower: f32,
+    twist_upper: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World3DBundle, u64>(h) { mut b =>
+        let id = b.pw.add_swing_twist_joint(
+            body3(body_a), body3(body_b), math.Vec3.new(ax, ay, az), math.Vec3.new(bx, by, bz), math.Vec3.new(axis_x, axis_y, axis_z), swing_y, swing_z, twist_lower, twist_upper,
+        )
+        pack(id.id, id.gen)
+    } ?? 0u64
+}
+
+@export("phys3d_remove_joint")
+pub fn phys3d_remove_joint(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        ok(b.pw.remove_joint(joint3(id)))
+    } ?? 0i32
+}
+
+@export("phys3d_joint_count")
+pub fn phys3d_joint_count(h: u64) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b =>
+        b.pw.joint_count().to_u32()
+    } ?? 0u32
+}

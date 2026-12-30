@@ -1,0 +1,151 @@
+namespace threert_physics_wasm
+
+priv struct HullPair {
+    pw: fletch_physics3d.ConvexHullId
+    cw: fletch_physics3d.ConvexHullId
+}
+
+priv struct Character3 {
+    state: fletch_physics3d.CharacterState3D
+    config: fletch_physics3d.CharacterConfig3D
+    speed: f32
+    live: bool
+}
+
+priv struct ClothSlot {
+    cloth: fletch_physics3d.Cloth3D
+    particle_mass: f32
+}
+
+priv struct World3DBundle {
+    pw: fletch_physics3d.PhysicsWorld3D
+    cw: fletch_physics3d.CollisionWorld3D
+    snap: fletch_physics3d.PhysicsSnapshot3D
+    snap_bytes: Vec<u8> = []
+    workspace: fletch_physics3d.CharacterWorkspace3D
+    characters: Vec<Character3> = []
+    ragdolls: Vec<fletch_physics3d.Ragdoll3D> = []
+    cloths: Vec<ClothSlot> = []
+    hulls: Vec<HullPair> = []
+    meshes: Vec<fletch_physics3d.TriMesh3DId> = []
+    // The field itself is moved into cw, not duplicated in linear memory.
+    fields: Vec<fletch_physics3d.Heightfield3DId> = []
+    ids: Vec<fletch_physics3d.Body3DId>
+    mirrors: Vec<fletch_physics3d.Collider3DId> = []
+    mirrors_dirty: bool = true
+}
+
+@export("phys3d_create")
+pub fn phys3d_create(gx: f32, gy: f32, gz: f32, max_bodies: u32, max_contacts: u32) -> u64 {
+    create_world3(gx, gy, gz, max_bodies, max_contacts)
+}
+
+priv fn create_world3(gx: f32, gy: f32, gz: f32, max_bodies: u32, max_contacts: u32) -> u64 {
+    let cap = std.num.clamp(max_bodies.to_u64(), 1u64, 4096u64)
+    let b = World3DBundle {
+        pw: fletch_physics3d.PhysicsWorld3D.new(math.Vec3.new(gx, gy, gz), cap, max_contacts.to_u64()),
+        cw: fletch_physics3d.CollisionWorld3D.new(cap * 2u64 + 16u64),
+        snap: fletch_physics3d.PhysicsSnapshot3D.empty(),
+        workspace: fletch_physics3d.CharacterWorkspace3D.with_capacity(256u64),
+        ids: Vec.filled(cap, fletch_physics3d.Body3DId.NONE),
+    }
+    std.hot.box_new(move b)
+}
+
+@export("phys3d_destroy")
+pub fn phys3d_destroy(h: u64) -> i32 { ok(std.hot.try_box_drop<World3DBundle>(h)) }
+
+@export("phys3d_clear")
+pub fn phys3d_clear(h: u64) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        b.pw.clear()
+        b.cw.clear()
+        while b.hulls.try_pop() is .Some(pair) {
+            let _ = b.pw.unregister_convex_hull(pair.pw)
+            let _ = b.cw.unregister_hull(pair.cw)
+        }
+        while b.meshes.try_pop() is .Some(mesh) { let _ = b.cw.unregister_trimesh(mesh) }
+        while b.fields.try_pop() is .Some(field) { let _ = b.cw.unregister_heightfield(field) }
+        b.characters.clear()
+        b.ragdolls.clear()
+        b.cloths.clear()
+        b.mirrors.clear()
+        b.mirrors_dirty = true
+        b.snap_bytes.clear()
+        b.snap = fletch_physics3d.PhysicsSnapshot3D.empty()
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_gravity")
+pub fn phys3d_set_gravity(h: u64, gx: f32, gy: f32, gz: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        b.pw.set_gravity(math.Vec3.new(gx, gy, gz))
+        b.pw.wake_all()
+        1i32
+    } ?? 0i32
+}
+
+@export("phys3d_set_sleep_enabled")
+pub fn phys3d_set_sleep_enabled(h: u64, en: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b => b.pw.set_sleep_enabled(en != 0u32); 1i32 } ?? 0i32
+}
+
+@export("phys3d_set_tgs_enabled")
+pub fn phys3d_set_tgs_enabled(h: u64, en: u32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b => b.pw.set_tgs_solver_enabled(en != 0u32); 1i32 } ?? 0i32
+}
+
+@export("phys3d_set_speculative_margin")
+pub fn phys3d_set_speculative_margin(h: u64, margin: f32) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b => b.pw.set_speculative_margin(margin); 1i32 } ?? 0i32
+}
+
+@export("phys3d_wake_all")
+pub fn phys3d_wake_all(h: u64) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b => b.pw.wake_all(); 1i32 } ?? 0i32
+}
+
+@export("phys3d_body_count")
+pub fn phys3d_body_count(h: u64) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b => b.pw.body_count() } ?? 0u32
+}
+
+@export("phys3d_contact_count")
+pub fn phys3d_contact_count(h: u64) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b =>
+        (b.pw.contact_count() + b.cw.world_contact_count()).to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_island_count")
+pub fn phys3d_island_count(h: u64) -> u32 {
+    std.hot.try_with_box<World3DBundle, u32>(h) { b => b.pw.island_count() } ?? 0u32
+}
+
+@export("phys3d_step")
+pub fn phys3d_step(h: u64, dt: f32, iterations: u32, mut out_stats: [u32]) -> i32 {
+    step_world3(h, dt, iterations, mut out_stats)
+}
+
+priv fn step_world3(h: u64, dt: f32, iterations: u32, mut out_stats: [u32]) -> i32 {
+    if out_stats.len() < 4u64 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return 0i32 }
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0i32 }
+    // The unified solver already handles body pairs, joints, sleep and swept bullets.
+    // Never advance the same scene twice or turn dynamic bodies into static colliders.
+    if b.cw.collider_count() > 0u64 {
+        let stats = b.pw.step_with_collision(mut b.cw, dt, iterations)
+        out_stats[0u64] = stats.body_count
+        out_stats[1u64] = stats.active_count
+        out_stats[2u64] = stats.body_contact_count
+        out_stats[3u64] = stats.world_contact_count
+    } else {
+        let stats = b.pw.step(dt, iterations)
+        out_stats[0u64] = stats.body_count
+        out_stats[1u64] = stats.active_count
+        out_stats[2u64] = stats.contact_count
+        out_stats[3u64] = 0u32
+    }
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    1i32
+}

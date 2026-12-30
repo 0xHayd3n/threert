@@ -1,0 +1,81 @@
+namespace threert_physics_wasm
+
+// Stable rows: an expired body leaves zeros at its original index, not a shifted tail.
+@inline
+priv fn pose3(pw: view fletch_physics3d.PhysicsWorld3D, id: fletch_physics3d.Body3DId) -> (math.Vec3, math.Quat) {
+    let .Some(v) = pw.body(id) else { return (math.Vec3.ZERO, math.Quat.ZERO) }
+    (v.pos, v.rot)
+}
+
+@overflow(wrap)
+priv fn pack_transforms3(pw: view fletch_physics3d.PhysicsWorld3D, ids: [u64], mut out: [f32]) -> u32 {
+    let n = ids.len()
+    if n > out.len() / 7u64 { return 0u32 }
+    for i in 0..n {
+        let (p, q) = pose3(pw, body3(ids[i]))
+        let k = i * 7u64
+        out[k] = p.x
+        out[k + 1u64] = p.y
+        out[k + 2u64] = p.z
+        out[k + 3u64] = q.x
+        out[k + 4u64] = q.y
+        out[k + 5u64] = q.z
+        out[k + 6u64] = q.w
+    }
+    n.to_u32()
+}
+
+@overflow(wrap)
+priv fn pack_transforms2(pw: view fletch_physics2d.PhysicsWorld2D, ids: [u64], mut out: [f32]) -> u32 {
+    let n = ids.len()
+    if n > out.len() / 3u64 { return 0u32 }
+    for i in 0..n {
+        let (p, a) = match pw.get_body(body2(ids[i])) {
+            .Some(v) => (v.pos, v.angle),
+            .None => (math.Vec2.ZERO, 0.0f32),
+        }
+        let k = i * 3u64
+        out[k] = p.x
+        out[k + 1u64] = p.y
+        out[k + 2u64] = a
+    }
+    n.to_u32()
+}
+
+@overflow(wrap)
+priv fn pack_limb_transforms(pw: view fletch_physics3d.PhysicsWorld3D, rag: view fletch_physics3d.Ragdoll3D, mut out: [f32]) -> u32 {
+    let n = rag.limb_count()
+    if n > out.len() / 7u64 { return 0u32 }
+    for i in 0..n {
+        let (p, q) = pose3(pw, rag.limb_id(i))
+        let k = i * 7u64
+        out[k] = p.x
+        out[k + 1u64] = p.y
+        out[k + 2u64] = p.z
+        out[k + 3u64] = q.x
+        out[k + 4u64] = q.y
+        out[k + 5u64] = q.z
+        out[k + 6u64] = q.w
+    }
+    n.to_u32()
+}
+
+@overflow(wrap)
+priv fn pack_cloth_positions(cloth: view fletch_physics3d.Cloth3D, mut out: [f32]) -> u32 {
+    let n = cloth.particle_count()
+    if n > out.len() / 3u64 { return 0u32 }
+    for i in 0..n {
+        let p = cloth.position(i) ?? math.Vec3.ZERO
+        let k = i * 3u64
+        out[k] = p.x
+        out[k + 1u64] = p.y
+        out[k + 2u64] = p.z
+    }
+    n.to_u32()
+}
+
+priv fn copy_snapshot(bytes: [u8], mut out: [u8]) -> u32 {
+    if bytes.len() > out.len() { return 0u32 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}

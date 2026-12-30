@@ -1,0 +1,186 @@
+namespace threert_physics_wasm
+
+priv fn spawn2(
+    mut b: World2DBundle, def: fletch_physics2d.Body2DDef, kind: u32, bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    if kind > 2u32 || (kind == 0u32 && (!std.f32.is_finite(def.mass) || def.mass <= 0.0f32)) { return 0u64 }
+    let desc = def
+    if kind == 1u32 { desc.kind = .Static }
+    if kind == 2u32 { desc.kind = .Kinematic }
+    desc.is_bullet = bullet != 0u32
+    desc.friction = friction
+    desc.restitution = restitution
+    let id = b.pw.add_body(desc)
+    if !id.is_none() { b.mirrors_dirty = true }
+    pack(id.id, id.gen)
+}
+
+@export("phys2d_spawn_circle")
+pub fn phys2d_spawn_circle(
+    h: u64, x: f32, y: f32, r: f32, mass: f32, kind: u32, angle: f32, fixed_rot: u32,
+    bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Body2DDef.circle(math.Vec2.new(x, y), r, mass)
+            .with_angle(angle).with_fixed_rotation(fixed_rot != 0u32)
+        spawn2(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys2d_spawn_box")
+pub fn phys2d_spawn_box(
+    h: u64, x: f32, y: f32, hx: f32, hy: f32, mass: f32, kind: u32, angle: f32, fixed_rot: u32,
+    bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Body2DDef.box_dyn(math.Vec2.new(x, y), hx, hy, mass)
+            .with_angle(angle).with_fixed_rotation(fixed_rot != 0u32)
+        spawn2(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys2d_spawn_capsule")
+pub fn phys2d_spawn_capsule(
+    h: u64, x: f32, y: f32, r: f32, half_h: f32, mass: f32, kind: u32, angle: f32,
+    fixed_rot: u32, bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World2DBundle, u64>(h) { mut b =>
+        let def = fletch_physics2d.Body2DDef.capsule_dyn(math.Vec2.new(x, y), r, half_h, mass)
+            .with_angle(angle).with_fixed_rotation(fixed_rot != 0u32)
+        spawn2(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys2d_spawn_poly")
+pub fn phys2d_spawn_poly(
+    h: u64, poly_slot: u32, x: f32, y: f32, mass: f32, kind: u32, angle: f32, fixed_rot: u32,
+    bullet: u32, friction: f32, restitution: f32,
+) -> u64 {
+    std.hot.try_with_box_mut<World2DBundle, u64>(h) { mut b =>
+        if poly_slot == 0u32 || poly_slot.to_u64() > b.polys.len() { return 0u64 }
+        let i = poly_slot.to_u64() - 1u64
+        let def = fletch_physics2d.Body2DDef.poly_dyn(math.Vec2.new(x, y), b.polys[i].pw, mass)
+            .with_angle(angle).with_fixed_rotation(fixed_rot != 0u32)
+        spawn2(mut b, def, kind, bullet, friction, restitution)
+    } ?? 0u64
+}
+
+@export("phys2d_despawn")
+pub fn phys2d_despawn(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.remove_body(body2(id)))
+    } ?? 0i32
+}
+
+@export("phys2d_is_alive")
+pub fn phys2d_is_alive(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box<World2DBundle, i32>(h) { b =>
+        ok(b.pw.is_valid(body2(id)))
+    } ?? 0i32
+}
+
+@export("phys2d_is_sleeping")
+pub fn phys2d_is_sleeping(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box<World2DBundle, i32>(h) { b =>
+        ok(b.pw.is_sleeping(body2(id)))
+    } ?? 0i32
+}
+
+@export("phys2d_set_bullet")
+pub fn phys2d_set_bullet(h: u64, id: u64, en: u32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.set_body_bullet(body2(id), en != 0u32))
+    } ?? 0i32
+}
+
+@export("phys2d_set_position")
+pub fn phys2d_set_position(h: u64, id: u64, x: f32, y: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.set_position(body2(id), math.Vec2.new(x, y)))
+    } ?? 0i32
+}
+
+@export("phys2d_set_velocity")
+pub fn phys2d_set_velocity(h: u64, id: u64, vx: f32, vy: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.set_velocity(body2(id), math.Vec2.new(vx, vy)))
+    } ?? 0i32
+}
+
+@export("phys2d_set_angular_velocity")
+pub fn phys2d_set_angular_velocity(h: u64, id: u64, w: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.set_angular_velocity(body2(id), w))
+    } ?? 0i32
+}
+
+@export("phys2d_wake_body")
+pub fn phys2d_wake_body(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.wake_body(body2(id)))
+    } ?? 0i32
+}
+
+@export("phys2d_apply_force")
+pub fn phys2d_apply_force(h: u64, id: u64, fx: f32, fy: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.apply_force(body2(id), math.Vec2.new(fx, fy)))
+    } ?? 0i32
+}
+
+@export("phys2d_apply_impulse")
+pub fn phys2d_apply_impulse(h: u64, id: u64, ix: f32, iy: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.apply_impulse(body2(id), math.Vec2.new(ix, iy)))
+    } ?? 0i32
+}
+
+@export("phys2d_apply_torque")
+pub fn phys2d_apply_torque(h: u64, id: u64, torque: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.apply_torque(body2(id), torque))
+    } ?? 0i32
+}
+
+@export("phys2d_sleep_body")
+pub fn phys2d_sleep_body(h: u64, id: u64) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.sleep_body(body2(id)))
+    } ?? 0i32
+}
+
+@export("phys2d_set_angle")
+pub fn phys2d_set_angle(h: u64, id: u64, angle: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        ok(b.pw.set_angle(body2(id), angle))
+    } ?? 0i32
+}
+
+@export("phys2d_get_body_state")
+pub fn phys2d_get_body_state(h: u64, id: u64, mut out: [f32]) -> i32 {
+    let body = std.hot.try_with_box<World2DBundle, Option<fletch_physics2d.Body2D>>(h) { b =>
+        b.pw.get_body(body2(id))
+    } ?? .None
+    let .Some(v) = body else { return 0i32 }
+    write_body2(v, mut out)
+}
+
+priv fn write_body2(v: view fletch_physics2d.Body2D, mut out: [f32]) -> i32 {
+    if out.len() < 7u64 { return 0i32 }
+    out[0u64] = v.pos.x
+    out[1u64] = v.pos.y
+    out[2u64] = v.angle
+    out[3u64] = v.vel.x
+    out[4u64] = v.vel.y
+    out[5u64] = v.ang_vel
+    out[6u64] = flag(v.is_sleeping)
+    1i32
+}
+
+@export("phys2d_read_transforms")
+pub fn phys2d_read_transforms(h: u64, body_ids: [u64], mut out: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0u32 }
+    let result = pack_transforms2(b.pw, body_ids, mut out)
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    result
+}

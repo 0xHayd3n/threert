@@ -1,0 +1,126 @@
+namespace threert_physics_wasm
+
+priv struct PolyPair {
+    pw: fletch_physics2d.ConvexPoly2DId
+    cw: fletch_physics2d.ConvexPoly2DId
+}
+
+priv struct Character2 {
+    state: fletch_physics2d.CharacterState2D
+    config: fletch_physics2d.CharacterConfig2D
+    speed: f32
+    live: bool
+}
+
+priv struct World2DBundle {
+    pw: fletch_physics2d.PhysicsWorld2D
+    cw: fletch_physics2d.CollisionWorld2D
+    snap: fletch_physics2d.PhysicsSnapshot2D
+    snap_bytes: Vec<u8> = []
+    characters: Vec<Character2> = []
+    polys: Vec<PolyPair> = []
+    chains: Vec<fletch_physics2d.Chain2DId> = []
+    ids: Vec<fletch_physics2d.Body2DId>
+    mirrors: Vec<fletch_physics2d.Collider2DId> = []
+    mirrors_dirty: bool = true
+}
+
+@export("phys2d_create")
+pub fn phys2d_create(gx: f32, gy: f32, max_bodies: u32, max_contacts: u32, max_joints: u32) -> u64 {
+    let cap = std.num.clamp(max_bodies.to_u64(), 1u64, 65536u64)
+    let b = World2DBundle {
+        pw: fletch_physics2d.PhysicsWorld2D.with_capacities(math.Vec2.new(gx, gy), cap,
+            std.num.min(max_contacts.to_u64(), 65536u64), max_joints.to_u64()),
+        cw: fletch_physics2d.CollisionWorld2D.new(cap * 2u64 + 16u64),
+        snap: fletch_physics2d.PhysicsSnapshot2D.empty(),
+        ids: Vec.filled(cap, fletch_physics2d.Body2DId.NONE),
+    }
+    std.hot.box_new(move b)
+}
+
+@export("phys2d_destroy")
+pub fn phys2d_destroy(h: u64) -> i32 { ok(std.hot.try_box_drop<World2DBundle>(h)) }
+
+// Removing through the API advances generations and releases each body's joints.
+priv fn reset_bodies2(mut pw: fletch_physics2d.PhysicsWorld2D) {
+    let i = 0u64
+    while i < pw.bodies.len() {
+        if pw.bodies[i].alive {
+            let id = fletch_physics2d.Body2DId { id: i.to_u32(), gen: pw.bodies[i].gen }
+            let _ = pw.remove_body(id)
+        }
+        i = i + 1u64
+    }
+    pw.contacts.clear()
+    pw.manifold_cache.clear()
+}
+
+@export("phys2d_clear")
+pub fn phys2d_clear(h: u64) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        reset_bodies2(mut b.pw)
+        b.cw.clear()
+        while b.polys.try_pop() is .Some(pair) {
+            let _ = b.pw.unregister_poly(pair.pw)
+            let _ = b.cw.unregister_poly(pair.cw)
+        }
+        while b.chains.try_pop() is .Some(chain) { let _ = b.cw.unregister_chain(chain) }
+        b.characters.clear()
+        b.mirrors.clear()
+        b.mirrors_dirty = true
+        b.snap_bytes.clear()
+        b.snap = fletch_physics2d.PhysicsSnapshot2D.empty()
+        1i32
+    } ?? 0i32
+}
+
+priv fn wake_all2(mut pw: fletch_physics2d.PhysicsWorld2D) {
+    let i = 0u64
+    while i < pw.bodies.len() {
+        if pw.bodies[i].alive && pw.bodies[i].is_sleeping {
+            let id = fletch_physics2d.Body2DId { id: i.to_u32(), gen: pw.bodies[i].gen }
+            let _ = pw.wake_body(id)
+        }
+        i = i + 1u64
+    }
+}
+
+@export("phys2d_set_gravity")
+pub fn phys2d_set_gravity(h: u64, gx: f32, gy: f32) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        let g = math.Vec2.new(gx, gy)
+        if !g.is_finite() { return 0i32 }
+        b.pw.gravity = g
+        wake_all2(mut b.pw)
+        1i32
+    } ?? 0i32
+}
+
+@export("phys2d_body_count")
+pub fn phys2d_body_count(h: u64) -> u32 {
+    std.hot.try_with_box<World2DBundle, u32>(h) { b => b.pw.live_count().to_u32() } ?? 0u32
+}
+
+@export("phys2d_awake_count")
+pub fn phys2d_awake_count(h: u64) -> u32 {
+    std.hot.try_with_box<World2DBundle, u32>(h) { b => b.pw.awake_count().to_u32() } ?? 0u32
+}
+
+@export("phys2d_step")
+pub fn phys2d_step(h: u64, dt: f32, mut out_stats: [u32]) -> i32 {
+    step_world2(h, dt, mut out_stats)
+}
+
+priv fn step_world2(h: u64, dt: f32, mut out_stats: [u32]) -> i32 {
+    if out_stats.len() < 4u64 || !std.f32.is_finite(dt) || dt <= 0.0f32 { return 0i32 }
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0i32 }
+    let stats = if b.cw.collider_count() > 0u64 {
+        b.pw.step_with_collision(mut b.cw, dt)
+    } else { b.pw.step(dt) }
+    out_stats[0u64] = stats.body_count
+    out_stats[1u64] = stats.active_count
+    out_stats[2u64] = stats.contact_count
+    out_stats[3u64] = stats.sensor_count
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    1i32
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "threert_physics_wasm"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "fletch_physics3d", source: .Git { url: "https://github.com/jonathanperis/fletch.git", tag: "v0.1.0-beta.18", path: "pkg/fletch_physics3d" } },
+        Dep { name: "fletch_physics2d", source: .Git { url: "https://github.com/jonathanperis/fletch.git", tag: "v0.1.0-beta.18", path: "pkg/fletch_physics2d" } },
+        Dep { name: "fletch_core", source: .Git { url: "https://github.com/jonathanperis/fletch.git", tag: "v0.1.0-beta.18", path: "pkg/fletch_core" } },
+        Dep { name: "fletch_3d", source: .Git { url: "https://github.com/jonathanperis/fletch.git", tag: "v0.1.0-beta.18", path: "pkg/fletch_3d" } },
+        Dep { name: "math", source: .Blood },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["phys3d_*", "col3d_*", "phys2d_*", "col2d_*"]
+    }
+}

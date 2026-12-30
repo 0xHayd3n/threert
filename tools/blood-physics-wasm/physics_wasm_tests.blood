@@ -1,0 +1,292 @@
+namespace threert_physics_wasm
+
+priv fn scene3() -> u64 { create_world3(0.0, -9.81, 0.0, 32, 128) }
+
+priv fn advance3(h: u64, n: u64) {
+    let stats: [u32; 4] = [0u32; 4]
+    for _i in 0..n { assert step_world3(h, 1.0f32 / 60.0f32, 10, mut stats) == 1 }
+    assert stats[0] > 0u32
+}
+
+priv fn advance2(h: u64, n: u64) {
+    let stats: [u32; 4] = [0u32; 4]
+    for _i in 0..n { assert step_world2(h, 1.0f32 / 60.0f32, mut stats) == 1 }
+    assert stats[0] > 0u32
+}
+
+priv fn floor_mesh(h: u64) -> u64 {
+    let v: [f32; 12] = [-10.0, 0.0, -10.0, -10.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 0.0, -10.0]
+    let idx: [u32; 6] = [0, 1, 2, 0, 2, 3]
+    add_mesh3(h, v, idx, math.Vec3.ZERO, math.Quat.IDENTITY)
+}
+
+test "3D stack sleeps, bulk rows stay aligned and expired IDs cannot mutate replacements" {
+    let h = scene3()
+    assert h != 0u64 && phys3d_set_sleep_enabled(h, 1) == 1
+    let floor = phys3d_spawn_box(h, 0.0, -0.5, 0.0, 10.0, 0.5, 10.0, 1.0, 1, 0, 0.5, 0.0)
+    let a = phys3d_spawn_box(h, 0.0, 0.55, 0.0, 0.5, 0.5, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    let b = phys3d_spawn_box(h, 0.0, 1.58, 0.0, 0.5, 0.5, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    assert floor != 0u64 && a != b
+    advance3(h, 360)
+    assert phys3d_is_sleeping(h, a) == 1 && phys3d_is_sleeping(h, b) == 1
+    let out: [f32; 14] = [0.0f32; 14]
+    let ids: [u64; 2] = [a, b]
+    assert phys3d_read_transforms(h, ids, mut out) == 2u32
+    assert out[1] > 0.4f32 && out[8] > 1.4f32 && out[13] > 0.99f32
+    assert phys3d_despawn(h, a) == 1
+    let c = phys3d_spawn_sphere(h, 4.0, 1.0, 0.0, 0.25, 1.0, 0, 0, 0.5, 0.0)
+    assert c != a && phys3d_set_velocity(h, a, 1.0, 0.0, 0.0) == 0
+    assert phys3d_read_transforms(h, ids, mut out) == 2u32 && out[6] == 0.0f32 && out[8] > 1.4f32
+    assert phys3d_clear(h) == 1 && phys3d_body_count(h) == 0u32
+    assert phys3d_destroy(h) == 1 && phys3d_destroy(h) == 0
+}
+
+test "unified bullet CCD selects thin body before mesh and also hits bare triangles and heightfields" {
+    let h = scene3()
+    let state: [f32; 14] = [0.0f32; 14]
+    for mode in 0..3u32 {
+        assert phys3d_clear(h) == 1
+        if mode == 0u32 {
+            let wall = phys3d_spawn_box(h, 0.0, 0.5, 0.0, 10.0, 0.025, 10.0, 1.0, 1, 0, 0.5, 0.0)
+            assert wall != 0u64
+        }
+        if mode < 2u32 {
+            assert floor_mesh(h) != 0u64
+        } else {
+            let heights: [f32; 25] = [0.0f32; 25]
+            let field = phys3d_add_heightfield(h, 5, 5, 1.0, heights, -2.0, 0.0, -2.0)
+            assert field != 0u64
+            assert phys3d_raycast(h, 0.2, 4.0, 0.2, 0.0, -1.0, 0.0, 9.0, mut state) == field
+            assert state[8] == 2.0f32 && state[1] > 3.99f32
+        }
+        let ball = phys3d_spawn_sphere(h, 0.2, 4.0, 0.2, 0.15, 1.0, 0, 1, 0.2, 0.0)
+        assert phys3d_set_velocity(h, ball, 0.0, -900.0, 0.0) == 1
+        advance3(h, 1)
+        assert phys3d_get_body_state(h, ball, mut state) == 1
+        if mode == 0u32 { assert state[1] > 0.65f32 && state[1] < 0.7f32 }
+        else { assert state[1] > 0.14f32 && state[1] < 0.2f32 }
+        assert state[8] > -1.0f32
+    }
+    assert phys3d_destroy(h) == 1
+}
+
+test "anti-ghost mesh seam slides without snagging; casts pick the closer ID space" {
+    let h = scene3()
+    let floor = floor_mesh(h)
+    let ball = phys3d_spawn_sphere(h, -3.0, 0.51, 0.0, 0.5, 1.0, 0, 0, 0.0, 0.0)
+    assert phys3d_set_velocity(h, ball, 3.0, 0.0, 0.0) == 1
+    advance3(h, 120)
+    let out: [f32; 14] = [0.0f32; 14]
+    assert phys3d_get_body_state(h, ball, mut out) == 1
+    assert out[0] > 2.4f32 && out[1] > 0.45f32 && out[1] < 0.55f32 && out[7] > 2.5f32
+    let x = out[0]
+    assert phys3d_raycast(h, x, 3.0, 0.0, 0.0, -1.0, 0.0, 9.0, mut out) == ball
+    assert out[8] == 1.0f32
+    assert phys3d_sphere_cast(h, 0.2, 3.0, 0.0, 0.2, 0.0, -1.0, 0.0, 9.0, mut out) == floor
+    assert out[8] == 2.0f32 && out[1] > 2.7f32 && out[1] < 2.9f32
+    assert phys3d_destroy(h) == 1
+}
+
+test "unified step supports a dynamic pair on a static triangle mesh in the same frame" {
+    let h = scene3()
+    assert floor_mesh(h) != 0u64
+    let a = phys3d_spawn_box(h, 0.0, 0.55, 0.0, 0.5, 0.5, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    let b = phys3d_spawn_box(h, 0.0, 1.58, 0.0, 0.5, 0.5, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    let stats: [u32; 4] = [0u32; 4]
+    let simultaneous = false
+    for _i in 0..90u64 {
+        assert phys3d_step(h, 1.0f32 / 60.0f32, 10, mut stats) == 1
+        if stats[2] > 0u32 && stats[3] > 0u32 { simultaneous = true }
+    }
+    assert simultaneous && stats[0] == 2u32
+    let ids: [u64; 2] = [a, b]
+    let out: [f32; 14] = [0.0f32; 14]
+    assert phys3d_read_transforms(h, ids, mut out) == 2u32
+    assert out[1] > 0.35f32 && out[8] > 1.3f32
+    assert phys3d_destroy(h) == 1
+}
+
+test "GJK/EPA hull contacts, closest ray, swept sphere and AABB" {
+    let h = scene3()
+    let points: [f32; 24] = [
+        -0.5,-0.5,-0.5, -0.5,-0.5,0.5, -0.5,0.5,-0.5, -0.5,0.5,0.5,
+         0.5,-0.5,-0.5,  0.5,-0.5,0.5,  0.5,0.5,-0.5,  0.5,0.5,0.5,
+    ]
+    let hull = phys3d_register_convex_hull(h, points)
+    assert hull == 1u32
+    let base = phys3d_spawn_convex_hull(h, hull, 0.0, 0.0, 0.0, 1.0, 1, 0, 0.5, 0.0)
+    let box = phys3d_spawn_convex_hull(h, hull, 0.0, 1.5, 0.0, 1.0, 0, 0, 0.5, 0.0)
+    assert base != 0u64 && box != 0u64
+    advance3(h, 70)
+    let out: [f32; 9] = [0.0f32; 9]
+    assert phys3d_raycast(h, 0.0, 3.0, 0.0, 0.0, -1.0, 0.0, 10.0, mut out) == box
+    assert out[1] > 1.4f32 && out[1] < 1.6f32 && out[6] > 0.99f32
+    assert phys3d_sphere_cast(h, 0.0, 3.0, 0.0, 0.2, 0.0, -1.0, 0.0, 10.0, mut out) == box
+    assert out[1] > 1.2f32 && out[1] < 1.4f32
+    let ids: [u64; 2] = [0u64; 2]
+    assert phys3d_query_aabb(h, -1.0, -1.0, -1.0, 1.0, 2.0, 1.0, mut ids) == 2u32
+    assert phys3d_destroy(h) == 1
+}
+
+test "FPS3 restores moving jointed bodies; malformed bytes do not mutate the scene" {
+    let h = scene3()
+    let a = phys3d_spawn_sphere(h, 0.0, 3.0, 0.0, 0.15, 1.0, 0, 0, 0.2, 0.0)
+    let b = phys3d_spawn_sphere(h, 1.0, 3.0, 0.0, 0.15, 1.0, 0, 0, 0.2, 0.0)
+    let joint = phys3d_add_distance_joint(h, a, b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert joint != 0u64 && phys3d_joint_count(h) == 1u32
+    assert floor_mesh(h) != 0u64
+    advance3(h, 5)
+    let captured = phys3d_state_checksum(h)
+    let n = phys3d_capture_snapshot(h)
+    let bytes = Vec.filled(n.to_u64(), 0u8)
+    assert n > 16u32 && phys3d_read_snapshot_bytes(h, mut bytes) == n
+    assert bytes[0] == 70u8 && bytes[1] == 80u8 && bytes[2] == 83u8 && bytes[3] == 51u8
+    advance3(h, 15)
+    let future = phys3d_state_checksum(h)
+    assert future != captured && phys3d_restore_snapshot_bytes(h, bytes) == 1
+    assert phys3d_state_checksum(h) == captured
+    advance3(h, 15)
+    assert phys3d_state_checksum(h) == future
+    bytes[20] = bytes[20] ^ 1u8
+    assert phys3d_restore_snapshot_bytes(h, bytes) == 0 && phys3d_state_checksum(h) == future
+    assert phys3d_remove_joint(h, joint) == 1 && phys3d_joint_count(h) == 0u32
+    assert phys3d_destroy(h) == 1
+}
+
+test "3D controller grounds on body mirror, crouches, stands and jumps" {
+    let h = scene3()
+    let floor = phys3d_spawn_box(h, 0.0, -0.5, 0.0, 10.0, 0.5, 10.0, 1.0, 1, 0, 0.5, 0.0)
+    assert floor != 0u64
+    let slot = phys3d_char_create(h, 0.0, 1.0, 0.0, 0.35, 1.8, 46.0, 0.3, 8.0, 3.0, 24.0)
+    let out: [f32; 9] = [0.0f32; 9]
+    for _i in 0..90u64 { assert phys3d_char_step(h, slot, 0.0, 0.0, 0, 0, 0.016, mut out) == 1 }
+    assert out[6] == 1.0f32 && std.f32.abs(out[1]) < 0.05f32
+    assert phys3d_char_step(h, slot, 0.0, 0.0, 0, 1, 0.016, mut out) == 1 && out[8] == 1.0f32
+    assert phys3d_char_step(h, slot, 1.0, 0.0, 1, 0, 0.016, mut out) == 1
+    assert out[0] > 0.0f32 && out[4] > 0.0f32 && out[8] == 0.0f32
+    assert phys3d_char_destroy(h, slot) == 1 && phys3d_char_get_state(h, slot, mut out) == 0
+    assert phys3d_destroy(h) == 1
+}
+
+test "humanoid, limb transform order, kinematic transition and cleanup" {
+    let h = scene3()
+    let slot = phys3d_ragdoll_spawn_humanoid(h, 0.0, 3.0, 0.0, 1.0)
+    assert slot == 1u32 && phys3d_ragdoll_limb_count(h, slot) == 10u32
+    assert phys3d_ragdoll_joint_count(h, slot) == 9u32 && phys3d_ragdoll_is_alive(h, slot) == 1
+    assert phys3d_ragdoll_deactivate_kinematic(h, slot) == 1 && phys3d_ragdoll_activate_dynamic(h, slot, 0) == 1
+    assert phys3d_ragdoll_apply_limb_impulse(h, slot, 0, 2.0, 3.0, 4.0) == 1
+    advance3(h, 1)
+    let out: [f32; 70] = [0.0f32; 70]
+    assert phys3d_ragdoll_read_limb_transforms(h, slot, mut out) == 10u32
+    assert out[0] > 0.0f32 && out[1] > 3.0f32 && out[6] > 0.9f32
+    assert phys3d_ragdoll_despawn(h, slot) == 10u32 && phys3d_body_count(h) == 0u32
+    assert phys3d_destroy(h) == 1
+}
+
+test "cloth and rope pinning, body attachment, world and free-space steps" {
+    let h = scene3()
+    let anchor = phys3d_spawn_sphere(h, 0.0, 3.0, 0.0, 0.1, 1.0, 1, 0, 0.5, 0.0)
+    let grid = phys3d_cloth_create_grid(h, 0.0, 3.0, 0.0, 4, 4, 0.2, 1.0, 1)
+    assert phys3d_cloth_particle_count(h, grid) == 16u32
+    assert phys3d_cloth_attach_pin_to_body(h, grid, 0, anchor, 0.0, 0.25, 0.0) == 1
+    assert phys3d_cloth_step(h, grid, 0.016, 0.0, -10.0, 0.0, 0.0, 0.0, 1.0, 4, 1) == 1
+    let out: [f32; 48] = [0.0f32; 48]
+    assert phys3d_cloth_read_positions(h, grid, mut out) == 16u32 && out[1] == 3.25f32
+    let rope = phys3d_cloth_create_rope(h, 0.0, 4.0, 0.0, 2.0, 4.0, 0.0, 8, 1.0, 1)
+    assert phys3d_cloth_step(h, rope, 0.016, 0.0, -10.0, 0.0, 0.0, 0.0, 0.0, 4, 0) == 1
+    assert phys3d_cloth_read_positions(h, rope, mut out) == 9u32 && out[1] == 4.0f32 && out[25] < 4.0f32
+    assert phys3d_cloth_destroy(h, grid) == 1 && phys3d_cloth_particle_count(h, grid) == 0u32
+    assert phys3d_destroy(h) == 1
+}
+
+test "2D chain and rigid bodies, FPS2 rollback and controller" {
+    let h = phys2d_create(0.0, 10.0, 32, 128, 16)
+    let points: [f32; 6] = [-10.0, 3.0, 0.0, 3.0, 10.0, 3.0]
+    let floor = phys2d_add_chain(h, points, 0, 0)
+    let ball = phys2d_spawn_circle(h, 1.0, 0.0, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+    assert floor != 0u64 && ball != 0u64
+    advance2(h, 10)
+    let captured = phys2d_state_checksum(h)
+    let n = phys2d_capture_snapshot(h)
+    let bytes = Vec.filled(n.to_u64(), 0u8)
+    assert n > 16u32 && phys2d_read_snapshot_bytes(h, mut bytes) == n
+    assert bytes[0] == 70u8 && bytes[1] == 80u8 && bytes[2] == 83u8 && bytes[3] == 50u8
+    advance2(h, 110)
+    let future = phys2d_state_checksum(h)
+    assert future != captured && phys2d_restore_snapshot_bytes(h, bytes) == 1
+    assert phys2d_state_checksum(h) == captured
+    advance2(h, 110)
+    assert phys2d_state_checksum(h) == future
+    let out: [f32; 7] = [0.0f32; 7]
+    let ids: [u64; 1] = [ball]
+    assert phys2d_read_transforms(h, ids, mut out) == 1u32 && out[1] > 2.4f32 && out[1] < 2.6f32
+    assert phys2d_raycast(h, 2.0, 0.0, 0.0, 1.0, 10.0, mut out) == floor && out[6] == 2.0f32
+    let slot = phys2d_char_create(h, -3.0, 0.0, 0.35, 1.8, 45.0, 0.25, 8.0, 3.0, 24.0)
+    for _i in 0..90u64 { assert phys2d_char_step(h, slot, 0.0, 0, 0, 0.016, mut out) == 1 }
+    assert out[4] == 1.0f32 && out[1] > 2.0f32 && out[1] < 2.2f32
+    assert phys2d_char_step(h, slot, 1.0, 1, 0, 0.016, mut out) == 1 && out[3] < 0.0f32
+    assert phys2d_char_destroy(h, slot) == 1
+    assert phys2d_clear(h) == 1 && phys2d_is_alive(h, ball) == 0
+    assert phys2d_destroy(h) == 1
+}
+
+test "2D polygon and capsule joints, short output guard, point and sweep queries" {
+    let h = phys2d_create(0.0, 0.0, 16, 64, 8)
+    let points: [f32; 8] = [-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]
+    let poly = phys2d_register_poly(h, points, 0.0)
+    let a = phys2d_spawn_poly(h, poly, 0.0, 0.0, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+    let b = phys2d_spawn_capsule(h, 2.0, 0.0, 0.25, 0.5, 1.0, 0, 0.0, 0, 0, 0.5, 0.0)
+    assert a != 0u64 && b != 0u64 && phys2d_query_point(h, 0.0, 0.0) == a
+    let j = phys2d_add_rope_joint(h, a, b, 0.0, 0.0, 0.0, 0.0, 2.0)
+    assert j != 0u64 && phys2d_joint_count(h) == 1u32
+    let short: [f32; 2] = [7.0f32; 2]
+    let ids: [u64; 2] = [a, b]
+    assert phys2d_read_transforms(h, ids, mut short) == 0u32 && short[0] == 7.0f32
+    let out: [f32; 7] = [0.0f32; 7]
+    assert phys2d_circle_cast(h, 0.0, 2.0, 0.25, 0.0, -1.0, 4.0, mut out) == a
+    assert out[1] > 1.2f32 && out[1] < 1.3f32 && out[6] == 1.0f32
+    assert phys2d_remove_joint(h, j) == 1 && phys2d_remove_joint(h, j) == 0
+    assert phys2d_destroy(h) == 1
+}
+
+test "invalid geometry, slots and buffers fail without losing the world lease" {
+    let h = scene3()
+    let vertices: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    let bad: [u32; 3] = [0, 1, 3]
+    assert phys3d_add_trimesh(h, vertices, bad, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 0u64
+    assert phys3d_register_convex_hull(h, vertices) == 0u32
+    assert phys3d_add_heightfield(h, 4, 4, 1.0, vertices, 0.0, 0.0, 0.0) == 0u64
+    let short: [f32; 4] = [7.0f32; 4]
+    assert phys3d_char_get_state(h, 0, mut short) == 0 && phys3d_cloth_read_positions(h, 99, mut short) == 0u32
+    assert phys3d_ragdoll_read_limb_transforms(h, 1, mut short) == 0u32
+    assert phys3d_set_tgs_enabled(h, 1) == 1 && phys3d_set_speculative_margin(h, 0.05) == 1
+    let body = phys3d_spawn_cylinder(h, 0.0, 2.0, 0.0, 0.25, 0.5, 1.0, 0, 0, 0.5, 0.0)
+    assert body != 0u64 && phys3d_get_body_state(h, body, mut short) == 0 && short[0] == 7.0f32
+    assert phys3d_set_dof_locks(h, body, 2, 7) == 1
+    advance3(h, 8)
+    let out: [f32; 14] = [0.0f32; 14]
+    assert phys3d_get_body_state(h, body, mut out) == 1 && out[1] == 2.0f32
+    assert phys3d_destroy(h) == 1
+}
+
+test "standalone collision worlds: hull trace, projection, overlap and typed handles" {
+    let h = col3d_create(32)
+    let circle = col3d_spawn_sphere(h, 0.0, 0.0, 0.0, 1.0)
+    let out: [f32; 9] = [0.0f32; 9]
+    let ids: [u64; 2] = [0u64; 2]
+    assert col3d_trace_hull(h, 0, 0.5, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -8.0, 0.0, mut out) == circle
+    assert out[1] > 2.4f32 && out[1] < 2.6f32
+    assert col3d_point_project(h, 2.0, 0.0, 0.0, mut out) == circle && out[2] == 1.0f32
+    assert col3d_overlap_aabb(h, -2.0, -2.0, -2.0, 2.0, 2.0, 2.0, mut ids) == 1u32 && ids[0] == circle
+    assert col2d_destroy(h) == 0 && col3d_destroy(h) == 1
+    let k = col2d_create(32)
+    let poly: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+    let asset = col2d_register_poly(k, poly, 0.0)
+    let box = col2d_spawn_poly(k, asset, 0.0, 0.0, 0.0)
+    assert box != 0u64 && col2d_trace_ray(k, 0.0, -3.0, 0.0, 1.0, 8.0, mut out) == box
+    assert col2d_set_transform(k, box, 2.0, 0.0, 0.0) == 1
+    assert col2d_trace_hull(k, 0, 0.5, 0.0, 2.0, -3.0, 0.0, 0.0, 8.0, mut out) == box
+    assert col2d_overlap_aabb(k, 1.0, -2.0, 4.0, 2.0, mut ids) == 1u32 && ids[0] == box
+    assert col2d_clear(k) == 1 && col2d_collider_count(k) == 0u32
+    assert col2d_destroy(k) == 1
+}

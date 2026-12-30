@@ -1,0 +1,119 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "color"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:9bdfa05218354a7678a0c1d179a5a21208ca0b5abbf75ca21366c11fa6c0e1cf"
+      path: "pkg/color"
+    }
+    LockedDep {
+      name: "fletch_2d"
+      url: "https://github.com/jonathanperis/fletch.git"
+      version: "0.1.0-beta.18"
+      commit: "a9c2123854b850b80b00e73265e8d0e8bb8b5610"
+      hash: "blake3:c1f749e7f34f16ee0e4dbe36eaad24aa86042361213a9620705bc9fc617f1806"
+      path: "pkg/fletch_2d"
+      deps: ["fletch_core", "image", "math", "noise", "shader"]
+    }
+    LockedDep {
+      name: "fletch_3d"
+      url: "https://github.com/jonathanperis/fletch.git"
+      version: "0.1.0-beta.18"
+      ref: "refs/tags/v0.1.0-beta.18"
+      commit: "a9c2123854b850b80b00e73265e8d0e8bb8b5610"
+      hash: "blake3:a265740ce23981aa37dc3a13683c33eab76f4b0d95eaa21d1195d74d05663d40"
+      path: "pkg/fletch_3d"
+      deps: ["color", "fletch_2d", "fletch_core", "image", "materials", "math", "shader"]
+    }
+    LockedDep {
+      name: "fletch_core"
+      url: "https://github.com/jonathanperis/fletch.git"
+      version: "0.1.0-beta.18"
+      ref: "refs/tags/v0.1.0-beta.18"
+      commit: "a9c2123854b850b80b00e73265e8d0e8bb8b5610"
+      hash: "blake3:444528de1d19120b93fdefe078fb23ba9a5768939dfb4ca84b2e9c3590363a3e"
+      path: "pkg/fletch_core"
+      deps: ["color", "image", "math"]
+    }
+    LockedDep {
+      name: "fletch_physics2d"
+      url: "https://github.com/jonathanperis/fletch.git"
+      version: "0.1.0-beta.18"
+      ref: "refs/tags/v0.1.0-beta.18"
+      commit: "a9c2123854b850b80b00e73265e8d0e8bb8b5610"
+      hash: "blake3:3c204898bd7afb5051e4b74ea240eec17f809d20e97eb9d95aa17245d3873b95"
+      path: "pkg/fletch_physics2d"
+      deps: ["fletch_core", "math"]
+    }
+    LockedDep {
+      name: "fletch_physics3d"
+      url: "https://github.com/jonathanperis/fletch.git"
+      version: "0.1.0-beta.18"
+      ref: "refs/tags/v0.1.0-beta.18"
+      commit: "a9c2123854b850b80b00e73265e8d0e8bb8b5610"
+      hash: "blake3:a8a0daab4839c7d9ae4e9939de88664a62138375b87be63827219ec299d04d2d"
+      path: "pkg/fletch_physics3d"
+      deps: ["fletch_3d", "fletch_core", "math"]
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "materials"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:7978f7ec4a1675e424558016a92d2454e7ee329989394f1b23bbbf2b391c4674"
+      path: "pkg/materials"
+      deps: ["noise"]
+    }
+    LockedDep {
+      name: "math"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:ed33d581885eda5b049506c1cff471befee739d664fd3d3f40aa65a416eff604"
+      path: "pkg/math"
+    }
+    LockedDep {
+      name: "noise"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:e84076943f232388108414ffa70fec159c5d4bb319c74df1db1c9901e8969363"
+      path: "pkg/noise"
+    }
+    LockedDep {
+      name: "shader"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:94efc2510a26e49d4e127f802f17b1bf4ad78ff1781fe0e87d5bddfa14477ad2"
+      path: "pkg/shader"
+      deps: ["color"]
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
+      path: "pkg/verify"
+      test_only: true
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+namespace threert_physics_wasm
+
+priv fn pack_bodies3(ids: [fletch_physics3d.Body3DId], n: u64, mut out: [u64]) -> u32 {
+    if n > ids.len() { return 0u32 }
+    let count = std.num.min(n, out.len())
+    for i in 0..count { out[i] = pack(ids[i].id, ids[i].gen) }
+    count.to_u32()
+}
+
+@export("phys3d_query_aabb")
+pub fn phys3d_query_aabb(
+    h: u64, minx: f32, miny: f32, minz: f32, maxx: f32, maxy: f32, maxz: f32,
+    mut out_ids: [u64],
+) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u32 }
+    let lo = math.Vec3.new(minx, miny, minz)
+    let hi = math.Vec3.new(maxx, maxy, maxz)
+    let n = b.pw.query_aabb(lo, hi, 0xFFFFFFFFu32, mut b.ids).to_u64()
+    let count = pack_bodies3(b.ids, n, mut out_ids)
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    count
+}
+
+priv fn write_hit3(hit: bool, id: u64, dist: f32, p: math.Vec3, normal: math.Vec3, kind: f32, mut out: [f32]) -> u64 {
+    if out.len() < 9u64 { return 0u64 }
+    if !hit {
+        for i in 0..9u64 { out[i] = 0.0f32 }
+        return 0u64
+    }
+    out[0u64] = 1.0f32
+    out[1u64] = dist
+    out[2u64] = p.x
+    out[3u64] = p.y
+    out[4u64] = p.z
+    out[5u64] = normal.x
+    out[6u64] = normal.y
+    out[7u64] = normal.z
+    out[8u64] = kind
+    id
+}
+
+// Body-owned query mirrors must never change the public type of a hit.
+priv fn closest3(body: fletch_physics3d.RayHit3D, tr: fletch_physics3d.TraceResult3D, mut out: [f32]) -> u64 {
+    if body.hit && (!tr.hit || body.distance <= tr.distance) {
+        return write_hit3(true, pack(body.body.id, body.body.gen), body.distance, body.point, body.normal, 1.0f32, mut out)
+    }
+    if !tr.body.is_none() {
+        return write_hit3(tr.hit, pack(tr.body.id, tr.body.gen), tr.distance, tr.point, tr.normal, 1.0f32, mut out)
+    }
+    write_hit3(tr.hit, pack(tr.collider.id, tr.collider.gen), tr.distance, tr.point, tr.normal, 2.0f32, mut out)
+}
+
+@export("phys3d_raycast")
+pub fn phys3d_raycast(
+    h: u64, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, max_dist: f32,
+    mut out: [f32],
+) -> u64 {
+    let origin = math.Vec3.new(ox, oy, oz)
+    let dir = math.Vec3.new(dx, dy, dz).normalize_or_zero()
+    if !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 || dir.length_sq() == 0.0f32 {
+        return write_hit3(false, 0u64, 0.0f32, math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32, mut out)
+    }
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u64 }
+    if b.mirrors.len() > 0u64 { let _ = b.cw.sync_from_physics3d(b.pw) }
+    b.cw.sync_broadphase()
+    let body = b.pw.raycast(origin, dir, max_dist, 0xFFFFFFFFu32)
+    let tr = b.cw.trace_ray(origin, dir, max_dist, fletch_physics3d.QueryFilter3D.default())
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    closest3(body, tr, mut out)
+}
+
+@export("phys3d_sphere_cast")
+pub fn phys3d_sphere_cast(
+    h: u64, ox: f32, oy: f32, oz: f32, r: f32, dx: f32, dy: f32, dz: f32, max_dist: f32,
+    mut out: [f32],
+) -> u64 {
+    let origin = math.Vec3.new(ox, oy, oz)
+    let dir = math.Vec3.new(dx, dy, dz).normalize_or_zero()
+    if !std.f32.is_finite(max_dist) || max_dist <= 0.0f32 || dir.length_sq() == 0.0f32 {
+        return write_hit3(false, 0u64, 0.0f32, math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32, mut out)
+    }
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u64 }
+    if b.mirrors.len() > 0u64 { let _ = b.cw.sync_from_physics3d(b.pw) }
+    b.cw.sync_broadphase()
+    let body = b.pw.sphere_cast(origin, r, dir, max_dist, 0xFFFFFFFFu32)
+    let tr = b.cw.trace_hull(
+        .Sphere { radius: r }, origin, math.Quat.IDENTITY, dir.scale(max_dist), fletch_physics3d.QueryFilter3D.default(),
+    )
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    closest3(body, tr, mut out)
+}

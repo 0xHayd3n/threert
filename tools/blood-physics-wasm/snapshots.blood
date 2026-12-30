@@ -1,0 +1,73 @@
+namespace threert_physics_wasm
+
+@export("phys3d_state_checksum")
+pub fn phys3d_state_checksum(h: u64) -> u64 {
+    std.hot.try_with_box<World3DBundle, u64>(h) { b =>
+        b.pw.state_checksum()
+    } ?? 0u64
+}
+
+@export("phys3d_capture_snapshot")
+pub fn phys3d_capture_snapshot(h: u64) -> u32 {
+    std.hot.try_with_box_mut<World3DBundle, u32>(h) { mut b =>
+        b.pw.capture_snapshot_into(mut b.snap)
+        b.snap_bytes = b.snap.to_bytes()
+        b.snap_bytes.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys3d_read_snapshot_bytes")
+pub fn phys3d_read_snapshot_bytes(h: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World3DBundle>(h) else { return 0u32 }
+    let result = copy_snapshot(b.snap_bytes, mut out)
+    let _ = std.hot.try_box_put<World3DBundle>(h, move b)
+    result
+}
+
+@export("phys3d_restore_snapshot_bytes")
+pub fn phys3d_restore_snapshot_bytes(h: u64, bytes: [u8]) -> i32 {
+    std.hot.try_with_box_mut<World3DBundle, i32>(h) { mut b =>
+        let .Some(snap) = fletch_physics3d.PhysicsSnapshot3D.from_bytes(bytes) else { return 0i32 }
+        if !b.pw.restore_snapshot(snap) { return 0i32 }
+        b.mirrors_dirty = true
+        let _ = b.cw.sync_from_physics3d(b.pw)
+        b.cw.sync_broadphase()
+        1i32
+    } ?? 0i32
+}
+
+@export("phys2d_state_checksum")
+pub fn phys2d_state_checksum(h: u64) -> u64 {
+    std.hot.try_with_box<World2DBundle, u64>(h) { b =>
+        b.pw.state_checksum()
+    } ?? 0u64
+}
+
+@export("phys2d_capture_snapshot")
+pub fn phys2d_capture_snapshot(h: u64) -> u32 {
+    std.hot.try_with_box_mut<World2DBundle, u32>(h) { mut b =>
+        b.pw.capture_snapshot_into(mut b.snap)
+        b.snap_bytes = b.snap.to_bytes()
+        b.snap_bytes.len().to_u32()
+    } ?? 0u32
+}
+
+@export("phys2d_read_snapshot_bytes")
+pub fn phys2d_read_snapshot_bytes(h: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<World2DBundle>(h) else { return 0u32 }
+    let result = copy_snapshot(b.snap_bytes, mut out)
+    let _ = std.hot.try_box_put<World2DBundle>(h, move b)
+    result
+}
+
+@export("phys2d_restore_snapshot_bytes")
+pub fn phys2d_restore_snapshot_bytes(h: u64, bytes: [u8]) -> i32 {
+    std.hot.try_with_box_mut<World2DBundle, i32>(h) { mut b =>
+        let .Some(snap) = fletch_physics2d.PhysicsSnapshot2D.from_bytes(bytes) else { return 0i32 }
+        if !b.pw.restore_snapshot(snap) { return 0i32 }
+        b.mirrors_dirty = true
+        let _ = b.cw.sync_from_physics2d(b.pw)
+        b.cw.sync_broadphase()
+        1i32
+    } ?? 0i32
+}
