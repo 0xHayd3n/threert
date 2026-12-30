@@ -1,0 +1,403 @@
+// Generational hierarchy adapted from jonathanperis/fletch@v0.1.0-beta.18,
+// pkg/fletch_core/scene.blood (MIT, Copyright (c) 2026 Jonathan Peris; see NOTICE).
+namespace threert_scene
+
+pub const MAX_SCENE_NODES: u64 = 65536u64
+
+@derive(Copy, Eq, Show)
+pub struct NodeId {
+    pub id: u32
+    pub gen: u32
+}
+
+pub const NodeId.NONE: NodeId = NodeId { id: 0u32, gen: 0u32 }
+
+pub fn NodeId.is_none(id: NodeId) -> bool { id.gen == 0u32 }
+
+@derive(Copy)
+pub struct Transform3D {
+    pub pos: threert_math.Vec3
+    pub rot: threert_math.Quat
+    pub scale: threert_math.Vec3
+}
+
+pub const Transform3D.IDENTITY: Transform3D = Transform3D {
+    pos: threert_math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    rot: threert_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    scale: threert_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+}
+
+pub fn Transform3D.from_pos(pos: threert_math.Vec3) -> Transform3D {
+    Transform3D { pos, rot: threert_math.Quat.identity(), scale: threert_math.Vec3.one() }
+}
+
+pub fn Transform3D.from_trs(pos: threert_math.Vec3, rot: threert_math.Quat, scale: threert_math.Vec3) -> Transform3D {
+    Transform3D { pos, rot, scale }
+}
+
+priv fn valid_trs(tr: Transform3D) -> bool {
+    finite_vec3(tr.pos) && finite_vec3(tr.scale) && std.f32.is_finite(tr.rot.x) && std.f32.is_finite(tr.rot.y)
+        && std.f32.is_finite(tr.rot.z) && std.f32.is_finite(tr.rot.w)
+}
+
+/// Use the same unit-quaternion convention and operation order as SoaScene.
+@budget(max_heap_allocs: 0)
+pub fn Transform3D.to_mat4(tr: Transform3D) -> threert_math.Mat4 {
+    if !valid_trs(tr) { return threert_math.Mat4.identity() }
+    threert_math.Mat4.compose_trs(tr.pos, tr.rot, tr.scale)
+}
+
+priv struct GraphNode {
+    gen: u32
+    alive: bool
+    parent: NodeId
+    first_child: NodeId
+    next_sibling: NodeId
+    local: Transform3D
+    world: threert_math.Mat4
+    dirty: bool
+    subtree_dirty: bool
+    queued: bool
+    stamp: u32
+}
+
+/// Only inserting beyond the reservation can grow storage. No recursion or
+/// per-frame node scan: roots with pending edits are queued by slot, not handle.
+pub struct TransformGraph3D {
+    priv nodes: Vec<GraphNode>
+    priv free: Vec<u32>
+    priv roots: Vec<u32>
+    priv stack: Vec<u32>
+    priv live: u64 = 0u64
+    priv pending: u64 = 0u64
+    priv dirty_any: bool = false
+    priv visit_gen: u32 = 0u32
+}
+
+pub fn TransformGraph3D.new() -> TransformGraph3D { TransformGraph3D.with_capacity(64u64) }
+
+pub fn TransformGraph3D.with_capacity(cap: u64) -> TransformGraph3D {
+    let n = std.num.clamp(cap, 1u64, MAX_SCENE_NODES)
+    TransformGraph3D {
+        nodes: Vec.with_capacity<GraphNode>(n)
+        free: Vec.with_capacity<u32>(n)
+        roots: Vec.filled<u32>(n, 0u32)
+        stack: Vec.filled<u32>(n, 0u32)
+    }
+}
+
+pub fn TransformGraph3D.live_count(g: TransformGraph3D) -> u64 { g.live }
+pub fn TransformGraph3D.capacity(g: TransformGraph3D) -> u64 { g.stack.len() }
+
+@inline
+pub fn TransformGraph3D.is_valid(g: TransformGraph3D, id: NodeId) -> bool {
+    let i = id.id.to_u64()
+    i < g.nodes.len() && g.nodes[i].alive && g.nodes[i].gen == id.gen
+}
+
+/// The first edit on a branch tags its path to the root. A marked ancestor
+/// already has a scheduled path; reparenting always marks the new path too.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn TransformGraph3D.mark_dirty(mut g: TransformGraph3D, id: NodeId) {
+    if !g.is_valid(id) { return }
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    g.nodes[i].dirty = true
+    g.dirty_any = true
+    let parent = g.nodes[i].parent
+    while !parent.is_none() {
+        i = parent.id.to_u64()
+        assert i < g.nodes.len()
+        if g.nodes[i].subtree_dirty { return }
+        g.nodes[i].subtree_dirty = true
+        parent = g.nodes[i].parent
+    }
+    assert i < g.nodes.len()
+    if !g.nodes[i].queued {
+        let tail = g.pending
+        assert tail < g.roots.len()
+        g.roots[tail] = i.to_u32()
+        g.pending = tail + 1u64
+        g.nodes[i].queued = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn graph_detach(mut g: TransformGraph3D, id: NodeId) {
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    let parent = g.nodes[i].parent
+    if parent.is_none() { return }
+    let pi = parent.id.to_u64()
+    assert pi < g.nodes.len()
+    let sibling = g.nodes[i].next_sibling
+    let cursor = g.nodes[pi].first_child
+    if cursor == id {
+        g.nodes[pi].first_child = sibling
+    } else {
+        while !cursor.is_none() {
+            let ci = cursor.id.to_u64()
+            assert ci < g.nodes.len()
+            if g.nodes[ci].next_sibling == id {
+                g.nodes[ci].next_sibling = sibling
+                break
+            }
+            cursor = g.nodes[ci].next_sibling
+        }
+    }
+    g.nodes[i].parent = NodeId.NONE
+    g.nodes[i].next_sibling = NodeId.NONE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn graph_attach(mut g: TransformGraph3D, id: NodeId, parent: NodeId) {
+    if !parent.is_none() {
+        let i = id.id.to_u64()
+        let pi = parent.id.to_u64()
+        assert i < g.nodes.len() && pi < g.nodes.len()
+        g.nodes[i].parent = parent
+        g.nodes[i].next_sibling = g.nodes[pi].first_child
+        g.nodes[pi].first_child = id
+    }
+    g.mark_dirty(id)
+}
+
+@overflow(wrap)
+priv fn graph_insert(mut g: TransformGraph3D, parent: NodeId, local: Transform3D) -> NodeId {
+    if !valid_trs(local) { return NodeId.NONE }
+    let i = g.nodes.len()
+    let gen = 1u32
+    let queued = false
+    if g.free.try_pop() is .Some(slot) {
+        i = slot.to_u64()
+        assert i < g.nodes.len()
+        gen = g.nodes[i].gen
+        // A retired root may still have one outstanding queue entry.
+        queued = g.nodes[i].queued
+    } else if i >= MAX_SCENE_NODES { return NodeId.NONE }
+    let nd = GraphNode {
+        gen, alive: true, parent: NodeId.NONE, first_child: NodeId.NONE, next_sibling: NodeId.NONE,
+        local, world: local.to_mat4(), dirty: true, subtree_dirty: false, queued, stamp: 0u32,
+    }
+    if i < g.nodes.len() {
+        g.nodes[i] = move nd
+    } else {
+        g.nodes.push(move nd)
+        if i >= g.stack.len() {
+            g.stack.push(0u32)
+            g.roots.push(0u32)
+            g.free.reserve(i + 1u64)
+        }
+    }
+    g.live = g.live + 1u64
+    let id = NodeId { id: i.to_u32(), gen }
+    graph_attach(mut g, id, parent)
+    id
+}
+
+pub fn TransformGraph3D.spawn(mut g: TransformGraph3D, local: Transform3D) -> NodeId {
+    graph_insert(mut g, NodeId.NONE, local)
+}
+
+pub fn TransformGraph3D.spawn_child(mut g: TransformGraph3D, parent: NodeId, local: Transform3D) -> NodeId {
+    if !g.is_valid(parent) { return NodeId.NONE }
+    graph_insert(mut g, parent, local)
+}
+
+/// Keep local TRS, accepting NONE to detach. Reject cycles before editing links.
+@budget(max_heap_allocs: 0)
+pub fn TransformGraph3D.set_parent(mut g: TransformGraph3D, child: NodeId, new_parent: NodeId) -> bool {
+    if !g.is_valid(child) || (!new_parent.is_none() && !g.is_valid(new_parent)) { return false }
+    let i = child.id.to_u64()
+    assert i < g.nodes.len()
+    if g.nodes[i].parent == new_parent { return true }
+    let cursor = new_parent
+    while !cursor.is_none() {
+        if cursor == child { return false }
+        let pi = cursor.id.to_u64()
+        assert pi < g.nodes.len()
+        cursor = g.nodes[pi].parent
+    }
+    graph_detach(mut g, child)
+    graph_attach(mut g, child, new_parent)
+    true
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn graph_retire(mut g: TransformGraph3D, i: u64) {
+    assert i < g.nodes.len()
+    g.nodes[i].alive = false
+    g.live = g.live - 1u64
+    // Never alias a stale handle, even when a slot exhausts its generations.
+    let gen = g.nodes[i].gen
+    if gen != 0xFFFF_FFFFu32 {
+        g.nodes[i].gen = gen + 1u32
+        g.free.push(i.to_u32())
+    }
+}
+
+/// Direct children become roots (local TRS preserved).
+@budget(max_heap_allocs: 0)
+pub fn TransformGraph3D.despawn(mut g: TransformGraph3D, id: NodeId) -> bool {
+    if !g.is_valid(id) { return false }
+    graph_detach(mut g, id)
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    let child = g.nodes[i].first_child
+    while !child.is_none() {
+        let ci = child.id.to_u64()
+        assert ci < g.nodes.len()
+        let next = g.nodes[ci].next_sibling
+        g.nodes[ci].parent = NodeId.NONE
+        g.nodes[ci].next_sibling = NodeId.NONE
+        g.mark_dirty(child)
+        child = next
+    }
+    graph_retire(mut g, i)
+    true
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn TransformGraph3D.despawn_subtree(mut g: TransformGraph3D, id: NodeId) -> u32 {
+    if !g.is_valid(id) { return 0u32 }
+    graph_detach(mut g, id)
+    assert g.stack.len() > 0u64
+    g.stack[0] = id.id
+    let sp = 1u64
+    let removed = 0u32
+    while sp > 0u64 {
+        sp = sp - 1u64
+        assert sp < g.stack.len()
+        let i = g.stack[sp].to_u64()
+        assert i < g.nodes.len()
+        let child = g.nodes[i].first_child
+        while !child.is_none() {
+            let ci = child.id.to_u64()
+            assert ci < g.nodes.len() && sp < g.stack.len()
+            g.stack[sp] = child.id
+            sp = sp + 1u64
+            child = g.nodes[ci].next_sibling
+        }
+        graph_retire(mut g, i)
+        removed = removed + 1u32
+    }
+    removed
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TransformGraph3D.set_local(mut g: TransformGraph3D, id: NodeId, tr: Transform3D) -> bool {
+    if !g.is_valid(id) || !valid_trs(tr) { return false }
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    g.nodes[i].local = tr
+    g.mark_dirty(id)
+    true
+}
+
+pub fn TransformGraph3D.set_local_pos(mut g: TransformGraph3D, id: NodeId, pos: threert_math.Vec3) -> bool {
+    let .Some(tr) = g.local_transform(id) else { return false }
+    g.set_local(id, Transform3D.from_trs(pos, tr.rot, tr.scale))
+}
+
+pub fn TransformGraph3D.set_local_rot(mut g: TransformGraph3D, id: NodeId, rot: threert_math.Quat) -> bool {
+    let .Some(tr) = g.local_transform(id) else { return false }
+    g.set_local(id, Transform3D.from_trs(tr.pos, rot, tr.scale))
+}
+
+pub fn TransformGraph3D.set_local_scale(mut g: TransformGraph3D, id: NodeId, scale: threert_math.Vec3) -> bool {
+    let .Some(tr) = g.local_transform(id) else { return false }
+    g.set_local(id, Transform3D.from_trs(tr.pos, tr.rot, scale))
+}
+
+pub fn TransformGraph3D.local_transform(g: TransformGraph3D, id: NodeId) -> Option<Transform3D> {
+    if !g.is_valid(id) { return .None }
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    .Some(g.nodes[i].local)
+}
+
+pub fn TransformGraph3D.parent_of(g: TransformGraph3D, id: NodeId) -> NodeId {
+    if !g.is_valid(id) { return NodeId.NONE }
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    g.nodes[i].parent
+}
+
+pub fn TransformGraph3D.world_matrix(g: TransformGraph3D, id: NodeId) -> Option<threert_math.Mat4> {
+    if !g.is_valid(id) { return .None }
+    let i = id.id.to_u64()
+    assert i < g.nodes.len()
+    .Some(g.nodes[i].world)
+}
+
+pub fn TransformGraph3D.world_position(g: TransformGraph3D, id: NodeId) -> Option<threert_math.Vec3> {
+    let .Some(w) = g.world_matrix(id) else { return .None }
+    .Some(threert_math.Vec3.new(w.m[12], w.m[13], w.m[14]))
+}
+
+/// DFS only descends tagged branches until it reaches an actually changed node;
+/// from there every child inherits the change. Clean frames do no node reads.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn TransformGraph3D.update_world_transforms(mut g: TransformGraph3D) -> u32 {
+    if !g.dirty_any { return 0u32 }
+    g.dirty_any = false
+    let pending = g.pending
+    g.pending = 0u64
+    if g.visit_gen == 0xFFFF_FFFFu32 {
+        for i in 0u64..g.nodes.len() { g.nodes[i].stamp = 0u32 }
+        g.visit_gen = 0u32
+    }
+    g.visit_gen = g.visit_gen + 1u32
+    let stamp = g.visit_gen
+    let nodes = g.nodes.view_of_mut()
+    let roots = g.roots.view_of()
+    let stack = g.stack.view_of_mut()
+    assert pending <= roots.len() && stack.len() > 0u64
+    let updated = 0u32
+    for k in 0u64..pending {
+        let root = roots[k].to_u64()
+        assert root < nodes.len()
+        nodes[root].queued = false
+        // Roots can be removed or attached to another tree before the flush.
+        if !nodes[root].alive || !nodes[root].parent.is_none() { continue }
+        stack[0] = root.to_u32()
+        let sp = 1u64
+        while sp > 0u64 {
+            sp = sp - 1u64
+            assert sp < stack.len()
+            let i = stack[sp].to_u64()
+            assert i < nodes.len()
+            if nodes[i].stamp == stamp { continue }
+            nodes[i].stamp = stamp
+            let changed = nodes[i].dirty
+            if !changed && !nodes[i].subtree_dirty { continue }
+            nodes[i].subtree_dirty = false
+            if changed {
+                let local = nodes[i].local.to_mat4()
+                let parent = nodes[i].parent
+                let world = local
+                if !parent.is_none() {
+                    let pi = parent.id.to_u64()
+                    assert pi < nodes.len()
+                    world = nodes[pi].world.mul(local)
+                }
+                nodes[i].world = world
+                nodes[i].dirty = false
+                updated = updated + 1u32
+            }
+            let child = nodes[i].first_child
+            while !child.is_none() {
+                let ci = child.id.to_u64()
+                assert ci < nodes.len()
+                if changed { nodes[ci].dirty = true }
+                if nodes[ci].dirty || nodes[ci].subtree_dirty {
+                    assert sp < stack.len()
+                    stack[sp] = child.id
+                    sp = sp + 1u64
+                }
+                child = nodes[ci].next_sibling
+            }
+        }
+    }
+    updated
+}

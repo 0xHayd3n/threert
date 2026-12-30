@@ -91,3 +91,264 @@ test "SoaScene supports 1024 mesh slots and 256 texture layers alongside alpha_c
     assert sum.mesh_counts[999u64] == 1u32
     assert sum.mesh_offsets[999u64] == 0u32
 }
+
+fn empty_vertex() -> threert_scene.VfxVertex3D {
+    threert_scene.VfxVertex3D { pos: [0.0f32; 3], normal: [0.0f32; 3], uv: [0.0f32; 2], color: [0.0f32; 4] }
+}
+
+fn patch_at(x: f32) -> threert_scene.Decal3D {
+    threert_scene.Decal3D {
+        pos: threert_math.Vec3.new(x, 42.0f32, 2.0f32), normal: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        size: 2.0f32, yaw: 0.0f32, age: 0.0f32, lifetime: 2.0f32, color: [0.1f32, 0.2f32, 0.3f32, 0.8f32],
+    }
+}
+
+test "terrain: bilinear sampling, inclusive edges, invalid grids, normal lift and slope rejection" {
+    let h = [0.0f32, 2.0f32, 4.0f32, 6.0f32, 8.0f32, 10.0f32, 12.0f32, 14.0f32, 16.0f32]
+    let y = threert_scene.heightfield_sample_height(h, 3, 3, -1.0f32, -1.0f32, 2.0f32, 0.0f32, 0.0f32) ?? -1.0f32
+    assert y == 4.0f32
+    let edge = threert_scene.heightfield_sample_height(h, 3, 3, -1.0f32, -1.0f32, 2.0f32, 3.0f32, 3.0f32) ?? -1.0f32
+    assert edge == 16.0f32
+    let fine = threert_scene.heightfield_sample_height(h, 4, 2, 0.0f32, 0.0f32, 0.1f32, 0.3f32, 0.1f32) ?? -1.0f32
+    assert fine == 14.0f32
+    assert threert_scene.heightfield_sample_height(h, 3, 3, -1.0f32, -1.0f32, 2.0f32, 3.1f32, 3.0f32) is .None
+    assert threert_scene.heightfield_sample_height(h, 4, 3, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32) is .None
+    assert threert_scene.heightfield_sample_height(h, 3, 3, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32) is .None
+    let n = threert_scene.heightfield_sample_normal(h, 3, 3, 0.0f32, 0.0f32, 2.0f32, 4.0f32, 4.0f32)
+    let expected = threert_math.Vec3.new(-1.0f32, 1.0f32, -3.0f32).normalize()
+    assert n.distance(expected) < 1e-6f32
+    let pool = threert_scene.DecalPool3D.with_capacity(2)
+    assert pool.spawn_on_heightfield(h, 3, 3, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32, 3.0f32, [1.0f32; 4])
+    let d = pool.at(0) ?? patch_at(0.0f32)
+    assert d.pos.y == 8.0f32 && d.normal.distance(expected) < 1e-6f32
+    let v = [empty_vertex(); 9]
+    let ids = [0u32; 24]
+    let (nv, ni) = pool.build_mesh_into(h, 3, 3, 0.0f32, 0.0f32, 2.0f32, 0.1f32, 0.25f32, mut v, mut ids)
+    assert nv == 9u32 && ni == 24u32
+    let center = threert_math.Vec3.new(v[4].pos[0], v[4].pos[1], v[4].pos[2])
+    assert center.distance(d.pos.add(expected.scale(0.1f32))) < 1.0e-6f32
+    let (cv, ci) = pool.build_mesh_into(h, 3, 3, 0.0f32, 0.0f32, 2.0f32, 0.1f32, 0.5f32, mut v, mut ids)
+    assert cv == 0u32 && ci == 0u32
+}
+
+test "terrain: flat patch yaw, UVs, age fade, mixed slope clipping and invalid inputs" {
+    let h = [5.0f32; 25]
+    let d = patch_at(2.0f32)
+    d.age = 1.0f32
+    d.yaw = std.f32.HALF_PI
+    let v = [empty_vertex(); 9]
+    let ids = [0u32; 24]
+    let (nv, ni) = threert_scene.decal_build_terrain_mesh_into([d], 1, h, 5, 5, 0.0f32, 0.0f32, 1.0f32, 0.01f32, 1.0f32, mut v, mut ids)
+    assert nv == 9u32 && ni == 24u32
+    assert approx(v[5].pos[0], 2.0f32, 1e-6f32) && approx(v[5].pos[2], 1.0f32, 1e-6f32)
+    for i in 0u64..9u64 {
+        assert v[i].pos[1] == 5.01f32 && v[i].normal[1] == 1.0f32 && v[i].color[3] == 0.4f32
+        assert v[i].uv[0] == (i % 3u64).to_f32() * 0.5f32 && v[i].uv[1] == (i / 3u64).to_f32() * 0.5f32
+    }
+    d.yaw = 0.0f32
+    for row in 0u64..5u64 { h[row * 5u64 + 4u64] = 15.0f32 }
+    let (mv, mi) = threert_scene.decal_build_terrain_mesh_into([d], 1, h, 5, 5, 0.0f32, 0.0f32, 1.0f32, 0.01f32, 0.5f32, mut v, mut ids)
+    assert mv == 9u32 && mi == 24u32 && v[3].color[3] == 0.4f32 && v[5].color[3] == 0.0f32
+    let expired = d
+    expired.age = expired.lifetime
+    d.color[0] = std.f32.from_bits(0x7FC0_0000u32)
+    let (bv, bi) = threert_scene.decal_build_terrain_mesh_into([d, expired, patch_at(-10.0f32)], 3, h, 5, 5,
+        0.0f32, 0.0f32, 1.0f32, 0.01f32, 0.0f32, mut v, mut ids)
+    assert bv == 0u32 && bi == 0u32
+}
+
+test "terrain: ring wrap, stable expiry, chronological lift and clear" {
+    let pool = threert_scene.DecalPool3D.with_capacity(3)
+    assert pool.capacity() == 3u64
+    let brief = patch_at(2.0f32)
+    brief.lifetime = 0.1f32
+    assert pool.spawn(patch_at(0.0f32)) && pool.spawn(patch_at(1.0f32)) && pool.spawn(brief) && pool.spawn(patch_at(3.0f32))
+    assert pool.count() == 3u64 && pool.at(3) is .None
+    pool.update(0.5f32)
+    assert pool.count() == 2u64
+    let first = pool.at(0) ?? brief
+    let second = pool.at(1) ?? brief
+    assert first.pos.x == 1.0f32 && second.pos.x == 3.0f32 && second.age == 0.5f32
+    let v = [empty_vertex(); 18]
+    let ids = [0u32; 48]
+    let (nv, ni) = pool.build_mesh_into([0.0f32; 25], 5, 5, 0.0f32, 0.0f32, 1.0f32, 0.01f32, 0.0f32, mut v, mut ids)
+    assert nv == 18u32 && ni == 48u32 && v[4].pos[0] == 1.0f32 && v[13].pos[0] == 3.0f32
+    assert v[4].pos[1] < v[13].pos[1] && ids[24] == 9u32
+    pool.update(1.5f32)
+    assert pool.count() == 0u64 && pool.spawn(brief)
+    pool.clear()
+    assert pool.count() == 0u64
+}
+
+test "terrain: layer bias increases without wrapping through the full pool" {
+    let pool = threert_scene.DecalPool3D.with_capacity(1000)
+    assert pool.capacity() == threert_scene.MAX_DECALS_CAP
+    for i in 0u64..512u64 { assert pool.spawn(patch_at(2.0f32)) }
+    let v = Vec.filled<threert_scene.VfxVertex3D>(4608, empty_vertex())
+    let ids = Vec.filled<u32>(12288, 0u32)
+    let (nv, ni) = pool.build_mesh_into([0.0f32; 25], 5, 5, 0.0f32, 0.0f32, 1.0f32, 0.01f32, 0.0f32,
+        mut v.view_of_mut(), mut ids.view_of_mut())
+    assert nv == 4608u32 && ni == 12288u32 && v[0].pos[1] == 0.01f32
+    for i in 1u64..512u64 {
+        let y = v[i * 9u64].pos[1]
+        assert y > v[(i - 1u64) * 9u64].pos[1] && y <= 0.01f32 + 0.048f32
+    }
+}
+
+test "ribbon: camera-facing CCW extrusion, linear age taper, UV scroll, alpha and chronological wrap" {
+    let trail = threert_scene.RibbonTrail3D.with_capacity(3, 2.0f32, 0.25f32)
+    let color = [1.0f32; 4]
+    trail.set_taper(0.5f32, true)
+    assert trail.capacity() == 3u64 && trail.push_point(threert_math.Vec3.zero(), 2.0f32, color)
+    assert !trail.push_point(threert_math.Vec3.zero(), 2.0f32, color)
+    assert trail.push_point(threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 2.0f32, color)
+    trail.update(1.0f32)
+    assert trail.push_point(threert_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 2.0f32, color)
+    assert trail.push_point(threert_math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 2.0f32, color)
+    let v = [empty_vertex(); 6]
+    let ids = [0u32; 12]
+    let (nv, ni) = trail.build_mesh_into(threert_math.Vec3.new(0.0f32, 0.0f32, 5.0f32), 0.25f32, mut v, mut ids)
+    assert nv == 6u32 && ni == 12u32 && trail.count() == 3u64
+    assert v[0].pos[0] == 1.0f32 && v[0].pos[1] == -0.75f32 && v[1].pos[1] == 0.75f32
+    assert v[0].normal[2] == 1.0f32 && v[0].color[3] == 0.5f32 && v[4].color[3] == 1.0f32
+    assert v[4].pos[0] == 3.0f32 && v[4].pos[1] == -1.0f32 && v[5].pos[1] == 1.0f32
+    assert v[0].uv[0] == 0.25f32 && v[2].uv[0] == 0.75f32 && v[4].uv[0] == 1.25f32
+    assert v[0].uv[1] == 1.0f32 && v[1].uv[1] == 0.0f32
+    assert ids[0] == 0u32 && ids[1] == 2u32 && ids[2] == 3u32 && ids[5] == 1u32
+    trail.update(1.0f32)
+    assert trail.count() == 2u64
+    trail.clear()
+    assert trail.count() == 0u64
+}
+
+test "ribbon: collinear view and small cross-product sign changes preserve the rails" {
+    let sample = threert_scene.TrailSample3D { pos: threert_math.Vec3.zero(), width: 2.0f32, age: 0.5f32, color: [1.0f32; 4] }
+    let points = [sample; 5]
+    for i in 0u64..5u64 { points[i].pos.z = i.to_f32() }
+    points[0].pos.x = 0.2f32
+    points[2].pos.x = -1e-6f32
+    points[4].pos.x = 0.2f32
+    let v = [empty_vertex(); 10]
+    let ids = [0u32; 24]
+    let (nv, ni) = threert_scene.ribbon3d_build_mesh_into(points, 0, 5, 1.0f32, 1.0f32, 0.0f32, false,
+        threert_math.Vec3.new(0.0f32, 0.0f32, 10.0f32), mut v, mut ids)
+    assert nv == 10u32 && ni == 24u32
+    for i in 0u64..5u64 {
+        assert v[i * 2u64].pos[1] == 1.0f32 && v[i * 2u64 + 1u64].pos[1] == -1.0f32
+        assert v[i * 2u64].color[3] == 1.0f32
+    }
+}
+
+test "ribbon: repeated points at the camera stay finite and malformed inputs are rejected" {
+    let zero = threert_math.Vec3.zero()
+    let points = [threert_scene.TrailSample3D { pos: zero, age: 0.0f32, width: 1.0f32, color: [1.0f32; 4] }; 2]
+    let v = [empty_vertex(); 4]
+    let ids = [0u32; 6]
+    let (nv, ni) = threert_scene.ribbon3d_build_mesh_into(points, 1, 2, 1.0f32, 1.0f32, 0.0f32, false, zero, mut v, mut ids)
+    assert nv == 4u32 && ni == 6u32 && v[0].pos[0] == 0.5f32 && v[1].pos[0] == -0.5f32
+    assert std.f32.is_finite(v[0].normal[2]) && v[0].normal[2] == v[2].normal[2]
+    points[1].width = std.f32.from_bits(0x7F80_0000u32)
+    let (bv, bi) = threert_scene.ribbon3d_build_mesh_into(points, 0, 2, 1.0f32, 1.0f32, 0.0f32, false, zero, mut v, mut ids)
+    assert bv == 0u32 && bi == 0u32
+}
+
+test "graph: reject cycles, prune clean siblings, reparent to newer slots, detach and retire generations" {
+    let g = threert_scene.TransformGraph3D.new()
+    let t = threert_scene.Transform3D.from_pos(threert_math.Vec3.one())
+    let a = g.spawn(t)
+    let b = g.spawn_child(a, t)
+    let c = g.spawn_child(b, t)
+    let d = g.spawn_child(a, t)
+    let root = g.spawn(threert_scene.Transform3D.IDENTITY)
+    assert g.live_count() == 5u64 && g.update_world_transforms() == 5u32 && g.update_world_transforms() == 0u32
+    assert !g.set_parent(a, a) && !g.set_parent(a, c) && g.parent_of(b) == a
+    assert g.update_world_transforms() == 0u32
+    assert g.set_local_pos(c, threert_math.Vec3.zero()) && g.update_world_transforms() == 1u32
+    assert g.set_parent(b, root) && g.update_world_transforms() == 2u32
+    let p = g.world_position(c) ?? threert_math.Vec3.zero()
+    assert p == threert_math.Vec3.one() && g.parent_of(b) == root
+    assert g.set_local_scale(root, threert_math.Vec3.one().scale(2.0f32)) && g.set_local_rot(root, threert_math.Quat.identity())
+    assert g.update_world_transforms() == 3u32
+    let scaled = g.world_position(c) ?? threert_math.Vec3.zero()
+    assert scaled.x == 2.0f32
+    assert g.despawn(root) && !g.is_valid(root) && !g.despawn(root) && g.parent_of(b).is_none()
+    assert g.update_world_transforms() == 2u32
+    let reused = g.spawn_child(c, t)
+    assert root.id == reused.id && root.gen != reused.gen && !g.set_parent(reused, root)
+    assert g.despawn_subtree(b) == 3u32 && !g.is_valid(b) && !g.is_valid(c) && !g.is_valid(reused)
+    assert g.despawn_subtree(b) == 0u32 && g.live_count() == 2u64 && g.is_valid(d)
+    assert g.update_world_transforms() == 0u32
+    g.mark_dirty(a)
+    assert g.update_world_transforms() == 2u32
+}
+
+test "graph: roots queued before removal, reuse or attachment cannot double-visit a subtree" {
+    let g = threert_scene.TransformGraph3D.with_capacity(3)
+    let tr = threert_scene.Transform3D.from_pos(threert_math.Vec3.one())
+    let a = g.spawn(tr)
+    let b = g.spawn(tr)
+    let c = g.spawn(tr)
+    assert g.despawn(b)
+    let next = g.spawn(tr)
+    assert g.set_parent(next, c) && g.set_parent(c, a)
+    assert g.update_world_transforms() == 3u32 && g.update_world_transforms() == 0u32
+    let p = g.world_position(next) ?? threert_math.Vec3.zero()
+    assert p.x == 3.0f32
+    assert g.set_parent(c, threert_scene.NodeId.NONE) && g.update_world_transforms() == 2u32
+}
+
+test "SoaScene: pre-populated public columns still work without sparse scratch" {
+    let s = threert_scene.SoaScene {
+        count: 1u64, parent: [-1i32], dirty: [1u8], visible: [1u8],
+        px: [1.0f32], py: [2.0f32], pz: [3.0f32], qx: [0.0f32], qy: [0.0f32], qz: [0.0f32], qw: [1.0f32],
+        sx: [1.0f32], sy: [1.0f32], sz: [1.0f32], local_r: [1.0f32],
+        local_mats: Vec.filled<f32>(16, 0.0f32), world_mats: Vec.filled<f32>(16, 0.0f32),
+        wx: [0.0f32], wy: [0.0f32], wz: [0.0f32], wr: [0.0f32],
+        mesh_id: [], color_r: [], color_g: [], color_b: [], emissive: [], metallic: [], roughness: [], flags: [],
+        vis_mask: [], lod_tier: [], entity_id: [], packed: [], packed_entity_ids: [],
+    }
+    assert s.update_world_matrices() == 1u32 && s.world_position(0).z == 3.0f32
+    s.set_transform(0, threert_math.Vec3.one(), threert_math.Quat.identity(), threert_math.Vec3.one())
+    assert s.update_world_matrices() == 1u32 && s.world_position(0).z == 1.0f32
+    assert s.update_world_matrices() == 0u32
+}
+
+fn add_binary_tree(mut s: threert_scene.SoaScene) {
+    let one = threert_math.Vec3.one()
+    for i in 0u32..100u32 {
+        let parent = if i == 0u32 { -1i32 } else { ((i - 1u32) / 2u32).to_i32() }
+        let _ = s.add_node(parent, one, threert_math.Quat.identity(), one, 0u32, 1.0f32, one, 0.0f32, 0.0f32, 0.5f32)
+    }
+}
+
+test "SoaScene: 5% reverse-order overlapping dirty edits match a full rebuild, then clear and reuse" {
+    let s = threert_scene.SoaScene.with_capacity(1)
+    let full = threert_scene.SoaScene.with_capacity(100)
+    add_binary_tree(mut s)
+    add_binary_tree(mut full)
+    assert s.update_world_matrices() == 100u32 && s.update_world_matrices() == 0u32
+    let rot = threert_math.Quat.from_euler_yxz(0.3f32, 0.1f32, -0.5f32)
+    let scale = threert_math.Vec3.new(1.5f32, 1.0f32, 0.25f32)
+    for id in [99u32, 49u32, 24u32, 11u32, 50u32] {
+        let pos = threert_math.Vec3.new(0.0f32, id.to_f32(), -3.0f32)
+        s.set_transform(id, pos, rot, scale)
+        s.set_transform(id, pos, rot, scale)
+        full.set_transform(id, pos, rot, scale)
+    }
+    // 11 -> 23,24 -> 47..50 -> 95..99, including all five seeds.
+    assert s.update_world_matrices() == 12u32 && full.update_world_matrices() == 100u32
+    for i in 0u64..1600u64 {
+        assert std.f32.to_bits(s.local_mats[i]) == std.f32.to_bits(full.local_mats[i])
+        assert std.f32.to_bits(s.world_mats[i]) == std.f32.to_bits(full.world_mats[i])
+    }
+    for i in 0u64..100u64 {
+        assert s.dirty[i] == 0u8 && s.world_position(i.to_u32()) == full.world_position(i.to_u32())
+        assert std.f32.to_bits(s.wr[i]) == std.f32.to_bits(full.wr[i])
+    }
+    assert s.update_world_matrices() == 0u32
+    s.set_transform(0, scale, rot, scale)
+    s.clear()
+    assert s.update_world_matrices() == 0u32
+    add_binary_tree(mut s)
+    assert s.update_world_matrices() == 100u32
+}

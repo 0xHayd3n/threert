@@ -2925,6 +2925,112 @@ export class ParticleSystem extends Mesh<InstancedBufferGeometry, ShaderMaterial
   burst(count?: number): this; step(dt: number, renderer?: Renderer | null): this;
   update(dt: number, renderer?: Renderer | null): this; dispose(): void;
 }
+export interface TerrainDecalHeightfield {
+  heights: Float32Array | ArrayLike<number>;
+  cols: number;
+  rows: number;
+  originX?: number;
+  originZ?: number;
+  cellSize?: number;
+}
+export interface TerrainDecal3DInput {
+  position?: Vector3Like | ArrayLike<number>;
+  pos?: Vector3Like | ArrayLike<number>;
+  normal?: Vector3Like | ArrayLike<number>;
+  size?: number;
+  yaw?: number;
+  age?: number;
+  lifetime?: number;
+  color?: ParticleColor;
+}
+export interface BuildTerrainDecalsOptions {
+  count?: number;
+  yBias?: number;
+  maxSlopeCos?: number;
+  outVertices?: Float32Array | null;
+  outIndices?: Uint32Array | null;
+  engine?: BloodEngineExports | null;
+}
+export interface TerrainDecalMeshResult {
+  decalsEmitted: number;
+  vertexCount: number;
+  indexCount: number;
+  vertices: Float32Array;
+  indices: Uint32Array;
+}
+export function buildTerrainDecalsMesh(
+  decals: Float32Array | readonly TerrainDecal3DInput[],
+  heightfield: TerrainDecalHeightfield,
+  options?: BuildTerrainDecalsOptions,
+): TerrainDecalMeshResult;
+export class TerrainDecalPool {
+  constructor(capacity?: number);
+  capacity: number;
+  data: Float32Array;
+  head: number;
+  count: number;
+  clear(): this;
+  spawn(decal?: TerrainDecal3DInput): boolean;
+  spawnOnHeightfield(heightfield: TerrainDecalHeightfield, wx: number, wz: number, options?: Omit<TerrainDecal3DInput, 'position' | 'pos' | 'normal'>): boolean;
+  update(dt: number): this;
+  buildMesh(heightfield: TerrainDecalHeightfield, options?: BuildTerrainDecalsOptions): TerrainDecalMeshResult;
+  toBufferGeometry(heightfield: TerrainDecalHeightfield, options?: BuildTerrainDecalsOptions): BufferGeometry;
+}
+export interface RibbonPoint3DInput {
+  position?: Vector3Like | ArrayLike<number>;
+  pos?: Vector3Like | ArrayLike<number>;
+  age?: number;
+  width?: number;
+  color?: ParticleColor;
+}
+export interface BuildRibbon3DOptions {
+  head?: number;
+  count?: number;
+  lifetime?: number;
+  endWidthScale?: number;
+  uvScroll?: number;
+  fadeAlpha?: boolean;
+  outVertices?: Float32Array | null;
+  outIndices?: Uint32Array | null;
+  engine?: BloodEngineExports | null;
+}
+export interface Ribbon3DMeshResult {
+  ok: boolean;
+  vertexCount: number;
+  indexCount: number;
+  vertices: Float32Array;
+  indices: Uint32Array;
+}
+export function buildRibbon3DMesh(
+  points: Float32Array | readonly RibbonPoint3DInput[],
+  cameraPos: Vector3Like | ArrayLike<number>,
+  options?: BuildRibbon3DOptions,
+): Ribbon3DMeshResult;
+export interface RibbonTrail3DOptions {
+  capacity?: number;
+  lifetime?: number;
+  minDistance?: number;
+  endWidthScale?: number;
+  uvScroll?: number;
+  fadeAlpha?: boolean;
+}
+export class RibbonTrail3D {
+  constructor(options?: RibbonTrail3DOptions);
+  capacity: number;
+  lifetime: number;
+  minDistance: number;
+  endWidthScale: number;
+  uvScroll: number;
+  fadeAlpha: boolean;
+  data: Float32Array;
+  head: number;
+  count: number;
+  clear(): this;
+  pushPoint(position: Vector3Like | ArrayLike<number>, options?: { width?: number; color?: ParticleColor }): boolean;
+  update(dt: number): this;
+  buildMesh(cameraPos: Vector3Like | ArrayLike<number>, options?: Pick<BuildRibbon3DOptions, 'endWidthScale' | 'uvScroll' | 'fadeAlpha' | 'engine'>): Ribbon3DMeshResult;
+  toBufferGeometry(cameraPos: Vector3Like | ArrayLike<number>, options?: Pick<BuildRibbon3DOptions, 'endWidthScale' | 'uvScroll' | 'fadeAlpha' | 'engine'>): BufferGeometry;
+}
 
 // XPBD tetrahedral soft bodies (three-rattle/softbody).
 export interface XpbdOptions {
@@ -3153,6 +3259,8 @@ export class RattleSoaScene {
   setMeta(index: number, options?: SoaMetaOptions): this;
   setMeshes(meshes: ArrayLike<SoaMeshArchetype>): this;
   applyDeltas(deltas: ArrayLike<SoaDelta> | ArrayBufferView, count?: number): number;
+  readonly lastUpdatedNodes: number;
+  updateDirtyTransforms(): number;
   updateAndCull(frustumOrPlanes: Frustum | ArrayLike<number>, numMaterials?: number): number;
   /** Borrowed views into WASM memory; reacquire after any allocating call. */
   visibleIndicesView(): Uint32Array;
@@ -3375,6 +3483,10 @@ export interface BloodEngineExports extends WasmMemoryExports {
   blood_blend_skeleton_poses(aTPtr: number, aTLen: number, aRPtr: number, aRLen: number, aSPtr: number, aSLen: number, bTPtr: number, bTLen: number, bRPtr: number, bRLen: number, bSPtr: number, bSLen: number, boneWeightsPtr: number, boneWeightsLen: number, boneCount: number, globalWeight: number, outTPtr: number, outTLen: number, outRPtr: number, outRLen: number, outSPtr: number, outSLen: number): number;
   blood_blend_morph_targets(basePosPtr: number, basePosLen: number, baseNrmPtr: number, baseNrmLen: number, posDeltasPtr: number, posDeltasLen: number, nrmDeltasPtr: number, nrmDeltasLen: number, vertCount: number, targetCount: number, weightsPtr: number, weightsLen: number, outPosPtr: number, outPosLen: number, outNrmPtr: number, outNrmLen: number): number;
   blood_skin_mesh_cofactor(basePosPtr: number, basePosLen: number, baseNrmPtr: number, baseNrmLen: number, jointsPtr: number, jointsLen: number, weightsPtr: number, weightsLen: number, skinMatsPtr: number, skinMatsLen: number, vertCount: number, boneCount: number, outPosPtr: number, outPosLen: number, outNrmPtr: number, outNrmLen: number): number;
+  blood_decal_build_terrain_mesh(decalsPtr: number, decalsLen: number, count: number, heightsPtr: number, heightsLen: number, cols: number, rows: number, originX: number, originZ: number, cellSize: number, yBias: number, maxSlopeCos: number, outVertsPtr: number, outVertsLen: number, outIdxPtr: number, outIdxLen: number, outCountsPtr: number, outCountsLen: number): number;
+  blood_ribbon3d_build_mesh(pointsPtr: number, pointsLen: number, head: number, count: number, lifetime: number, endWidthScale: number, uvScroll: number, fadeAlpha: number, camX: number, camY: number, camZ: number, outVertsPtr: number, outVertsLen: number, outIdxPtr: number, outIdxLen: number, outCountsPtr: number, outCountsLen: number): number;
+  blood_transform_graph_update_dirty(parentsPtr: number, parentsLen: number, firstChildPtr: number, firstChildLen: number, nextSiblingPtr: number, nextSiblingLen: number, alivePtr: number, aliveLen: number, trsPtr: number, trsLen: number, radiiPtr: number, radiiLen: number, count: number, dirtyIdxPtr: number, dirtyIdxLen: number, dirtyCount: number, dirtyFlagsPtr: number, dirtyFlagsLen: number, stackPtr: number, stackLen: number, visitedPtr: number, visitedLen: number, worldPtr: number, worldLen: number, boxesPtr: number, boxesLen: number): number;
+  blood_soa_update_dirty_and_cull(parentsPtr: number, parentsLen: number, firstChildPtr: number, firstChildLen: number, nextSiblingPtr: number, nextSiblingLen: number, alivePtr: number, aliveLen: number, visPtr: number, visLen: number, trsPtr: number, trsLen: number, radiiPtr: number, radiiLen: number, meshIdsPtr: number, meshIdsLen: number, matIdsPtr: number, matIdsLen: number, colorsPtr: number, colorsLen: number, count: number, dirtyIdxPtr: number, dirtyIdxLen: number, dirtyCount: number, dirtyFlagsPtr: number, dirtyFlagsLen: number, stackPtr: number, stackLen: number, planesPtr: number, planesLen: number, meshesPtr: number, meshesLen: number, meshCount: number, worldPtr: number, worldLen: number, boxesPtr: number, boxesLen: number, outVisPtr: number, outVisLen: number, outInstPtr: number, outInstLen: number, outCmdsPtr: number, outCmdsLen: number, outCountsPtr: number, outCountsLen: number): number;
 }
 type BloodSource = RequestInfo | URL | WebAssembly.Module | BloodEngineExports | WebAssembly.Exports;
 export interface EngineOptions {

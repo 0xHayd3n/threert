@@ -1,0 +1,291 @@
+// Terrain patch and chronological pool adapted from jonathanperis/fletch@v0.1.0-beta.18,
+// pkg/fletch_3d/decal.blood (MIT, Copyright (c) 2026 Jonathan Peris; see NOTICE).
+namespace threert_scene
+
+@repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl, abi.Wgsl)
+pub struct VfxVertex3D {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 4]
+}
+
+@inline
+priv fn vfx_vertex(pos: threert_math.Vec3, normal: threert_math.Vec3, u: f32, v: f32, color: [f32; 4]) -> VfxVertex3D {
+    VfxVertex3D { pos: [pos.x, pos.y, pos.z], normal: [normal.x, normal.y, normal.z], uv: [u, v], color }
+}
+
+@inline
+priv fn finite_color(c: [f32; 4]) -> bool {
+    std.f32.is_finite(c[0]) && std.f32.is_finite(c[1]) && std.f32.is_finite(c[2]) && std.f32.is_finite(c[3])
+}
+
+// Both VFX rings store the oldest item at head. Offset may equal capacity
+// when a full ring is about to overwrite that item.
+@inline @overflow(wrap)
+priv fn vfx_slot(head: u64, offset: u64, cap: u64) -> u64 {
+    let tail = cap - head
+    if offset >= tail { offset - tail } else { head + offset }
+}
+
+pub const MAX_DECALS_CAP: u64 = 512u64
+
+@derive(Copy)
+pub struct Decal3D {
+    pub pos: threert_math.Vec3
+    pub normal: threert_math.Vec3
+    pub size: f32
+    pub yaw: f32
+    pub age: f32
+    pub lifetime: f32
+    pub color: [f32; 4]
+}
+
+priv fn decal_live(d: Decal3D) -> bool {
+    finite_vec3(d.pos) && finite_vec3(d.normal) && finite_color(d.color) && std.f32.is_finite(d.yaw)
+        && std.f32.is_finite(d.size) && d.size > 0.0f32 && std.f32.is_finite(d.lifetime)
+        && std.f32.is_finite(d.age) && d.age >= 0.0f32 && d.age < d.lifetime
+}
+
+pub struct DecalPool3D {
+    priv items: Vec<Decal3D>
+    priv head: u64 = 0u64
+    priv live: u64 = 0u64
+}
+
+pub fn DecalPool3D.with_capacity(capacity: u64) -> DecalPool3D {
+    let cap = std.num.clamp(capacity, 1u64, MAX_DECALS_CAP)
+    let empty = Decal3D {
+        pos: threert_math.Vec3.zero(), normal: threert_math.Vec3.zero(), size: 0.0f32,
+        yaw: 0.0f32, age: 0.0f32, lifetime: 0.0f32, color: [0.0f32; 4],
+    }
+    DecalPool3D { items: Vec.filled<Decal3D>(cap, empty) }
+}
+
+pub fn DecalPool3D.clear(mut p: DecalPool3D) { p.head = 0u64; p.live = 0u64 }
+pub fn DecalPool3D.count(p: DecalPool3D) -> u64 { p.live }
+pub fn DecalPool3D.capacity(p: DecalPool3D) -> u64 { p.items.len() }
+
+pub fn DecalPool3D.at(p: DecalPool3D, idx: u64) -> Option<Decal3D> {
+    if idx >= p.live { return .None }
+    let slot = vfx_slot(p.head, idx, p.items.len())
+    assert slot < p.items.len()
+    .Some(p.items[slot])
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn DecalPool3D.spawn(mut p: DecalPool3D, d: Decal3D) -> bool {
+    if !decal_live(d) { return false }
+    let cap = p.items.len()
+    let slot = vfx_slot(p.head, p.live, cap)
+    assert slot < cap
+    p.items[slot] = d
+    if p.live == cap { p.head = vfx_slot(p.head, 1u64, cap) } else { p.live = p.live + 1u64 }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DecalPool3D.spawn_on_heightfield(mut p: DecalPool3D, heights: [f32], cols: u32, rows: u32,
+    origin_x: f32, origin_z: f32, cell_size: f32, wx: f32, wz: f32,
+    size: f32, yaw: f32, lifetime: f32, color: [f32; 4]) -> bool {
+    let .Some(y) = heightfield_sample_height(heights, cols, rows, origin_x, origin_z, cell_size, wx, wz) else { return false }
+    let normal = heightfield_sample_normal(heights, cols, rows, origin_x, origin_z, cell_size, wx, wz)
+    p.spawn(Decal3D { pos: threert_math.Vec3.new(wx, y, wz), normal, size, yaw, age: 0.0f32, lifetime, color })
+}
+
+/// Lifetimes may differ, so compact survivors in chronological order, even across wrap.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn DecalPool3D.update(mut p: DecalPool3D, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let cap = p.items.len()
+    let kept = 0u64
+    for i in 0u64..p.live {
+        let src = vfx_slot(p.head, i, cap)
+        assert src < cap
+        let d = p.items[src]
+        d.age = d.age + dt
+        if d.age < d.lifetime {
+            let dst = vfx_slot(p.head, kept, cap)
+            assert dst < cap
+            p.items[dst] = d
+            kept = kept + 1u64
+        }
+    }
+    p.live = kept
+}
+
+// Validate the grid once per mesh. Grid coordinates and differences stay in
+// f64 so finite but widely separated heights cannot overflow the normal.
+@derive(Copy)
+priv struct HeightGrid {
+    stride: u64
+    xmax: f64
+    zmax: f64
+    ox: f64
+    oz: f64
+    cell: f64
+}
+
+@overflow(wrap)
+priv fn height_grid(len: u64, cols: u32, rows: u32, ox: f32, oz: f32, cell: f32) -> Option<HeightGrid> {
+    if cols < 2u32 || rows < 2u32 || len < cols.to_u64() * rows.to_u64()
+        || !std.f32.is_finite(ox) || !std.f32.is_finite(oz) || !std.f32.is_finite(cell) || cell <= 0.0f32 { return .None }
+    .Some(HeightGrid { stride: cols.to_u64(), xmax: cols.to_f64() - 1.0, zmax: rows.to_f64() - 1.0,
+        ox: ox.to_f64(), oz: oz.to_f64(), cell: cell.to_f64() })
+}
+
+/// x and z are grid coordinates in [0, cols-1] and [0, rows-1]. At the
+/// far edge interpolate the last cell at weight one, not a fictitious cell.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn grid_height(h: [f32], g: HeightGrid, x: f64, z: f64) -> f64 {
+    let ix = std.f64.min(x, g.xmax - 1.0).to_u64()
+    let iz = std.f64.min(z, g.zmax - 1.0).to_u64()
+    let a = iz * g.stride + ix
+    let b = a + g.stride
+    assert a <= h.len() && h.len() - a >= 2u64
+    assert b <= h.len() && h.len() - b >= 2u64
+    let fx = x - ix.to_f64()
+    let fz = z - iz.to_f64()
+    let r0 = h[a].to_f64() * (1.0 - fx) + h[a + 1u64].to_f64() * fx
+    let r1 = h[b].to_f64() * (1.0 - fx) + h[b + 1u64].to_f64() * fx
+    r0 * (1.0 - fz) + r1 * fz
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grid_normal(h: [f32], g: HeightGrid, x: f64, z: f64) -> threert_math.Vec3 {
+    let left = std.f64.max(0.0, x - 1.0)
+    let right = std.f64.min(g.xmax, x + 1.0)
+    let near = std.f64.max(0.0, z - 1.0)
+    let far = std.f64.min(g.zmax, z + 1.0)
+    let nx = (grid_height(h, g, left, z) - grid_height(h, g, right, z)) / ((right - left) * g.cell)
+    let nz = (grid_height(h, g, x, near) - grid_height(h, g, x, far)) / ((far - near) * g.cell)
+    let inv = 1.0 / std.f64.sqrt(nx * nx + 1.0 + nz * nz)
+    threert_math.Vec3.new((nx * inv).to_f32(), inv.to_f32(), (nz * inv).to_f32())
+}
+
+/// Row-major (+X contiguous, then +Z), inclusive edges; no extrapolation.
+@budget(max_heap_allocs: 0)
+pub fn heightfield_sample_height(heights: [f32], cols: u32, rows: u32, origin_x: f32, origin_z: f32,
+    cell_size: f32, wx: f32, wz: f32) -> Option<f32> {
+    let .Some(g) = height_grid(heights.len(), cols, rows, origin_x, origin_z, cell_size) else { return .None }
+    if !std.f32.is_finite(wx) || !std.f32.is_finite(wz) { return .None }
+    // Compare in the caller's precision: e.g. 3 * 0.1f32 rounds up when
+    // represented as a world coordinate and would be rejected by an f64 ratio.
+    let end_x = (g.ox + g.xmax * g.cell).to_f32()
+    let end_z = (g.oz + g.zmax * g.cell).to_f32()
+    if wx < origin_x || wz < origin_z || wx > end_x || wz > end_z { return .None }
+    let x = if wx == end_x { g.xmax } else { (wx.to_f64() - g.ox) / g.cell }
+    let z = if wz == end_z { g.zmax } else { (wz.to_f64() - g.oz) / g.cell }
+    let y = grid_height(heights, g, x, z).to_f32()
+    if std.f32.is_finite(y) { .Some(y) } else { .None }
+}
+
+/// Central differences in the interior, one-sided at edges. Invalid grids
+/// or non-finite neighborhoods return up; out-of-range queries clamp to edges.
+@budget(max_heap_allocs: 0)
+pub fn heightfield_sample_normal(heights: [f32], cols: u32, rows: u32, origin_x: f32, origin_z: f32,
+    cell_size: f32, wx: f32, wz: f32) -> threert_math.Vec3 {
+    let up = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let .Some(g) = height_grid(heights.len(), cols, rows, origin_x, origin_z, cell_size) else { return up }
+    if !std.f32.is_finite(wx) || !std.f32.is_finite(wz) { return up }
+    let x = std.f64.clamp((wx.to_f64() - g.ox) / g.cell, 0.0, g.xmax)
+    let z = std.f64.clamp((wz.to_f64() - g.oz) / g.cell, 0.0, g.zmax)
+    let n = grid_normal(heights, g, x, z)
+    if finite_vec3(n) { n } else { up }
+}
+
+priv fn decal_axes(d: Decal3D) -> (threert_math.Vec3, threert_math.Vec3) {
+    let n = d.normal.normalize()
+    // Orient the basis upward for CCW XZ projection. A vertical plane would
+    // collapse the patch to a line on a heightfield, so use horizontal axes.
+    if std.f32.abs(n.y) < 1.0e-5f32 { n = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+    if n.y < 0.0f32 { n = n.neg() }
+    let (sy, cy) = std.f32.sin_cos(d.yaw)
+    let raw = threert_math.Vec3.new(cy, 0.0f32, -sy)
+    let right = n.cross(raw.cross(n))
+    if right.len_sq() < 1.0e-8f32 {
+        let fallback = threert_math.Vec3.new(sy, 0.0f32, cy)
+        right = fallback.sub(n.scale(fallback.dot(n)))
+    }
+    right = right.normalize()
+    (right, right.cross(n).normalize())
+}
+
+/// Stage a whole patch before publishing it: a bad sample or a completely
+/// clipped slope leaves both caller buffers untouched. Mixed patches keep
+/// their topology but samples below the requested cosine get zero alpha.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn decal_patch(d: Decal3D, heights: [f32], g: HeightGrid, lift: f32, slope: f32, mut patch: [VfxVertex3D]) -> bool {
+    if !decal_live(d) { return false }
+    let half = d.size.to_f64() * 0.5
+    let px = d.pos.x.to_f64() - g.ox
+    let pz = d.pos.z.to_f64() - g.oz
+    if px < -half || pz < -half || px > g.xmax * g.cell + half || pz > g.zmax * g.cell + half { return false }
+    let (r, f) = decal_axes(d)
+    let alpha = d.color[3] * (1.0f32 - d.age / d.lifetime)
+    let visible = false
+    assert patch.len() >= 9u64
+    for i in 0u64..9u64 {
+        let u = (i % 3u64).to_f32() * 0.5f32
+        let v = (i / 3u64).to_f32() * 0.5f32
+        let dx = (u.to_f64() * 2.0 - 1.0) * half
+        let dz = (v.to_f64() * 2.0 - 1.0) * half
+        let x = std.f64.clamp((px + r.x.to_f64() * dx + f.x.to_f64() * dz) / g.cell, 0.0, g.xmax)
+        let z = std.f64.clamp((pz + r.z.to_f64() * dx + f.z.to_f64() * dz) / g.cell, 0.0, g.zmax)
+        let y = grid_height(heights, g, x, z)
+        let n = grid_normal(heights, g, x, z)
+        let surface = threert_math.Vec3.new((g.ox + x * g.cell).to_f32(), y.to_f32(), (g.oz + z * g.cell).to_f32())
+        let pos = surface.add(n.scale(lift))
+        if !finite_vec3(pos) || !finite_vec3(n) { return false }
+        let color = d.color
+        let clipped = slope > 0.0f32 && n.y < slope
+        if !clipped { visible = true }
+        color[3] = if clipped { 0.0f32 } else { alpha }
+        patch[i] = vfx_vertex(pos, n, u, v, color)
+    }
+    visible
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn decal_ring_mesh(decals: [Decal3D], head: u64, count: u64, heights: [f32], g: HeightGrid,
+    y_bias: f32, max_slope_cos: f32, mut out_verts: [VfxVertex3D], mut out_indices: [u32]) -> (u32, u32) {
+    let bias = if std.f32.is_finite(y_bias) && y_bias > 0.0f32 { std.f32.clamp(y_bias, 0.002f32, 0.5f32) } else { 0.025f32 }
+    let step = if count > 1u64 { std.f32.min(0.0005f32, 0.048f32 / (count - 1u64).to_f32()) } else { 0.0f32 }
+    let indices = [0u32,3u32,1u32, 1u32,3u32,4u32, 1u32,4u32,2u32, 2u32,4u32,5u32,
+                   3u32,6u32,4u32, 4u32,6u32,7u32, 4u32,7u32,5u32, 5u32,7u32,8u32]
+    let zero = threert_math.Vec3.zero()
+    let patch = [vfx_vertex(zero, zero, 0.0f32, 0.0f32, [0.0f32; 4]); 9]
+    let vi = 0u64
+    let ii = 0u64
+    for di in 0u64..count {
+        if vi > out_verts.len() || out_verts.len() - vi < 9u64 { break }
+        if ii > out_indices.len() || out_indices.len() - ii < 24u64 || ii > 0xFFFF_FFE7u64 { break }
+        let slot = vfx_slot(head, di, decals.len())
+        assert slot < decals.len()
+        let lift = bias + std.f32.min(0.048f32, di.to_f32() * step)
+        if !decal_patch(decals[slot], heights, g, lift, max_slope_cos, mut patch) { continue }
+        for k in 0u64..9u64 { out_verts[vi + k] = patch[k] }
+        for k in 0u64..24u64 { out_indices[ii + k] = vi.to_u32() + indices[k] }
+        vi = vi + 9u64
+        ii = ii + 24u64
+    }
+    (vi.to_u32(), ii.to_u32())
+}
+
+/// Emit as many complete patches as fit, oldest first. Layer lift never wraps.
+@budget(max_heap_allocs: 0)
+pub fn decal_build_terrain_mesh_into(decals: [Decal3D], count: u64, heights: [f32], cols: u32, rows: u32,
+    origin_x: f32, origin_z: f32, cell_size: f32, y_bias: f32, max_slope_cos: f32,
+    mut out_verts: [VfxVertex3D], mut out_indices: [u32]) -> (u32, u32) {
+    let .Some(g) = height_grid(heights.len(), cols, rows, origin_x, origin_z, cell_size) else { return (0u32, 0u32) }
+    let n = if count < decals.len() { count } else { decals.len() }
+    decal_ring_mesh(decals[0u64..n], 0u64, n, heights, g, y_bias, max_slope_cos, mut out_verts, mut out_indices)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DecalPool3D.build_mesh_into(p: DecalPool3D, heights: [f32], cols: u32, rows: u32,
+    origin_x: f32, origin_z: f32, cell_size: f32, y_bias: f32, max_slope_cos: f32,
+    mut out_verts: [VfxVertex3D], mut out_indices: [u32]) -> (u32, u32) {
+    let .Some(g) = height_grid(heights.len(), cols, rows, origin_x, origin_z, cell_size) else { return (0u32, 0u32) }
+    decal_ring_mesh(p.items.view_of(), p.head, p.live, heights, g, y_bias, max_slope_cos, mut out_verts, mut out_indices)
+}

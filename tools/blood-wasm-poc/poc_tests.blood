@@ -2366,3 +2366,170 @@ test "animation: skin identity, rigid, mirrored and invalid influence fallback" 
     assert p[0u64] == 4.0f32 && std.f32.abs(n[0u64] - 0.4472136f32) < 1e-6f32
     assert std.f32.abs(n[1u64] - 0.8944272f32) < 1e-6f32
 }
+
+test "vfx: flat patches rotate, lift by input order and compact expired decals" {
+    let d = [0.0f32; 42].to_vec(); let h = [2.0f32; 9].to_vec()
+    for i in 0u64..3u64 {
+        let o = 14u64 * i
+        d[o + 4u64] = 1.0f32; d[o + 6u64] = 2.0f32; d[o + 8u64] = 1.0f32
+        d[o + 9u64] = 4.0f32; d[o + 10u64] = 0.25f32; d[o + 13u64] = 0.8f32
+    }
+    d[22u64] = 4.0f32; d[35u64] = std.f32.PI * 0.5f32
+    let v = [99.0f32; 324].to_vec(); let idx = [99u32; 72].to_vec(); let counts = [99u32; 2].to_vec()
+    assert blood_decal_build_terrain_mesh(d.view_of(), 3u32, h.view_of(), 3u32, 3u32, -1.0f32, -1.0f32,
+        1.0f32, std.f32.NAN, 1.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 2u32
+    assert counts[0u64] == 18u32 && counts[1u64] == 48u32 && v[216u64] == 99.0f32
+    assert v[0u64] == -1.0f32 && v[1u64] == 2.025f32 && v[2u64] == -1.0f32 && v[4u64] == 1.0f32
+    assert v[8u64] == 0.25f32 && v[11u64] == 0.6f32
+    assert std.f32.abs(v[108u64] + 1.0f32) < 1e-6f32 && std.f32.abs(v[110u64] - 1.0f32) < 1e-6f32
+    assert v[109u64] == 2.026f32 && idx[24u64] == 9u32 && idx[25u64] == 12u32 && idx[26u64] == 10u32
+    for i in 0u64..9u64 {
+        assert v[12u64 * i + 6u64] == (i % 3u64).to_f32() * 0.5f32
+        assert v[12u64 * i + 7u64] == (i / 3u64).to_f32() * 0.5f32
+    }
+    assert blood_decal_build_terrain_mesh(d.view_of(), 3u32, h.view_of(), 3u32, 3u32, -1.0f32, -1.0f32,
+        1.0f32, 0.0f32, 0.0f32, mut v.view_of_mut(), mut idx.slice_mut(0u64, 71u64), mut counts.view_of_mut()) == 0u32
+    assert counts[0u64] == 0u32 && counts[1u64] == 0u32
+}
+
+test "vfx: long decal stacks never wrap their lift or exceed 48 millimeters" {
+    let d = [0.0f32; 1806].to_vec(); let h = [0.0f32; 4].to_vec()
+    for i in 0u64..129u64 {
+        let o = i * 14u64
+        d[o + 4u64] = 1.0f32; d[o + 6u64] = 1.0f32; d[o + 9u64] = 1.0f32; d[o + 13u64] = 1.0f32
+    }
+    let v = Vec.filled(129u64 * 108u64, 0.0f32); let idx = Vec.filled(129u64 * 24u64, 0u32)
+    let counts = [0u32; 2].to_vec()
+    assert blood_decal_build_terrain_mesh(d.view_of(), 129u32, h.view_of(), 2u32, 2u32, -0.5f32, -0.5f32,
+        1.0f32, 0.125f32, 0.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 129u32
+    let last = 0.0f32
+    for i in 0u64..129u64 {
+        let lift = v[i * 108u64 + 49u64]
+        assert lift > last && lift <= 0.125f32 + 0.048f32
+        last = lift
+    }
+    assert last == 0.125f32 + 0.048f32
+}
+
+test "vfx: slope uses smooth center normal, bilinear height and normal lift" {
+    let d: Vec<f32> = [1.0f32, 42.0f32, 1.0f32, -1.0f32, 1.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let h: Vec<f32> = [0.0f32, 2.0f32, 0.0f32, 2.0f32]
+    let v = [99.0f32; 108].to_vec(); let idx = [99u32; 24].to_vec(); let counts = [99u32; 2].to_vec()
+    assert blood_decal_build_terrain_mesh(d.view_of(), 1u32, h.view_of(), 2u32, 2u32, 0.0f32, 0.0f32,
+        2.0f32, 2.0f32, 0.8f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 0u32
+    assert counts[0u64] == 0u32 && counts[1u64] == 0u32 && v[0u64] == 99.0f32 && idx[0u64] == 99u32
+    assert blood_decal_build_terrain_mesh(d.view_of(), 1u32, h.view_of(), 2u32, 2u32, 0.0f32, 0.0f32,
+        2.0f32, 2.0f32, 0.7f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    assert std.f32.abs(v[51u64] + 0.70710678f32) < 1e-6f32 && v[52u64] == -v[51u64]
+    assert std.f32.abs(v[48u64] - 0.6464466f32) < 1e-6f32 && std.f32.abs(v[49u64] - 1.3535534f32) < 1e-6f32
+    h[3u64] = 6.0f32
+    assert blood_decal_build_terrain_mesh(d.view_of(), 1u32, h.view_of(), 2u32, 2u32, 0.0f32, 0.0f32,
+        2.0f32, 0.0001f32, 0.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    assert std.f32.abs(v[49u64] - 0.002f32 * v[52u64] - 2.0f32) < 1e-6f32
+}
+
+test "vfx: wrapped ribbon tapers and fades with scrolling UVs and CCW indices" {
+    let points: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 0.2f32, 0.3f32, 0.4f32, 0.8f32,
+        2.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.2f32, 0.3f32, 0.4f32, 0.8f32,
+        0.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.2f32, 0.3f32, 0.4f32, 0.8f32]
+    let v = [99.0f32; 72].to_vec(); let idx = [99u32; 12].to_vec(); let counts = [99u32; 2].to_vec()
+    assert blood_ribbon3d_build_mesh(points.view_of(), 2u32, 3u32, 2.0f32, 0.5f32, -0.25f32, 1u32,
+        1.0f32, 0.0f32, 5.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    assert counts[0u64] == 6u32 && counts[1u64] == 12u32
+    assert v[0u64] == 0.0f32 && v[1u64] == -0.5f32 && v[13u64] == 0.5f32 && v[5u64] == 1.0f32
+    assert v[25u64] == -0.75f32 && v[49u64] == -1.0f32 && v[7u64] == 1.0f32 && v[19u64] == 0.0f32
+    assert v[6u64] == -0.25f32 && v[30u64] == 0.25f32 && v[54u64] == 0.75f32
+    assert v[11u64] == 0.0f32 && v[35u64] == 0.4f32 && v[59u64] == 0.8f32
+    assert idx[0u64] == 0u32 && idx[1u64] == 2u32 && idx[2u64] == 3u32 && idx[11u64] == 3u32
+    points[17u64] = std.f32.NAN
+    assert blood_ribbon3d_build_mesh(points.view_of(), 2u32, 3u32, 2.0f32, 0.5f32, 0.0f32, 1u32,
+        0.0f32, 0.0f32, 5.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 0u32
+    assert counts[0u64] == 0u32 && counts[1u64] == 0u32
+}
+
+test "vfx: ribbon projects the last side through collinearity and duplicate samples" {
+    let points = [0.0f32; 45].to_vec()
+    for i in 0u64..5u64 { points[i * 9u64 + 2u64] = i.to_f32(); points[i * 9u64 + 4u64] = 2.0f32 }
+    points[11u64] = 0.0f32; points[19u64] = 1e-6f32; points[28u64] = -1e-6f32
+    let v = [99.0f32; 120].to_vec(); let idx = [99u32; 24].to_vec(); let counts = [99u32; 2].to_vec()
+    assert blood_ribbon3d_build_mesh(points.view_of(), 0u32, 5u32, 1.0f32, 1.0f32, std.f32.NAN, 0u32,
+        0.0f32, 0.0f32, 5.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    for i in 0u64..5u64 {
+        assert v[i * 24u64] == 1.0f32 && v[i * 24u64 + 12u64] == -1.0f32
+        assert v[i * 24u64 + 6u64] == i.to_f32() * 0.25f32
+    }
+}
+
+test "vfx: crossing the camera axis reverses winding, not the ribbon side" {
+    let points = [0.0f32; 27].to_vec()
+    points[0u64] = 1.0f32; points[11u64] = 1.0f32; points[18u64] = 1.0f32; points[20u64] = 2.0f32
+    for i in 0u64..3u64 { points[9u64 * i + 4u64] = 2.0f32 }
+    let v = [0.0f32; 72].to_vec(); let idx = [0u32; 12].to_vec(); let counts = [0u32; 2].to_vec()
+    assert blood_ribbon3d_build_mesh(points.view_of(), 0u32, 3u32, 1.0f32, 1.0f32, 0.0f32, 0u32,
+        0.0f32, 0.0f32, 5.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    for i in 0u64..3u64 { assert v[24u64 * i + 1u64] == 1.0f32 && v[24u64 * i + 13u64] == -1.0f32 }
+    assert idx[1u64] == 2u32 && idx[2u64] == 3u32 && idx[7u64] == 5u32 && idx[8u64] == 4u32
+}
+
+test "vfx: five percent dirty recomputes a whole subtree exactly before cached packing" {
+    let parents = [-1i32; 20].to_vec(); let child = parents.clone(); let next = parents.clone()
+    parents[2u64] = 15i32; parents[4u64] = 15i32; parents[3u64] = 2i32
+    child[15u64] = 2i32; next[2u64] = 4i32; child[2u64] = 3i32
+    let alive = [1u8; 20].to_vec(); let trs = [0.0f32; 200].to_vec(); let radii = [0.75f32; 20].to_vec()
+    for i in 0u64..20u64 {
+        trs[10u64 * i] = i.to_f32(); trs[10u64 * i + 5u64] = 0.6f32; trs[10u64 * i + 6u64] = 0.8f32
+        trs[10u64 * i + 7u64] = -1.0f32; trs[10u64 * i + 8u64] = 2.0f32; trs[10u64 * i + 9u64] = 0.5f32
+    }
+    let planes = [0.0f32; 24].to_vec(); let ids = [0u32; 20].to_vec(); let colors = [1.0f32; 80].to_vec()
+    let meshes: Vec<u32> = [12u32, 2u32, 1u32]; let world = [0.0f32; 320].to_vec(); let boxes = [0.0f32; 140].to_vec()
+    let vis = [0u32; 20].to_vec(); let inst = [0.0f32; 400].to_vec(); let cmds = [0u32; 5].to_vec()
+    let counts = [99u32; 4].to_vec(); let flags = [0u8; 20].to_vec(); let stack = [0u32; 20].to_vec()
+    let dirty: Vec<u32> = [15u32]
+    assert soa_update_and_cull_impl(parents.view_of(), alive.view_of(), alive.view_of(), trs.view_of(), radii.view_of(),
+        ids.view_of(), ids.view_of(), colors.view_of(), 20u32, planes.view_of(), meshes.view_of(), 1u32,
+        mut world.view_of_mut(), mut boxes.view_of_mut(), mut vis.view_of_mut(), mut inst.view_of_mut(),
+        mut cmds.view_of_mut(), mut counts.view_of_mut()) == 20i32
+    assert blood_transform_graph_update_dirty(parents.view_of(), child.view_of(), next.view_of(), alive.view_of(),
+        trs.view_of(), radii.view_of(), 20u32, dirty.view_of(), 0u32, mut flags.view_of_mut(), mut stack.view_of_mut(),
+        mut vis.view_of_mut(), mut world.view_of_mut(), mut boxes.view_of_mut()) == 0i32
+    trs[150u64] = 12.125f32; trs[154u64] = 0.25f32
+    let reference = world.clone(); let bounds = boxes.clone(); let packed = inst.clone()
+    assert soa_update_and_cull_impl(parents.view_of(), alive.view_of(), alive.view_of(), trs.view_of(), radii.view_of(),
+        ids.view_of(), ids.view_of(), colors.view_of(), 20u32, planes.view_of(), meshes.view_of(), 1u32,
+        mut reference.view_of_mut(), mut bounds.view_of_mut(), mut vis.view_of_mut(), mut packed.view_of_mut(),
+        mut cmds.view_of_mut(), mut counts.view_of_mut()) == 20i32
+    assert blood_soa_update_dirty_and_cull(parents.view_of(), child.view_of(), next.view_of(), alive.view_of(),
+        alive.view_of(), trs.view_of(), radii.view_of(), ids.view_of(), ids.view_of(), colors.view_of(), 20u32,
+        dirty.view_of(), 1u32, mut flags.view_of_mut(), mut stack.view_of_mut(), planes.view_of(), meshes.view_of(),
+        1u32, mut world.view_of_mut(), mut boxes.view_of_mut(), mut vis.view_of_mut(), mut inst.view_of_mut(),
+        mut cmds.view_of_mut(), mut counts.view_of_mut()) == 20i32
+    assert counts[0u64] == 20u32 && counts[1u64] == 1u32 && counts[2u64] == 99u32 && counts[3u64] == 4u32
+    for i in 0u64..20u64 { assert flags[i] == 0u8 && vis[i] == i.to_u32() }
+    for i in 0u64..320u64 { assert std.f32.to_bits(world[i]) == std.f32.to_bits(reference[i]) }
+    for i in 0u64..140u64 { assert std.f32.to_bits(boxes[i]) == std.f32.to_bits(bounds[i]) }
+    for i in 0u64..400u64 { assert std.f32.to_bits(inst[i]) == std.f32.to_bits(packed[i]) }
+}
+
+test "vfx: dirty graph ignores bad IDs, clears cyclic marks and invalidates despawned parents" {
+    let parents: Vec<i32> = [1i32, 0i32]; let child: Vec<i32> = [1i32, -1i32]; let next: Vec<i32> = [-1i32, 1i32]
+    let alive: Vec<u8> = [0u8, 1u8]; let dirty: Vec<u32> = [99u32, 1u32, 0u32, 1u32]
+    let trs = [0.0f32; 20].to_vec(); let radii = [1.0f32; 2].to_vec(); let flags = [0u8; 2].to_vec()
+    let stack = [0u32; 2].to_vec(); let visited = [99u32; 2].to_vec()
+    let world = [42.0f32; 32].to_vec(); let boxes = [42.0f32; 14].to_vec()
+    trs[10u64] = 3.0f32
+    for pass in 0u64..2u64 {
+        if pass == 1u64 { parents[0u64] = -1i32 }
+        let updated = blood_transform_graph_update_dirty(parents.view_of(), child.view_of(), next.view_of(), alive.view_of(),
+            trs.view_of(), radii.view_of(), 2u32, dirty.view_of(), 4u32, mut flags.view_of_mut(), mut stack.view_of_mut(),
+            mut visited.view_of_mut(), mut world.view_of_mut(), mut boxes.view_of_mut())
+        assert flags[0u64] == 0u8 && flags[1u64] == 0u8
+        if pass == 0u64 { assert updated == 0i32 }
+        else { assert updated == 2i32 && visited[0u64] == 0u32 && visited[1u64] == 1u32 }
+    }
+    assert boxes[0u64] == 1e30f32 && boxes[10u64] == -1e30f32 && boxes[12u64] == 42.0f32
+    assert world[28u64] == 3.0f32 && boxes[1u64] == 3.0f32
+    assert blood_transform_graph_update_dirty(parents.view_of(), child.view_of(), next.view_of(), alive.view_of(),
+        trs.view_of(), radii.view_of(), 2u32, dirty.view_of(), 4u32, mut flags.view_of_mut(), mut stack.view_of_mut(),
+        mut visited.view_of_mut(), mut world.view_of_mut(), mut boxes.slice_mut(0u64, 13u64)) == -1i32
+}

@@ -1,0 +1,227 @@
+// Camera-facing extrusion adapted from jonathanperis/fletch@v0.1.0-beta.18,
+// pkg/fletch_3d/trails3d.blood (MIT, Copyright (c) 2026 Jonathan Peris; see NOTICE).
+namespace threert_scene
+
+pub const MAX_TRAIL_POINTS: u64 = 1024u64
+
+@derive(Copy)
+pub struct TrailSample3D {
+    pub pos: threert_math.Vec3
+    pub age: f32
+    pub width: f32
+    pub color: [f32; 4]
+}
+
+pub struct RibbonTrail3D {
+    priv points: Vec<TrailSample3D>
+    priv head: u64 = 0u64
+    priv live: u64 = 0u64
+    priv lifetime: f32
+    priv min_dist: f32
+    priv end_width_scale: f32 = 0.0f32
+    priv fade_alpha: bool = true
+}
+
+pub fn RibbonTrail3D.with_capacity(capacity: u64, lifetime: f32, min_dist: f32) -> RibbonTrail3D {
+    let cap = std.num.clamp(capacity, 2u64, MAX_TRAIL_POINTS)
+    let empty = TrailSample3D { pos: threert_math.Vec3.zero(), age: 0.0f32, width: 0.0f32, color: [0.0f32; 4] }
+    RibbonTrail3D {
+        points: Vec.filled<TrailSample3D>(cap, empty)
+        lifetime: if std.f32.is_finite(lifetime) && lifetime > 0.0f32 { lifetime } else { 1.0f32 }
+        min_dist: if std.f32.is_finite(min_dist) && min_dist > 0.0f32 { min_dist } else { 0.0f32 }
+    }
+}
+
+pub fn RibbonTrail3D.clear(mut t: RibbonTrail3D) { t.head = 0u64; t.live = 0u64 }
+pub fn RibbonTrail3D.count(t: RibbonTrail3D) -> u64 { t.live }
+pub fn RibbonTrail3D.capacity(t: RibbonTrail3D) -> u64 { t.points.len() }
+
+pub fn RibbonTrail3D.set_taper(mut t: RibbonTrail3D, end_width_scale: f32, fade_alpha: bool) {
+    if std.f32.is_finite(end_width_scale) && end_width_scale >= 0.0f32 { t.end_width_scale = end_width_scale }
+    t.fade_alpha = fade_alpha
+}
+
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn RibbonTrail3D.push_point(mut t: RibbonTrail3D, pos: threert_math.Vec3, width: f32, color: [f32; 4]) -> bool {
+    if !finite_vec3(pos) || !finite_color(color) || !std.f32.is_finite(width) || width < 0.0f32 { return false }
+    let cap = t.points.len()
+    if t.live > 0u64 && t.min_dist > 0.0f32 {
+        let last = vfx_slot(t.head, t.live - 1u64, cap)
+        assert last < cap
+        let delta = ribbon_delta(pos, t.points[last].pos)
+        let min = t.min_dist.to_f64()
+        if delta.dot(delta) < min * min { return false }
+    }
+    let slot = vfx_slot(t.head, t.live, cap)
+    assert slot < cap
+    t.points[slot] = TrailSample3D { pos, width, color, age: 0.0f32 }
+    if t.live == cap { t.head = vfx_slot(t.head, 1u64, cap) } else { t.live = t.live + 1u64 }
+    true
+}
+
+/// All samples have the same lifetime: only a prefix can expire.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn RibbonTrail3D.update(mut t: RibbonTrail3D, dt: f32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { return }
+    let cap = t.points.len()
+    let expired = 0u64
+    for i in 0u64..t.live {
+        let slot = vfx_slot(t.head, i, cap)
+        assert slot < cap
+        let age = t.points[slot].age + dt
+        t.points[slot].age = age
+        if age >= t.lifetime { expired = expired + 1u64 }
+    }
+    t.head = vfx_slot(t.head, expired, cap)
+    t.live = t.live - expired
+}
+
+// Widen before subtracting positions. Keep the previous side in f64 too:
+// rounding it to vertex precision between samples can perturb a projection.
+@derive(Copy)
+priv struct RibbonVec {
+    x: f64
+    y: f64
+    z: f64
+}
+
+@inline
+priv fn ribbon_delta(a: threert_math.Vec3, b: threert_math.Vec3) -> RibbonVec {
+    RibbonVec { x: a.x.to_f64() - b.x.to_f64(), y: a.y.to_f64() - b.y.to_f64(), z: a.z.to_f64() - b.z.to_f64() }
+}
+
+@inline
+priv fn RibbonVec.dot(a: RibbonVec, b: RibbonVec) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+priv fn RibbonVec.cross(a: RibbonVec, b: RibbonVec) -> RibbonVec {
+    RibbonVec { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline
+priv fn RibbonVec.scale(a: RibbonVec, s: f64) -> RibbonVec { RibbonVec { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline
+priv fn RibbonVec.unit(a: RibbonVec) -> RibbonVec {
+    let sq = a.dot(a)
+    if sq > 1e-12 { a.scale(1.0 / std.f64.sqrt(sq)) } else { RibbonVec { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+@inline
+priv fn RibbonVec.offset(a: RibbonVec, pos: threert_math.Vec3, s: f64) -> threert_math.Vec3 {
+    threert_math.Vec3.new((pos.x.to_f64() + a.x * s).to_f32(), (pos.y.to_f64() + a.y * s).to_f32(),
+        (pos.z.to_f64() + a.z * s).to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ribbon_side_and_normal_f64(tangent: RibbonVec, eye: RibbonVec, last_side: RibbonVec) -> (RibbonVec, threert_math.Vec3) {
+    let t = tangent.unit()
+    let view_dir = eye.unit()
+    // A repeated point has no tangent. Keep its rails on the previous side
+    // and project the camera toward the plane perpendicular to that side.
+    if t.dot(t) == 0.0 {
+        let side = if last_side.dot(last_side) > 0.0 { last_side } else { RibbonVec { x: 1.0, y: 0.0, z: 0.0 } }
+        let normal = side.cross(view_dir.cross(side)).unit()
+        if normal.dot(normal) == 0.0 {
+            let axis = if std.f64.abs(side.x) < 0.9 { RibbonVec { x: 1.0, y: 0.0, z: 0.0 } }
+                       else { RibbonVec { x: 0.0, y: 1.0, z: 0.0 } }
+            normal = side.cross(axis).unit()
+        }
+        return (side, threert_math.Vec3.new(normal.x.to_f32(), normal.y.to_f32(), normal.z.to_f32()))
+    }
+    let raw = t.cross(view_dir)
+    let rlsq = raw.dot(raw)
+    let side = raw
+    if rlsq > 1e-8 {
+        side = raw.scale(1.0 / std.f64.sqrt(rlsq))
+    } else {
+        // Test the unnormalized cross *before* normalizing tiny view-ray noise.
+        let d = last_side.dot(t)
+        side = RibbonVec { x: last_side.x - t.x * d, y: last_side.y - t.y * d, z: last_side.z - t.z * d }.unit()
+        if side.dot(side) == 0.0 {
+            let axis = if std.f64.abs(t.x) < 0.9 { RibbonVec { x: 1.0, y: 0.0, z: 0.0 } }
+                       else { RibbonVec { x: 0.0, y: 1.0, z: 0.0 } }
+            side = t.cross(axis).unit()
+        }
+    }
+    // Keep both rail identities across a view-ray crossing. Winding is chosen
+    // independently per triangle below, so flipping the side won't cull it.
+    if side.dot(last_side) < 0.0 { side = side.scale(-1.0) }
+    let normal = side.cross(t).unit()
+    if normal.dot(view_dir) < 0.0 { normal = normal.scale(-1.0) }
+    (side, threert_math.Vec3.new(normal.x.to_f32(), normal.y.to_f32(), normal.z.to_f32()))
+}
+
+@inline
+priv fn ribbon_back(a: threert_math.Vec3, b: threert_math.Vec3, c: threert_math.Vec3, camera: threert_math.Vec3) -> bool {
+    ribbon_delta(b, a).cross(ribbon_delta(c, a)).dot(ribbon_delta(camera, a)) < 0.0
+}
+
+/// All or nothing for short buffers. Sample order is oldest to newest, with
+/// +side at v=1 and -side at v=0. A zero-width tip can yield a degenerate face.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn ribbon3d_build_mesh_into(points: [TrailSample3D], head: u64, count: u64, lifetime: f32,
+    end_width_scale: f32, uv_scroll: f32, fade_alpha: bool, camera_pos: threert_math.Vec3,
+    mut out_verts: [VfxVertex3D], mut out_indices: [u32]) -> (u32, u32) {
+    let cap = points.len()
+    if head >= cap || count < 2u64 || count > cap || count > MAX_TRAIL_POINTS || !finite_vec3(camera_pos)
+        || !std.f32.is_finite(lifetime) || lifetime <= 0.0f32 || !std.f32.is_finite(uv_scroll)
+        || !std.f32.is_finite(end_width_scale) || end_width_scale < 0.0f32 { return (0u32, 0u32) }
+    let segments = count - 1u64
+    if out_verts.len() < count * 2u64 || out_indices.len() < segments * 6u64 { return (0u32, 0u32) }
+    for i in 0u64..count {
+        let slot = vfx_slot(head, i, cap)
+        assert slot < cap
+        let s = points[slot]
+        if !finite_vec3(s.pos) || !finite_color(s.color) || !std.f32.is_finite(s.age)
+            || !std.f32.is_finite(s.width) || s.width < 0.0f32 { return (0u32, 0u32) }
+    }
+    let last_side = RibbonVec { x: 0.0, y: 0.0, z: 0.0 }
+    let prev_a = threert_math.Vec3.zero()
+    let prev_b = threert_math.Vec3.zero()
+    for i in 0u64..count {
+        let slot = vfx_slot(head, i, cap)
+        let before = vfx_slot(head, if i == 0u64 { i } else { i - 1u64 }, cap)
+        let after = vfx_slot(head, if i == segments { i } else { i + 1u64 }, cap)
+        assert slot < cap && before < cap && after < cap
+        let cur = points[slot]
+        let tangent = ribbon_delta(points[after].pos, points[before].pos)
+        if tangent.dot(tangent) <= 1e-12 { tangent = ribbon_delta(cur.pos, points[before].pos) }
+        let (side, n) = ribbon_side_and_normal_f64(tangent, ribbon_delta(camera_pos, cur.pos), last_side)
+        last_side = side
+        let age = std.f64.clamp(cur.age.to_f64() / lifetime.to_f64(), 0.0, 1.0)
+        let half = 0.5 * cur.width.to_f64() * (1.0 + (end_width_scale.to_f64() - 1.0) * age)
+        let a = side.offset(cur.pos, half)
+        let b = side.offset(cur.pos, -half)
+        if !finite_vec3(a) || !finite_vec3(b) { return (0u32, 0u32) }
+        let color = cur.color
+        if fade_alpha { color[3] = color[3] * (1.0 - age).to_f32() }
+        let u = i.to_f32() / segments.to_f32() + uv_scroll
+        let vi = i * 2u64
+        out_verts[vi] = vfx_vertex(a, n, u, 1.0f32, color)
+        out_verts[vi + 1u64] = vfx_vertex(b, n, u, 0.0f32, color)
+        if i > 0u64 {
+            let base = vi.to_u32() - 2u32
+            let ii = (i - 1u64) * 6u64
+            let flip0 = ribbon_back(prev_a, a, b, camera_pos)
+            let flip1 = ribbon_back(prev_a, b, prev_b, camera_pos)
+            assert ii <= out_indices.len() && out_indices.len() - ii >= 6u64
+            out_indices[ii] = base
+            out_indices[ii + 1u64] = base + (if flip0 { 3u32 } else { 2u32 })
+            out_indices[ii + 2u64] = base + (if flip0 { 2u32 } else { 3u32 })
+            out_indices[ii + 3u64] = base
+            out_indices[ii + 4u64] = base + (if flip1 { 1u32 } else { 3u32 })
+            out_indices[ii + 5u64] = base + (if flip1 { 3u32 } else { 1u32 })
+        }
+        prev_a = a
+        prev_b = b
+    }
+    ((count * 2u64).to_u32(), (segments * 6u64).to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RibbonTrail3D.build_mesh_into(t: RibbonTrail3D, camera_pos: threert_math.Vec3, uv_scroll: f32,
+    mut out_verts: [VfxVertex3D], mut out_indices: [u32]) -> (u32, u32) {
+    ribbon3d_build_mesh_into(t.points.view_of(), t.head, t.live, t.lifetime, t.end_width_scale,
+        uv_scroll, t.fade_alpha, camera_pos, mut out_verts, mut out_indices)
+}

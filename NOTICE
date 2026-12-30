@@ -24,7 +24,7 @@ Upstream Source Attribution:
   Copyright (c) 2026 Ian Cadle
   License: MIT License (adapted Mode 6 4D PCA + 1-step LS refinement + 4 p-bit search and Mode 5 channel rotations).
 
-- Fletch Pure-Blood Physics, Audio, IK/Animation, QEM LOD, Meshopt, KTX2 & Lock-Free SPSC Ring
+- Fletch Pure-Blood Physics, Audio, IK/Animation, QEM LOD, Meshopt, KTX2, World VFX, TransformGraph3D & Lock-Free SPSC Ring
   Repository: https://github.com/jonathanperis/fletch
   Tag / Commit pinned: v0.1.0-beta.18 (a9c2123854b850b80b00e73265e8d0e8bb8b5610)
   Copyright (c) 2026 Jonathan Peris
@@ -32,7 +32,7 @@ Upstream Source Attribution:
   - `tools/blood-physics-wasm/` & `wasm/threert_physics.wasm`: depends on MIT `caps: []` packages `fletch_physics3d`, `fletch_physics2d`, `fletch_core`, `fletch_3d`.
   - `tools/blood-audio-wasm/` & `wasm/threert_audio.wasm`: depends on MIT `caps: []` package `pkg/fletch_audio` (plus its Ogg/MP3 test vectors) and adapts the MIT `AudioWorkletProcessor` stereo ring from `pkg/fletch_web/web/audio_worklet.js`.
   - `native/pkgs/threert_audio/c/tr_spsc_audio.h` & Windows `IMMNotificationClient` hot-plug pattern in `native/pkgs/threert_audio/c/audio_shim.c`: adapted from MIT `c_shared/fletch_spsc_audio.h` and `pkg/fletch_win/win/fletch_win.c`.
-  - `native/pkgs/threert_rig/{ik,anim_blend}.blood`, `native/pkgs/threert_assets/{lod,meshopt,ktx2}.blood`, `tools/blood-wasm-poc/ik_anim.blood`, and `tools/blood-mesh-wasm/{lod,meshopt,ktx2}.blood`: cleanly adapt MIT algorithms from `pkg/fletch_3d/{ik,anim,lod,meshopt}.blood` and `pkg/fletch_2d/ktx2.blood`.
+  - `native/pkgs/threert_rig/{ik,anim_blend}.blood`, `native/pkgs/threert_assets/{lod,meshopt,ktx2}.blood`, `native/pkgs/threert_scene/{decal,ribbon,transform_graph}.blood`, `tools/blood-wasm-poc/{ik_anim,vfx_graph}.blood`, `tools/blood-mesh-wasm/{lod,meshopt,ktx2}.blood`, and `src/addon_vfx.mjs`: cleanly adapt MIT algorithms from `pkg/fletch_3d/{ik,anim,lod,meshopt,decal,trails3d}.blood`, `pkg/fletch_2d/ktx2.blood`, and `pkg/fletch_core/scene.blood`.
 
 Language & Verification Toolchain Reference:
 - Anthropic Rattle & AnTT

@@ -21,3 +21,63 @@ test "budget: animated scene update, culling and dynamic packing reuse capacity"
         assert scene.packed[3].model[12] == i.to_f32()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn vfx_tick(mut decals: DecalPool3D, mut ribbon: RibbonTrail3D) {
+    let one = threert_math.Vec3.one()
+    let zero = threert_math.Vec3.zero()
+    let white = [1.0f32; 4]
+    let d = Decal3D { pos: one, normal: zero, size: 1.0f32, yaw: 0.0f32, age: 0.0f32, lifetime: 2.0f32, color: white }
+    let points = [TrailSample3D { pos: zero, width: 1.0f32, age: 0.0f32, color: white },
+                  TrailSample3D { pos: one, width: 1.0f32, age: 0.0f32, color: white }]
+    let verts = [vfx_vertex(zero, zero, 0.0f32, 0.0f32, white); 9]
+    let indices = [0u32; 24]
+    let h = [0.0f32; 9]
+    let (dv, di) = decal_build_terrain_mesh_into([d], 1, h, 3, 3, 0.0f32, 0.0f32, 1.0f32,
+        0.01f32, 0.0f32, mut verts, mut indices)
+    assert dv == 9u32 && di == 24u32
+    let (rv, ri) = ribbon3d_build_mesh_into(points, 0, 2, 1.0f32, 0.0f32, 0.0f32, true, zero, mut verts, mut indices)
+    assert rv == 4u32 && ri == 6u32
+    assert decals.spawn(d)
+    decals.update(0.01f32)
+    let (pv, pi) = decals.build_mesh_into(h, 3, 3, 0.0f32, 0.0f32, 1.0f32, 0.01f32, 0.0f32, mut verts, mut indices)
+    assert pv == 9u32 && pi == 24u32
+    assert ribbon.push_point(zero, 1.0f32, white) && ribbon.push_point(one, 1.0f32, white)
+    ribbon.update(0.01f32)
+    let (tv, ti) = ribbon.build_mesh_into(zero, 0.0f32, mut verts, mut indices)
+    assert tv == 4u32 && ti == 6u32
+}
+
+test "budget: terrain and ribbon meshes reuse caller buffers through ring wrap" {
+    let decals = DecalPool3D.with_capacity(1)
+    let ribbon = RibbonTrail3D.with_capacity(2, 1.0f32, 0.0f32)
+    let before = std.perf.heap_allocs()
+    for i in 0u64..4u64 { vfx_tick(mut decals, mut ribbon) }
+    assert std.perf.heap_allocs() == before
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hierarchy_tick(mut graph: TransformGraph3D, id: NodeId, mut scene: SoaScene, x: f32) {
+    let p = threert_math.Vec3.new(x, 0.0f32, 0.0f32)
+    assert graph.set_local_pos(id, p)
+    scene.set_transform(18, p, threert_math.Quat.identity(), threert_math.Vec3.one())
+    assert graph.update_world_transforms() == 2u32
+    assert scene.update_world_matrices() == 2u32
+    assert graph.update_world_transforms() == 0u32 && scene.update_world_matrices() == 0u32
+}
+
+test "budget: sparse graph and SoA propagation reuse grown scratch" {
+    let graph = TransformGraph3D.with_capacity(1)
+    let scene = SoaScene.with_capacity(1)
+    let id = graph.spawn(Transform3D.IDENTITY)
+    for i in 0u32..20u32 {
+        let _ = scene.add_node(i.to_i32() - 1i32, threert_math.Vec3.zero(), threert_math.Quat.identity(),
+            threert_math.Vec3.one(), i, 1.0f32, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.5f32)
+        if i > 0u32 && i < 19u32 { id = graph.spawn_child(id, Transform3D.IDENTITY) }
+    }
+    let _ = graph.spawn_child(id, Transform3D.IDENTITY)
+    assert graph.update_world_transforms() == 20u32 && scene.update_world_matrices() == 20u32
+    let before = std.perf.heap_allocs()
+    for i in 0u32..5u32 { hierarchy_tick(mut graph, id, mut scene, i.to_f32()) }
+    assert std.perf.heap_allocs() == before
+}

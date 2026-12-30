@@ -165,3 +165,43 @@ threert_assets.bc7_unquant
 threert_assets.bc7_weight
 threert_assets.bc7_interp
 threert_assets.bc7_decode_block
+
+# pkgs/threert_scene/scene.blood (sparse subtree traversal)
+threert_scene.soa_dirty_postorder
+
+# pkgs/threert_scene/decal.blood
+threert_scene.finite_color
+threert_scene.vfx_slot
+threert_scene.DecalPool3D.at
+threert_scene.DecalPool3D.spawn
+threert_scene.DecalPool3D.update
+threert_scene.height_grid
+threert_scene.grid_height
+threert_scene.decal_patch
+threert_scene.decal_ring_mesh
+threert_scene.decal_build_terrain_mesh_into
+threert_scene.DecalPool3D.build_mesh_into
+
+# pkgs/threert_scene/ribbon.blood
+threert_scene.RibbonTrail3D.push_point
+threert_scene.RibbonTrail3D.update
+threert_scene.ribbon3d_build_mesh_into
+threert_scene.RibbonTrail3D.build_mesh_into
+
+# pkgs/threert_scene/transform_graph.blood
+threert_scene.TransformGraph3D.with_capacity
+threert_scene.TransformGraph3D.is_valid
+threert_scene.TransformGraph3D.mark_dirty
+threert_scene.graph_detach
+threert_scene.graph_attach
+threert_scene.graph_insert
+threert_scene.TransformGraph3D.set_parent
+threert_scene.graph_retire
+threert_scene.TransformGraph3D.despawn
+threert_scene.TransformGraph3D.despawn_subtree
+threert_scene.TransformGraph3D.set_local
+threert_scene.TransformGraph3D.local_transform
+threert_scene.TransformGraph3D.parent_of
+threert_scene.TransformGraph3D.world_matrix
+threert_scene.TransformGraph3D.world_position
+threert_scene.TransformGraph3D.update_world_transforms

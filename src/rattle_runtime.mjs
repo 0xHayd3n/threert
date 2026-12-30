@@ -140,6 +140,9 @@ export class RattleSoaScene {
       this._instLen = 0;
       this._cmdLen = 0;
       this._transformsDirty = true;
+      this._fullRebuildNeeded = true;
+      this._dirtyCount = 0;
+      this._lastUpdatedNodes = 0;
       this._qbvhBuilt = false;
       this._qbvh = new ScratchPool(bw);
       this._nodeCount = 0;
@@ -167,6 +170,11 @@ export class RattleSoaScene {
     const take = (n, sz) => { o = (o + 15) & ~15; const a = o; o += Math.max(1, n) * sz; return a; };
     const off = {
       parents: take(cap, 4),
+      firstChild: take(cap, 4),
+      nextSibling: take(cap, 4),
+      dirtyFlags: take(cap, 1),
+      dirtyList: take(cap, 4),
+      dfsStack: take(cap, 4),
       alive: take(cap, 1),
       visFlag: take(cap, 1),
       trs: take(cap * 10, 4),
@@ -188,11 +196,17 @@ export class RattleSoaScene {
     const prev = this._slab;
     const buf = bw.memory.buffer;
     new Uint8Array(buf, ptr, need).fill(0);
+    new Int32Array(buf, ptr + off.parents, cap).fill(-1);
+    new Int32Array(buf, ptr + off.firstChild, cap).fill(-1);
+    new Int32Array(buf, ptr + off.nextSibling, cap).fill(-1);
     if (prev && prev.ptr) {
       const oldCap = this._cap;
       const oldOff = prev.off;
       const copy = (k, bytes) => new Uint8Array(buf, ptr + off[k], bytes).set(new Uint8Array(buf, prev.ptr + oldOff[k], bytes));
       copy('parents', oldCap * 4);
+      copy('firstChild', oldCap * 4);
+      copy('nextSibling', oldCap * 4);
+      if (this._dirtyCount > 0) copy('dirtyList', Math.min(this._dirtyCount, oldCap) * 4);
       copy('alive', oldCap);
       copy('visFlag', oldCap);
       copy('trs', oldCap * 40);
@@ -212,18 +226,66 @@ export class RattleSoaScene {
     if (this.isDisposed || !this.handle) throw new Error('RattleSoaScene is disposed');
     return this._w;
   }
+  get lastUpdatedNodes() {
+    return this._lastUpdatedNodes ?? 0;
+  }
+  _attachChild(child, parent) {
+    if (parent < 0) return;
+    const buf = this._w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
+    const firstChild = new Int32Array(buf, base + off.firstChild, this._cap);
+    const nextSibling = new Int32Array(buf, base + off.nextSibling, this._cap);
+    nextSibling[child] = firstChild[parent];
+    firstChild[parent] = child;
+  }
+  _detachChild(child) {
+    const buf = this._w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
+    const parents = new Int32Array(buf, base + off.parents, this._cap);
+    const parent = parents[child];
+    const nextSibling = new Int32Array(buf, base + off.nextSibling, this._cap);
+    if (parent >= 0 && parent < this._cap) {
+      const firstChild = new Int32Array(buf, base + off.firstChild, this._cap);
+      let cur = firstChild[parent], prev = -1;
+      for (let steps = 0; cur >= 0 && steps < this._cap; steps++) {
+        if (cur === child) {
+          if (prev < 0) firstChild[parent] = nextSibling[child];
+          else nextSibling[prev] = nextSibling[child];
+          break;
+        }
+        prev = cur;
+        cur = nextSibling[cur];
+      }
+    }
+    parents[child] = -1;
+    nextSibling[child] = -1;
+  }
+  _markDirty(idx) {
+    this._transformsDirty = true;
+    this._qbvhBuilt = false;
+    if (this._fullRebuildNeeded) return;
+    if (this._dirtyCount < this._cap) {
+      new Uint32Array(this._w.memory.buffer, this._slab.ptr + this._slab.off.dirtyList, this._cap)[this._dirtyCount++] = idx >>> 0;
+    } else {
+      this._fullRebuildNeeded = true;
+    }
+  }
   _invalidateTransforms() {
     this._transformsDirty = true;
+    this._fullRebuildNeeded = true;
+    this._dirtyCount = 0;
     this._qbvhBuilt = false;
   }
   spawn({ parent = -1, meshId = 0, materialId = 0, radius = 1 } = {}) {
     const w = this._live();
     if (this._isBlood) {
-      this._invalidateTransforms();
-      const id = this._freeList.length ? this._freeList.pop() : this._count++;
+      const reused = this._freeList.length > 0;
+      const id = reused ? this._freeList.pop() : this._count++;
       if (id >= this._cap) this._allocBloodSlab(this._cap * 2);
       const buf = w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
-      new Int32Array(buf, base + off.parents, this._cap)[id] = parent < 0 ? -1 : parent | 0;
+      const p = parent < 0 ? -1 : parent | 0;
+      new Int32Array(buf, base + off.parents, this._cap)[id] = p;
+      new Int32Array(buf, base + off.firstChild, this._cap)[id] = -1;
+      new Int32Array(buf, base + off.nextSibling, this._cap)[id] = -1;
+      if (p >= 0 && p < this._count && p !== id) this._attachChild(id, p);
       new Uint8Array(buf, base + off.alive, this._cap)[id] = 1;
       new Uint8Array(buf, base + off.visFlag, this._cap)[id] = 1;
       const trs = new Float32Array(buf, base + off.trs, this._cap * 10);
@@ -237,6 +299,8 @@ export class RattleSoaScene {
       const col = new Float32Array(buf, base + off.colors, this._cap * 4);
       const c = id * 4;
       col[c] = 1; col[c + 1] = 1; col[c + 2] = 1; col[c + 3] = 1;
+      if (reused && this._count === this._boxCount) this._markDirty(id);
+      else this._invalidateTransforms();
       return id;
     }
     const p = parent < 0 ? NO_PARENT : parent >>> 0;
@@ -249,20 +313,34 @@ export class RattleSoaScene {
     if (this._isBlood) {
       const idx = index >>> 0;
       if (idx >= this._count) return false;
-      const alive = new Uint8Array(w.memory.buffer, this._slab.ptr + this._slab.off.alive, this._cap);
-      if (!alive[idx]) return false;
-      this._invalidateTransforms();
-      alive[idx] = 0;
-      // Invalidate immediately, even before the next updateAndCull, and detach
-      // children before another entity can reuse this slot.
       const { ptr, off } = this._slab, buf = w.memory.buffer;
+      const alive = new Uint8Array(buf, ptr + off.alive, this._cap);
+      if (!alive[idx]) return false;
+      alive[idx] = 0;
+      this._detachChild(idx);
+      const firstChild = new Int32Array(buf, ptr + off.firstChild, this._cap);
+      const nextSibling = new Int32Array(buf, ptr + off.nextSibling, this._cap);
+      const parents = new Int32Array(buf, ptr + off.parents, this._cap);
+      // Detach direct children before another entity can reuse this slot.
+      let ch = firstChild[idx];
+      firstChild[idx] = -1;
+      for (let steps = 0; ch >= 0 && steps < this._cap; steps++) {
+        const nxt = nextSibling[ch];
+        parents[ch] = -1;
+        nextSibling[ch] = -1;
+        this._markDirty(ch);
+        ch = nxt;
+      }
       if (idx < this._boxCount) {
         const boxes = new Float32Array(buf, ptr + off.boxesSoa, this._boxCount * 6);
-        boxes[idx] = Infinity;
-        boxes[3 * this._boxCount + idx] = -Infinity;
+        boxes[idx] = 1e30;
+        boxes[this._boxCount + idx] = 1e30;
+        boxes[2 * this._boxCount + idx] = 1e30;
+        boxes[3 * this._boxCount + idx] = -1e30;
+        boxes[4 * this._boxCount + idx] = -1e30;
+        boxes[5 * this._boxCount + idx] = -1e30;
       }
-      const parents = new Int32Array(buf, ptr + off.parents, this._count);
-      for (let i = 0; i < parents.length; i++) if (parents[i] === idx) parents[i] = -1;
+      this._markDirty(idx);
       this._freeList.push(idx);
       return true;
     }
@@ -281,8 +359,11 @@ export class RattleSoaScene {
       for (let p = next, depth = 0; p >= 0; p = parents[p]) {
         if (!alive[p] || p === idx || ++depth > this._count) return false;
       }
-      this._invalidateTransforms();
+      if (parents[idx] === next) return true;
+      this._detachChild(idx);
       parents[idx] = next;
+      if (next >= 0) this._attachChild(idx, next);
+      this._markDirty(idx);
       return true;
     }
     const p = parent < 0 ? NO_PARENT : parent >>> 0;
@@ -296,12 +377,12 @@ export class RattleSoaScene {
       if (idx >= this._count || !new Uint8Array(buf, base + off.alive, this._cap)[idx]) {
         throw new Error(`Invalid SoA transform update for entity ${index}`);
       }
-      this._invalidateTransforms();
       const trs = new Float32Array(buf, base + off.trs, this._cap * 10);
       const t = idx * 10;
       trs[t] = px; trs[t + 1] = py; trs[t + 2] = pz;
       trs[t + 3] = qx; trs[t + 4] = qy; trs[t + 5] = qz; trs[t + 6] = qw;
       trs[t + 7] = sx; trs[t + 8] = sy; trs[t + 9] = sz;
+      this._markDirty(idx);
       return this;
     }
     const ok = w.rattle_soa_set_transform(
@@ -320,7 +401,6 @@ export class RattleSoaScene {
       if (idx >= this._count || !new Uint8Array(buf, base + off.alive, this._cap)[idx]) {
         throw new Error(`Invalid SoA metadata update for entity ${index}`);
       }
-      this._invalidateTransforms();
       new Uint8Array(buf, base + off.visFlag, this._cap)[idx] = visible ? 1 : 0;
       new Uint32Array(buf, base + off.meshIds, this._cap)[idx] = meshId >>> 0;
       new Uint32Array(buf, base + off.matIds, this._cap)[idx] = materialId >>> 0;
@@ -328,6 +408,7 @@ export class RattleSoaScene {
       const col = new Float32Array(buf, base + off.colors, this._cap * 4);
       const c = idx * 4;
       col[c] = r; col[c + 1] = g; col[c + 2] = b; col[c + 3] = a;
+      this._markDirty(idx);
       return this;
     }
     const ok = w.rattle_soa_set_meta(
@@ -361,7 +442,6 @@ export class RattleSoaScene {
   applyDeltas(deltas, count) {
     const w = this._live();
     if (this._isBlood) {
-      this._invalidateTransforms();
       const buf = w.memory.buffer, base = this._slab.ptr, off = this._slab.off;
       const alive = new Uint8Array(buf, base + off.alive, this._cap);
       const vis = new Uint8Array(buf, base + off.visFlag, this._cap);
@@ -388,6 +468,7 @@ export class RattleSoaScene {
             trs[t + 6] = dv.getFloat32(b + 28, true);
           }
           if (flags & 2) vis[idx] = (flags & 4) ? 1 : 0;
+          this._markDirty(idx);
           changed++;
         }
         return changed;
@@ -403,6 +484,7 @@ export class RattleSoaScene {
           trs[t + 3] = d.qx ?? 0; trs[t + 4] = d.qy ?? 0; trs[t + 5] = d.qz ?? 0; trs[t + 6] = d.qw ?? 1;
         }
         if (d.visible !== undefined) vis[idx] = d.visible ? 1 : 0;
+        this._markDirty(idx);
         changed++;
       }
       return changed;
@@ -437,6 +519,47 @@ export class RattleSoaScene {
     if (changed < 0) throw new Error('Invalid SoA delta payload');
     return changed;
   }
+  updateDirtyTransforms() {
+    const w = this._live();
+    if (!this._isBlood || typeof w.blood_transform_graph_update_dirty !== 'function') {
+      return 0;
+    }
+    const n = this._count;
+    if (n === 0 || (!this._transformsDirty && !this._fullRebuildNeeded)) {
+      this._lastUpdatedNodes = 0;
+      return 0;
+    }
+    const base = this._slab.ptr, off = this._slab.off, cap = this._cap;
+    let dc = this._dirtyCount;
+    if (this._fullRebuildNeeded || this._boxCount !== n) {
+      const list = new Uint32Array(w.memory.buffer, base + off.dirtyList, cap);
+      for (let i = 0; i < n; i++) list[i] = i;
+      dc = n;
+    }
+    const updated = w.blood_transform_graph_update_dirty(
+      base + off.parents, cap,
+      base + off.firstChild, cap,
+      base + off.nextSibling, cap,
+      base + off.alive, cap,
+      base + off.trs, cap * 10,
+      base + off.radii, cap,
+      n,
+      base + off.dirtyList, cap, dc,
+      base + off.dirtyFlags, cap,
+      base + off.dfsStack, cap,
+      base + off.outVis, cap,
+      base + off.worldMats, cap * 16,
+      base + off.boxesSoa, cap * 7,
+    );
+    if (updated < 0) throw new Error('SoA sparse transform update failed');
+    this._transformsDirty = false;
+    this._fullRebuildNeeded = false;
+    this._dirtyCount = 0;
+    this._boxCount = n;
+    this._qbvhBuilt = false;
+    this._lastUpdatedNodes = updated;
+    return updated;
+  }
   updateAndCull(frustumOrPlanes, numMaterials = 0) {
     const w = this._live();
     const ptr = this._planes.ensure(96);
@@ -454,7 +577,11 @@ export class RattleSoaScene {
         }
       }
       const base = this._slab.ptr, off = this._slab.off, cap = this._cap;
-      const cached = !this._transformsDirty && typeof w.blood_soa_cull_cached === 'function';
+      const cached = !this._transformsDirty && !this._fullRebuildNeeded && this._boxCount === n &&
+        typeof w.blood_soa_cull_cached === 'function';
+      const sparse = !cached && !this._fullRebuildNeeded && this._boxCount === n &&
+        this._dirtyCount > 0 && this._dirtyCount * 4 <= n &&
+        typeof w.blood_soa_update_dirty_and_cull === 'function';
       const visible = cached ? w.blood_soa_cull_cached(
         base + off.alive, cap, base + off.visFlag, cap,
         base + off.meshIds, cap, base + off.colors, cap * 4,
@@ -462,6 +589,28 @@ export class RattleSoaScene {
         base + off.worldMats, cap * 16, base + off.boxesSoa, cap * 7,
         base + off.outVis, cap, base + off.outInst, cap * 20,
         base + off.outCmds, Math.max(16, mc) * 5, base + off.outCounts, 4
+      ) : sparse ? w.blood_soa_update_dirty_and_cull(
+        base + off.parents, cap,
+        base + off.firstChild, cap,
+        base + off.nextSibling, cap,
+        base + off.alive, cap,
+        base + off.visFlag, cap,
+        base + off.trs, cap * 10,
+        base + off.radii, cap,
+        base + off.meshIds, cap,
+        base + off.matIds, cap,
+        base + off.colors, cap * 4,
+        n,
+        base + off.dirtyList, cap, this._dirtyCount,
+        base + off.dirtyFlags, cap,
+        base + off.dfsStack, cap,
+        ptr, 24, mPtr, mLen, mc,
+        base + off.worldMats, cap * 16,
+        base + off.boxesSoa, cap * 7,
+        base + off.outVis, cap,
+        base + off.outInst, cap * 20,
+        base + off.outCmds, Math.max(16, mc) * 5,
+        base + off.outCounts, 4
       ) : w.blood_soa_update_and_cull(
         base + off.parents, cap,
         base + off.alive, cap,
@@ -480,13 +629,16 @@ export class RattleSoaScene {
         base + off.outCounts, 4
       );
       if (visible < 0) throw new Error('SoA update and cull failed');
-      const counts = new Uint32Array(w.memory.buffer, base + off.outCounts, 2);
+      const counts = new Uint32Array(w.memory.buffer, base + off.outCounts, 4);
       if (!cached) this._qbvhBuilt = false;
       this._transformsDirty = false;
+      this._fullRebuildNeeded = false;
+      this._dirtyCount = 0;
       this._boxCount = n;
       this._visLen = visible;
       this._instLen = counts[0];
       this._cmdLen = counts[1];
+      this._lastUpdatedNodes = cached ? 0 : (sparse ? counts[3] : n);
       return visible;
     }
     const visible = w.rattle_soa_update_and_cull(this.handle, ptr, numMaterials >>> 0);

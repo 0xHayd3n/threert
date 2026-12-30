@@ -1008,3 +1008,179 @@ test "native budgets: animation pose, morph and cofactor skin" (seed: u64) {
     assert budget_cofactor(b.view_of(), joints.view_of(), weights.view_of(), mats.view_of(), mut p.view_of_mut(),
         mut n.view_of_mut()) == 1u32 && p[0u64] == 1.0f32
 }
+
+@tag("tape")
+test "property: vfx lifted decal lies on a tilted plane after removing its bias" (seed: u64, mut random: std.Tape) {
+    let dx = random.uint_span(0u64, 16u64).to_f32() * 0.125f32 - 1.0f32
+    let dz = random.uint_span(0u64, 16u64).to_f32() * 0.125f32 - 1.0f32
+    let h = [0.0f32; 20].to_vec()
+    for i in 0u64..20u64 { h[i] = dx * (i % 5u64).to_f32() + dz * (i / 5u64).to_f32() }
+    let yaw = random.uint_span(0u64, 32u64).to_f32() * 0.25f32
+    let age = random.uint_span(0u64, 7u64).to_f32()
+    let d: Vec<f32> = [0.0f32, 5.0f32, 0.0f32, -dx, 1.0f32, -dz, 1.25f32, yaw, age,
+        8.0f32, 1.0f32, 0.5f32, 0.25f32, 1.0f32]
+    let bias = random.uint_span(1u64, 32u64).to_f32() / 64.0f32
+    let v = [99.0f32; 109].to_vec(); let idx = [99u32; 25].to_vec(); let counts = [99u32; 2].to_vec()
+    assert blood_decal_build_terrain_mesh(d.view_of(), 1u32, h.view_of(), 5u32, 4u32, -2.0f32, -1.5f32,
+        1.0f32, bias, 0.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    let ny = 1.0f32 / std.f32.sqrt(1.0f32 + dx * dx + dz * dz)
+    for i in 0u64..9u64 {
+        let at = 12u64 * i
+        let x = v[at] - bias * v[at + 3u64] + 2.0f32
+        let z = v[at + 2u64] - bias * v[at + 5u64] + 1.5f32
+        assert std.f32.abs(v[at + 1u64] - bias * ny - dx * x - dz * z) < 2e-6f32
+        assert std.f32.abs(v[at + 3u64] + dx * ny) < 1e-6f32 && std.f32.abs(v[at + 4u64] - ny) < 1e-6f32
+        assert std.f32.abs(v[at + 5u64] + dz * ny) < 1e-6f32 && v[at + 11u64] == 1.0f32 - age / 8.0f32
+    }
+    for i in 0u64..24u64 { assert idx[i] < 9u32 }
+    assert counts[0u64] == 9u32 && counts[1u64] == 24u32 && v[108u64] == 99.0f32 && idx[24u64] == 99u32
+    let cut = random.uint_span(0u64, 107u64)
+    assert blood_decal_build_terrain_mesh(d.view_of(), 1u32, h.view_of(), 5u32, 4u32, -2.0f32, -1.5f32,
+        1.0f32, bias, 0.0f32, mut v.slice_mut(0u64, cut), mut idx.view_of_mut(), mut counts.view_of_mut()) == 0u32
+    assert counts[0u64] == 0u32 && counts[1u64] == 0u32
+}
+
+@tag("tape")
+test "property: vfx ribbon wraps only live samples and preserves width, age and UVs" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(2u64, 12u64); let head = random.uint_span(0u64, 11u64)
+    let points = [std.f32.NAN; 108].to_vec()
+    for i in 0u64..n {
+        let at = ((head + i) % 12u64) * 9u64
+        points[at] = i.to_f32(); points[at + 1u64] = 0.0f32; points[at + 2u64] = 0.0f32
+        points[at + 3u64] = random.uint_span(0u64, 10u64).to_f32()
+        points[at + 4u64] = random.uint_span(0u64, 32u64).to_f32() * 0.125f32
+        for k in 5u64..9u64 { points[at + k] = 0.5f32 }
+    }
+    let taper = random.uint_span(0u64, 24u64).to_f32() * 0.25f32 - 1.0f32
+    let fade = if random.bool() { 1u32 } else { 0u32 }
+    let scroll = random.uint_span(0u64, 32u64).to_f32() * 0.125f32 - 2.0f32
+    let v = [99.0f32; 289].to_vec(); let idx = [99u32; 67].to_vec(); let counts = [99u32; 2].to_vec()
+    assert blood_ribbon3d_build_mesh(points.view_of(), head.to_u32(), n.to_u32(), 8.0f32, taper, scroll, fade,
+        0.0f32, 0.0f32, 8.0f32, mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    for i in 0u64..n {
+        let at = ((head + i) % 12u64) * 9u64; let vi = 24u64 * i
+        let age = std.f32.min(1.0f32, points[at + 3u64] / 8.0f32)
+        let half = points[at + 4u64] * 0.5f32 * (1.0f32 + (std.f32.clamp(taper, 0.0f32, 4.0f32) - 1.0f32) * age)
+        assert v[vi] == i.to_f32() && v[vi + 1u64] == -half && v[vi + 13u64] == half
+        assert v[vi + 5u64] == 1.0f32 && v[vi + 6u64] == i.to_f32() / (n - 1u64).to_f32() + scroll
+        assert v[vi + 11u64] == (if fade != 0u32 { 0.5f32 * (1.0f32 - age) } else { 0.5f32 })
+    }
+    let ic = (n - 1u64) * 6u64
+    assert v[24u64 * n] == 99.0f32 && idx[ic] == 99u32 && counts[1u64] == ic.to_u32()
+    assert blood_ribbon3d_build_mesh(points.view_of(), head.to_u32(), n.to_u32(), 8.0f32, taper, scroll, fade,
+        0.0f32, 0.0f32, 8.0f32, mut v.view_of_mut(), mut idx.slice_mut(0u64, ic - 1u64), mut counts.view_of_mut()) == 0u32
+    assert counts[0u64] == 0u32 && counts[1u64] == 0u32
+}
+
+@tag("tape")
+test "property: vfx sparse forests match full world, bounds, culling and indirect batches bitwise" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(1u64, 16u64); let count = n.to_u32()
+    let parents = [-1i32; 16].to_vec(); let child = parents.clone(); let next = parents.clone()
+    let alive = [1u8; 16].to_vec(); let visible = alive.clone(); let trs = [0.0f32; 160].to_vec()
+    let radii = [1.0f32; 16].to_vec(); let colors = [1.0f32; 64].to_vec(); let ids = [0u32; 16].to_vec()
+    for i in 0u64..n {
+        if i > 0u64 && random.bool() {
+            let p = random.uint_span(0u64, i - 1u64)
+            parents[i] = p.to_i32(); next[i] = child[p]; child[p] = i.to_i32()
+        }
+        for k in 0u64..10u64 { trs[i * 10u64 + k] = random.uint_span(0u64, 16u64).to_f32() * 0.125f32 - 1.0f32 }
+        ids[i] = random.uint_span(0u64, 3u64).to_u32(); colors[i * 4u64] = i.to_f32()
+        visible[i] = random.uint_span(0u64, 1u64).to_u8()
+    }
+    let meshes: Vec<u32> = [3u32, 0u32, 0u32, 12u32, 3u32, 1u32, 6u32, 15u32, 2u32]
+    let planes = [0.0f32; 24].to_vec(); planes[0u64] = 1.0f32; planes[3u64] = -0.25f32
+    let world = [0.0f32; 256].to_vec(); let boxes = [0.0f32; 112].to_vec(); let vis = [0u32; 16].to_vec()
+    let inst = [0.0f32; 320].to_vec(); let cmds = [0u32; 15].to_vec(); let counts = [99u32; 4].to_vec()
+    assert soa_update_and_cull_impl(parents.view_of(), alive.view_of(), visible.view_of(), trs.view_of(), radii.view_of(),
+        ids.view_of(), ids.view_of(), colors.view_of(), count, planes.view_of(), meshes.view_of(), 3u32,
+        mut world.view_of_mut(), mut boxes.view_of_mut(), mut vis.view_of_mut(), mut inst.view_of_mut(),
+        mut cmds.view_of_mut(), mut counts.view_of_mut()) >= 0i32
+    let dirty = [0u32; 16].to_vec(); let changes = random.uint_span(0u64, 16u64)
+    let flags = [0u8; 16].to_vec(); let affected = flags.clone(); let stack = [0u32; 16].to_vec()
+    for k in 0u64..changes {
+        let i = random.uint_span(0u64, n)
+        dirty[k] = i.to_u32()
+        if i < n {
+            affected[i] = 1u8; trs[i * 10u64] = random.uint_span(0u64, 100u64).to_f32() / 7.0f32
+            radii[i] = random.uint_span(1u64, 100u64).to_f32() / 30.0f32
+            if random.bool() { alive[i] = 0u8 }
+        }
+    }
+    // Independent topological oracle: generated parents always precede children.
+    let expected = 0u32
+    for i in 0u64..n {
+        let p = parents[i]
+        if p >= 0i32 && affected[p.to_u64()] != 0u8 { affected[i] = 1u8 }
+        expected = expected + affected[i].to_u32()
+    }
+    let reference = world.clone(); let bounds = boxes.clone(); let ordered = vis.clone()
+    let packed = inst.clone(); let commands = cmds.clone(); let totals = counts.clone()
+    let full = soa_update_and_cull_impl(parents.view_of(), alive.view_of(), visible.view_of(), trs.view_of(), radii.view_of(),
+        ids.view_of(), ids.view_of(), colors.view_of(), count, planes.view_of(), meshes.view_of(), 3u32,
+        mut reference.view_of_mut(), mut bounds.view_of_mut(), mut ordered.view_of_mut(), mut packed.view_of_mut(),
+        mut commands.view_of_mut(), mut totals.view_of_mut())
+    let sparse = blood_soa_update_dirty_and_cull(parents.view_of(), child.view_of(), next.view_of(), alive.view_of(),
+        visible.view_of(), trs.view_of(), radii.view_of(), ids.view_of(), ids.view_of(), colors.view_of(), count,
+        dirty.view_of(), changes.to_u32(), mut flags.view_of_mut(), mut stack.view_of_mut(), planes.view_of(), meshes.view_of(),
+        3u32, mut world.view_of_mut(), mut boxes.view_of_mut(), mut vis.view_of_mut(), mut inst.view_of_mut(),
+        mut cmds.view_of_mut(), mut counts.view_of_mut())
+    assert sparse == full && full >= 0i32 && counts[3u64] == expected
+    for i in 0u64..3u64 { assert counts[i] == totals[i] }
+    for i in 0u64..n { assert flags[i] == 0u8 }
+    for i in 0u64..16u64 * n { assert std.f32.to_bits(world[i]) == std.f32.to_bits(reference[i]) }
+    for i in 0u64..7u64 * n { assert std.f32.to_bits(boxes[i]) == std.f32.to_bits(bounds[i]) }
+    for i in 0u64..full.to_u64() { assert vis[i] == ordered[i] }
+    for i in 0u64..20u64 * totals[0u64].to_u64() { assert std.f32.to_bits(inst[i]) == std.f32.to_bits(packed[i]) }
+    for i in 0u64..5u64 * totals[1u64].to_u64() { assert cmds[i] == commands[i] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_decal(d: [f32], heights: [f32], mut v: [f32], mut idx: [u32], mut counts: [u32]) -> u32 {
+    decal_build_terrain_mesh_impl(d, 1u32, heights, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, 0.01f32, 0.5f32,
+        mut v, mut idx, mut counts)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ribbon(points: [f32], mut v: [f32], mut idx: [u32], mut counts: [u32]) -> u32 {
+    ribbon3d_build_mesh_impl(points, 1u32, 2u32, 1.0f32, 0.0f32, 0.25f32, 1u32, av(0.0f32, 0.0f32, 3.0f32),
+        mut v, mut idx, mut counts)
+}
+
+test "native budgets: vfx terrain decal and camera ribbon" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let d = [1.0f32; 14].to_vec(); d[8u64] = 0.0f32; d[7u64] = random.uint_span(0u64, 16u64).to_f32()
+    let h = [0.0f32; 4].to_vec(); let points = [1.0f32; 18].to_vec(); points[9u64] = 0.0f32; points[12u64] = 0.0f32
+    let v = [0.0f32; 108].to_vec(); let idx = [0u32; 24].to_vec(); let counts = [0u32; 2].to_vec()
+    assert budget_decal(d.view_of(), h.view_of(), mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    assert counts[0u64] == 9u32 && v[49u64] == 0.01f32
+    assert budget_ribbon(points.view_of(), mut v.view_of_mut(), mut idx.view_of_mut(), mut counts.view_of_mut()) == 1u32
+    assert counts[1u64] == 6u32 && v[6u64] == 0.25f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_dirty_graph(parents: [i32], child: [i32], next: [i32], alive: [u8], trs: [f32], radii: [f32],
+    dirty: [u32], mut flags: [u8], mut stack: [u32], mut visited: [u32], mut world: [f32], mut boxes: [f32]) -> i32 {
+    let updated = transform_graph_update_dirty_impl(parents, child, next, alive, trs, radii, 2u32, dirty, 2u32,
+        mut flags, mut stack, mut visited, mut world, mut boxes)
+    if updated != 2i32 { return -1i32 }
+    let ids = [0u32; 2]; let colors = [1.0f32; 8]; let planes = [0.0f32; 24]; let meshes = [3u32, 0u32, 0u32]
+    let inst = [0.0f32; 40]; let cmds = [0u32; 5]; let counts = [0u32; 4]
+    let visible = soa_update_dirty_and_cull_impl(parents, child, next, alive, alive, trs, radii,
+        ids[0u64..2u64], ids[0u64..2u64], colors[0u64..8u64], 2u32, dirty, 1u32, mut flags, mut stack,
+        planes[0u64..24u64], meshes[0u64..3u64], 1u32, mut world, mut boxes, mut visited,
+        mut inst[0u64..40u64], mut cmds[0u64..5u64], mut counts[0u64..4u64])
+    if counts[3u64] == 1u32 && cmds[1u64] == 2u32 { visible } else { -1i32 }
+}
+
+test "native budgets: vfx sparse dirty graph" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let parents: Vec<i32> = [-1i32, 0i32]; let child: Vec<i32> = [1i32, -1i32]; let next = [-1i32; 2].to_vec()
+    let alive = [1u8; 2].to_vec(); let trs = [0.0f32; 20].to_vec(); let radii = [1.0f32; 2].to_vec()
+    trs[0u64] = random.uint_span(1u64, 16u64).to_f32(); trs[7u64] = 2.0f32; trs[10u64] = 0.5f32
+    let dirty: Vec<u32> = [1u32, 0u32]; let flags = [0u8; 2].to_vec(); let stack = [0u32; 2].to_vec()
+    let visited = [99u32; 2].to_vec(); let world = [0.0f32; 32].to_vec(); let boxes = [0.0f32; 14].to_vec()
+    assert budget_dirty_graph(parents.view_of(), child.view_of(), next.view_of(), alive.view_of(), trs.view_of(),
+        radii.view_of(), dirty.view_of(), mut flags.view_of_mut(), mut stack.view_of_mut(), mut visited.view_of_mut(),
+        mut world.view_of_mut(), mut boxes.view_of_mut()) == 2i32
+    assert visited[0u64] == 0u32 && world[28u64] == trs[0u64] + 1.0f32 && flags[1u64] == 0u8
+}

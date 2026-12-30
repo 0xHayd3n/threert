@@ -1,0 +1,397 @@
+// Adapted from Fletch v0.1.0-beta.18 (decal.blood, terrain.blood, trails3d.blood,
+// scene.blood), MIT, Copyright (c) 2026 Jonathan Peris. See NOTICE.
+namespace threert_blood_poc;
+
+// Both builders use the same 12-float vertex ABI. Colors stay in float space.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn vfx_vertex(mut dst: [f32], at: u64, pos: AnimVec, normal: AnimVec, u: f32, v: f32,
+    r: f32, g: f32, b: f32, a: f32)
+    requires dst.len >= 12u64 && at <= dst.len - 12u64
+{
+    dst[at] = pos.x.to_f32(); dst[at + 1u64] = pos.y.to_f32(); dst[at + 2u64] = pos.z.to_f32()
+    dst[at + 3u64] = normal.x.to_f32(); dst[at + 4u64] = normal.y.to_f32(); dst[at + 5u64] = normal.z.to_f32()
+    dst[at + 6u64] = u; dst[at + 7u64] = v
+    dst[at + 8u64] = r; dst[at + 9u64] = g; dst[at + 10u64] = b; dst[at + 11u64] = a
+}
+
+// Central differences in the interior, one-sided at the terrain edges. k is
+// the row-major vertex offset; do not wrap across rows at the X boundaries.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn decal_vertex_normal(h: [f32], k: u64, x: u64, cols: u64, end: u64, cell: f64) -> AnimVec
+    requires cols >= 2u64 && cols <= end && end <= h.len && k < end && x < cols
+{
+    let left = x > 0u64 && k > 0u64
+    let right = x + 1u64 < cols && k + 1u64 < end
+    let down = k >= cols; let up = k < end - cols
+    let l = if left { h[k - 1u64] } else { h[k] }
+    let r = if right { h[k + 1u64] } else { h[k] }
+    let d = if down { h[k - cols] } else { h[k] }
+    let u = if up { h[k + cols] } else { h[k] }
+    let dx = (l.to_f64() - r.to_f64()) / (if left && right { 2.0 * cell } else { cell })
+    let dz = (d.to_f64() - u.to_f64()) / (if down && up { 2.0 * cell } else { cell })
+    av_scale(AnimVec { x: dx, y: 1.0, z: dz }, 1.0 / std.f64.sqrt(dx * dx + 1.0 + dz * dz))
+}
+
+// Heights and unit grid normals are bilinearly interpolated in the same cell.
+// Clamp the cell, not just its address: the far edge must retain fraction 1.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn decal_sample(h: [f32], cols: u64, rows: u64, gx: f64, gz: f64, cell: f64) -> (f64, AnimVec)
+    requires cols >= 2u64 && rows >= 2u64 && cols <= 0xFFFF_FFFFu64 && rows <= 0xFFFF_FFFFu64
+        && h.len >= cols * rows
+{
+    let x = std.f64.clamp(gx, 0.0, (cols - 1u64).to_f64())
+    let z = std.f64.clamp(gz, 0.0, (rows - 1u64).to_f64())
+    let ix = if x >= (cols - 1u64).to_f64() { cols - 2u64 } else { x.to_u64() }
+    let iz = if z >= (rows - 1u64).to_f64() { rows - 2u64 } else { z.to_u64() }
+    let fx = x - ix.to_f64(); let fz = z - iz.to_f64()
+    let a = iz * cols + ix; let d = a + cols; let end = rows * cols
+    assert h.len() >= 2u64 && a <= h.len() - 2u64 && d <= h.len() - 2u64
+    let top = h[a].to_f64() * (1.0 - fx) + h[a + 1u64].to_f64() * fx
+    let bot = h[d].to_f64() * (1.0 - fx) + h[d + 1u64].to_f64() * fx
+    let na = decal_vertex_normal(h, a, ix, cols, end, cell)
+    let nb = decal_vertex_normal(h, a + 1u64, ix + 1u64, cols, end, cell)
+    let nd = decal_vertex_normal(h, d, ix, cols, end, cell)
+    let ne = decal_vertex_normal(h, d + 1u64, ix + 1u64, cols, end, cell)
+    let nt = av_add_scaled(na, av_sub(nb, na), fx)
+    let ns = av_add_scaled(nd, av_sub(ne, nd), fx)
+    let blended = av_add_scaled(nt, av_sub(ns, nt), fz)
+    (top * (1.0 - fz) + bot * fz, av_unit(blended, blended))
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn decal_build_terrain_mesh_impl(decals: [f32], count: u32, heights: [f32], cols: u32, rows: u32,
+    origin_x: f32, origin_z: f32, cell_size: f32, y_bias: f32, max_slope_cos: f32,
+    mut out_verts: [f32], mut out_indices: [u32], mut out_counts: [u32]) -> u32 {
+    if out_counts.len() < 2u64 { return 0u32 }
+    out_counts[0u64] = 0u32; out_counts[1u64] = 0u32
+    let n = count.to_u64(); let w = cols.to_u64(); let h = rows.to_u64()
+    if w < 2u64 || h < 2u64 || heights.len() < w * h || !std.f32.is_finite(cell_size) || cell_size <= 0.0f32
+        || !std.f32.is_finite(origin_x) || !std.f32.is_finite(origin_z) || !std.f32.is_finite(max_slope_cos)
+        || n > 0xFFFF_FFFFu64 / 24u64 || decals.len() < n * 14u64
+        || out_verts.len() < n * 108u64 || out_indices.len() < n * 24u64 { return 0u32 }
+    let base = if std.f32.is_finite(y_bias) && y_bias > 0.0f32 { std.f32.clamp(y_bias, 0.002f32, 0.5f32) } else { 0.025f32 }
+    let step = if n > 1u64 { std.f32.min(0.0005f32, 0.048f32 / (n - 1u64).to_f32()) } else { 0.0f32 }
+    let ox = origin_x.to_f64(); let oz = origin_z.to_f64(); let cell = cell_size.to_f64()
+    let max_x = ox + (w - 1u64).to_f64() * cell; let max_z = oz + (h - 1u64).to_f64() * cell
+    let up = av(0.0f32, 1.0f32, 0.0f32)
+    let emitted = 0u64
+    for di in 0u64..n {
+        let at = di * 14u64
+        let pos = anim_load3(decals, at); let normal = anim_load3(decals, at + 3u64)
+        let size = decals[at + 6u64]; let angle = decals[at + 7u64]
+        let age = decals[at + 8u64]; let life = decals[at + 9u64]
+        let r = decals[at + 10u64]; let g = decals[at + 11u64]; let b = decals[at + 12u64]
+        if !av_fits(pos) || !std.f32.is_finite(size) || size <= 1e-4f32 || !std.f32.is_finite(life) || life <= 1e-4f32
+            || !std.f32.is_finite(r) || !std.f32.is_finite(g) || !std.f32.is_finite(b) { continue }
+        let t = if std.f32.is_finite(age) && age > 0.0f32 { age } else { 0.0f32 }
+        let fade = 1.0f32 - std.f32.clamp(t / std.f32.clamp(life, 0.001f32, 3600.0f32), 0.0f32, 1.0f32)
+        let alpha = decals[at + 13u64] * fade
+        if !std.f32.is_finite(alpha) || alpha <= 0.0f32 { continue }
+        let half = std.f32.clamp(size, 0.001f32, 64.0f32).to_f64() * 0.5
+        if pos.x < ox - half || pos.x > max_x + half || pos.z < oz - half || pos.z > max_z + half { continue }
+        // Slope rule: compare ONLY the clamped center's smooth normal.y (rounded
+        // to f32); equality passes. A clipped patch writes no vertices or indices.
+        if max_slope_cos > 0.0f32 {
+            let (_, center) = decal_sample(heights, w, h, (pos.x - ox) / cell, (pos.z - oz) / cell, cell)
+            if center.y.to_f32() < max_slope_cos { continue }
+        }
+        let yaw = if std.f32.is_finite(angle) { angle } else { 0.0f32 }
+        let dn = if av_fits(normal) && av_dot(normal, normal) > 1e-6 { av_unit(normal, up) } else { up }
+        let raw = av(std.f32.cos(yaw), 0.0f32, -std.f32.sin(yaw))
+        let right = av_add_scaled(raw, dn, -av_dot(raw, dn))
+        if av_dot(right, right) <= 1e-5 {
+            let axis = if std.f64.abs(dn.x) > 0.9 { av(0.0f32, 0.0f32, 1.0f32) } else { av(1.0f32, 0.0f32, 0.0f32) }
+            right = av_add_scaled(axis, dn, -av_dot(axis, dn))
+        }
+        right = av_unit(right, av(1.0f32, 0.0f32, 0.0f32))
+        let forward = av_unit(av_cross(right, dn), av(0.0f32, 0.0f32, 1.0f32))
+        let lift = (base + std.f32.min(0.048f32, di.to_f32() * step)).to_f64()
+        assert emitted < n
+        for rz in 0u64..3u64 {
+            let vz = (rz.to_f64() - 1.0) * half
+            for rx in 0u64..3u64 {
+                let vx = (rx.to_f64() - 1.0) * half
+                let x = std.f64.clamp(pos.x + (right.x * vx + forward.x * vz), ox, max_x)
+                let z = std.f64.clamp(pos.z + (right.z * vx + forward.z * vz), oz, max_z)
+                let (height, sn) = decal_sample(heights, w, h, (x - ox) / cell, (z - oz) / cell, cell)
+                let vp = av_add_scaled(AnimVec { x, y: height, z }, sn, lift)
+                if !av_fits(vp) || !av_fits(sn) { return 0u32 }
+                let vi = emitted * 108u64 + (rz * 3u64 + rx) * 12u64
+                vfx_vertex(mut out_verts, vi, vp, sn, rx.to_f32() * 0.5f32, rz.to_f32() * 0.5f32, r, g, b, alpha)
+            }
+        }
+        for row in 0u64..2u64 {
+            for col in 0u64..2u64 {
+                let a = (emitted * 9u64 + row * 3u64 + col).to_u32()
+                let ii = emitted * 24u64 + (row * 2u64 + col) * 6u64
+                let c = if dn.y < 0.0 { a + 1u32 } else { a + 3u32 }
+                let d = if dn.y < 0.0 { a + 3u32 } else { a + 1u32 }
+                out_indices[ii] = a; out_indices[ii + 1u64] = c; out_indices[ii + 2u64] = d
+                out_indices[ii + 3u64] = d; out_indices[ii + 4u64] = c; out_indices[ii + 5u64] = a + 4u32
+            }
+        }
+        emitted = emitted + 1u64
+    }
+    out_counts[0u64] = (emitted * 9u64).to_u32(); out_counts[1u64] = (emitted * 24u64).to_u32()
+    emitted.to_u32()
+}
+
+@export("blood_decal_build_terrain_mesh")
+pub fn blood_decal_build_terrain_mesh(decals: [f32], count: u32, heights: [f32], cols: u32, rows: u32,
+    origin_x: f32, origin_z: f32, cell_size: f32, y_bias: f32, max_slope_cos: f32,
+    mut out_verts: [f32], mut out_indices: [u32], mut out_counts: [u32]) -> u32 {
+    decal_build_terrain_mesh_impl(decals, count, heights, cols, rows, origin_x, origin_z, cell_size, y_bias,
+        max_slope_cos, mut out_verts, mut out_indices, mut out_counts)
+}
+
+// Read the next sample before differencing, so even opposite f32 extrema
+// remain representable. Endpoints use a one-sided tangent.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn ribbon_side_and_normal_f64(points: [f32], next: u64, prev: AnimVec, cur: AnimVec,
+    eye: AnimVec, last_side: AnimVec, first: bool) -> (AnimVec, AnimVec)
+    requires points.len >= 3u64 && next <= points.len - 3u64
+{
+    let p = av(points[next], points[next + 1u64], points[next + 2u64])
+    let tangent = av_sub(p, prev)
+    if av_dot(tangent, tangent) <= 1e-12 { tangent = av_sub(cur, prev) }
+    let t = av(0.0f32, 0.0f32, 1.0f32); let up = av(0.0f32, 1.0f32, 0.0f32)
+    let side = last_side
+    if av_dot(tangent, tangent) > 1e-12 {
+        t = av_unit(tangent, t)
+        let cross = av(0.0f32, 0.0f32, 0.0f32)
+        if av_dot(eye, eye) > 1e-12 { cross = av_cross(t, av_unit(eye, up)) }
+        // Test before normalizing: near the line of sight the cross sign is noise.
+        if av_dot(cross, cross) <= 1e-8 {
+            cross = av_add_scaled(last_side, t, -av_dot(last_side, t))
+            if av_dot(cross, cross) <= 1e-12 {
+                cross = av_cross(t, up)
+                if av_dot(cross, cross) <= 1e-12 { cross = av_cross(t, av(1.0f32, 0.0f32, 0.0f32)) }
+            }
+        }
+        side = av_unit(cross, last_side)
+        if !first && av_dot(side, last_side) < 0.0 { side = av_scale(side, -1.0) }
+    }
+    let normal = av_cross(side, t)
+    normal = if av_dot(normal, normal) > 1e-12 { av_unit(normal, up) } else { up }
+    if av_dot(eye, eye) > 1e-12 && av_dot(normal, eye) < 0.0 { normal = av_scale(normal, -1.0) }
+    (side, normal)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ribbon3d_build_mesh_impl(points: [f32], head: u32, count: u32, lifetime: f32, end_width_scale: f32,
+    uv_scroll: f32, fade_alpha: u32, camera: AnimVec, mut out_verts: [f32], mut out_indices: [u32],
+    mut out_counts: [u32]) -> u32 {
+    if out_counts.len() < 2u64 { return 0u32 }
+    out_counts[0u64] = 0u32; out_counts[1u64] = 0u32
+    let cap = points.len() / 9u64; let start = head.to_u64(); let n = count.to_u64()
+    if n < 2u64 || n > cap || n > 1024u64 || start >= cap || !std.f32.is_finite(lifetime) || lifetime <= 1e-4f32
+        || !av_fits(camera) || out_verts.len() < n * 24u64 || out_indices.len() < (n - 1u64) * 6u64 { return 0u32 }
+    let end = cap * 9u64
+    // Validate just the active span, including colors, before emitting geometry.
+    for i in 0u64..n {
+        let raw = start + i
+        let at = (if raw >= cap { raw - cap } else { raw }) * 9u64
+        if at + 8u64 >= points.len() || points[at + 4u64] < 0.0f32 { return 0u32 }
+        for k in 0u64..9u64 { if !std.f32.is_finite(points[at + k]) { return 0u32 } }
+    }
+    let scale = if std.f32.is_finite(end_width_scale) { std.f32.clamp(end_width_scale, 0.0f32, 4.0f32).to_f64() } else { 0.0 }
+    let scroll = if std.f32.is_finite(uv_scroll) { uv_scroll } else { 0.0f32 }
+    let at = start * 9u64
+    let last_side = av(1.0f32, 0.0f32, 0.0f32); let prev = av(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u64..n {
+        assert points.len() >= 9u64 && at <= points.len() - 9u64
+        let open = if at + 9u64 == end { 0u64 } else { at + 9u64 }
+        let next = if i + 1u64 == n { at } else { open }
+        let cur = anim_load3(points, at); let eye = av_sub(camera, cur)
+        if i == 0u64 { prev = cur }
+        assert next + 2u64 < points.len()
+        let (side, normal) = ribbon_side_and_normal_f64(points, next, prev, cur, eye, last_side, i == 0u64)
+        let age = std.f32.clamp(points[at + 3u64] / lifetime, 0.0f32, 1.0f32)
+        let half = std.f64.max(0.0, points[at + 4u64].to_f64() * 0.5 * (1.0 + (scale - 1.0) * age.to_f64()))
+        let p0 = av_add_scaled(cur, side, half); let p1 = av_add_scaled(cur, side, -half)
+        if !av_fits(p0) || !av_fits(p1) { return 0u32 }
+        let u = i.to_f32() / (n - 1u64).to_f32() + scroll
+        let r = points[at + 5u64]; let g = points[at + 6u64]; let b = points[at + 7u64]
+        let a = points[at + 8u64] * (if fade_alpha != 0u32 { 1.0f32 - age } else { 1.0f32 })
+        vfx_vertex(mut out_verts, i * 24u64, p0, normal, u, 1.0f32, r, g, b, a)
+        vfx_vertex(mut out_verts, i * 24u64 + 12u64, p1, normal, u, 0.0f32, r, g, b, a)
+        if i > 0u64 {
+            let base = ((i - 1u64) * 2u64).to_u32(); let ii = (i - 1u64) * 6u64
+            // Keep the side continuous across a view-axis crossing. Reverse the
+            // winding rather than swapping the strip's two vertex streams.
+            let across = av_add_scaled(last_side, side, 1.0)
+            let flip = av_dot(av_cross(across, av_sub(cur, prev)), eye) < 0.0
+            out_indices[ii] = base
+            out_indices[ii + 1u64] = if flip { base + 3u32 } else { base + 2u32 }
+            out_indices[ii + 2u64] = if flip { base + 2u32 } else { base + 3u32 }
+            out_indices[ii + 3u64] = base
+            out_indices[ii + 4u64] = if flip { base + 1u32 } else { base + 3u32 }
+            out_indices[ii + 5u64] = if flip { base + 3u32 } else { base + 1u32 }
+        }
+        last_side = side; prev = cur; at = open
+    }
+    out_counts[0u64] = (n * 2u64).to_u32(); out_counts[1u64] = ((n - 1u64) * 6u64).to_u32()
+    1u32
+}
+
+@export("blood_ribbon3d_build_mesh")
+pub fn blood_ribbon3d_build_mesh(points: [f32], head: u32, count: u32, lifetime: f32, end_width_scale: f32,
+    uv_scroll: f32, fade_alpha: u32, cam_x: f32, cam_y: f32, cam_z: f32, mut out_verts: [f32],
+    mut out_indices: [u32], mut out_counts: [u32]) -> u32 {
+    ribbon3d_build_mesh_impl(points, head, count, lifetime, end_width_scale, uv_scroll, fade_alpha,
+        av(cam_x, cam_y, cam_z), mut out_verts, mut out_indices, mut out_counts)
+}
+
+// Same compose and parent multiply as soa_update_and_cull_impl, using the
+// existing single-record kernels. Keep all arithmetic in f32, including the
+// scale and radius computation (a rounded extent is not the cached radius).
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn dirty_write_node(i: u64, n: u64, parent: i32, alive: [u8], trs: [f32], radii: [f32],
+    mut world: [f32], mut boxes: [f32])
+    requires n <= 0x7FFF_FFFFu64 && i < n && alive.len >= n && trs.len >= 10u64 * n && radii.len >= n
+        && world.len >= 16u64 * n && boxes.len >= 7u64 * n
+{
+    let y0 = n; let z0 = 2u64 * n; let x1 = 3u64 * n; let y1 = 4u64 * n; let z1 = 5u64 * n; let radius = 6u64 * n
+    let last = boxes.len() - n
+    assert y0 <= last && z0 <= last && x1 <= last && y1 <= last && z1 <= last && radius <= last
+    if alive[i] == 0u8 {
+        // ru_cull_pack uses finite inverted bounds, leaving the matrix and
+        // radius untouched for dead slots. Children of a dead parent are roots.
+        boxes[i] = 1e30f32; boxes[y0 + i] = 1e30f32; boxes[z0 + i] = 1e30f32
+        boxes[x1 + i] = -1e30f32; boxes[y1 + i] = -1e30f32; boxes[z1 + i] = -1e30f32
+        return
+    }
+    let ti = i * 10u64; let mo = i * 16u64
+    let local = [0.0f32; 16]
+    let _ = trs_to_mat4_batch_impl(trs[ti..ti + 10u64], 1u32, mut local[0u64..16u64])
+    if parent >= 0i32 && parent.to_u64() < n && alive[parent.to_u64()] != 0u8 {
+        let result = [0.0f32; 16]
+        ru_mul_mat4(world, parent.to_u64() * 16u64, local[0u64..16u64], 0u64, mut result[0u64..16u64], 0u64)
+        for k in 0u64..16u64 { world[mo + k] = result[k] }
+    } else {
+        for k in 0u64..16u64 { world[mo + k] = local[k] }
+    }
+    let x = world[mo + 12u64]; let y = world[mo + 13u64]; let z = world[mo + 14u64]
+    let sx2 = world[mo] * world[mo] + world[mo + 1u64] * world[mo + 1u64] + world[mo + 2u64] * world[mo + 2u64]
+    let sy2 = world[mo + 4u64] * world[mo + 4u64] + world[mo + 5u64] * world[mo + 5u64] + world[mo + 6u64] * world[mo + 6u64]
+    let sz2 = world[mo + 8u64] * world[mo + 8u64] + world[mo + 9u64] * world[mo + 9u64] + world[mo + 10u64] * world[mo + 10u64]
+    let wr = radii[i] * std.f32.sqrt(std.f32.max(sx2, std.f32.max(sy2, sz2)))
+    boxes[i] = x - wr; boxes[y0 + i] = y - wr; boxes[z0 + i] = z - wr
+    boxes[x1 + i] = x + wr; boxes[y1 + i] = y + wr; boxes[z1 + i] = z + wr
+    boxes[radius + i] = wr
+}
+
+// Caller owns zero-initialized flags plus stack/visited scratch of n entries.
+// The cache must have been built with the same count (the stride of all seven
+// columns). No pass over clean nodes, including when the dirty list is empty.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn transform_graph_update_dirty_impl(parents: [i32], first_child: [i32], next_sibling: [i32],
+    alive: [u8], trs: [f32], radii: [f32], count: u32, dirty_indices: [u32], dirty_count: u32,
+    mut dirty_flags: [u8], mut stack: [u32], mut visited: [u32], mut world_mats: [f32], mut boxes_soa: [f32]) -> i32 {
+    let n = count.to_u64(); let changes = dirty_count.to_u64()
+    if n > 0x7FFF_FFFFu64 || parents.len() < n || first_child.len() < n || next_sibling.len() < n
+        || alive.len() < n || trs.len() < n * 10u64 || radii.len() < n || dirty_indices.len() < changes
+        || dirty_flags.len() < n || stack.len() < n || visited.len() < n || world_mats.len() < n * 16u64
+        || boxes_soa.len() < n * 7u64 { return -1i32 }
+    let pending = 0u64; let vis_n = 0u64
+    for k in 0u64..changes {
+        let idx = dirty_indices[k].to_u64()
+        if idx < n && dirty_flags[idx] != 1u8 { dirty_flags[idx] = 1u8; pending = pending + 1u64 }
+    }
+    for k in 0u64..changes {
+        let idx = dirty_indices[k].to_u64()
+        if idx >= n || dirty_flags[idx] != 1u8 { continue }
+        // A dirty ancestor owns the whole subtree, even when listed later.
+        let p = parents[idx]; let steps = 0u64; let covered = false
+        while p >= 0i32 && p.to_u64() < n && steps < n {
+            let a = p.to_u64()
+            if dirty_flags[a] == 1u8 { covered = true; break }
+            p = parents[a]; steps = steps + 1u64
+        }
+        if covered || steps >= n { continue }
+        let sp = 1u64
+        stack[0u64] = idx.to_u32()
+        while sp > 0u64 {
+            sp = sp - 1u64
+            assert sp < stack.len()
+            let u = stack[sp].to_u64()
+            if u >= n || dirty_flags[u] == 2u8 { continue }
+            if dirty_flags[u] == 1u8 { pending = pending - 1u64 }
+            dirty_flags[u] = 2u8
+            assert vis_n < visited.len()
+            visited[vis_n] = u.to_u32(); vis_n = vis_n + 1u64
+            dirty_write_node(u, n, parents[u], alive, trs, radii, mut world_mats, mut boxes_soa)
+            let child = first_child[u]; let siblings = 0u64
+            while child >= 0i32 && child.to_u64() < n && siblings < n {
+                let c = child.to_u64()
+                if dirty_flags[c] != 2u8 && sp < n { stack[sp] = c.to_u32(); sp = sp + 1u64 }
+                child = next_sibling[c]; siblings = siblings + 1u64
+            }
+        }
+    }
+    assert vis_n <= visited.len()
+    for k in 0u64..vis_n {
+        let u = visited[k].to_u64()
+        if u < n { dirty_flags[u] = 0u8 }
+    }
+    // A parent cycle or inconsistent adjacency may have no traversable root.
+    // Clear those marks too, without touching the rest of the flag array.
+    if pending != 0u64 {
+        for k in 0u64..changes {
+            let u = dirty_indices[k].to_u64()
+            if u < n { dirty_flags[u] = 0u8 }
+        }
+    }
+    vis_n.to_i32()
+}
+
+@export("blood_transform_graph_update_dirty")
+pub fn blood_transform_graph_update_dirty(parents: [i32], first_child: [i32], next_sibling: [i32],
+    alive: [u8], trs: [f32], radii: [f32], count: u32, dirty_indices: [u32], dirty_count: u32,
+    mut dirty_flags: [u8], mut stack: [u32], mut visited: [u32], mut world_mats: [f32], mut boxes_soa: [f32]) -> i32 {
+    transform_graph_update_dirty_impl(parents, first_child, next_sibling, alive, trs, radii, count,
+        dirty_indices, dirty_count, mut dirty_flags, mut stack, mut visited, mut world_mats, mut boxes_soa)
+}
+
+// The existing culler returns visibility and writes [instance_count, command_count].
+// Preserve slots 0..2 exactly (slot 2 is reserved); only slot 3 is new.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn soa_update_dirty_and_cull_impl(parents: [i32], first_child: [i32], next_sibling: [i32], alive: [u8],
+    vis_flag: [u8], trs: [f32], radii: [f32], mesh_ids: [u32], mat_ids: [u32], colors: [f32], count: u32,
+    dirty_indices: [u32], dirty_count: u32, mut dirty_flags: [u8], mut stack: [u32], planes: [f32], meshes: [u32],
+    mesh_count: u32, mut world_mats: [f32], mut boxes_soa: [f32], mut out_vis: [u32], mut out_inst: [f32],
+    mut out_cmds: [u32], mut out_counts: [u32]) -> i32 {
+    let n = count.to_u64(); let mc = mesh_count.to_u64()
+    if vis_flag.len() < n || mesh_ids.len() < n || mat_ids.len() < n || colors.len() < n * 4u64
+        || planes.len() < 24u64 || meshes.len() < mc * 3u64 || out_cmds.len() < mc * 5u64
+        || out_inst.len() < n * 20u64 || out_counts.len() < 4u64 { return -1i32 }
+    let updated = transform_graph_update_dirty_impl(parents, first_child, next_sibling, alive, trs, radii,
+        count, dirty_indices, dirty_count, mut dirty_flags, mut stack, mut out_vis, mut world_mats, mut boxes_soa)
+    if updated < 0i32 || out_counts.len() < 4u64 { return -1i32 }
+    out_counts[3u64] = updated.to_u32()
+    // Same cached path as blood_soa_cull_cached; exports are ABI roots, not
+    // callable from another Blood kernel. The update already checked the cache.
+    ru_cull_pack(alive, vis_flag, radii, mesh_ids, colors, n, planes, meshes, mc, world_mats,
+        mut boxes_soa, true, mut out_vis, mut out_inst, mut out_cmds, mut out_counts)
+}
+
+@export("blood_soa_update_dirty_and_cull")
+pub fn blood_soa_update_dirty_and_cull(parents: [i32], first_child: [i32], next_sibling: [i32], alive: [u8],
+    vis_flag: [u8], trs: [f32], radii: [f32], mesh_ids: [u32], mat_ids: [u32], colors: [f32], count: u32,
+    dirty_indices: [u32], dirty_count: u32, mut dirty_flags: [u8], mut stack: [u32], planes: [f32], meshes: [u32],
+    mesh_count: u32, mut world_mats: [f32], mut boxes_soa: [f32], mut out_vis: [u32], mut out_inst: [f32],
+    mut out_cmds: [u32], mut out_counts: [u32]) -> i32 {
+    soa_update_dirty_and_cull_impl(parents, first_child, next_sibling, alive, vis_flag, trs, radii, mesh_ids,
+        mat_ids, colors, count, dirty_indices, dirty_count, mut dirty_flags, mut stack, planes, meshes, mesh_count,
+        mut world_mats, mut boxes_soa, mut out_vis, mut out_inst, mut out_cmds, mut out_counts)
+}

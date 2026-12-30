@@ -36,7 +36,10 @@ import {
   AimIK, AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK,
   blendMorphTargets, blendSkeletonPoses, skinMeshCofactor,
 } from 'three-rattle/animgraph';
-import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'three-rattle/vfx';
+import {
+  ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule,
+  TerrainDecalPool, buildTerrainDecalsMesh, RibbonTrail3D, buildRibbon3DMesh,
+} from 'three-rattle/vfx';
 import { SoftBodyLattice, XpbdSolver } from 'three-rattle/softbody';
 import {
   BodyKind, ClothPinMode, CollisionWorld2D, CollisionWorld3D, DofLock, HitKind,
@@ -584,12 +587,25 @@ export function engineModules(engine: T.EngineExports, bytes: Uint8Array, camera
   const vfx = new VfxGraph({ emitter: new SphereEmitter({ speed: [1, 2] }), modules: [new GravityModule()] })
     .add(new DragModule(.1)).add(new ColorOverLifeModule());
   const particles: T.ParticleSystem = new ParticleSystem({ graph: vfx, capacity: 64 }).burst(4).step(.1);
+  const hf = { heights: new Float32Array(16), cols: 4, rows: 4, originX: 0, originZ: 0, cellSize: 1 };
+  const decalPool = new TerrainDecalPool(16);
+  decalPool.spawnOnHeightfield(hf, 1, 1, { size: 1, lifetime: 2 });
+  const decalMesh = decalPool.buildMesh(hf);
+  const decalBuilt = buildTerrainDecalsMesh([{ position: [1, 0, 1], size: 1, lifetime: 1 }], hf);
+  const trail = new RibbonTrail3D({ capacity: 16, lifetime: 1 });
+  trail.pushPoint([0, 0, 0], { width: 0.4 });
+  trail.pushPoint([1, 0, 0], { width: 0.4 });
+  const ribbonMesh = trail.buildMesh([0, 2, 5]);
+  const ribbonBuilt = buildRibbon3DMesh([{ position: [0, 0, 0] }, { position: [1, 0, 0] }], [0, 2, 5]);
   const body = SoftBodyLattice.buildTetBox(2, 2, 2, .25, { iterations: 4, engine });
   const solver: XpbdSolver = body.pin(body.index(0, 1, 0)).step(.01).syncGeometry();
   const soa = new T.RattleSoaScene({ capacity: 4, engine });
   const unitId = soa.spawn({ meshId: 0, materialId: 0, radius: 1 });
   soa.setMeshes([{ indexCount: 3 }]).setTransform(unitId, 0, 0, -5).setMeta(unitId, { visible: true, radius: 1 });
   soa.applyDeltas([{ index: unitId, px: 0, py: 0, pz: -4, hasRot: false }]);
+  const dirtyUpdated: number = soa.updateDirtyTransforms();
+  const lastUpd: number = soa.lastUpdatedNodes;
+  void decalMesh; void decalBuilt; void ribbonMesh; void ribbonBuilt; void dirtyUpdated; void lastUpd;
   const frustum = new Frustum().setFromProjectionMatrix(
     new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.depthClip);
   const soaVis: number = soa.updateAndCull(frustum, 1);

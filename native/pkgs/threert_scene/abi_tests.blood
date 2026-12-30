@@ -13,3 +13,18 @@ test "abi: instance and light storage layouts match rhi_api.h and wgpu_shim.h" {
     assert abi.Hlsl.hlsl_decl(Option<PointLightGpu>.None).contains("float pos_radius[4];")
     assert abi.Wgsl.wgsl_decl(Option<PointLightGpu>.None).contains("pos_radius: array<f32, 4>")
 }
+
+test "abi: VfxVertex3D matches 48-byte GPU layout" {
+    assert std.mem.size_of<VfxVertex3D>() == 48 && std.mem.align_of<VfxVertex3D>() == 4
+    let c = abi.C.c_decl(Option<VfxVertex3D>.None)
+    assert c.contains("offsetof(VfxVertex3D, pos) == 0,")
+    assert c.contains("offsetof(VfxVertex3D, normal) == 12,")
+    assert c.contains("offsetof(VfxVertex3D, uv) == 24,")
+    assert c.contains("offsetof(VfxVertex3D, color) == 32,")
+    let hlsl = abi.Hlsl.hlsl_decl(Option<VfxVertex3D>.None)
+    assert hlsl.contains("float pos[3];") && hlsl.contains("float normal[3];")
+    assert hlsl.contains("float uv[2];") && hlsl.contains("float color[4];")
+    let wgsl = abi.Wgsl.wgsl_decl(Option<VfxVertex3D>.None)
+    assert wgsl.contains("pos: array<f32, 3>") && wgsl.contains("normal: array<f32, 3>")
+    assert wgsl.contains("uv: array<f32, 2>") && wgsl.contains("color: array<f32, 4>")
+}

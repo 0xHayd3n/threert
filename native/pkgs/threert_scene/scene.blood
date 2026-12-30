@@ -11,6 +11,11 @@ pub const MAX_MESH_SLOTS_DYNAMIC: u64 = MAX_MESH_SLOTS
 pub const MAX_TEXTURE_SLOTS: u32 = 256u32
 pub const MAX_LIGHT_SLOTS: u32 = 128u32
 
+@inline
+priv fn finite_vec3(v: threert_math.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
 /// 96-byte GPU-aligned per-instance transform & PBR material override matching `wgpu_shim.c` WGSL.
 @repr(C, nopad) @derive(Copy, abi.C, abi.Hlsl, abi.Wgsl)
 pub struct InstanceGpu {
@@ -154,6 +159,8 @@ pub fn DynamicDrawSummary.ensure_slots(mut d: DynamicDrawSummary, slots: u64) {
 }
 
 /// Cache-friendly Structure-of-Arrays scene graph with hierarchical transforms and frustum culling.
+/// Use add_node and set_transform to maintain the sparse hierarchy and edit queue.
+/// Pre-populated column literals without matching scratch retain the dense sweep.
 pub struct SoaScene {
     pub count: u64 = 0u64
     pub parent: Vec<i32>
@@ -190,6 +197,15 @@ pub struct SoaScene {
     pub entity_id: Vec<u64>
     pub packed: Vec<InstanceGpu>
     pub packed_entity_ids: Vec<u64>
+    // Public defaults keep existing column literals valid. Treat as scratch:
+    // add_node extends these with the other columns; updates only index them.
+    pub first_child: Vec<i32> = []
+    pub next_sibling: Vec<i32> = []
+    pub dirty_list: Vec<u32> = []
+    pub dfs_stack: Vec<u32> = []
+    pub visited_list: Vec<u32> = []
+    pub dirty_count: u64 = 0u64
+    pub dirty_any: bool = false
 }
 
 pub fn SoaScene.with_capacity(cap: u64) -> SoaScene {
@@ -229,6 +245,11 @@ pub fn SoaScene.with_capacity(cap: u64) -> SoaScene {
         entity_id: Vec.with_capacity<u64>(cap)
         packed: Vec.with_capacity<InstanceGpu>(cap)
         packed_entity_ids: Vec.with_capacity<u64>(cap)
+        first_child: Vec.with_capacity<i32>(cap)
+        next_sibling: Vec.with_capacity<i32>(cap)
+        dirty_list: Vec.with_capacity<u32>(cap)
+        dfs_stack: Vec.with_capacity<u32>(cap)
+        visited_list: Vec.with_capacity<u32>(cap)
     }
 }
 
@@ -253,6 +274,10 @@ pub fn SoaScene.clear(mut s: SoaScene) {
     s.entity_id.clear()
     s.packed.clear()
     s.packed_entity_ids.clear()
+    s.first_child.clear(); s.next_sibling.clear()
+    s.dirty_list.clear(); s.dfs_stack.clear(); s.visited_list.clear()
+    s.dirty_count = 0u64
+    s.dirty_any = false
 }
 
 /// Appends an entity node in topological parent order (`parent_id == -1` for root) and returns its node ID.
@@ -274,6 +299,25 @@ pub fn SoaScene.add_node(
     assert count < 0xFFFF_FFFF_FFFF_FFFFu64
     let id = count.to_u32()
     s.count = count + 1u64
+    if s.dirty_list.len() == count {
+        let pi = parent_id.to_u64()
+        let sibling = -1i32
+        if parent_id >= 0i32 && pi < count {
+            assert pi < s.first_child.len()
+            sibling = s.first_child[pi]
+            s.first_child[pi] = id.to_i32()
+        }
+        s.first_child.push(-1i32)
+        s.next_sibling.push(sibling)
+        s.dfs_stack.push(0u32)
+        s.visited_list.push(0u32)
+        s.dirty_list.push(0u32)
+        let tail = s.dirty_count
+        assert tail < s.dirty_list.len() && tail <= count
+        s.dirty_list[tail] = id
+        s.dirty_count = tail + 1u64
+        s.dirty_any = true
+    }
     s.parent.push(parent_id)
     s.dirty.push(1u8)
     s.visible.push(1u8)
@@ -327,6 +371,13 @@ pub fn SoaScene.set_transform(mut s: SoaScene, id: u32, pos: threert_math.Vec3, 
     s.px[i] = pos.x; s.py[i] = pos.y; s.pz[i] = pos.z
     s.qx[i] = rot.x; s.qy[i] = rot.y; s.qz[i] = rot.z; s.qw[i] = rot.w
     s.sx[i] = scale.x; s.sy[i] = scale.y; s.sz[i] = scale.z
+    if s.dirty[i] == 0u8 && s.dirty_list.len() == s.count {
+        let tail = s.dirty_count
+        assert tail < s.dirty_list.len()
+        s.dirty_list[tail] = id
+        s.dirty_count = tail + 1u64
+        s.dirty_any = true
+    }
     s.dirty[i] = 1u8
 }
 
@@ -398,11 +449,70 @@ pub fn SoaScene.world_position(s: SoaScene, id: u32) -> threert_math.Vec3 {
     threert_math.Vec3 { x: s.wx[i], y: s.wy[i], z: s.wz[i] }
 }
 
+// Reverse DFS postorder is parent-first even if an edited descendant was queued
+// before its ancestor. State 2 doubles as the visited bit and the stack exit marker.
+// Each node has only one parent, so a subtree can be on the stack only once.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn soa_dirty_postorder(seeds: [u32], count: u64, first: [i32], next: [i32],
+    mut dirty: [u8], mut stack: [u32], mut visited: [u32]) -> u64 {
+    let n = dirty.len()
+    assert count <= seeds.len() && n <= first.len() && n <= next.len()
+    assert n <= stack.len() && n <= visited.len()
+    let done = 0u64
+    for k in 0u64..count {
+        let seed = seeds[k].to_u64()
+        assert seed < n
+        if dirty[seed] == 2u8 { continue }
+        assert stack.len() > 0u64
+        stack[0] = seed.to_u32()
+        let sp = 1u64
+        while sp > 0u64 {
+            let top = sp - 1u64
+            assert top < n
+            let i = stack[top].to_u64()
+            assert i < n
+            if dirty[i] == 2u8 {
+                assert done < n
+                visited[done] = i.to_u32()
+                done = done + 1u64
+                sp = top
+            } else {
+                dirty[i] = 2u8
+                let link = first[i]
+                while link != -1i32 {
+                    let child = link.to_u32().to_u64()
+                    assert child < n
+                    if dirty[child] != 2u8 {
+                        assert sp < n
+                        stack[sp] = child.to_u32()
+                        sp = sp + 1u64
+                    }
+                    link = next[child]
+                }
+            }
+        }
+    }
+    done
+}
+
 /// Propagates dirty local TRS transforms through the parent hierarchy in SIMD4 with zero heap allocations.
 /// Returns the number of world matrices recomputed this frame.
 @overflow(wrap) @budget(max_heap_allocs: 0)
 pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
     let n = s.count
+    let tracked = s.dirty_list.len() == n
+    if tracked && !s.dirty_any { return 0u32 }
+    let count = s.dirty_count
+    s.dirty_any = false
+    s.dirty_count = 0u64
+    // Dense edits favor the original linear sweep. Sparse edits visit only
+    // the union of changed subtrees, including when those subtrees overlap.
+    let sparse = tracked && count <= n / 4u64
+    let scan = if sparse {
+        soa_dirty_postorder(s.dirty_list.view_of(), count, s.first_child.view_of(), s.next_sibling.view_of(),
+            mut s.dirty.view_of_mut(), mut s.dfs_stack.view_of_mut(), mut s.visited_list.view_of_mut())
+    } else { n }
+    let order = s.visited_list.view_of()
     // Freeze column extents across the matrix calls; add_node extends these together.
     let parent = s.parent.view_of()
     let dirty = s.dirty.view_of_mut()
@@ -421,13 +531,19 @@ pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
     assert n <= 0x0FFF_FFFF_FFFF_FFFFu64
     assert n * 16u64 <= local.len()
     let updated: u32 = 0u32
-    let i: u64 = 0u64
-    while i < n {
+    let cursor = 0u64
+    while cursor < scan {
+        let i = if sparse {
+            assert scan <= order.len()
+            order[scan - 1u64 - cursor].to_u64()
+        } else { cursor }
+        assert i < n
         let p = parent[i]
         let pi = p.to_u64()
         let parent_dirty = if p >= 0i32 && pi < i { dirty[pi] != 0u8 } else { false }
         if dirty[i] != 0u8 || parent_dirty {
-            dirty[i] = 2u8 // mark updated this pass so children know parent changed
+            // Sparse descendants are already marked; dense ones inherit state 2.
+            dirty[i] = if sparse { 0u8 } else { 2u8 }
             let mb = i * 16u64
             let m = threert_math.Mat4.compose_trs(
                 threert_math.Vec3 { x: px[i], y: py[i], z: pz[i] },
@@ -472,13 +588,10 @@ pub fn SoaScene.update_world_matrices(mut s: SoaScene) -> u32 {
             rs[i] = if lr < 0.0f32 { lr } else { lr * max_s }
             updated = updated + 1u32
         }
-        i = i + 1u64
+        cursor = cursor + 1u64
     }
-    // Clear dirty flags after full topological sweep
-    let c: u64 = 0u64
-    while c < n {
-        dirty[c] = 0u8
-        c = c + 1u64
+    if !sparse {
+        for c in 0u64..n { dirty[c] = 0u8 }
     }
     updated
 }

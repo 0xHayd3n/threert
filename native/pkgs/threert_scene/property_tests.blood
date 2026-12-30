@@ -40,3 +40,226 @@ test "property: scene world positions and stable visible mesh buckets match a pa
     scene.prepare_frame_all_dynamic(mut buckets)
     assert buckets.updated_nodes == 0u32 && buckets.visible_count.to_u64() == run
 }
+
+priv fn vertex_pos(v: VfxVertex3D) -> threert_math.Vec3 {
+    threert_math.Vec3.new(v.pos[0], v.pos[1], v.pos[2])
+}
+
+priv fn check_vfx_vertex(v: VfxVertex3D) {
+    for x in v.pos { assert std.f32.is_finite(x) }
+    for x in v.normal { assert std.f32.is_finite(x) }
+    for x in v.uv { assert std.f32.is_finite(x) }
+    for x in v.color { assert std.f32.is_finite(x) }
+    let normal = threert_math.Vec3.new(v.normal[0], v.normal[1], v.normal[2])
+    assert std.f32.abs(normal.len_sq() - 1.0f32) < 1.0e-5f32
+}
+
+@tag("property")
+test "property: rotated decals conform to sloped planes with finite vertices, CCW faces and complete patches only" (seed: u64, mut random: std.Tape) {
+    let ax = random.int_span(-8, 8).to_f32() * 0.125f32
+    let az = random.int_span(-8, 8).to_f32() * 0.125f32
+    let h = [0.0f32; 49]
+    for i in 0u64..49u64 {
+        h[i] = ax * (i % 7u64).to_f32() + az * (i / 7u64).to_f32()
+    }
+    let normal = threert_math.Vec3.new(-ax, 1.0f32, -az).normalize()
+    let d = Decal3D {
+        pos: threert_math.Vec3.new(3.0f32, 0.0f32, 3.0f32), normal,
+        size: random.int_span(1, 12).to_f32() * 0.25f32, yaw: random.int_span(-31, 31).to_f32() * 0.1f32,
+        age: random.pick(10).to_f32(), lifetime: 10.0f32, color: [1.0f32; 4],
+    }
+    let zero = threert_math.Vec3.zero()
+    let v = [vfx_vertex(zero, zero, 0.0f32, 0.0f32, [0.0f32; 4]); 18]
+    let indices = [0u32; 48]
+    let (nv, ni) = decal_build_terrain_mesh_into([d, d], 2, h, 7, 7, 0.0f32, 0.0f32, 1.0f32,
+        0.01f32, 0.0f32, mut v, mut indices)
+    assert nv == 18u32 && ni == 48u32
+    for i in 0u64..18u64 {
+        check_vfx_vertex(v[i])
+        let lift = if i < 9u64 { 0.01f32 } else { 0.0105f32 }
+        let p = vertex_pos(v[i]).sub(normal.scale(lift))
+        assert std.f32.abs(p.y - (ax * p.x + az * p.z)) < 2.0e-6f32
+        assert v[i].color[3] == 1.0f32 - d.age / d.lifetime
+    }
+    for t in 0u64..16u64 {
+        let a = indices[t * 3u64].to_u64()
+        let b = indices[t * 3u64 + 1u64].to_u64()
+        let c = indices[t * 3u64 + 2u64].to_u64()
+        assert a < 18u64 && b < 18u64 && c < 18u64
+        let p = vertex_pos(v[a])
+        assert vertex_pos(v[b]).sub(p).cross(vertex_pos(v[c]).sub(p)).dot(normal) > 0.0f32
+    }
+    let vc = random.pick(19)
+    let ic = random.pick(49)
+    for i in 0u64..18u64 { v[i].color[3] = -1.0f32 }
+    for i in 0u64..48u64 { indices[i] = 99u32 }
+    let (sv, si) = decal_build_terrain_mesh_into([d, d], 10, h, 7, 7, 0.0f32, 0.0f32, 1.0f32,
+        0.01f32, 0.0f32, mut v[0u64..vc], mut indices[0u64..ic])
+    let fit = std.num.min(vc / 9u64, ic / 24u64)
+    assert sv.to_u64() == fit * 9u64 && si.to_u64() == fit * 24u64
+    for i in sv.to_u64()..18u64 { assert v[i].color[3] == -1.0f32 }
+    for i in si.to_u64()..48u64 { assert indices[i] == 99u32 }
+}
+
+@tag("property")
+test "property: wrapped ribbons remain finite for collinear cameras, monotone UVs and short buffers" (seed: u64, mut random: std.Tape) {
+    let zero = threert_math.Vec3.zero()
+    let n = 2u64 + random.pick(7)
+    let head = random.pick(8)
+    let scroll = random.int_span(-8, 8).to_f32() * 0.25f32
+    let camera = if random.bool() { threert_math.Vec3.new(random.pick(10).to_f32(), 0.0f32, 0.0f32) }
+                 else { threert_math.Vec3.new(1.0f32, 0.0f32, 3.0f32) }
+    let samples = [TrailSample3D { pos: zero, width: 1.0f32, age: 0.0f32, color: [1.0f32; 4] }; 8]
+    for i in 0u64..n {
+        let slot = (i + head) % 8u64
+        samples[slot].pos.x = i.to_f32()
+        samples[slot].width = random.int_span(1, 6).to_f32() * 0.25f32
+        samples[slot].age = (n - i).to_f32()
+    }
+    let v = [vfx_vertex(zero, zero, 0.0f32, 0.0f32, [0.0f32; 4]); 16]
+    let ids = [0u32; 42]
+    let (nv, ni) = ribbon3d_build_mesh_into(samples, head, n, 10.0f32, 0.25f32, scroll, true, camera, mut v, mut ids)
+    assert nv.to_u64() == n * 2u64 && ni.to_u64() == (n - 1u64) * 6u64
+    for i in 0u64..n {
+        let a = v[i * 2u64]
+        let b = v[i * 2u64 + 1u64]
+        check_vfx_vertex(a); check_vfx_vertex(b)
+        assert a.uv[0] == b.uv[0] && a.uv[1] == 1.0f32 && b.uv[1] == 0.0f32
+        if i > 0u64 { assert a.uv[0] > v[(i - 1u64) * 2u64].uv[0] }
+        assert a.pos[0] == i.to_f32() && b.pos[0] == i.to_f32()
+        let s = samples[(i + head) % 8u64]
+        let expected = s.width * (1.0f32 - 0.75f32 * (s.age / 10.0f32))
+        assert std.f32.abs(vertex_pos(a).distance(vertex_pos(b)) - expected) < 1.0e-6f32
+    }
+    for t in 0u64..(ni.to_u64() / 3u64) {
+        let a = ids[t * 3u64]
+        let b = ids[t * 3u64 + 1u64]
+        let c = ids[t * 3u64 + 2u64]
+        assert a < nv && b < nv && c < nv
+        let p = vertex_pos(v[a.to_u64()])
+        let face = vertex_pos(v[b.to_u64()]).sub(p).cross(vertex_pos(v[c.to_u64()]).sub(p))
+        assert face.dot(camera.sub(p)) >= 0.0f32
+    }
+    let short_v = random.bool()
+    let vc = if short_v { random.pick(nv.to_u64()) } else { nv.to_u64() }
+    let ic = if short_v { ni.to_u64() } else { random.pick(ni.to_u64()) }
+    v[0].uv[0] = 99.0f32
+    ids[0] = 99u32
+    let (sv, si) = ribbon3d_build_mesh_into(samples, head, n, 10.0f32, 0.25f32, scroll, true, camera,
+        mut v[0u64..vc], mut ids[0u64..ic])
+    assert sv == 0u32 && si == 0u32 && v[0].uv[0] == 99.0f32 && ids[0] == 99u32
+}
+
+priv fn random_trs(mut random: std.Tape) -> Transform3D {
+    let pos = threert_math.Vec3.new(random.int_span(-8, 8).to_f32(), random.int_span(-8, 8).to_f32(), random.int_span(-8, 8).to_f32())
+    let rot = threert_math.Quat.from_euler_yxz(random.int_span(-8, 8).to_f32() * 0.1f32, 0.35f32, -0.15f32)
+    let scale = threert_math.Vec3.new(random.int_span(1, 8).to_f32() * 0.25f32, 0.75f32, 1.25f32)
+    Transform3D.from_trs(pos, rot, scale)
+}
+
+// Independent full rebuild: climb each node's parent chain all the way to
+// the root, then multiply back down. No child links, caches or pruning.
+priv fn reference_world(i: u64, parents: [i32], local: [Transform3D], changed: [bool]) -> (threert_math.Mat4, bool) {
+    let path = [0u64; 16]
+    let depth = 0u64
+    let dirty = false
+    let cursor = i.to_i32()
+    while cursor >= 0i32 {
+        let slot = cursor.to_u64()
+        assert depth < 16u64
+        path[depth] = slot
+        dirty = dirty || changed[slot]
+        depth = depth + 1u64
+        cursor = parents[slot]
+    }
+    let world = threert_math.Mat4.identity()
+    let first = true
+    while depth > 0u64 {
+        depth = depth - 1u64
+        let tr = local[path[depth]]
+        let m = threert_math.Mat4.compose_trs(tr.pos, tr.rot, tr.scale)
+        world = if first { m } else { world.mul(m) }
+        first = false
+    }
+    (world, dirty)
+}
+
+priv fn bits_equal(a: f32, b: f32) -> bool { std.f32.to_bits(a) == std.f32.to_bits(b) }
+
+@tag("property")
+test "property: arbitrary dirty subsets and graph reparentings equal naive full world matrices bit for bit" (seed: u64, mut random: std.Tape) {
+    let graph = TransformGraph3D.with_capacity(16)
+    let scene = SoaScene.with_capacity(16)
+    let parents = [-1i32; 16]
+    let graph_parents = [-1i32; 16]
+    let local = [Transform3D.IDENTITY; 16]
+    let ids = [NodeId.NONE; 16]
+    for i in 0u64..16u64 {
+        let p = random.pick(i + 1u64).to_i32() - 1i32
+        let tr = random_trs(mut random)
+        local[i] = tr
+        parents[i] = p
+        graph_parents[i] = p
+        ids[i] = if p < 0i32 { graph.spawn(tr) } else { graph.spawn_child(ids[p.to_u64()], tr) }
+        let radius = if random.bool() { 1.5f32 } else { -1.0f32 }
+        let _ = scene.add_node(p, tr.pos, tr.rot, tr.scale, 0, radius, threert_math.Vec3.one(), 0.0f32, 0.0f32, 0.5f32)
+    }
+    assert graph.update_world_transforms() == 16u32 && scene.update_world_matrices() == 16u32
+    for frame in 0u64..4u64 {
+        let changed = [false; 16]
+        let graph_changed = [false; 16]
+        let edits = if frame == 0u64 { 1u64 + random.pick(4) } else { random.pick(17) }
+        for k in 0u64..edits {
+            let i = random.pick(16)
+            let tr = random_trs(mut random)
+            local[i] = tr
+            changed[i] = true
+            graph_changed[i] = true
+            scene.set_transform(i.to_u32(), tr.pos, tr.rot, tr.scale)
+            assert graph.set_local(ids[i], tr)
+        }
+        // SoaScene has immutable topological edges. The graph can also attach
+        // to later slots, reject cycles, or detach while updates are pending.
+        for k in 0u64..3u64 {
+            let i = random.pick(16)
+            let p = random.pick(17).to_i32() - 1i32
+            let cursor = p
+            while cursor >= 0i32 && cursor != i.to_i32() { cursor = graph_parents[cursor.to_u64()] }
+            let target = if p < 0i32 { NodeId.NONE } else { ids[p.to_u64()] }
+            let ok = graph.set_parent(ids[i], target)
+            assert ok == (cursor < 0i32)
+            if ok && graph_parents[i] != p {
+                graph_parents[i] = p
+                graph_changed[i] = true
+            }
+        }
+        let graph_count = graph.update_world_transforms()
+        let scene_count = scene.update_world_matrices()
+        let graph_expected = 0u32
+        let scene_expected = 0u32
+        for i in 0u64..16u64 {
+            let (gw, gd) = reference_world(i, graph_parents, local, graph_changed)
+            let (sw, sd) = reference_world(i, parents, local, changed)
+            if gd { graph_expected = graph_expected + 1u32 }
+            if sd { scene_expected = scene_expected + 1u32 }
+            let actual = graph.world_matrix(ids[i]) ?? threert_math.Mat4.identity()
+            let lm = threert_math.Mat4.compose_trs(local[i].pos, local[i].rot, local[i].scale)
+            for j in 0u64..16u64 {
+                assert bits_equal(actual.m[j], gw.m[j])
+                assert bits_equal(scene.world_mats[i * 16u64 + j], sw.m[j])
+                assert bits_equal(scene.local_mats[i * 16u64 + j], lm.m[j])
+            }
+            assert bits_equal(scene.wx[i], sw.m[12]) && bits_equal(scene.wy[i], sw.m[13]) && bits_equal(scene.wz[i], sw.m[14])
+            let max_sq = 0.0f32
+            for col in 0u64..3u64 {
+                let k = col * 4u64
+                max_sq = std.f32.max(max_sq, threert_math.Vec3.new(sw.m[k], sw.m[k + 1u64], sw.m[k + 2u64]).len_sq())
+            }
+            let r = scene.local_r[i]
+            let wr = if r < 0.0f32 { r } else { r * std.f32.sqrt(max_sq) }
+            assert bits_equal(scene.wr[i], wr)
+        }
+        assert graph_count == graph_expected && scene_count == scene_expected
+        assert graph.update_world_transforms() == 0u32 && scene.update_world_matrices() == 0u32
+    }
+}
