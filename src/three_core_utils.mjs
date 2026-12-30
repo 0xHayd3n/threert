@@ -113,7 +113,7 @@ function colorSpace(primaries, transfer) {
     }
   };
 }
-export const ColorManagement = {
+export const ColorManagement = /* @__PURE__ */ (() => ({
   enabled:true, _workingColorSpace:LinearSRGBColorSpace,
   spaces:{
     [NoColorSpace]:colorSpace(null,LinearTransfer),
@@ -135,7 +135,7 @@ export const ColorManagement = {
   getPrimaries(space = this.workingColorSpace) { return this.spaces[space].primaries; },
   getTransfer(space = this.workingColorSpace) { return this.spaces[space].transfer; },
   getLuminanceCoefficients(target,space = this.workingColorSpace) { return target.fromArray(this.spaces[space].luminanceCoefficients); }
-};
+}))();
 
 export const DataUtils = {
   toHalfFloat(value) {
@@ -188,6 +188,14 @@ export function mergeUniforms(blocks) { return Object.assign({},...blocks.map(cl
 export function cloneUniformsGroups(groups) { return groups.map(group => group.clone()); }
 export const UniformsUtils = {clone:cloneUniforms,merge:mergeUniforms,cloneUniforms,mergeUniforms,cloneUniformsGroups};
 
+// The GLSL chunks and uniform presets populate one another. Keep construction
+// local so a DataUtils/MathUtils import doesn't retain the whole shader library.
+const library = /* @__PURE__ */ buildShaderLibraries();
+export const UniformsLib = /* @__PURE__ */ library('UniformsLib');
+export const ShaderChunk = /* @__PURE__ */ library('ShaderChunk');
+export const ShaderLib = /* @__PURE__ */ library('ShaderLib');
+
+function buildShaderLibraries() {
 function block(values) { return Object.fromEntries(Object.entries(values).map(([key,value]) => [key,{value}])); }
 function maps(...names) {
   const values = {};
@@ -209,7 +217,7 @@ for (const type of ['directional','spot','point']) {
   lightData[type+'ShadowMap'] = {value:[]};
   if (type !== 'spot') lightData[type+'ShadowMatrix'] = {value:[]};
 }
-export const UniformsLib = {
+const UniformsLib = {
   common:block({diffuse:new Color(),opacity:1,...maps('map','alphaMap'),alphaTest:0}),
   fog:block({fogDensity:.00025,fogNear:1,fogFar:2000,fogColor:new Color()}), lights:lightData,
   points:block({diffuse:new Color(),opacity:1,size:1,scale:1,map:null,...maps('alphaMap'),alphaTest:0,uvTransform:new Matrix3()}),
@@ -223,7 +231,7 @@ export const UniformsLib = {
 };
 
 // Standalone GLSL for ShaderMaterial. Expand shared chunks here so consumers do not need an include preprocessor.
-export const ShaderChunk = {
+const ShaderChunk = {
   common:`const float PI = 3.141592653589793;\nfloat saturate(float x){return clamp(x,0.,1.);}`,
   begin_vertex:'vec3 transformed = position;',
   project_vertex:'vec4 mvPosition = modelViewMatrix * vec4(transformed,1.); gl_Position = projectionMatrix * mvPosition;',
@@ -268,7 +276,7 @@ void main(){
   ${sc.fog_fragment}
 }`;
 }
-export const ShaderLib = {};
+const ShaderLib = {};
 function shader(name,blocks,values,vertexShader,fragmentShader,chunkName = name) {
   const uniforms = mergeUniforms([...blocks.map(key => UniformsLib[key]),block(values)]);
   ShaderLib[name] = {uniforms,vertexShader,fragmentShader};
@@ -348,6 +356,10 @@ shader('backgroundCube',[],{envMap:null,flipEnvMap:-1,backgroundIntensity:1,back
   void main(){vec3 d=backgroundRotation*vDirection;d.x*=flipEnvMap;gl_FragColor=textureCube(envMap,d)*vec4(vec3(backgroundIntensity),1.);}`);
 shader('equirect',[],{tEquirect:null},skyVertex,`varying vec3 vDirection; uniform sampler2D tEquirect;
   void main(){vec3 d=normalize(vDirection);vec2 st=vec2(atan(d.z,d.x)*.15915494,asin(clamp(d.y,-1.,1.))*.31830989)+.5; gl_FragColor=texture2D(tEquirect,st);}`);
+
+const libraries = { UniformsLib, ShaderChunk, ShaderLib };
+return name => libraries[name];
+}
 
 function hex(color) {
   const byte = v => Math.round(255*clamp(encode(v),0,1));

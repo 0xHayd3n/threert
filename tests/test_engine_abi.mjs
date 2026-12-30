@@ -117,7 +117,7 @@ test('both WASM binaries match every declared method name and arity, including i
     }
     return result;
   }
-  for (const [path, name, count] of [['blood-wasm', 'BloodEngineExports', 86], ['wasm', 'EngineExports', 207]]) {
+  for (const [path, name, count] of [['blood-wasm', 'BloodEngineExports', 87], ['wasm', 'EngineExports', 207]]) {
     const bytes = await readFile(new URL(import.meta.resolve(`three-rattle/${path}`)));
     const { instance, module } = await WebAssembly.instantiate(bytes);
     if (path === 'blood-wasm') assert.deepEqual(WebAssembly.Module.imports(module), []);
@@ -392,6 +392,37 @@ test('Section 14: RattleSoaScene & RattleSphereCuller match JS parity across mem
   assert.deepEqual([...wasmRes.mask], [...jsRes.mask]);
   culler.dispose(); soa.dispose();
   assert.throws(() => soa.spawn(), /disposed/);
+});
+
+test('Blood skinning dispatch respects map order, bind transforms and older modules', async () => {
+  const w = new WebAssembly.Instance(await compiledBlood()).exports;
+  const calls = [];
+  const engine = { ...w,
+    blood_skin_eval_contig(...args) { calls.push('contig'); return w.blood_skin_eval_contig(...args); },
+    blood_skin_eval_batch(...args) { calls.push('batch'); return w.blood_skin_eval_batch(...args); },
+  };
+  const world = [new T.Matrix4().makeTranslation(2, 0, 0), new T.Matrix4().makeScale(2, 3, 4)];
+  const inv = [new T.Matrix4().makeScale(2, 1, 1), new T.Matrix4().makeTranslation(3, -1, 0)];
+  const check = (options, expected) => {
+    const result = T.evalSkinBatch(world, inv, { engine, ...options });
+    assert.deepEqual(result, T.evalSkinBatch(world, inv, { engine: null, ...options }));
+    assert.deepEqual(calls.splice(0), [expected]);
+  };
+  check({}, 'contig');
+  check({ boneMap: [0], bindMatrix: new T.Matrix4(), bindMatrixInverse: new T.Matrix4() }, 'contig');
+  check({ boneMap: [1, 0] }, 'batch');
+  check({ boneMap: [0, 0, 1] }, 'batch');
+  check({ bindMatrix: new T.Matrix4().makeTranslation(1, 0, 4) }, 'batch');
+  const pooled = new T.RattleSkinEvaluator(engine);
+  try {
+    const options = { boneMap: [1, 0] };
+    assert.deepEqual(pooled.eval(world, inv, options), T.evalSkinBatch(world, inv, { engine: null, ...options }));
+    assert.deepEqual(calls.splice(0), ['contig']); // Pooled inputs are already in palette order.
+  } finally {
+    pooled.dispose();
+  }
+  delete engine.blood_skin_eval_contig;
+  check({}, 'batch');
 });
 
 test('Section 15: RattleRig & evalSkinBatch match JS Skeleton.update and fill InstancedSkinAtlas',async () => {

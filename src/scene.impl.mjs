@@ -1241,14 +1241,14 @@ export class InstancedMesh extends Mesh {
     this.count = instances.byteLength / stride; this.indirect = { instances, commands, stride }; return this;
   }
 }
-export class AnimationClip {
-  static { attachAnimationClipHelpers(this); }
+// Only the newly created class is modified. Non-animation clients can drop the entire hierarchy.
+export const AnimationClip = /* @__PURE__ */ attachAnimationClipHelpers(class AnimationClip {
   constructor(name = '',duration = -1,tracks = []) {
     this.name = name; this.tracks = tracks;
     this.duration = duration < 0 ? tracks.reduce((d,t) => Math.max(d,t.times.at(-1) ?? 0),0) : duration;
   }
   sample(time) { for (const track of this.tracks) track.sample(time); return this; }
-}
+});
 export class Bone extends Object3D { isBone = true; }
 const identityBind = new Matrix4();
 export class Skeleton {

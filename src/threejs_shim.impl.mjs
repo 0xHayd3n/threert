@@ -24,69 +24,21 @@ export { RattleSoaScene, RattleSphereCuller, cullSpheresBatch, RattleMatrixBatch
 import { BufferAttribute, BufferGeometry, Group, Mesh, MeshPhysicalMaterial, DoubleSide, Color, DataTexture, SkinnedMesh } from './scene.impl.mjs';
 import { Loader } from './three_loaders.mjs';
 import { GLTFLoaderV2 } from './three_extras.mjs';
-import { previewGeometry } from './fallback_geometry.mjs';
-import { engine, wasm, parse, scratch, initRattleEngine as loadEngine } from './engine_abi.mjs';
+import { ProceduralGeometry, readSlot } from './fallback_geometry.mjs';
+import { engine, wasm, parse, scratch } from './engine_abi.mjs';
 import { parsePLY, parseSTL } from './mesh_formats.mjs';
 import { glbRig } from './gltf_rig.mjs';
-import { environmentData } from './ibl.mjs';
-import { RendererSettings, composerKeys } from './renderer_common.mjs';
+import { WebGPURenderer as CoreRenderer } from './core_entry.mjs';
+import { WebXRManager } from './three_xr.mjs';
+export { BoxGeometry, SphereGeometry, PlaneGeometry, ACESFilmicToneMapping, AgXToneMapping,
+  LinearToneMapping, NoToneMapping, initRattleEngine, EffectComposer } from './core_entry.mjs';
 export { PMREMGenerator } from './ibl.mjs';
 export { OrbitControls, FlyControls, TrackballControls } from './controls.mjs';
 export { RingGeometry, LatheGeometry, TubeGeometry, ExtrudeGeometry } from './sweep_geometry.mjs';
 import { WebGL2Renderer } from './three_rattle_webgl2.impl.mjs';
-import { createWebGPU } from './three_rattle_webgpu.impl.mjs';
 export { WebGL2Renderer, WebGL2Renderer as WebGLRenderer };
-export const ACESFilmicToneMapping = 'aces', AgXToneMapping = 'agx', ReinhardToneMapping = 'reinhard', LinearToneMapping = 'linear';
+export const ReinhardToneMapping = 'reinhard', CineonToneMapping = 'cineon';
 
-export const CineonToneMapping = 'cineon', NoToneMapping = 'none';
-export async function initRattleEngine(url,options) {
-  const w = await loadEngine(url,options);
-  // Finish possible memory.grow calls before a client takes zero-copy fleet views.
-  if (w?.rattle_gen_pmrem_ibl || w?.rattle_gen_brdf_lut) environmentData();
-  return w;
-}
-// All parser/geometry getters share transient slots. Copy before another call or memory.grow.
-function readSlot(g, prim) {
-  const w = wasm(), prefix = prim === undefined ? 'rattle_obj_' : 'rattle_glb_prim_';
-  function read(name, Type = Float32Array) {
-    const n = w[prefix+name+'_len'](prim), ptr = w[prefix+name+'_ptr'](prim);
-    return new Type(w.memory.buffer, ptr, n).slice();
-  }
-  const p = read('positions'), n = read('normals'), uv = read('uvs'), indices = read('indices', Uint32Array);
-  if (!p.length || p.length % 3 || indices.length % 3) throw new Error(`Malformed ${prefix} geometry`);
-  g.setAttribute('position', new BufferAttribute(p, 3));
-  if (indices.length) g.setIndex(new BufferAttribute(indices, 1));
-  if (n.length === p.length && n.some(x => x !== 0)) g.setAttribute('normal', new BufferAttribute(n, 3));
-  else g.computeVertexNormals();
-  if (uv.length === p.length/3*2) g.setAttribute('uv', new BufferAttribute(uv, 2));
-  return g;
-}
-class ProceduralGeometry extends BufferGeometry {
-  constructor(kind,...args) {
-    super(); this.type = new.target.name;
-    // The fixed ABI has no slots for angle ranges or extra subdivisions.
-    const slots = [3,3,4,4,3][kind] ?? 4;
-    if (!engine?.rattle_build_geometry || args.length>slots) { previewGeometry(this,kind,...args); return; }
-    const [a=0,b=0,c=0,d=0] = args;
-    if (!engine.rattle_build_geometry(kind, a,b,c,d)) throw new Error(`Rattle geometry ${kind} failed`);
-    readSlot(this);
-  }
-}
-export class BoxGeometry extends ProceduralGeometry {
-  constructor(width=1,height=1,depth=1,widthSegments=1,heightSegments=1,depthSegments=1) {
-    const extra = [widthSegments,heightSegments,depthSegments];
-    super(0,width,height,depth,...(extra.some(n => n!==1) ? extra : []));
-    this.parameters = {width,height,depth,widthSegments,heightSegments,depthSegments};
-  }
-}
-export class SphereGeometry extends ProceduralGeometry {
-  constructor(radius=1,widthSegments=32,heightSegments=16,phiStart=0,phiLength=2*Math.PI,thetaStart=0,thetaLength=Math.PI) {
-    const extra = phiStart || phiLength!==2*Math.PI || thetaStart || thetaLength!==Math.PI;
-    super(1,radius,widthSegments,heightSegments,...(extra ? [phiStart,phiLength,thetaStart,thetaLength] : []));
-    this.parameters = {radius,widthSegments,heightSegments,phiStart,phiLength,thetaStart,thetaLength};
-  }
-}
-export class PlaneGeometry extends ProceduralGeometry { constructor(w=1,h=1,x=1,y=1) { super(2,w,h,x,y); } }
 function cylinderOptions(heightSegments,openEnded,thetaStart,thetaLength) {
   return heightSegments!==1 || openEnded || thetaStart || thetaLength!==Math.PI*2 ? [heightSegments,openEnded,thetaStart,thetaLength] : [];
 }
@@ -251,107 +203,25 @@ export function createWalker(material) {
   mesh.animate(0); return mesh;
 }
 
-export class WebGPURenderer extends RendererSettings {
+export class WebGPURenderer extends CoreRenderer {
   constructor(options = {}) {
     super(options);
-    this.domElement = options.canvas ?? document.createElement('canvas');
-    const params = new URLSearchParams(globalThis.location?.search);
-    this.options = { ...options, canvas: this.domElement, backend: options.backend ?? params.get('backend') };
+    this.xr = this._animation = new WebXRManager(this);
+    this.options.backend = options.backend ?? new URLSearchParams(globalThis.location?.search).get('backend');
   }
-  init() {
-    if (this.isDisposed) return Promise.resolve(this);
-    return this.initializing ??= this._initialize(false);
-  }
-  async _initialize(restoring) {
-    const gpu = this.options.backend !== 'webgl2' && await createWebGPU(this.options);
-    if (this.isDisposed) { gpu?.dispose(); return this; }
+  async _createBackend(restoring) {
+    const gpu = this.options.backend !== 'webgl2' && await super._createBackend();
+    if (gpu) {
+      gpu.xr = gpu._animation = new WebXRManager(gpu);
+      return gpu;
+    }
     // A canvas configured for WebGPU cannot be reused as a WebGL canvas.
-    if (restoring && !gpu) throw new Error('Could not reacquire WebGPU device');
-    const impl = this.impl = gpu || new WebGL2Renderer(this.options);
-    this.backend = impl.backend; this.gpu = impl.gpu; this.sampleCount = impl.sampleCount;
-    this.stats = impl.stats;
-    this.info = impl.info; this.device = impl.device; this.capabilities = impl.capabilities;
-    impl.shaderFamilies = this.shaderFamilies;
-    impl._clear = this._clear; impl.setRenderTarget(this.getRenderTarget(), this.getActiveCubeFace?.() ?? 0, this.getActiveMipmapLevel?.() ?? 0);
-    impl.onContextLost(event => {
-      this._contextChanged(true,event);
-      if (gpu && !this.isDisposed) {
-        impl.dispose();
-        this.initializing = this._initialize(true);
-        this.initializing.catch(this.options.onError ?? console.error);
-      }
-    });
-    impl.onContextRestored(event => {
-      this.capabilities = impl.capabilities; this._contextChanged(false,event);
-    });
-    if (restoring) this._contextChanged(false,{device:impl.device});
-    return this;
-  }
-  _releaseTargets() { this.impl?._releaseTargets?.(); }
-  render(scene,camera) {
-    if (this.isDisposed || this.isContextLost) return this.stats;
-    if (!this.impl) throw new Error('Call await renderer.init() before rendering');
-    return this.stats = this.impl.render(scene,camera,this);
-  }
-  async renderAsync(scene,camera) { await this.init(); return this.render(scene,camera); }
-  async compileAsync(scene,camera) {
-    if (!scene || !camera) return new Set();
-    if (!this.impl) await this.init();
-    if (this.isDisposed || this.isContextLost) return new Set();
-    return this.impl.compileAsync(scene,camera,this);
-  }
-  beginFrame() { this.impl.beginFrame(); return this; }
-  endFrame() { this.impl.endFrame(); return this; }
-  setRenderTarget(target, face = 0, mip = 0) { super.setRenderTarget(target, face, mip); this.impl?.setRenderTarget(target, face, mip); return this; }
-  clear(...args) { this.impl.clear(...args); return this; }
-  readRenderTargetPixels(...args) { return this.impl.readRenderTargetPixels(...args); }
-  readRenderTargetPixelsAsync(...args) { return this.impl.readRenderTargetPixelsAsync(...args); }
-  createStorageBuffer(...args) { return this.impl.createStorageBuffer(...args); }
-  writeBuffer(...args) { return this.impl.writeBuffer(...args); }
-  dispatchCompute(...args) { return this.impl.dispatchCompute(...args); }
-  dispose() {
-    if (this.isDisposed) return;
-    super.dispose(); this.impl?.dispose();
+    if (restoring || this.isDisposed) return null;
+    const gl = new WebGL2Renderer(this.options);
+    if (this.reversedDepthBuffer) {
+      this.reversedDepthBuffer = false; this._clear.depth = 1;
+    }
+    return gl;
   }
 }
 export function createAutoRenderer(options = {}) { return new WebGPURenderer(options).init(); }
-export class EffectComposer {
-  passes = [];
-  isDisposed = false;
-  constructor(renderer, options = {}) {
-    this.renderer = renderer;
-    for (const key of [...composerKeys,'toneMappingExposure']) Object.defineProperty(this,key,{
-      enumerable:true, get:() => renderer[key], set:value => renderer.setComposerOptions({[key]:value})
-    });
-    this.setComposerOptions(options);
-  }
-  setComposerOptions(options) { this.renderer.setComposerOptions(options); return this; }
-  setSize(w,h) { this.renderer.setSize(w,h); for (const pass of this.passes) pass.setSize?.(w,h); }
-  addPass(pass) { return this.insertPass(pass,this.passes.length); }
-  insertPass(pass,index) {
-    if (typeof pass === 'string') pass = {name:pass,enabled:true};
-    this.passes.splice(index,0,pass); return this;
-  }
-  removePass(pass) {
-    const i = this.passes.findIndex(p => p === pass || p.name === pass);
-    if (i !== -1) {
-      const [removed] = this.passes.splice(i,1);
-      if (composerKeys.includes(removed.name)) this.setComposerOptions({[removed.name]:false});
-    }
-    return this;
-  }
-  render(scene,camera) {
-    if (this.isDisposed) return;
-    for (const pass of this.passes) {
-      if (pass.scene && pass.camera && pass.enabled !== false) { scene = pass.scene; camera = pass.camera; }
-      if (composerKeys.includes(pass.name)) this.setComposerOptions({[pass.name]:pass.enabled !== false && (pass.value ?? true)});
-    }
-    return this.renderer.render(scene,camera);
-  }
-  dispose() {
-    if (this.isDisposed) return;
-    this.isDisposed = true;
-    for (const pass of new Set(this.passes)) pass.dispose?.();
-    this.passes.length = 0; this.renderer.dispose();
-  }
-}

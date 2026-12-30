@@ -1,6 +1,6 @@
 # three-rattle Blood WASM SIMD128 backend
 
-This package builds [Blood 0.0.22](https://github.com/anomalyco/blood) sources into the import-free [`wasm/threert_blood.wasm`](../../wasm/threert_blood.wasm) used by `three-rattle/blood`. The binary has **86 exported functions** (engine kernels in [package.blood](package.blood) and runtime helpers) and one exported memory, **87 exports** in total.
+This package builds [Blood 0.0.22](https://github.com/anomalyco/blood) sources into the import-free [`wasm/threert_blood.wasm`](../../wasm/threert_blood.wasm) used by `three-rattle/blood`. The binary has **87 exported functions** (engine kernels in [package.blood](package.blood) and runtime helpers) and one exported memory, **88 exports** in total.
 
 The kernels cover culling, transforms, skinning, texture decoding, particle simulation, spatial queries, pathfinding, crowds, asset parsing, atmosphere and lighting. They use caller-owned slices; each slice becomes a byte pointer and an element count in the [TypeScript ABI](../../types/index.d.ts). [poc_tests.blood](poc_tests.blood) includes randomized property checks and `@budget(max_heap_allocs: 0)` checks.
 

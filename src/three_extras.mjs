@@ -560,10 +560,14 @@ function floatData(a) {
   if (!a.normalized && a.array instanceof Float32Array) return a.array;
   return Float32Array.from({length:a.count*a.itemSize},(_,i) => read(a,Math.floor(i/a.itemSize),i%a.itemSize));
 }
+const quantizedAttributes = new Set(['position','normal','tangent','uv','uv1','uv2','uv3','color']);
 function rendererAttribute(a,name) {
-  // The scene uploader expects packed, shader-unit floats except for colors and joint IDs.
-  if (!a.normalized || name === 'color' || name === 'skinIndex') return a;
-  return new G.Float32BufferAttribute(floatData(a),a.itemSize);
+  // KHR_mesh_quantization uses the accessor's normalized flag, not its min/max.
+  // Raw integers retain their values: the node or texture transform supplies the scale.
+  const quantized = quantizedAttributes.has(name) && a.array.BYTES_PER_ELEMENT <= 2;
+  if (name === 'skinIndex' || (!a.normalized && !quantized)) return a;
+  const raw = !a.normalized && !a.isInterleavedBufferAttribute && !a.isFloat16BufferAttribute;
+  return new G.Float32BufferAttribute(raw ? a.array : floatData(a),a.itemSize);
 }
 function accessorArray(buffer,offset,byteStride,type,componentType,count) {
   const ArrayType = components[componentType].ArrayType, bytes = ArrayType.BYTES_PER_ELEMENT, size = itemSizes[type];
@@ -672,20 +676,30 @@ class GLTFParser {
     return data;
   }
   async loadBufferView(i) {
-    const def = this.json.bufferViews[i], ext = def.extensions?.EXT_meshopt_compression, decoder = this.loader.meshoptDecoder;
+    const def = this.json.bufferViews[i], ext = def.extensions?.EXT_meshopt_compression, decoder = this.options.meshoptDecoder;
     if (ext && decoder && decoder.supported !== false) {
+      const {count,byteStride,byteOffset = 0,byteLength,mode,filter = 'NONE'} = ext;
       const bytes = await this.getDependency('buffer',ext.buffer);
-      const source = new Uint8Array(bytes,ext.byteOffset ?? 0,ext.byteLength);
+      requireData(Number.isSafeInteger(byteOffset) && byteOffset >= 0 && Number.isSafeInteger(byteLength) && byteLength > 0 &&
+        byteOffset+byteLength <= bytes.byteLength && Number.isSafeInteger(count) && count > 0 &&
+        Number.isInteger(byteStride) && byteStride > 0 && byteStride <= 256 && count*byteStride === def.byteLength &&
+        (def.byteStride == null || def.byteStride === byteStride),`Invalid EXT_meshopt_compression buffer view ${i}`);
+      const source = new Uint8Array(bytes,byteOffset,byteLength);
       await decoder.ready;
-      const {count,byteStride,mode,filter = 'NONE'} = ext;
       if (decoder.decodeGltfBufferAsync) {
         const result = await decoder.decodeGltfBufferAsync(count,byteStride,source,mode,filter);
+        requireData(result?.byteLength === def.byteLength,`Invalid EXT_meshopt_compression decoded length for buffer view ${i}`);
         return asBytes(result).slice().buffer;
       }
-      const out = new Uint8Array(count*byteStride);
-      decoder.decodeGltfBuffer(out,count,byteStride,source,mode,filter); return out.buffer;
+      if (decoder.decodeGltfBuffer) {
+        const out = new Uint8Array(def.byteLength);
+        await decoder.decodeGltfBuffer(out,count,byteStride,source,mode,filter);
+        return out.buffer;
+      }
     }
-    if (ext && this.json.extensionsRequired?.includes('EXT_meshopt_compression')) throw new Error('Set a Meshopt decoder first');
+    if (ext && this.json.extensionsRequired?.includes('EXT_meshopt_compression')) {
+      throw new Error('EXT_meshopt_compression requires a supported decoder. Call loader.setMeshoptDecoder(MeshoptDecoder) before loading.');
+    }
     const buffer = await this.getDependency('buffer',def.buffer), offset = def.byteOffset ?? 0;
     requireData(offset >= 0 && def.byteLength >= 0 && offset+def.byteLength <= buffer.byteLength,'Invalid glTF buffer view');
     return buffer.slice(offset,offset+def.byteLength);
@@ -758,12 +772,12 @@ class GLTFParser {
     if (!info) return;
     const base = await this.getDependency('texture',info.index), transform = info.extensions?.KHR_texture_transform;
     // UV transforms belong to the texture *use*, not the shared source.
-    const texture = base.isCompressedTexture ? new T.CompressedTexture(base.mipmaps,base.width,base.height,base.format) : new T.Texture(base.image,base.format,base.type);
-    for (const field of ['name','flipY','wrapS','wrapT','magFilter','minFilter','generateMipmaps','userData','type']) texture[field] = base[field];
+    const texture = base.clone();
     texture.channel = transform?.texCoord ?? info.texCoord ?? 0;
-    texture.offset = new T.Vector2(...(transform?.offset ?? [0,0]));
+    texture.offset.set(...(transform?.offset ?? [0,0]));
     texture.repeat.set(...(transform?.scale ?? [1,1])); texture.rotation = transform?.rotation ?? 0;
-    texture.colorSpace = colorSpace; texture.needsUpdate = true; params[key] = texture;
+    texture.updateMatrix();
+    texture.colorSpace = colorSpace; params[key] = texture;
     this.associations.set(texture,{textures:info.index}); return texture;
   }
   async loadMaterial(index) {

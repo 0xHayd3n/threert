@@ -15,6 +15,8 @@
   "types": "./types/index.d.ts",
   "exports": {
     ".": { "types": "./types/index.d.ts", "import": "./src/threejs_shim.mjs" },
+    "./core": { "types": "./types/core.d.ts", "import": "./src/core_entry.mjs" },
+    "./inspector": { "types": "./types/inspector.d.ts", "import": "./src/addon_inspector.mjs" },
     "./webgpu": { "types": "./types/index.d.ts", "import": "./src/three_rattle_webgpu.mjs" },
     "./webgl2": { "types": "./types/index.d.ts", "import": "./src/three_rattle_webgl2.mjs" },
     "./scene": { "types": "./types/index.d.ts", "import": "./src/scene.mjs" },

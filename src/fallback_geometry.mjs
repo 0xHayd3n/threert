@@ -1,10 +1,59 @@
+import { Vector3, BufferAttribute, BufferGeometry } from './scene.impl.mjs';
+import { engine, wasm } from './engine_abi.mjs';
+
+// All parser/geometry getters share transient slots. Copy before another call or memory.grow.
+export function readSlot(g, prim) {
+  const w = wasm(), prefix = prim === undefined ? 'rattle_obj_' : 'rattle_glb_prim_';
+  function read(name, Type = Float32Array) {
+    const n = w[prefix+name+'_len'](prim), ptr = w[prefix+name+'_ptr'](prim);
+    return new Type(w.memory.buffer, ptr, n).slice();
+  }
+  const p = read('positions'), n = read('normals'), uv = read('uvs'), indices = read('indices', Uint32Array);
+  if (!p.length || p.length % 3 || indices.length % 3) throw new Error(`Malformed ${prefix} geometry`);
+  g.setAttribute('position', new BufferAttribute(p, 3));
+  if (indices.length) g.setIndex(new BufferAttribute(indices, 1));
+  if (n.length === p.length && n.some(x => x !== 0)) g.setAttribute('normal', new BufferAttribute(n, 3));
+  else g.computeVertexNormals();
+  if (uv.length === p.length/3*2) g.setAttribute('uv', new BufferAttribute(uv, 2));
+  return g;
+}
+class GeneratedGeometry extends BufferGeometry {
+  constructor(preview,kind,...args) {
+    super(); this.type = new.target.name;
+    // The fixed ABI has no slots for angle ranges or extra subdivisions.
+    const slots = [3,3,4,4,3][kind] ?? 4;
+    if (!engine?.rattle_build_geometry || args.length>slots) { preview(this,kind,...args); return; }
+    const [a=0,b=0,c=0,d=0] = args;
+    if (!engine.rattle_build_geometry(kind, a,b,c,d)) throw new Error(`Rattle geometry ${kind} failed`);
+    readSlot(this);
+  }
+}
+// The common primitives don't need the extended parametric/icosahedron builders.
+export class ProceduralGeometry extends GeneratedGeometry {
+  constructor(kind,...args) { super(previewGeometry,kind,...args); }
+}
+export class BoxGeometry extends GeneratedGeometry {
+  constructor(width=1,height=1,depth=1,widthSegments=1,heightSegments=1,depthSegments=1) {
+    const extra = [widthSegments,heightSegments,depthSegments];
+    super(primitive,0,width,height,depth,...(extra.some(n => n!==1) ? extra : []));
+    this.parameters = {width,height,depth,widthSegments,heightSegments,depthSegments};
+  }
+}
+export class SphereGeometry extends GeneratedGeometry {
+  constructor(radius=1,widthSegments=32,heightSegments=16,phiStart=0,phiLength=2*Math.PI,thetaStart=0,thetaLength=Math.PI) {
+    const extra = phiStart || phiLength!==2*Math.PI || thetaStart || thetaLength!==Math.PI;
+    super(primitive,1,radius,widthSegments,heightSegments,...(extra ? [phiStart,phiLength,thetaStart,thetaLength] : []));
+    this.parameters = {radius,widthSegments,heightSegments,phiStart,phiLength,thetaStart,thetaLength};
+  }
+}
+export class PlaneGeometry extends ProceduralGeometry { constructor(w=1,h=1,x=1,y=1) { super(2,w,h,x,y); } }
+
 // Standalone preview primitives for clients that have not initialized WASM.
 // No file loader or showcase ever substitutes these for a failed Rattle call.
-import { Vector3, BufferAttribute } from './scene.impl.mjs';
 const tau = Math.PI*2;
 // Segmented primitives have seams and separate cap vertices. Keep the r169
 // index ordering, UV poles and material groups even without an engine slot.
-function primitive(g,kind,args) {
+function primitive(g,kind,...args) {
   const position = [], normal = [], uv = [], indices = [];
   const point = new Vector3(), n = new Vector3();
   const count = () => position.length/3;
@@ -88,7 +137,7 @@ function primitive(g,kind,args) {
   return g.setIndex(new BufferAttribute(new Index(indices),1));
 }
 export function previewGeometry(g,kind,...args) {
-  if ([0,1,3,4].includes(kind)) return primitive(g,kind,args);
+  if ([0,1,3,4].includes(kind)) return primitive(g,kind,...args);
   const [a,b,c,d] = args, pos = [], uv = [], indices = [];
   function grid(nx, ny, point) {
     nx = Math.max(1, Math.floor(nx)); ny = Math.max(1, Math.floor(ny));

@@ -1,5 +1,4 @@
 import { BufferGeometry, DataTexture, Vector2, Vector3, Vector4, Matrix4, Color, ShaderFamilyRegistry, Object3D, PerspectiveCamera } from './scene.impl.mjs';
-import { WebXRManager } from './three_xr.mjs';
 
 export function createRendererInfo() {
   const render = {frame:0,calls:0,triangles:0,points:0,lines:0};
@@ -58,13 +57,14 @@ export class GpuMedian {
     this.ms = (sorted[i]+sorted[(sorted.length-1)>>1])*.5;
   }
 }
-export const composerKeys = ['shadows','pmrem','ssao','bloom','fxaa','bloomStrength','bloomThreshold','toneMapping','exposure'];
+export const composerKeys = ['shadows','pmrem','ssao','bloom','computeBloom','fxaa','bloomStrength','bloomThreshold','toneMapping','exposure'];
 export class RendererSettings {
   isDisposed = false;
   isContextLost = false;
   _lost = new Set();
   _restored = new Set();
-  constructor(options = {}) {
+  constructor(options = {}, reversedDepthBuffer = options.reversedDepthBuffer === true) {
+    this.reversedDepthBuffer = reversedDepthBuffer;
     this.pixelRatio = options.dpr ?? 1;
     const opts = normalizeCanvasOptions(options);
     this.alpha = opts.alpha; this.isOffscreen = opts.offscreenCanvas;
@@ -73,7 +73,7 @@ export class RendererSettings {
     this.outputColorSpace = options.outputColorSpace ?? 'srgb';
     this.clippingPlanes = options.clippingPlanes ?? [];
     this.localClippingEnabled = options.localClippingEnabled ?? false;
-    this._clear = {color:null,alpha:this.alpha ? 0 : 1,depth:1,stencil:0};
+    this._clear = {color:null,alpha:this.alpha ? 0 : 1,depth:reversedDepthBuffer ? 0 : 1,stencil:0};
     const width = options.width ?? (options.canvas?.width ?? 300)/this.pixelRatio;
     const height = options.height ?? (options.canvas?.height ?? 150)/this.pixelRatio;
     this._viewport = new Vector4(0,0,width,height);
@@ -81,11 +81,14 @@ export class RendererSettings {
     this._customViewport = this._customScissor = false;
     this._scissorTest = false;
     this.shaderFamilies = new ShaderFamilyRegistry();
-    this.xr = new WebXRManager(this);
+    this._animation = null; // Full backends supply their own frame scheduler.
     const query = new URLSearchParams(globalThis.location?.search);
     const toggle = (key,defaultValue) => options[key] ?? (query.has(key) ? query.get(key) !== '0' : defaultValue);
     this.shadowMap = {enabled:toggle('shadows',true),type:options.shadowMapType ?? 1,autoUpdate:true,needsUpdate:false,...options.shadowMap};
     this.pmrem = toggle('pmrem',true); this.ssao = toggle('ssao',true); this.bloom = toggle('bloom',true);
+    this.computeBloom = toggle('computeBloom',false);
+    // Optional, caller-owned systems. The renderer only records their work.
+    for (const name of ['clusteredLighting','hiz','lightingCompute','volumetricFog']) this[name] = options[name] ?? null;
     this.fxaa = toggle('fxaa',options.antialias === false);
     this.bloomStrength = options.bloomStrength ?? .45; this.bloomThreshold = options.bloomThreshold ?? 1;
     this.toneMapping = options.toneMapping ?? query.get('tonemap') ?? 'aces';
@@ -97,6 +100,17 @@ export class RendererSettings {
       enumerable:true, get:() => this[key], set:value => { this[key] = value; }
     });
     this.setComposerOptions(options.composer ?? {});
+  }
+  addComputeHook(stage,fn) {
+    if (!['preOpaque','postOpaque','postComposite'].includes(stage)) throw new RangeError(`Unknown compute stage: ${stage}`);
+    if (typeof fn !== 'function') throw new TypeError('Expected a compute hook');
+    if (this.isDisposed) throw new Error('Renderer disposed');
+    this._computeHooks ??= {};
+    (this._computeHooks[stage] ??= new Set()).add(fn); return this;
+  }
+  removeComputeHook(fn) {
+    for (const hooks of Object.values(this._computeHooks ?? {})) hooks.delete(fn);
+    return this;
   }
   _subscribe(list,cb) {
     if (typeof cb !== 'function') throw new TypeError('Expected a context callback');
@@ -199,7 +213,18 @@ export class RendererSettings {
   getScissor(target = new Vector4()) { return target.copy(this._scissor); }
   setScissorTest(enable) { this._scissorTest = !!enable; return this; }
   getScissorTest() { return this._scissorTest; }
-  setAnimationLoop(callback) { this.xr.setAnimationLoop(callback); return this; }
+  setAnimationLoop(callback) {
+    if (this._animation) this._animation.setAnimationLoop(callback);
+    else {
+      if (this._request != null) globalThis.cancelAnimationFrame?.(this._request);
+      const tick = time => {
+        this._request = globalThis.requestAnimationFrame(tick);
+        callback(time);
+      };
+      this._request = callback && !this.isDisposed ? globalThis.requestAnimationFrame?.(tick) : null;
+    }
+    return this;
+  }
   registerShaderFamily(...args) { this.shaderFamilies.register(...args); return this; }
   compile(scene,camera) {
     scene?.updateMatrixWorld?.(); camera?.updateMatrixWorld?.();
@@ -209,13 +234,19 @@ export class RendererSettings {
   async compileAsync(scene,camera) { return this.compile(scene,camera); }
   _rgba(background) { return [...(background ?? this._clear.color ?? [0,0,0]),this._clear.alpha]; }
   _requiresDirect(f,settings) {
-    return this._target || this.alpha || !settings.autoClear || this._clear.color || this._inFrame ||
-      f.backdrop || f.shaderDraws.length || f.groupedDraws.length || f.points.length || f.lines.length || f.sprites.length;
+    // Attachment selection is a property of the frame, never of its materials.
+    if (this._target || this._inFrame || f.target || f.explicitFrame) return true;
+    if (this.sampleCount > 1 || settings.ssao || settings.fxaa || settings.toneMapping !== 'none' ||
+        (settings.bloom && settings.bloomStrength > 0)) return false;
+    // compileAsync sees the traversal result before grouped draws are prepared.
+    return !(f.hasTransmission ?? (f._hasTransmission || f.groupedDraws?.some(d => d.material.transmission > 0)));
   }
   dispose() {
     this.isDisposed = true;
-    this.xr?.dispose?.();
-    this._lost.clear(); this._restored.clear();
+    if (this._animation) this._animation.dispose();
+    else this.setAnimationLoop(null);
+    this._lost.clear(); this._restored.clear(); this._computeHooks = null;
+    this.clusteredLighting = this.hiz = this.lightingCompute = this.volumetricFog = null;
   }
   get shadowMapType() { return this.shadowMap.type; }
   set shadowMapType(type) { this.shadowMap.type = type; }
@@ -473,10 +504,13 @@ export function collectScene(scene,camera,renderer = null) {
 // faces are ordered +X,-X,+Y,-Y,+Z,-Z; the fragment shader chooses the dominant axis.
 // Built-in PBR and shadow passes use [0,1] clip depth on both APIs; GL converts
 // [0,1] -> [-1,1] in its vertex shader. Map [-1,1] cameras cleanly at the boundary.
-export function projectionZeroToOne(camera, out = null) {
-  if (camera.depthClip === 'zero-to-one') return out ? out.copy(camera.projectionMatrix) : camera.projectionMatrix;
+export function projectionZeroToOne(camera, out = null, reverse = false) {
+  const z01 = camera.depthClip === 'zero-to-one';
+  if (z01 && !reverse) return out ? out.copy(camera.projectionMatrix) : camera.projectionMatrix;
   const m = out ? out.copy(camera.projectionMatrix) : camera.projectionMatrix.clone(), e = m.elements;
-  for (let i = 2; i < 16; i += 4) e[i] = .5*(e[i]+e[i+1]);
+  // Change clip.z before converting the packed matrix to float32. Works for
+  // asymmetric and orthographic projections and for an infinite far plane.
+  for (let i = 2; i < 16; i += 4) e[i] = (z01 ? 1 : .5)*(e[i+1] + (reverse ? -e[i] : e[i]));
   return m;
 }
 const axes = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
@@ -533,12 +567,18 @@ export function finishFrame(f,settings) {
     }
     f.transmission = trans;
     f.opaque = opq;
-    // Transparent glass still belongs to the back-to-front alpha pass. Only
-    // opaque programmable draws should appear in the refraction source.
-    f.opaquePrograms = {info:f.info}; f.transparentPrograms = {info:f.info};
+  }
+  // Keep programmable opacity in step with the fixed pass, including when a
+  // refraction capture or compute hook needs the opaque result in isolation.
+  if (f.shaderDraws.length || f.points.length || f.lines.length || f.sprites.length) {
+    const opaque = {info:f.info}, alpha = {info:f.info};
     for (const key of ['shaderDraws','points','lines','sprites']) {
-      f.opaquePrograms[key] = f[key].filter(o => !o.material.transparent);
-      f.transparentPrograms[key] = f[key].filter(o => o.material.transparent);
+      const list = f[key];
+      opaque[key] = list.length ? [] : list;
+      alpha[key] = list.length ? [] : list;
+      for (const draw of list) (draw.material.transparent ? alpha : opaque)[key].push(draw);
+      if (opaque[key].length) f.opaquePrograms = opaque;
+      if (alpha[key].length) { f.transparentPrograms = alpha; f.info.transparency = true; }
     }
   }
 }
@@ -609,7 +649,7 @@ export function frameFor(scene, camera, shadows, maxMip = -1, renderer = null, d
   const doFrustumCull = !programmableOnly && !!renderer?.frustumCulling;
   if (data) {
     data[43] = maxMip; // ground.w: negative disables specular IBL in both backends.
-    vpScratch.multiplyMatrices(projectionZeroToOne(camera,projScratch), camera.matrixWorldInverse).toArray(data);
+    vpScratch.multiplyMatrices(projectionZeroToOne(camera,projScratch,renderer?.reversedDepthBuffer), camera.matrixWorldInverse).toArray(data);
     if (doFrustumCull) extractZ01Frustum(vpScratch.elements, frustumPlanes);
     camera.matrixWorldInverse.toArray(data,16);
     posScratch.setFromMatrixPosition(camera.matrixWorld).toArray(data,32);

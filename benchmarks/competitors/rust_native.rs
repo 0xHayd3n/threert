@@ -147,21 +147,29 @@ fn main() {
     };
 
     // 3. Skeletal Skin Palette (64 bones x 4,000)
-    let skin_ms = {
+    let (skin_ms, skin_mapped_ms) = {
         let bones = 64usize;
         let mut rng = Rng(0x646464);
         let (world, inv) = rng.matrix_pair(bones);
         let bmap: Vec<usize> = (0..bones).map(|i| (i * 7 + 3) % bones).collect();
         let mut out = vec![0.0f32; bones * 16];
-        let elapsed = bench(|| {
+        let contiguous = bench(|| {
+            for s in 0..bones {
+                let base = s * 16;
+                mul_mat4(&world[base..base + 16], &inv[base..base + 16], &mut out[base..base + 16]);
+            }
+            black_box(out.as_slice())[0].to_bits() as u64
+        }, 100, 4000, 9);
+        save("skin.f32", out.iter().copied().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+        let mapped = bench(|| {
             for s in 0..bones {
                 let base = bmap[s] * 16;
                 mul_mat4(&world[base..base + 16], &inv[base..base + 16], &mut out[s * 16..s * 16 + 16]);
             }
             black_box(out.as_slice())[0].to_bits() as u64
         }, 100, 4000, 9);
-        save("skin.f32", out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
-        elapsed
+        save("skin_mapped.f32", out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+        (contiguous, mapped)
     };
 
     // 4. BC3 / DXT5 Decode (256x256 x 80)
@@ -310,7 +318,7 @@ fn main() {
     };
 
     println!(
-        "{{\"cull_ms\":{:.4},\"mat4_ms\":{:.4},\"skin_ms\":{:.4},\"bc3_ms\":{:.4},\"f16_ms\":{:.4},\"radix_ms\":{:.4},\"particle_ms\":{:.4},\"half_ms\":{:.4}}}",
-        cull_ms, mat4_ms, skin_ms, bc3_ms, f16_ms, radix_ms, particles(false), particles(true)
+        "{{\"cull_ms\":{:.4},\"mat4_ms\":{:.4},\"skin_ms\":{:.4},\"skin_mapped_ms\":{:.4},\"bc3_ms\":{:.4},\"f16_ms\":{:.4},\"radix_ms\":{:.4},\"particle_ms\":{:.4},\"half_ms\":{:.4}}}",
+        cull_ms, mat4_ms, skin_ms, skin_mapped_ms, bc3_ms, f16_ms, radix_ms, particles(false), particles(true)
     );
 }

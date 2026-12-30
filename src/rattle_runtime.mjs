@@ -1197,6 +1197,17 @@ function mulMat16At(out, o, a, ai, b, bi) {
 
 const jsSkinTmp0 = new Float32Array(16), jsSkinTmp1 = new Float32Array(16);
 
+function runSkinKernel(w, world, inv, bones, map, count, bind, out) {
+  if (!map && !bind && typeof w.blood_skin_eval_contig === 'function') {
+    return w.blood_skin_eval_contig(world, bones * 16, inv, bones * 16, count, out, count * 16);
+  }
+  if (typeof w.blood_skin_eval_batch === 'function') {
+    return w.blood_skin_eval_batch(world, bones * 16, inv, bones * 16, bones,
+      map, map ? count : 0, count, bind, bind ? 32 : 0, out, count * 16);
+  }
+  return w.rattle_skin_eval_batch(world, inv, bones, map, count, bind, out);
+}
+
 export class RattleSkinEvaluator {
   constructor(customEngine) {
     this._custom = customEngine;
@@ -1381,19 +1392,9 @@ export class RattleSkinEvaluator {
         copyMat16At(this._bindView, 0, bi, 0);
         copyMat16At(this._bindView, 16, b, 0);
       }
-      const count = (typeof w.blood_skin_eval_batch === 'function'
-        ? w.blood_skin_eval_batch(
-          this._worldPtr, paletteCount * 16,
-          this._invPtr, paletteCount * 16,
-          paletteCount,
-          0, 0,
-          paletteCount,
-          bindPtr, hasBind ? 32 : 0,
-          this._outPtr, paletteCount * 16,
-        )
-        : w.rattle_skin_eval_batch(
-          this._worldPtr, this._invPtr, paletteCount, 0, paletteCount, bindPtr, this._outPtr
-        )) >>> 0;
+      // Both slabs are already in palette order, even for a non-identity source map.
+      const count = runSkinKernel(w, this._worldPtr, this._invPtr, paletteCount,
+        0, paletteCount, bindPtr, this._outPtr) >>> 0;
       if (count !== paletteCount) throw new RangeError('Batch skinning evaluation failed');
       if (this._buf !== w.memory.buffer) {
         const buf = (this._buf = w.memory.buffer);
@@ -1707,10 +1708,17 @@ export function evalSkinBatch(worldMatrices, inverseBindMatrices, {
   const paletteCount = boneMap ? boneMap.length : boneCount;
   if (!paletteCount) return out ? out.subarray(0, 0) : EMPTY_F32;
   const result = out && out.length >= paletteCount * 16 ? out : new Float32Array(paletteCount * 16);
-  const hasBind = !!(bindMatrix || bindMatrixInverse);
+  const bi = bindMatrixInverse ? (bindMatrixInverse.elements ?? bindMatrixInverse) : IDENTITY_16;
+  const b = bindMatrix ? (bindMatrix.elements ?? bindMatrix) : IDENTITY_16;
+  const hasBind = !!(bindMatrix || bindMatrixInverse) && (!isIdentityMat16(bi) || !isIdentityMat16(b));
   const w = resolveEngine(customEngine, 'rattle_skin_eval_batch', 'blood_skin_eval_batch');
   if (w) {
     const isBlood = typeof w.blood_skin_eval_batch === 'function';
+    if (boneMap && paletteCount <= boneCount && !hasBind && typeof w.blood_skin_eval_contig === 'function') {
+      let i = 0;
+      while (i < paletteCount && boneMap[i] === i) i++;
+      if (i === paletteCount) boneMap = null;
+    }
     const boneBytes = boneCount * 64;
     const mapBytes = boneMap ? paletteCount * 4 : 0;
     const bindBytes = hasBind ? 128 : 0;
@@ -1734,22 +1742,10 @@ export function evalSkinBatch(worldMatrices, inverseBindMatrices, {
       if (hasBind) {
         bindPtr = cursor; cursor += 128;
         const bView = new Float32Array(w.memory.buffer, bindPtr, 32);
-        const bi = bindMatrixInverse ? (bindMatrixInverse.elements ?? bindMatrixInverse) : IDENTITY_16;
-        const b = bindMatrix ? (bindMatrix.elements ?? bindMatrix) : IDENTITY_16;
         for (let i = 0; i < 16; i++) { bView[i] = bi[i]; bView[16 + i] = b[i]; }
       }
       const outPtr = cursor;
-      const count = (isBlood
-        ? w.blood_skin_eval_batch(
-          worldPtr, boneCount * 16,
-          invPtr, boneCount * 16,
-          boneCount,
-          mapPtr, boneMap ? paletteCount : 0,
-          paletteCount,
-          bindPtr, hasBind ? 32 : 0,
-          outPtr, paletteCount * 16,
-        )
-        : w.rattle_skin_eval_batch(worldPtr, invPtr, boneCount, mapPtr, paletteCount, bindPtr, outPtr)) >>> 0;
+      const count = runSkinKernel(w, worldPtr, invPtr, boneCount, mapPtr, paletteCount, bindPtr, outPtr) >>> 0;
       if (count !== paletteCount) throw new RangeError('Batch skinning evaluation failed');
       result.set(new Float32Array(w.memory.buffer, outPtr, paletteCount * 16));
       return result;
@@ -1759,8 +1755,8 @@ export function evalSkinBatch(worldMatrices, inverseBindMatrices, {
     }
   }
   if (hasBind) {
-    jsSkinBindInv.fromArray(bindMatrixInverse ? (bindMatrixInverse.elements ?? bindMatrixInverse) : IDENTITY_16);
-    jsSkinBind.fromArray(bindMatrix ? (bindMatrix.elements ?? bindMatrix) : IDENTITY_16);
+    jsSkinBindInv.fromArray(bi);
+    jsSkinBind.fromArray(b);
   }
   for (let slot = 0; slot < paletteCount; slot++) {
     const idx = boneMap ? boneMap[slot] : slot;

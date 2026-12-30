@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#080c11">
+  <meta name="description" content="Explore three.rt on your own GPU and CPU: live PBR, 25,000 instances, crowd steering and Blood WASM benchmarks.">
+  <link rel="icon" href="data:,">
+  <title>three.rt — Interactive Playground</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ink: #f2f7fb;
+      --muted: #9eafbf;
+      --line: #b9deff24;
+      --mint: #67f4d1;
+      --amber: #ffb263;
+      --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+      --gutter: clamp(16px, 3.3vw, 64px);
+      font: 14px/1.5 system-ui, sans-serif;
+      background: #080c11;
+      color: var(--ink);
+    }
+    * { box-sizing: border-box }
+    [hidden] { display: none !important }
+    body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column }
+    button {
+      font: inherit; font-size: 13px; font-weight: 550; color: inherit; cursor: pointer;
+      border: 1px solid var(--line); border-radius: 9px; background: #111923d9; padding: 9px 14px;
+      transition: background .15s, color .15s, border-color .15s;
+    }
+    button:hover:enabled, button[aria-pressed=true] { background: #203337; border-color: #67f4d16b; color: var(--mint) }
+    button:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px }
+    button:disabled { cursor: default; opacity: .45 }
+    header, nav, .brand, .row, .controls, .readout, .tag { display: flex; align-items: center }
+    header { padding: 0 var(--gutter); gap: 16px; justify-content: space-between; background: #0b1017; border-bottom: 1px solid var(--line) }
+    .brand { gap: 12px; white-space: nowrap; font-weight: 750; font-size: 21px; letter-spacing: -.05em }
+    .mark { position: relative; width: 28px; height: 28px; display: grid; place-items: center; transform: rotate(-30deg) }
+    .mark::before, .mark::after { content: ''; position: absolute; width: 100%; height: 48%; border: 1.7px solid var(--mint); border-radius: 50% }
+    .mark::after { transform: rotate(90deg) }
+    .mark i { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 13px var(--mint) }
+    .eyebrow, .tag, .readout, kbd, .legend, #progress { font: 12px/1.5 var(--mono) }
+    .eyebrow { color: var(--mint); letter-spacing: .13em; font-weight: 600; text-transform: uppercase }
+    .brand small { border-left: 1px solid var(--line); padding-left: 14px; color: var(--muted); font-size: 10px }
+    nav { align-self: stretch; gap: clamp(0px, 1vw, 14px) }
+    nav button { padding: 22px 12px; border: 0; background: none; border-radius: 0; color: var(--muted); white-space: nowrap }
+    nav button[aria-pressed=true], nav button:hover:enabled { background: linear-gradient(transparent, #67f4d10e) }
+    nav button[aria-pressed=true] { box-shadow: inset 0 -2px var(--mint) }
+    nav b { font: 10px var(--mono); opacity: .65; margin-right: 7px }
+    kbd { margin-left: 5px; color: var(--muted) }
+    main { flex: 1; min-height: 0; position: relative; overflow: auto; background: radial-gradient(ellipse at 50% 0, #102634, transparent 70%) }
+    #studio, #viewport, #viewport canvas, #inspector { position: absolute; inset: 0; width: 100%; height: 100% }
+    #viewport canvas { cursor: grab }
+    #viewport canvas:active { cursor: grabbing }
+    #studio { isolation: isolate; overflow: hidden; background: #070c14 }
+    #studio::after {
+      content: ''; position: absolute; inset: 0; pointer-events: none;
+      background: linear-gradient(#04090eca, transparent 18%, transparent 65%, #03070cde), radial-gradient(ellipse, transparent 50%, #03070c7a);
+    }
+    #inspector { transform: translateZ(0); z-index: 3; pointer-events: none; overflow: auto }
+    .three-rt-inspector { pointer-events: auto }
+    .telemetry, .caption { z-index: 1; position: absolute; inset-inline: var(--gutter); pointer-events: none; text-shadow: 0 1px 6px #000b }
+    .row { justify-content: space-between; gap: 12px }
+    .telemetry { top: clamp(14px, 3.8vh, 42px) }
+    .tag { color: #d2e1ed; gap: 10px; flex-wrap: wrap }
+    .tag::before { content: ''; width: 7px; height: 7px; background: var(--mint); border-radius: 50%; box-shadow: 0 0 12px #67f4d1aa }
+    #backend { color: var(--mint); font-weight: 700 }
+    .tag span + span { padding-left: 10px; border-left: 1px solid #ffffff36 }
+    .readout { color: #afc1d3; gap: 18px; text-align: right }
+    .readout b { color: var(--ink); font: 600 17px var(--mono) }
+    #fps { color: var(--mint) }
+    #studio:has(.three-rt-inspector:not([hidden])) .readout { visibility: hidden }
+    .caption { bottom: clamp(18px, 4.4vh, 54px); align-items: flex-end }
+    h1, h2, p { margin: 0 }
+    h1 { font-size: clamp(30px, 4.3vw, 70px); line-height: 1.1; font-weight: 600; letter-spacing: -.055em; margin: 7px 0 10px }
+    h2 { font-size: 17px; letter-spacing: -.02em; font-weight: 600 }
+    p { color: var(--muted) }
+    .caption p { color: #c2cfda }
+    .controls { gap: 8px; pointer-events: auto; justify-content: flex-end; margin-top: 10px }
+    .action { text-align: right; flex: none }
+    .action p { font-size: 12px }
+    .controls button { min-width: 76px; backdrop-filter: blur(14px) }
+    #status { position: absolute; z-index: 2; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: min(86%, 520px); text-align: center; color: var(--mint); font: 13px/1.7 var(--mono) }
+    .page { width: min(100%, 1160px); padding: clamp(22px, 4vh, 52px) var(--gutter); margin: auto }
+    .page h1 { font-size: clamp(30px, 3.4vw, 46px) }
+    .labs { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: clamp(690px, 200vh - 770px, 100%); margin: 24px auto 0 }
+    article, .results { padding: 18px; border: 1px solid var(--line); background: #0d151eee; border-radius: 16px }
+    article button { padding: 5px 10px; font-size: 12px }
+    article canvas { width: 100%; height: auto; display: block; border-radius: 7px; margin: 14px 0; touch-action: none; cursor: crosshair; background: #060e16 }
+    .legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-bottom: 8px }
+    .mint { color: var(--mint) }
+    .amber { color: var(--amber) }
+    #benchmark { max-width: 1040px }
+    #run { background: var(--mint); color: #061f1a; white-space: nowrap; padding: 12px 20px; font-weight: 700 }
+    #run:hover:enabled { background: #acffe9; color: #08241e }
+    .results { margin: 26px 0 14px; padding: 6px 24px }
+    .result { display: grid; gap: 20px; grid-template-columns: 1.55fr 1fr 1fr .66fr; align-items: center; padding: 18px 0; font: 14px/1.6 var(--mono); font-variant-numeric: tabular-nums }
+    #rows .result { border-top: 1px solid var(--line) }
+    .results > .result { color: var(--muted); font-size: 12px }
+    .result small { display: block; font: 12px/1.6 system-ui, sans-serif; color: var(--muted) }
+    .result span:last-child { text-align: right }
+    .bar { width: var(--value, 0%); display: block; height: 3px; margin-top: 5px; background: currentColor; border-radius: 3px; transition: width .3s }
+    #progress { color: var(--muted) }
+    @media (max-width: 1040px) {
+      .brand small, nav b { display: none }
+      nav button { padding-inline: 9px }
+    }
+    @media (max-width: 820px) {
+      header { flex-wrap: wrap; padding-top: 10px; gap: 2px }
+      nav { order: 3; width: 100%; justify-content: space-between; gap: 0 }
+      nav button { padding: 13px 5px; font-size: 12px }
+      #inspect { padding: 7px 12px }
+      .labs { grid-template-columns: 1fr; max-width: 540px }
+      .caption { flex-direction: column; align-items: flex-start; gap: 6px }
+      .action { display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 10px; text-align: left }
+      .controls { margin-top: 0 }
+      .controls button { padding: 8px 10px; min-width: 60px; font-size: 12px }
+      .result { font-size: 12px; gap: 10px }
+    }
+    @media (max-width: 620px) {
+      nav span, .action p, .readout canvas { display: none }
+      .tag, .readout { font-size: 10px; gap: 4px }
+      .tag { display: grid; grid-template-columns: 7px auto; column-gap: 7px }
+      .tag span + span { grid-column: 1 / -1; padding: 0; border: none }
+      .readout { flex-direction: column-reverse; align-items: flex-end; gap: 0 }
+      .readout b { font-size: 14px }
+      .caption p, .page p { font-size: 12px }
+      .action { margin-top: 7px }
+      .controls::after { content: 'Drag to orbit'; font-size: 11px; color: var(--muted); margin-left: 6px }
+      .page > .row { align-items: flex-start; flex-direction: column }
+      .result { grid-template-columns: 1fr 1fr .8fr; padding: 12px 0 }
+      .results > .result span:first-child { display: none }
+      #rows .result span:first-child { grid-column: 1 / -1; font-size: 13px }
+      .result small { display: inline; margin-left: 10px; font-size: 10px }
+      .results { padding: 0 14px }
+    }
+    @media (max-height: 550px) {
+      .caption .eyebrow, .caption p, .controls::after { display: none }
+      .caption { flex-direction: row; align-items: center; bottom: 10px }
+      .action { width: auto }
+      .caption h1 { font-size: 23px }
+      .controls { margin: 0 }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i></span>three.rt<small class="eyebrow">Playground</small></div>
+    <nav aria-label="Live demos">
+      <button data-demo="foundry" aria-pressed="true" aria-label="Orbital Foundry"><b>01</b><span>Orbital </span>Foundry</button>
+      <button data-demo="stress" aria-label="25K Instances — stress test"><b>02</b>25K<span> Instances</span></button>
+      <button data-demo="lab" aria-label="Grid-Nav + Crowd2D"><b>03</b>Grid-Nav<span> + Crowd</span></button>
+      <button data-demo="benchmark" aria-label="Benchmark Blood WASM against pure JS"><b>04</b>Benchmark</button>
+    </nav>
+    <button id="inspect" aria-pressed="false" aria-controls="inspector" aria-keyshortcuts="`" disabled>Inspector <kbd>[~]</kbd></button>
+  </header>
+  <main>
+    <section id="studio" aria-labelledby="title">
+      <div id="viewport"></div>
+      <div class="row telemetry">
+        <div class="tag"><span id="backend">Starting</span><span class="engine"></span></div>
+        <div class="readout">
+          <span><b id="visible">—</b> visible</span>
+          <span><b id="fps">—</b> FPS</span>
+          <canvas id="spark" width="162" height="54" style="width:81px;height:27px" aria-hidden="true"></canvas>
+        </div>
+      </div>
+      <div class="row caption">
+        <div>
+          <div id="pipeline" class="eyebrow"></div>
+          <h1 id="title">Orbital Foundry</h1>
+          <p id="details"></p>
+        </div>
+        <div class="action">
+          <p>Drag to orbit · Scroll to zoom</p>
+          <div class="controls">
+            <button id="pause" disabled>Pause</button>
+            <button id="reset" disabled>Reset view</button>
+          </div>
+        </div>
+      </div>
+      <div id="status" role="status">Starting three.rt…</div>
+      <div id="inspector"></div>
+    </section>
+    <section id="lab" class="page" hidden>
+      <div class="eyebrow engine"></div>
+      <h1>Grid-Nav &amp; Crowd2D</h1>
+      <p>Draw a new route through the maze, then steer the crowd with your cursor.</p>
+      <div class="labs">
+        <article>
+          <div class="row"><h2>64 × 64 · Clearance map</h2><button id="restore">Reset maze</button></div>
+          <canvas id="grid" width="640" height="640" aria-label="Paint or erase obstacles between the two endpoints"></canvas>
+          <div class="legend"><span id="jps" class="amber"></span><span id="theta" class="mint"></span></div>
+          <p>Click or drag to paint and erase walls. Brighter cells have more clearance (exact 2D EDT).</p>
+        </article>
+        <article>
+          <div class="row"><h2>48 agents · Cross traffic</h2><button id="restart">Restart</button></div>
+          <canvas id="crowd" width="640" height="640" aria-label="Move the pointer to repel nearby agents"></canvas>
+          <div class="legend"><span class="mint">RVO2 ORCA</span><span>+</span><span class="amber">Helbing Social Force</span></div>
+          <p>Move or touch to create a hazard. Agents avoid one another as they cross to the other side.</p>
+        </article>
+      </div>
+    </section>
+    <section id="benchmark" class="page" hidden>
+      <div class="eyebrow engine"></div>
+      <div class="row">
+        <div><h1>Live micro-benchmark</h1><p>Five compute kernels, timed on your CPU. Lower times are better.</p></div>
+        <button id="run">Run benchmark</button>
+      </div>
+      <div class="results">
+        <div class="result"><span>Kernel / batch</span><span class="amber">Pure JS</span><span class="mint">Blood WASM</span><span>JS / WASM</span></div>
+        <div id="rows"></div>
+      </div>
+      <p id="progress" role="status"></p>
+      <p style="margin-top:16px">Median time per batch after warm-up in an isolated worker. Both runs use identical seeded inputs. Pure JS uses the library’s fallback implementations. The particle test keeps its Blood buffer in WASM memory.</p>
+    </section>
+    <noscript>Enable JavaScript to run the playground.</noscript>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

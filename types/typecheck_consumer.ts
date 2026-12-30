@@ -23,6 +23,8 @@ import {
 } from 'three-rattle/scene';
 import { decodeCompressedBlock, type ComputePass } from 'three-rattle/webgpu';
 import * as T from 'three-rattle';
+import * as Core from 'three-rattle/core';
+import { collectInspectorSnapshot, collectSceneTree, mountInspector, type InspectorSnapshot, type SceneInspector } from 'three-rattle/inspector';
 import * as GPU from 'three-rattle/webgpu';
 import * as GL from 'three-rattle/webgl2';
 import * as Graph from 'three-rattle/scene';
@@ -155,10 +157,57 @@ export async function start(canvas: HTMLCanvasElement, model: URL) {
   };
 }
 
+export async function coreExample(canvas: HTMLCanvasElement, meshopt: unknown) {
+  const scene: Scene = new Core.Scene(), camera = new Core.PerspectiveCamera(50, 2, .1, 100);
+  const mesh = new Core.InstancedMesh(new Core.BoxGeometry(), new Core.MeshStandardMaterial({ roughness: .3 }), 4);
+  scene.add(mesh, new Core.DirectionalLight(0xffffff, 3));
+  const options: Core.RendererOptions<HTMLCanvasElement> = { canvas, reversedDepthBuffer: true, computeBloom: true };
+  const renderer = await new Core.WebGPURenderer(options).init();
+  const reversed: boolean = renderer.reversedDepthBuffer;
+  const composer = new Core.EffectComposer(renderer, {
+    toneMapping: Core.AgXToneMapping, computeBloom: { streak: true, mode: 2, cutoff: 1 },
+  });
+  const inspector: SceneInspector = mountInspector(renderer, scene, camera, { composer, headless: true });
+  const snapshot: InspectorSnapshot = collectInspectorSnapshot(renderer, scene, camera);
+  const tree = collectSceneTree(scene);
+  const culler = new GPUCuller(renderer.device);
+  const attach: Core.GpuCullerAttachOptions = { instanceCount: mesh.count, minPixelRadius: .5 };
+  const detach: () => void = renderer.attachGpuCuller(culler, mesh, attach);
+  const stage: T.ComputeHookStage = 'postOpaque';
+  const hook = (context: Core.ComputeHookContext) => {
+    const { encoder, depthView, width, height, samples, camera } = context;
+    if (depthView) renderer.hiz?.build(encoder, depthView, width, height, samples, camera);
+  };
+  renderer.addComputeHook(stage, hook);
+  const graph = new Core.FrameGraph<typeof renderer>().declareTarget('lit', { width: 64, height: 64, depth: true, samples: 4 });
+  const draw: Core.FrameGraphPass<typeof renderer> = {
+    name: 'draw', outputs: ['lit'], target: 'lit', execute(r) { r.render(scene, camera); },
+  };
+  graph.beginFrame(renderer);
+  try {
+    graph.addPass(draw).addPass({ inputs: ['lit'], target: null, execute() {
+      const target: RenderTarget | null = graph.getTarget('lit');
+      if (target) console.log(target.width);
+    } }).run();
+  } finally {
+    graph.dispose(); renderer.removeComputeHook(hook); detach(); culler.dispose(); inspector.dispose(); composer.dispose(); scene.dispose();
+  }
+  const loader: T.GLTFLoaderV2 = new T.GLTFLoaderV2().setMeshoptDecoder(meshopt);
+  const compat: GLTFLoader = new GLTFLoader().setMeshoptDecoder(meshopt);
+  return { snapshot, tree, reversed, loader, compat };
+}
+
 export async function rendererExamples(a: HTMLCanvasElement, b: HTMLCanvasElement, c: HTMLCanvasElement) {
   const scene = new Scene(), camera = new OrthographicCamera(-2, 2, 2, -2);
-  const gpu = new WebGPURenderer({ canvas: a, dpr: 1 });
-  await gpu.init();
+  const gpu = await new WebGPURenderer({ canvas: a, dpr: 1, reversedDepthBuffer: true, composer: { computeBloom: true } }).init();
+  if (gpu.backend === 'webgpu') {
+    gpu.clusteredLighting = new ClusteredForwardSystem(gpu.device);
+    gpu.hiz = new HiZOcclusionSystem(gpu.device);
+    gpu.lightingCompute = new Lighting.WebGpuLightingCompute(gpu.device);
+    gpu.volumetricFog = new Fog.WebGpuVolumetricFog(gpu.device);
+    const hook: T.ComputeHook = ({ frame, scene }) => console.log(frame, scene.children.length);
+    gpu.addComputeHook('preOpaque', hook).addComputeHook('postComposite', hook).removeComputeHook(hook);
+  }
   gpu.setSize(320, 240, false);
   await gpu.renderAsync(scene, camera);
   const gl: WebGL2Renderer = new WebGLRenderer({ canvas: b });
@@ -179,6 +228,7 @@ export async function rendererExamples(a: HTMLCanvasElement, b: HTMLCanvasElemen
   const trackball = new TrackballControls(camera, b);
   const fly = new FlyControls(camera, a);
   fly.update(1 / 60); trackball.update();
+  gpu.clusteredLighting?.dispose(); gpu.hiz?.dispose(); gpu.lightingCompute?.dispose(); gpu.volumetricFog?.dispose();
   fly.dispose(); trackball.dispose(); gl.dispose(); gpu.dispose(); auto.dispose();
 }
 
@@ -661,7 +711,17 @@ function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   blood.blood_f32_to_f16(0, 0, 0, 0, 0);
   // @ts-expect-error No other engine modes are supported.
   initRattleEngine(undefined, { mode: 'gpu' });
-  // @ts-expect-error Only the root facades export Scene.
+  // @ts-expect-error The core renderer cannot fall back to WebGL2.
+  new Core.WebGPURenderer({ backend: 'webgl2' });
+  // @ts-expect-error No XR manager in the WebGPU-only entry.
+  new Core.WebGPURenderer().xr;
+  // @ts-expect-error The core entry has no asset loaders.
+  new Core.GLTFLoader();
+  // @ts-expect-error Hooks can only be recorded at supported stages.
+  new WebGPURenderer().addComputeHook('postBloom', () => {});
+  // @ts-expect-error FrameGraph depth is a boolean, not an array layer count.
+  new FrameGraph().declareTarget('depth', { depth: 2 });
+  // @ts-expect-error TSL does not export Scene.
   type TslScene = typeof import('three-rattle/tsl').Scene;
   // @ts-expect-error Splats do not export Scene.
   type SplatsScene = typeof import('three-rattle/splats').Scene;

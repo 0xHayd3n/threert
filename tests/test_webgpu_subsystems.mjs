@@ -199,10 +199,17 @@ test('compileAsync warms WebGPU fixed, shadow and programmable pipelines before 
   const [result] = await Promise.all([warmup, renderer.compileAsync(scene, camera)]);
   assert.ok(result instanceof Set);
   assert.deepEqual(renderer.impl.pendingPipelines(), []);
-  assert.deepEqual(pipelines.map(p => p.vertex.entryPoint).sort(), ['depth_mesh', 'surface_mesh', 'vs']);
+  const geometry = pipelines.filter(p => p.depthStencil), post = pipelines.filter(p => !p.depthStencil);
+  assert.deepEqual(geometry.map(p => p.vertex.entryPoint).sort(), ['depth_mesh', 'surface_mesh', 'vs']);
+  for (const p of geometry.filter(p => p.fragment.targets.length)) {
+    assert.equal(p.multisample.count, 4);
+    assert.deepEqual(p.fragment.targets.map(t => t.format), ['rgba16float', 'rgba16float']);
+  }
+  assert.deepEqual(post.map(p => p.fragment.entryPoint).sort(),
+    ['aoHorizontal', 'aoVertical', 'bright', 'composite', 'horizontal', 'occlusion', 'vertical']);
   assert.equal(passes.length, 0);
   renderer.render(scene, camera);
-  assert.equal(pipelines.length, 3, 'the first draw reuses the warmed variants');
+  assert.equal(pipelines.length, geometry.length + post.length, 'the first draw reuses all warmed variants');
   scene.remove(scene.children[2]);
   await renderer.compileAsync(scene, camera);
   const postCount = pipelines.length;

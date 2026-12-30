@@ -9,7 +9,7 @@ Package {
             "blood_cull_spheres",
             "blood_cull_spheres_soa",
             "blood_cull_spheres_f64",
-            "blood_skin_eval_batch",
+            "blood_skin_eval_batch", "blood_skin_eval_contig",
             "blood_decode_bc",
             "blood_mat4_mul_batch", "blood_mat4_mul_contig",
             "blood_pack_instances_trs",

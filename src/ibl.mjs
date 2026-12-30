@@ -183,13 +183,16 @@ export class PMREMGenerator {
     return this._cube(32,() => rgb,sigma);
   }
   dispose() { this.renderer = null; }
-  generate(size = 32) {
-    if (!Number.isInteger(size) || size < 1 || size > 1024) throw new RangeError('Expected PMREM size 1..1024');
-    // Copy all faces before invoking the LUT generator: WASM allocation may grow memory.
-    const levels = bloodLevels(bloodEngine,size) ?? wasmLevels(engine,size) ?? proceduralLevels(size);
-    const lut = bloodLut(bloodEngine,size) ?? wasmLut(engine,size) ?? integrateBRDF(size);
-    return {size,levels,maxMip:levels.length-1,lut};
-  }
+  generate(size = 32) { return generateEnvironment(size); }
+}
+
+// The renderer needs only the CPU payload, not the panorama and cube-camera adapters.
+function generateEnvironment(size) {
+  if (!Number.isInteger(size) || size < 1 || size > 1024) throw new RangeError('Expected PMREM size 1..1024');
+  // Copy all faces before invoking the LUT generator: WASM allocation may grow memory.
+  const levels = bloodLevels(bloodEngine,size) ?? wasmLevels(engine,size) ?? proceduralLevels(size);
+  const lut = bloodLut(bloodEngine,size) ?? wasmLut(engine,size) ?? integrateBRDF(size);
+  return {size,levels,maxMip:levels.length-1,lut};
 }
 
 // Cache the small CPU payload, not GPU resources. A late engine attachment replaces
@@ -197,7 +200,7 @@ export class PMREMGenerator {
 let source, bloodSource, cached;
 export function environmentData() {
   if (source !== engine || bloodSource !== bloodEngine || !cached) {
-    cached = new PMREMGenerator().generate(32); source = engine; bloodSource = bloodEngine;
+    cached = generateEnvironment(32); source = engine; bloodSource = bloodEngine;
   }
   return cached;
 }

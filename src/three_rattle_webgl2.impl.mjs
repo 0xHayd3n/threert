@@ -1,6 +1,7 @@
 import { MAX_LIGHTS, MAX_FACES, SHADOW_SIZE, finishFrame, FRAME_FLOATS, OBJECT_FLOATS, frameFor, geometryData, geometryVersion, objectData, mapsFor, instancesFor, toneIndex, vogelDisk, GpuMedian, RendererSettings } from './renderer_common.mjs';
 import { environmentData } from './ibl.mjs';
 import { instanceStream } from './webgl_stream.mjs';
+import { WebXRManager } from './three_xr.mjs';
 import { createPost } from './webgl_post.mjs';
 import { webglProgrammable, effectsGLSL } from './webgl_programmable.mjs';
 import { prepareGroups, afterFixed, textureFormat, backgroundFrame } from './programmable_common.mjs';
@@ -426,7 +427,8 @@ function objectUniforms(gl) {
 export class WebGL2Renderer extends RendererSettings {
   backend = 'webgl2';
   constructor(options = {}) {
-    super(options);
+    super(options,false); // WebGL2 uses forward clip depth.
+    this.xr = this._animation = new WebXRManager(this);
     const canvas = this.domElement = options.canvas ?? document.createElement('canvas');
     const gl = this.gl = canvas.getContext('webgl2',{alpha:this.alpha,antialias:options.antialias !== false,
       premultipliedAlpha:options.premultipliedAlpha ?? true,preserveDrawingBuffer:!!options.preserveDrawingBuffer,
@@ -777,7 +779,7 @@ export class WebGL2Renderer extends RendererSettings {
         gl.disable(gl.POLYGON_OFFSET_FILL); gl.bindFramebuffer(gl.FRAMEBUFFER,null);
       }
       const copy = f.hasTransmission;
-      const usePost = !direct && !!post && (settings.ssao || settings.bloom || settings.fxaa || copy);
+      const usePost = !direct && !!post;
       let target;
       if (usePost || this._target) invalidate();
       if (usePost) { post.begin(canvas.width,canvas.height,settings); programmable.viewport(settings,canvas); }
@@ -795,8 +797,11 @@ export class WebGL2Renderer extends RendererSettings {
         bindEnvironment(); bindTexture(15,lut);
       };
       bindMain(); draw(f.opaque,main);
+      if (f.opaquePrograms) {
+        drawPrograms(f.opaquePrograms);
+        if (copy || f.transparent.length) bindMain();
+      }
       if (copy) {
-        if (direct) { drawPrograms(f.opaquePrograms); bindMain(); }
         const formats = {rgba8unorm:gl.RGBA8,rgba16float:gl.RGBA16F,rgba32float:gl.RGBA32F,r8unorm:gl.R8,r16float:gl.R16F,rg16float:gl.RG16F};
         captureOpaque(target?.width ?? canvas.width,target?.height ?? canvas.height,usePost ? gl.RGBA16F : formats[this._target?.format] ?? gl.RGBA8);
         draw(f.transmission,main);
@@ -806,7 +811,8 @@ export class WebGL2Renderer extends RendererSettings {
         gl.depthMask(false); draw(f.transparent,main); gl.depthMask(true); gl.disable(gl.BLEND);
       }
       try {
-        if (direct) { drawPrograms(f.transparentPrograms ?? f); programmable.finish(); }
+        if (f.transparentPrograms) drawPrograms(f.transparentPrograms);
+        if (direct) programmable.finish();
         if (usePost) { invalidate(); gl.disable(gl.SCISSOR_TEST); post.end(settings,camera); }
       } finally { info.gpuMs = timer?.end() ?? null; }
       return this._record(Object.assign(info,{pmrem,ssao:usePost && settings.ssao,bloom:usePost && settings.bloom,

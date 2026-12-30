@@ -290,6 +290,7 @@ const results = {
     asWasm: asWasm ? { kb: asWasm.kb, imports: asWasm.imports, exports: asWasm.exports, coldInitMs: asWasm.coldInitMs } : null,
   },
   workloads: [],
+  diagnostics: {},
 };
 
 // ============================================================================
@@ -597,66 +598,72 @@ const results = {
     new Uint32Array(asWasm.w.memory.buffer, asm, pal).set(bmap);
   }
 
-  const runJs = () => {
-    for (let s = 0; s < pal; s++) {
-      const base = bmap[s] * 16;
-      jsMulMat4(world, base, inv, base, jsOut, s * 16);
+  function benchSkin(mapped) {
+    // The Rust and AS skin exports require a map. For consecutive bones their existing
+    // SIMD mat4 entry points compute exactly world[i] * inv[i], with no lookup on either side.
+    const runBlood = mapped
+      ? () => blood.w.blood_skin_eval_batch(bw, bones * 16, bi, bones * 16, bones, bm, pal, pal, 0, 0, bo, pal * 16)
+      : () => blood.w.blood_skin_eval_contig(bw, bones * 16, bi, bones * 16, bones, bo, pal * 16);
+    const runRust = !rustWasm ? null : mapped
+      ? () => rustWasm.w.rs_skin_eval_batch(rww, rwi, bones, rwm, pal, rwo)
+      : () => rustWasm.w.rs_mat4_mul_batch(rww, rwi, bones, rwo);
+    const runAs = !asWasm ? null : mapped
+      ? () => asWasm.w.as_skin_eval_batch(asw, asi, bones, asm, pal, aso)
+      : () => asWasm.w.as_mat4_mul_batch(asw, asi, bones, aso);
+    const rattleMap = mapped ? rm : 0;
+    const runRattle = () => rattle.w.rattle_skin_eval_batch(rw, ri, bones, rattleMap, pal, 0, ro);
+    const runJs = () => {
+      for (let s = 0; s < pal; s++) {
+        const base = (mapped ? bmap[s] : s) * 16;
+        jsMulMat4(world, base, inv, base, jsOut, s * 16);
+      }
+    };
+    runJs();
+    assert.equal(runBlood(), pal);
+    const bloodWords = new Uint32Array(blood.w.memory.buffer, bo, jsOut.length);
+    verifyFloats('Blood skin', new Float32Array(blood.w.memory.buffer, bo, jsOut.length), jsOut);
+    assert.equal(runRattle(), pal);
+    verifyFloats('Rattle skin', new Float32Array(rattle.w.memory.buffer, ro, jsOut.length), jsOut);
+    for (const [run, backend, ptr] of [[runRust, rustWasm, rwo], [runAs, asWasm, aso]]) {
+      if (!run) continue;
+      assert.equal(run(), pal);
+      assert.deepEqual(new Uint32Array(backend.w.memory.buffer, ptr, jsOut.length), bloodWords, `${backend.label} skin bits`);
     }
-  };
-  runJs();
-  assert.equal(blood.w.blood_skin_eval_batch(bw, bones * 16, bi, bones * 16, bones, bm, pal, pal, 0, 0, bo, pal * 16), pal);
-  verifyFloats('Blood skin', new Float32Array(blood.w.memory.buffer, bo, jsOut.length), jsOut);
-  assert.equal(rattle.w.rattle_skin_eval_batch(rw, ri, bones, rm, pal, 0, ro), pal);
-  verifyFloats('Rattle skin', new Float32Array(rattle.w.memory.buffer, ro, jsOut.length), jsOut);
-  if (rustWasm) {
-    assert.equal(rustWasm.w.rs_skin_eval_batch(rww, rwi, bones, rwm, pal, rwo), pal);
-    verifyFloats('Rust WASM skin', new Float32Array(rustWasm.w.memory.buffer, rwo, jsOut.length), jsOut);
-  }
-  if (asWasm) {
-    assert.equal(asWasm.w.as_skin_eval_batch(asw, asi, bones, asm, pal, aso), pal);
-    verifyFloats('AssemblyScript skin', new Float32Array(asWasm.w.memory.buffer, aso, jsOut.length), jsOut);
-  }
-  if (rustNative) verifyFloats('Native Rust skin', nativeOutput('skin.f32', Float32Array), jsOut);
+    if (rustNative) verifyFloats('Native Rust skin', nativeOutput(mapped ? 'skin_mapped.f32' : 'skin.f32', Float32Array), jsOut);
 
-  let threeFn = null;
-  if (THREE) {
-    const boneObjs = Array.from({ length: bones }, (_, i) => {
-      const bn = new THREE.Bone();
-      bn.matrixWorld.fromArray(world, bmap[i] * 16);
-      return bn;
-    });
-    const invObjs = Array.from({ length: bones }, (_, i) => new THREE.Matrix4().fromArray(inv, bmap[i] * 16));
-    const skel = new THREE.Skeleton(boneObjs, invObjs);
-    skel.update();
-    verifyFloats('Three.js skin', skel.boneMatrices, jsOut);
-    threeFn = () => skel.update();
+    let threeFn = null;
+    if (THREE) {
+      const boneObjs = Array.from({ length: bones }, (_, i) => {
+        const bn = new THREE.Bone();
+        bn.matrixWorld.fromArray(world, (mapped ? bmap[i] : i) * 16);
+        return bn;
+      });
+      const invObjs = Array.from({ length: bones }, (_, i) => new THREE.Matrix4().fromArray(inv, (mapped ? bmap[i] : i) * 16));
+      const skel = new THREE.Skeleton(boneObjs, invObjs);
+      skel.update();
+      verifyFloats('Three.js skin', skel.boneMatrices, jsOut);
+      threeFn = () => skel.update();
+    }
+
+    const [bloodWasm, rustMs, rattleWasm, assemblyScript, pureJs, threeJs] = benchInterleaved([
+      runBlood, runRust, runRattle, runAs, runJs, threeFn,
+    ], 100, iters);
+    const nativeMs = mapped ? rustNative?.skin_mapped_ms : rustNative?.skin_ms;
+    return { bloodWasm, rustWasm: rustMs, rattleWasm, assemblyScript, pureJs, threeJs,
+      rustNative: nativeMs == null ? null : +nativeMs.toFixed(3) };
   }
 
-  const [bloodMs, rustWasmMs, rattleMs, asMs, jsMs, threeMs] = benchInterleaved([
-    () => blood.w.blood_skin_eval_batch(bw, bones * 16, bi, bones * 16, bones, bm, pal, pal, 0, 0, bo, pal * 16),
-    rustWasm ? () => rustWasm.w.rs_skin_eval_batch(rww, rwi, bones, rwm, pal, rwo) : null,
-    () => rattle.w.rattle_skin_eval_batch(rw, ri, bones, rm, pal, 0, ro),
-    asWasm ? () => asWasm.w.as_skin_eval_batch(asw, asi, bones, asm, pal, aso) : null,
-    runJs,
-    threeFn,
-  ], 100, iters);
-
+  const parity = 'Bit-exact Blood/Rust WASM/AS where available; < 1e-4 vs JS';
   results.workloads.push({
     id: 'skin_palette',
-    name: '64-Bone Skeletal Skin Palette (×4,000)',
+    name: '64-Bone Contiguous Skin Palette (×4,000)',
     unit: 'ms',
     ops: bones * iters,
-    parity: '< 1e-4 float parity',
-    timings: {
-      bloodWasm: bloodMs,
-      rustWasm: rustWasmMs,
-      rattleWasm: rattleMs,
-      assemblyScript: asMs,
-      pureJs: jsMs,
-      threeJs: threeMs,
-      rustNative: rustNative ? +rustNative.skin_ms.toFixed(3) : null,
-    },
+    parity,
+    timings: benchSkin(false),
   });
+  // Keep the original shuffled workload directly comparable with earlier runs.
+  results.diagnostics.skinMapped = { bones, iters, parity, timings: benchSkin(true) };
 
   blood.w.blood_free(bw, bones * 64); blood.w.blood_free(bi, bones * 64);
   blood.w.blood_free(bm, pal * 4); blood.w.blood_free(bo, pal * 64);
@@ -1031,10 +1038,10 @@ const results = {
   }
   checkParticles(n / 2, 'half.u32');
   const [bloodWasm, rustWasmMs50, assemblyScript, pureJs] = benchInterleaved([runBlood, runRust, runAs, runJs], 15, iters);
-  results.diagnostics = { particles50: {
+  results.diagnostics.particles50 = {
     count: n, alive: n / 2, iters,
     timings: { bloodWasm, rustWasm: rustWasmMs50, assemblyScript, pureJs, rustNative: rustNative ? +rustNative.half_ms.toFixed(3) : null },
-  } };
+  };
   for (const p of bPtrs) blood.w.blood_free(p, n * 4);
 }
 
@@ -1176,6 +1183,9 @@ for (const w of results.workloads) {
   const vsJs = t.pureJs && t.bloodWasm ? `${(t.pureJs / t.bloodWasm).toFixed(2)}×` : '—';
   console.log(`| ${w.name} | **${fmt(t.bloodWasm)}** | ${fmt(t.rustWasm)} | ${fmt(t.rattleWasm)} | ${fmt(t.assemblyScript)} | ${fmt(t.pureJs)} | ${fmt(t.threeJs)} | ${fmt(t.rustNative)} | **${vsJs}** |`);
 }
+const mapped = results.diagnostics.skinMapped;
+console.log(`\nShuffled skin palette diagnostic (${mapped.bones} bones × ${mapped.iters}, median ms)`);
+console.log(Object.entries(mapped.timings).map(([name, ms]) => `${name}: ${fmt(ms)}`).join(' | '));
 const half = results.diagnostics.particles50;
 console.log(`\nParticle compaction diagnostic: 50% survival (${half.alive}/${half.count} × ${half.iters}, median ms)`);
 console.log(Object.entries(half.timings).map(([name, ms]) => `${name}: ${fmt(ms)}`).join(' | '));

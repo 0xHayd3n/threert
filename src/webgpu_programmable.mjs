@@ -1,9 +1,9 @@
 import {BufferAttribute} from './scene.impl.mjs';
 import {Texture} from './render_targets.mjs';
-import {createCapabilities, GpuMedian, RendererSettings} from './renderer_common.mjs';
-import {bcFormats,track,releaseCaches,standardUniforms,uniformScratch,shaderFamily,attributesFor,programmableDraws,collectProgrammableDraws,lineDraw,unwrap,emptyVolume} from './programmable_common.mjs';
+import {createCapabilities, GpuMedian, RendererSettings, projectionZeroToOne} from './renderer_common.mjs';
+import {bcFormats,track,releaseCaches,standardUniforms as commonUniforms,uniformScratch,shaderFamily,attributesFor,programmableDraws,collectProgrammableDraws,lineDraw,unwrap,emptyVolume} from './programmable_common.mjs';
 import {webgpuTargets} from './webgpu_targets.mjs';
-import {pipelineKey,pipelineState,reflectBindings,bindingPlan,configurePipeline,releasePipeline,invalidateResource,bindResources,identify} from './webgpu_bindings.mjs';
+import {pipelineKey as basePipelineKey,pipelineState,reflectBindings,bindingPlan,configurePipeline,releasePipeline,invalidateResource,bindResources,identify} from './webgpu_bindings.mjs';
 
 // Each submission owns the offsets it records. A nested standalone submission
 // (e.g. compute from a render hook) must not reset its outer encoder's arena.
@@ -638,7 +638,16 @@ function writeSlabAttribute(slab,baseOffset,array,ranges) {
 const empty = Object.freeze({});
 export function webgpuProgrammable(renderer,ctx,format) {
   const {device} = renderer, B = GPUBufferUsage;
-  renderer.capabilities = createCapabilities('webgpu',{timestampQuery:device.features.has('timestamp-query'),
+  const reverse = !!renderer.reversedDepthBuffer;
+  const pipelineKey = reverse ? (...args) => basePipelineKey(...args)+':reverse-z' : basePipelineKey;
+  const reversedCompare = {less:'greater','less-equal':'greater-equal',greater:'less','greater-equal':'less-equal'};
+  const standardUniforms = !reverse ? commonUniforms : (object,camera,material,gl,settings,scene,scratch) => {
+    const values = commonUniforms(object,camera,material,gl,settings,scene,scratch);
+    values.projectionMatrix = projectionZeroToOne(camera,scratch.projection,true);
+    values.mvp.multiplyMatrices(values.projectionMatrix,values.modelViewMatrix);
+    return values;
+  };
+  renderer.capabilities = createCapabilities('webgpu',{reversedDepthBuffer:reverse,timestampQuery:device.features.has('timestamp-query'),
     indirectFirstInstance:device.features.has('indirect-first-instance'),
     shaderF16:device.features.has('shader-f16'),
     rg11b10ufloatRenderable:device.features.has('rg11b10ufloat-renderable'),
@@ -999,6 +1008,11 @@ export function webgpuProgrammable(renderer,ctx,format) {
     const {shader} = p;
     const label = m.userData?.shaderFamily || m.name || p.family?.name || '';
     const {targets,primitive,depthStencil,multisample} = pipelineState(m,topology,t,indexed);
+    if (reverse && depthStencil) {
+      depthStencil.depthCompare = reversedCompare[depthStencil.depthCompare] ?? depthStencil.depthCompare;
+      if (depthStencil.depthBias) depthStencil.depthBias *= -1;
+      if (depthStencil.depthBiasSlopeScale) depthStencil.depthBiasSlopeScale *= -1;
+    }
     if (flip) primitive.frontFace = 'cw';
     if (t.colors?.length===0) {
       const desc = {label,layout:plan.layout(),vertex:{module:shader.vs,buffers:vertex.buffers,entryPoint:m.vertexEntryPoint},
@@ -1414,7 +1428,7 @@ export function webgpuProgrammable(renderer,ctx,format) {
     const colorCount = t.colors?.length ?? 1;
     const depthFormat = t.depth ? t.depthFormat : undefined;
     const sampleCount = t.samples ?? 1;
-    const formatKey = `${t.formatKey ?? t.format}:${colorCount}:${depthFormat ?? ''}:${sampleCount}:${t.face ?? 0}`;
+    const formatKey = `${t.formatKey ?? t.format}:${colorCount}:${depthFormat ?? ''}:${sampleCount}:${t.face ?? 0}:${+reverse}`;
     const targetSlots = getTargetSlots(t);
     const blockedEpoch = commands.inSubmission ? commands.submitEpoch : -1;
 

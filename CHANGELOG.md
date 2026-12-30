@@ -6,6 +6,21 @@ All notable changes to `three.rt` (`3RT` / `three-rattle`) are documented here, 
 
 ## [1.1.0] - 2026-12-30
 
+### Added
+
+- **Unified HDR/MSAA WebGPU Pipeline, Reverse-Z, Transient `FrameGraph` & 1-Line Compute Wiring:**
+  - Eliminated the `_requiresDirect` HDR/MSAA cliff on both WebGPU and WebGL2: mixed scenes combining built-in PBR with TSL `NodeMaterial`, `ShaderMaterial`, sprites, points, and lines now render inside the unified HDR + 4× MSAA + post-processing pipeline.
+  - Added opt-in **Reverse-Z** (`new WebGPURenderer({ reversedDepthBuffer: true })`), transient `FrameGraph` target pooling (`declareTarget` / `getTarget` / `inputs` / `outputs` / `dispose`), `computeBloom: true` (`WebGpuBloomCompute` integration), shared-encoder `addComputeHook` / `removeComputeHook`, and `attachGpuCuller` GPU-driven indirect culling bridge.
+- **Full Khronos glTF 2.0 PBR Extension Parity (Web & Native Blood):**
+  - Completed `KHR_materials_unlit`, `ior`, `specular`, `clearcoat`, `sheen`, `transmission`, `volume`, `iridescence`, `anisotropy`, `emissive_strength`, `dispersion`, `KHR_texture_transform` (with `updateMatrix()`), `KHR_lights_punctual`, `KHR_mesh_quantization` (normalized & unnormalized), and `EXT_meshopt_compression` (`setMeshoptDecoder`) in `GLTFLoaderV2` (`src/three_extras.mjs`), plus `GlbMaterial` + `parse_glb_materials()` in `native/pkgs/threert_assets/glb.blood`.
+- **Decoupled Slim Core (`three-rattle/core`), Live Inspector (`three-rattle/inspector`) & Interactive Playground (`docs/playground/`):**
+  - Added `three-rattle/core` (`src/core_entry.mjs`, `types/core.d.ts`) — decoupled WebGPU PBR entry bundling to **99.7 KB gzip** (`18` library modules, zero WebGL2/JSM/TSL/Audio/XR bloat).
+  - Added `three-rattle/inspector` (`src/addon_inspector.mjs`, `types/inspector.d.ts`) — zero-dep drop-in live Scene Tree, Post/Tone sliders & GPU/WASM Profiler HUD (`mountInspector`, `SceneInspector`).
+  - Added 4-demo zero-build interactive browser playground (`docs/playground/`) + GitHub Pages deployment workflow (`.github/workflows/pages.yml`), live-verified on WebGPU, WebGL2, and JS fallback.
+- **Blood WASM Contiguous Skinning (`blood_skin_eval_contig` — 7/7 Clean Sweep vs `unsafe` Rust WASM) & Live RTX 3070 GPU Re-Benchmark:**
+  - Added zero-`unsafe` `blood_skin_eval_contig` (`0.775 ms` vs `0.849 ms` Rust WASM) and sped up mapped skinning (`0.984 → 0.821 ms` vs `0.881 ms` Rust WASM), reclaiming **7/7** wins over `unsafe` Rust WASM and **7/7** over AssemblyScript (`312.5 KB` raw / `111.1 KB` gzip, `88` exports, `31/31` Blood tests).
+  - Refreshed solo RTX 3070 Chrome WebGPU/WebGL2 head-to-head benchmarks (`benchmarks/gpu-results.json`): `three.rt` WebGPU swept Three.js r182 WebGPU **6/6** in average FPS and 1% lows (**839.6 FPS** 25k `2.35×`, **534.2 FPS** 50k `2.37×`, **1,234.6 FPS** 1k meshes `2.31×`, **511.8 FPS** 2.5k meshes `3.61×`), while `three.rt` WebGL2 hit **1,222.5 FPS** (`1.61×` Three.js WebGL2) on 25k world and **525.2 FPS** (`1.38×`) on 50k world.
+
 ### Changed
 
 - Validate packed atmosphere dimensions before allocation and cache the four most recently used parameter sets per engine. Returned texture data stays caller-owned; `cache: false` bypasses the cache. The new `three-rattle/blood` helper `generateAtmosphereLutsAsync` shares a compiled module with a browser worker when available.

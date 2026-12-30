@@ -10,28 +10,28 @@
   },
   "binaries": {
     "bloodWasm": {
-      "kb": 309.9,
+      "kb": 312.5,
       "imports": 0,
-      "exports": 87,
-      "coldInitMs": 0.22
+      "exports": 88,
+      "coldInitMs": 0.23
     },
     "rattleWasm": {
       "kb": 561.2,
       "imports": 0,
       "exports": 208,
-      "coldInitMs": 1.02
+      "coldInitMs": 1.11
     },
     "rustWasm": {
       "kb": 8,
       "imports": 0,
       "exports": 10,
-      "coldInitMs": 0.4
+      "coldInitMs": 0.46
     },
     "asWasm": {
       "kb": 3.8,
       "imports": 0,
       "exports": 10,
-      "coldInitMs": 0.4
+      "coldInitMs": 0.43
     }
   },
   "workloads": [
@@ -42,14 +42,14 @@
       "ops": 4000000,
       "parity": "EXACT masks (3445/10000 visible)",
       "timings": {
-        "bloodWasm": 4.995,
-        "bloodAosWasm": 6.685,
-        "rustWasm": 5.27,
-        "rattleWasm": 8.664,
-        "assemblyScript": 8.516,
-        "pureJs": 30.703,
-        "threeJs": 58.563,
-        "rustNative": 19.716
+        "bloodWasm": 5.033,
+        "bloodAosWasm": 6.856,
+        "rustWasm": 5.382,
+        "rattleWasm": 9.107,
+        "assemblyScript": 8.211,
+        "pureJs": 35.62,
+        "threeJs": 63.273,
+        "rustNative": 17.835
       }
     },
     {
@@ -59,29 +59,29 @@
       "ops": 819200,
       "parity": "< 1e-4 float parity",
       "timings": {
-        "bloodWasm": 2.895,
-        "rustWasm": 3.172,
-        "rattleWasm": 11.429,
-        "assemblyScript": 3.978,
-        "pureJs": 23.239,
-        "threeJs": 15.485,
-        "rustNative": 2.739
+        "bloodWasm": 3.266,
+        "rustWasm": 3.477,
+        "rattleWasm": 11.531,
+        "assemblyScript": 4.158,
+        "pureJs": 22.541,
+        "threeJs": 17.065,
+        "rustNative": 2.426
       }
     },
     {
       "id": "skin_palette",
-      "name": "64-Bone Skeletal Skin Palette (×4,000)",
+      "name": "64-Bone Contiguous Skin Palette (×4,000)",
       "unit": "ms",
       "ops": 256000,
-      "parity": "< 1e-4 float parity",
+      "parity": "Bit-exact Blood/Rust WASM/AS where available; < 1e-4 vs JS",
       "timings": {
-        "bloodWasm": 0.984,
-        "rustWasm": 0.938,
-        "rattleWasm": 36.766,
-        "assemblyScript": 1.491,
-        "pureJs": 6.605,
-        "threeJs": 6.638,
-        "rustNative": 0.666
+        "bloodWasm": 0.775,
+        "rustWasm": 0.849,
+        "rattleWasm": 37.986,
+        "assemblyScript": 1.13,
+        "pureJs": 5.318,
+        "threeJs": 7.34,
+        "rustNative": 0.627
       }
     },
     {
@@ -91,13 +91,13 @@
       "ops": 5242880,
       "parity": "100% bit-exact RGBA8",
       "timings": {
-        "bloodWasm": 6.896,
-        "rustWasm": 17.025,
-        "rattleWasm": 24.586,
-        "assemblyScript": 15.098,
-        "pureJs": 31.949,
+        "bloodWasm": 6.443,
+        "rustWasm": 14.014,
+        "rattleWasm": 19.792,
+        "assemblyScript": 13.056,
+        "pureJs": 27.452,
         "threeJs": null,
-        "rustNative": 15.75
+        "rustNative": 12.363
       }
     },
     {
@@ -107,13 +107,13 @@
       "ops": 20971520,
       "parity": "100% bit-exact uint16",
       "timings": {
-        "bloodWasm": 10.694,
-        "rustWasm": 43.273,
+        "bloodWasm": 8.945,
+        "rustWasm": 33.229,
         "rattleWasm": null,
-        "assemblyScript": 35.915,
-        "pureJs": 107.15,
-        "threeJs": 139.109,
-        "rustNative": 10.383
+        "assemblyScript": 25.288,
+        "pureJs": 83.25,
+        "threeJs": 101.058,
+        "rustNative": 8.825
       }
     },
     {
@@ -123,14 +123,14 @@
       "ops": 2000000,
       "parity": "100% exact stable permutation",
       "timings": {
-        "bloodWasm": 12.926,
-        "rustWasm": 16.855,
+        "bloodWasm": 11.531,
+        "rustWasm": 16.049,
         "rattleWasm": null,
-        "assemblyScript": 21.43,
-        "pureJs": 37.996,
-        "jsBuiltinSort": 364.479,
+        "assemblyScript": 17.41,
+        "pureJs": 31.397,
+        "jsBuiltinSort": 346.791,
         "threeJs": null,
-        "rustNative": 16.709
+        "rustNative": 18.049
       }
     },
     {
@@ -140,13 +140,13 @@
       "ops": 10000000,
       "parity": "100% survival; exact alive order, WASM state < 1e-4 after one step",
       "timings": {
-        "bloodWasm": 10.155,
-        "rustWasm": 13.629,
+        "bloodWasm": 8.761,
+        "rustWasm": 11.831,
         "rattleWasm": null,
-        "assemblyScript": 10.851,
-        "pureJs": 70.476,
+        "assemblyScript": 10.031,
+        "pureJs": 46.827,
         "threeJs": null,
-        "rustNative": 57.856
+        "rustNative": 35.154
       }
     },
     {
@@ -156,8 +156,8 @@
       "ops": 80,
       "parity": "EXACT endpoints + all segments LOS-valid (4 Blood / 4 JS waypoints)",
       "timings": {
-        "bloodWasm": 29.915,
-        "pureJs": 55.462
+        "bloodWasm": 25.903,
+        "pureJs": 54.008
       }
     },
     {
@@ -167,8 +167,8 @@
       "ops": 1310720,
       "parity": "max diff 0.0e+0",
       "timings": {
-        "bloodWasm": 26.814,
-        "pureJs": 63.468
+        "bloodWasm": 22.79,
+        "pureJs": 54.923
       }
     },
     {
@@ -178,22 +178,36 @@
       "ops": 6400,
       "parity": "EXACT flags and line counts, < 1e-4 velocities and forces (64 agents)",
       "timings": {
-        "bloodWasm": 6.272,
-        "pureJs": 20.787
+        "bloodWasm": 4.655,
+        "pureJs": 18.658
       }
     }
   ],
   "diagnostics": {
+    "skinMapped": {
+      "bones": 64,
+      "iters": 4000,
+      "parity": "Bit-exact Blood/Rust WASM/AS where available; < 1e-4 vs JS",
+      "timings": {
+        "bloodWasm": 0.821,
+        "rustWasm": 0.881,
+        "rattleWasm": 34.233,
+        "assemblyScript": 1.212,
+        "pureJs": 7.694,
+        "threeJs": 6.139,
+        "rustNative": 0.656
+      }
+    },
     "particles50": {
       "count": 50000,
       "alive": 25000,
       "iters": 200,
       "timings": {
-        "bloodWasm": 10.592,
-        "rustWasm": 37.067,
-        "assemblyScript": 33.837,
-        "pureJs": 96.049,
-        "rustNative": 87.406
+        "bloodWasm": 9.431,
+        "rustWasm": 31.296,
+        "assemblyScript": 31.237,
+        "pureJs": 88.643,
+        "rustNative": 65.87
       }
     }
   }

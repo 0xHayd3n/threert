@@ -1216,18 +1216,28 @@ export class PingPongTarget extends Disposable {
   setSize(width: number, height: number): this;
 }
 export type ClearColor = ColorRepresentation | readonly [number, number, number, number?] | NumericArray;
-export interface FramePass<R extends Renderer = Renderer> {
+export interface FrameGraphTargetDescriptor extends Pick<RenderTargetOptions, 'width' | 'height' | 'format' | 'samples' | 'depthBuffer'> {
+  /** Enables a depth attachment, not the layer count of RenderTargetOptions.depth. */
+  depth?: boolean;
+}
+export interface FramePass<R extends PassRenderer = PassRenderer> {
   name?: string;
-  target?: AnyRenderTarget | null;
+  target?: AnyRenderTarget | string | null;
+  inputs?: string[];
+  outputs?: string[];
   clearColor?: boolean | ClearColor;
   clearDepth?: boolean | number;
   clearStencil?: boolean | number;
   execute(renderer: R, pass: FramePass<R>): void;
 }
-/** Synchronous ordered passes. Use try/finally to endFrame even when a pass throws. */
-export class FrameGraph<R extends Renderer = Renderer> {
+export type FrameGraphPass<R extends PassRenderer = PassRenderer> = FramePass<R>;
+/** Synchronous dependency-ordered passes. Use try/finally to endFrame even when a pass throws. */
+export class FrameGraph<R extends PassRenderer = PassRenderer> {
   renderer: R | null;
   passes: FramePass<R>[];
+  declareTarget(name: string, descriptor?: FrameGraphTargetDescriptor): this;
+  getTarget(name: string): RenderTarget | null;
+  dispose(): void;
   beginFrame(renderer: R): this;
   addPass(pass: FramePass<R>): this;
   run(): this;
@@ -2034,7 +2044,9 @@ export type MeshoptDecoder = { ready?: Promise<unknown>; supported?: boolean } &
 } | { decodeGltfBufferAsync(count: number, stride: number, source: Uint8Array, mode: string, filter?: string): Promise<Uint8Array> });
 interface GLTFHooks {
   setDRACOLoader(loader: DRACODecoder): this; setKTX2Loader(loader: KTX2Decoder): this;
-  setMeshoptDecoder(decoder: MeshoptDecoder): this; register(callback: GLTFPlugin): this; unregister(callback: GLTFPlugin): this;
+  setMeshoptDecoder(decoder: MeshoptDecoder): this;
+  setMeshoptDecoder(decoder: unknown): this;
+  register(callback: GLTFPlugin): this; unregister(callback: GLTFPlugin): this;
   parseAsync(input: GLTFInput, path?: string): Promise<GLTFV2>;
 }
 export interface GLTFLoaderV2 extends GLTFHooks {}
@@ -2216,6 +2228,7 @@ export interface ComposerOptions {
   pmrem?: boolean;
   ssao?: boolean;
   bloom?: boolean;
+  computeBloom?: boolean | { streak?: boolean; mode?: number; cutoff?: number };
   fxaa?: boolean;
   bloomStrength?: number;
   bloomThreshold?: number;
@@ -2225,7 +2238,15 @@ export interface ComposerOptions {
 }
 export type Backend = 'webgpu' | 'webgl2';
 export interface ShadowMapSettings { enabled: boolean; type: 0 | 1 | 2 | 3; autoUpdate: boolean; needsUpdate: boolean }
-export interface RendererOptions<C extends RendererCanvas = RendererCanvas> extends Omit<ComposerOptions, 'toneMappingExposure'> {
+/** Caller-owned systems; detaching or disposing a renderer does not dispose them. */
+export interface WebGPUSubsystems {
+  clusteredLighting?: import('./webgpu_clustered_lighting.js').ClusteredForwardSystem | null;
+  hiz?: import('./webgpu_hiz.js').HiZOcclusionSystem | null;
+  lightingCompute?: import('./webgpu_lighting_compute.js').WebGpuLightingCompute | null;
+  volumetricFog?: import('./webgpu_volumetrics.js').WebGpuVolumetricFog | null;
+}
+export interface RendererOptions<C extends RendererCanvas = RendererCanvas> extends Omit<ComposerOptions, 'toneMappingExposure'>, WebGPUSubsystems {
+  reversedDepthBuffer?: boolean;
   width?: number; height?: number; outputColorSpace?: string; clippingPlanes?: Plane[]; localClippingEnabled?: boolean;
   shadowMapType?: ShadowMapSettings['type']; shadowMap?: Partial<ShadowMapSettings>;
   canvas?: C;
@@ -2258,7 +2279,7 @@ export interface RenderStats extends GpuTiming {
   fxaa: boolean;
 }
 export interface RendererCapabilities<B extends Backend = Backend> {
-  backend: B; isWebGPU: boolean; isWebGL2: boolean;
+  backend: B; isWebGPU: boolean; isWebGL2: boolean; reversedDepthBuffer?: boolean;
   compressedTextures: CompressedFormat[];
   floatTextures: boolean;
   maxTextureSize: number; maxArrayLayers: number; maxAnisotropy: number;
@@ -2306,8 +2327,30 @@ export interface ComputePass {
   bindings?: ShaderBindings;
   workgroups?: readonly [x: number, y?: number, z?: number];
 }
+export type ComputeHookStage = 'preOpaque' | 'postOpaque' | 'postComposite';
+/** Valid only while recording the current frame. Do not submit or finish the shared encoder. */
+export interface ComputeHookContext {
+  readonly device: WebGPUDevice;
+  readonly encoder: WebGPUObject<'GPUCommandEncoder'>;
+  readonly colorView: WebGPUObject<'GPUTextureView'> | null | undefined;
+  readonly depthView: WebGPUObject<'GPUTextureView'> | null | undefined;
+  readonly width: number; readonly height: number; readonly samples: 1 | 4;
+  readonly camera: Camera; readonly scene: Scene; readonly frame: number;
+  readonly frameData: { readonly data: Float32Array; readonly all: readonly Object3D[] };
+  readonly reversedDepthBuffer: boolean;
+}
+export type ComputeHook = (context: ComputeHookContext) => void;
+export interface GpuCullerAttachOptions {
+  slotCount?: number; instanceCount?: number;
+  spheresBuffer?: StorageBuffer; outIndicesBuffer?: StorageBuffer; indirectBuffer?: StorageBuffer;
+  projScaleY?: number; minPixelRadius?: number; forceDispatch?: boolean;
+  timestampWrites?: unknown;
+}
 /** WebGPU only. Check the selected backend before using the auto renderer's compute methods. */
-export interface ComputeRenderer {
+export interface ComputeRenderer extends WebGPUSubsystems {
+  addComputeHook(stage: ComputeHookStage, fn: ComputeHook): this;
+  removeComputeHook(fn: ComputeHook): this;
+  attachGpuCuller(culler: import('./webgpu_cull.js').GPUCuller, mesh: InstancedMesh, opts?: GpuCullerAttachOptions): () => void;
   createStorageBuffer(byteLength: number, extraUsage?: number): StorageBuffer;
   writeBuffer(buffer: StorageBuffer, data: AssetBytes, offset?: number): void;
   dispatchCompute(pass: ComputePass): void;
@@ -2326,7 +2369,8 @@ interface RendererSettings<B extends Backend = Backend> extends ComposerSettings
   registerShaderFamily(spec: NamedShaderFamily): this;
   beginFrame(): this;
   endFrame(): this;
-  readonly xr: WebXRManager; readonly coordinateSystem: 2000 | 2001;
+  readonly reversedDepthBuffer: boolean;
+  readonly coordinateSystem: 2000 | 2001;
   outputColorSpace: string; clippingPlanes: Plane[]; localClippingEnabled: boolean;
   setRenderTarget(target?: AnyRenderTarget | null, activeCubeFace?: number, activeMipmapLevel?: number): this;
   getRenderTarget(): AnyRenderTarget | null; getActiveCubeFace(): number; getActiveMipmapLevel(): number;
@@ -2367,7 +2411,7 @@ export interface RendererLifecycle<C extends RendererCanvas = RendererCanvas> {
   setSize(width: number, height: number, updateStyle?: boolean): void;
   setPixelRatio(dpr: number): void;
 }
-export interface WebGPUBackend<C extends RendererCanvas = RendererCanvas> extends RendererSettings<'webgpu'>, RendererLifecycle<C>, ComputeRenderer {
+export interface WebGPUBackendBase<C extends RendererCanvas = RendererCanvas> extends RendererSettings<'webgpu'>, RendererLifecycle<C>, ComputeRenderer {
   readonly backend: 'webgpu';
   readonly gpu: string;
   readonly sampleCount: 1 | 4;
@@ -2375,7 +2419,10 @@ export interface WebGPUBackend<C extends RendererCanvas = RendererCanvas> extend
   readonly capabilities: RendererCapabilities<'webgpu'>;
   render(scene: Scene, camera: Camera, settings?: RendererSettings): RenderStats;
 }
-export interface WebGL2Renderer<C extends RendererCanvas = RendererCanvas> extends RendererSettings<'webgl2'>, RendererLifecycle<C> {}
+export interface WebGPUBackend<C extends RendererCanvas = RendererCanvas> extends WebGPUBackendBase<C> { readonly xr: WebXRManager }
+export interface WebGL2Renderer<C extends RendererCanvas = RendererCanvas> extends RendererSettings<'webgl2'>, RendererLifecycle<C> {
+  readonly xr: WebXRManager;
+}
 export class WebGL2Renderer<C extends RendererCanvas = RendererCanvas> {
   constructor(options?: RendererOptions<C>);
   readonly capabilities: RendererCapabilities<'webgl2'>;
@@ -2388,20 +2435,23 @@ export class WebGL2Renderer<C extends RendererCanvas = RendererCanvas> {
   render(scene: Scene, camera: Camera, settings?: RendererSettings): RenderStats;
 }
 export { WebGL2Renderer as WebGLRenderer };
-export interface WebGPURenderer<C extends RendererCanvas = RendererCanvas> extends RendererSettings, RendererLifecycle<C>, ComputeRenderer {}
+export interface WebGPURendererBase<C extends RendererCanvas, B extends Backend> extends RendererSettings<B>, RendererLifecycle<C>, ComputeRenderer {
+  readonly backend?: B;
+  readonly gpu?: string;
+  readonly sampleCount?: number;
+  readonly device?: WebGPUDevice;
+  readonly capabilities?: RendererCapabilities<B>;
+  readonly initializing?: Promise<this>;
+  render(scene: Scene, camera: Camera): RenderStats;
+  renderAsync(scene: Scene, camera: Camera): Promise<RenderStats>;
+}
+export interface WebGPURenderer<C extends RendererCanvas = RendererCanvas> extends WebGPURendererBase<C, Backend> {}
 export class WebGPURenderer<C extends RendererCanvas = RendererCanvas> {
   constructor(options?: RendererOptions<C>);
   readonly options: Omit<RendererOptions<C>, 'backend'> & { canvas: C; backend: string | null };
-  readonly backend?: Backend;
-  readonly gpu?: string;
-  readonly sampleCount?: number;
+  readonly xr: WebXRManager;
   readonly impl?: WebGPUBackend<C> | WebGL2Renderer<C>;
-  readonly device?: WebGPUDevice;
-  readonly capabilities?: RendererCapabilities;
-  readonly initializing?: Promise<this>;
   init(): Promise<this & InitializedRenderer<C>>;
-  render(scene: Scene, camera: Camera): RenderStats;
-  renderAsync(scene: Scene, camera: Camera): Promise<RenderStats>;
 }
 export type InitializedRenderer<C extends RendererCanvas = RendererCanvas> = WebGPURenderer<C> & (
   | { readonly backend: 'webgpu'; readonly impl: WebGPUBackend<C>; readonly device: WebGPUDevice; readonly capabilities: RendererCapabilities<'webgpu'> }
@@ -2409,17 +2459,18 @@ export type InitializedRenderer<C extends RendererCanvas = RendererCanvas> = Web
 );
 export function createAutoRenderer<C extends RendererCanvas = HTMLCanvasElement>(options?: RendererOptions<C>): Promise<InitializedRenderer<C>>;
 export type Renderer = WebGPURenderer | WebGL2Renderer | WebGPUBackend;
+type PassRenderer = Renderer | WebGPURendererBase<RendererCanvas, 'webgpu'> | WebGPUBackendBase;
 export interface ComposerPass {
   name?: string;
   enabled?: boolean;
-  value?: boolean | number | ToneMapping;
+  value?: NonNullable<ComposerOptions[keyof ComposerOptions]>;
   scene?: Scene;
   camera?: Camera;
   setSize?(width: number, height: number): void;
   dispose?(): void;
 }
-export interface EffectComposer<R extends Renderer = Renderer> extends ComposerSettings {}
-export class EffectComposer<R extends Renderer = Renderer> {
+export interface EffectComposer<R extends PassRenderer = PassRenderer> extends ComposerSettings {}
+export class EffectComposer<R extends PassRenderer = PassRenderer> {
   constructor(renderer: R, options?: ComposerOptions);
   renderer: R;
   readonly isDisposed: boolean;
@@ -3155,6 +3206,7 @@ export interface BloodEngineExports extends WasmMemoryExports {
   blood_pack_instances_trs(planesPtr: number, planesLen: number, camPtr: number, camLen: number, trsPtr: number, trsLen: number, count: number, outMatsPtr: number, outMatsLen: number, outIdxPtr: number, outIdxLen: number, outLodPtr: number, outLodLen: number): number;
   blood_radix_sort_u32(keysPtr: number, keysLen: number, count: number, outOrderPtr: number, outOrderLen: number, scratchPtr: number, scratchLen: number): number;
   blood_pack_mat4_masked(srcPtr: number, srcLen: number, maskPtr: number, maskLen: number, count: number, dstPtr: number, dstLen: number, outIdxPtr: number, outIdxLen: number): number;
+  blood_skin_eval_contig(worldPtr: number, worldLen: number, invPtr: number, invLen: number, count: number, outPtr: number, outLen: number): number;
   blood_skin_eval_batch(worldPtr: number, worldLen: number, invPtr: number, invLen: number, boneCount: number, mapPtr: number, mapLen: number, paletteCount: number, bindPtr: number, bindLen: number, outPtr: number, outLen: number): number;
   blood_decode_bc(fmt: number, blocksPtr: number, blocksLen: number, width: number, height: number, outPtr: number, outLen: number): number;
   blood_mat4_mul_batch(unitsPtr: number, unitsLen: number, localsPtr: number, localsLen: number, jobsPtr: number, jobsLen: number, outPtr: number, outLen: number): number;

@@ -5,14 +5,14 @@ import {identify} from './webgpu_bindings.mjs';
 import {DataUtils} from './three_core_utils.mjs';
 
 // WebGPU resolves color automatically, but MSAA depth needs an explicit single-sample pass.
-const resolveDepth = `
+const resolveDepth = reduce => `
 @group(0) @binding(0) var src: texture_depth_multisampled_2d;
 @vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
   return vec4f(vec2f(f32((i<<1u)&2u),f32(i&2u))*2.-1.,0.,1.);
 }
 @fragment fn fs(@builtin(position) p:vec4f) -> @builtin(frag_depth) f32 {
   let xy = vec2i(p.xy);
-  return min(min(textureLoad(src,xy,0),textureLoad(src,xy,1)),min(textureLoad(src,xy,2),textureLoad(src,xy,3)));
+  return ${reduce}(${reduce}(textureLoad(src,xy,0),textureLoad(src,xy,1)),${reduce}(textureLoad(src,xy,2),textureLoad(src,xy,3)));
 }`;
 const mipBlitWGSL = `
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -65,6 +65,8 @@ export function webgpuTargets(renderer,ctx,canvasFormat,commands) {
   const {device,domElement:canvas} = renderer, T = GPUTextureUsage, B = GPUBufferUsage;
   const targets = new Map(), images = new Map(), depths = new Map(), samplers = new Map(), resolvers = new Map(), mipPipelines = new Map();
   const sampled = T.RENDER_ATTACHMENT|T.TEXTURE_BINDING;
+  const reverse = renderer.reversedDepthBuffer;
+  const screenDepth = reverse ? 'depth32float' : 'depth24plus-stencil8';
   let screen, resolveLayout, resolvePipelineLayout, mipLayout, mipPipelineLayout, mipModule, mipLinear;
   let mipCanvases = null, textureSamplers = new WeakMap(), descriptorSamplers = new WeakMap();
   function blitRenderTargetMips(enc,texture,face) {
@@ -100,14 +102,16 @@ export function webgpuTargets(renderer,ctx,canvasFormat,commands) {
       const {width,height} = canvas;
       if (width!==screen?.width || height!==screen.height) {
         if (screen) commands.destroy(screen.texture);
-        const texture = device.createTexture({size:[width,height],format:'depth24plus-stencil8',usage:T.RENDER_ATTACHMENT});
-        screen = {width,height,texture,format:canvasFormat,depthFormat:texture.format,depth:texture.createView(),samples:1};
+        const texture = device.createTexture({size:[width,height],format:screenDepth,usage:sampled});
+        screen = {width,height,texture,format:canvasFormat,depthFormat:texture.format,depth:texture.createView(),
+          depthView:texture.createView({aspect:'depth-only'}),samples:1};
       }
       return {...screen,view:ctx.getCurrentTexture().createView()};
     }
     const {format,samples,depthTexture:dt,depthBuffer,stencilBuffer,textures} = rt;
     if ((textures.length && !textures.every(t => pixelBytes[t.format || format])) || rt.isDisposed) throw new Error('Invalid WebGPU target');
-    const depthFormat = stencilBuffer ? 'depth24plus-stencil8' : dt?.format==='depth32float' ? 'depth32float' : depthBuffer || dt ? 'depth24plus' : null;
+    const floatDepth = dt?.format==='depth32float' || (reverse && (!dt || dt.format==='depth'));
+    const depthFormat = stencilBuffer ? 'depth24plus-stencil8' : !depthBuffer && !dt ? null : floatDepth ? 'depth32float' : 'depth24plus';
     const volume = rt.isWebGL3DRenderTarget, layers = rt.isWebGLCubeRenderTarget ? 6 : rt.depth;
     const arrayedDepth = !!(dt && rt.isWebGLArrayRenderTarget && layers>1);
     let item = targets.get(rt);
@@ -172,11 +176,14 @@ export function webgpuTargets(renderer,ctx,canvasFormat,commands) {
     const sub = {width,height,format:colors[0]?.format ?? format,formatKey,samples,colors,depthFormat,face,level,rt};
     if (depthFormat) {
       const resolved = level===0 && item.resolvedDepth;
-      if (resolved && samples===1) sub.depth = resolved.layerViews ? resolved.layerViews[face] : resolved.attachment;
-      else {
-        const texture = create(depthFormat,resolved ? sampled : T.RENDER_ATTACHMENT);
+      if (resolved && samples===1) {
+        sub.depth = resolved.layerViews ? resolved.layerViews[face] : resolved.attachment;
+        sub.depthView = resolved.layerViews ? resolved.texture.createView({dimension:'2d',aspect:'depth-only',baseArrayLayer:face,arrayLayerCount:1}) : resolved.view;
+      } else {
+        const texture = create(depthFormat,sampled);
         sub.depth = texture.createView();
-        if (resolved) { sub.msDepth = texture.createView({aspect:'depth-only'}); sub.resolvedDepth = resolved; }
+        sub.depthView = depthFormat.includes('stencil') ? texture.createView({aspect:'depth-only'}) : sub.depth;
+        if (resolved) { sub.msDepth = sub.depthView; sub.resolvedDepth = resolved; }
       }
     }
     item.views.set(key,sub); return sub;
@@ -215,12 +222,12 @@ export function webgpuTargets(renderer,ctx,canvasFormat,commands) {
           texture:{sampleType:'depth',multisampled:true}}]});
         resolvePipelineLayout = device.createPipelineLayout({bindGroupLayouts:[resolveLayout]});
       }
-      const module = device.createShaderModule({code:resolveDepth});
+      const module = device.createShaderModule({code:resolveDepth(reverse ? 'max' : 'min')});
       pipeline = device.createRenderPipeline({layout:resolvePipelineLayout,vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[]},
         depthStencil:{format,depthWriteEnabled:true,depthCompare:'always'}});
       resolvers.set(format,pipeline);
     }
-    const attachment = {view:t.resolvedDepth.attachment,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'};
+    const attachment = {view:t.resolvedDepth.attachment,depthLoadOp:'clear',depthClearValue:reverse ? 0 : 1,depthStoreOp:'store'};
     if (format.includes('stencil')) attachment.stencilReadOnly = true;
     const timestampWrites = commands.timestampWrites?.('depth-resolve');
     const pass = enc.beginRenderPass(timestampWrites ? {colorAttachments:[],depthStencilAttachment:attachment,timestampWrites} :

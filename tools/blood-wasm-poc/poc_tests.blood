@@ -20,6 +20,11 @@ priv fn zero_alloc_skin(
 }
 
 @budget(max_heap_allocs: 0)
+priv fn zero_alloc_skin_contig(world: [f32], inv_bind: [f32], count: u32, mut out: [f32]) -> u32 {
+    skin_eval_contig_impl(world, inv_bind, count, mut out)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn zero_alloc_decode_bc(fmt: u32, blocks: [u8], width: u32, height: u32, mut out: [u8]) -> u32 {
     decode_bc_impl(fmt, blocks, width, height, mut out)
 }
@@ -238,6 +243,48 @@ test "prop_cull_aos_and_soa_match_scalar_oracle" {
         }
         ok && v_aos == expected_vis
     }
+}
+
+test "skin_contig_checks_spans_and_matches_identity_map_without_allocating" {
+    let world: Vec<f32> = [0.0f32; 32].to_vec()
+    let inv: Vec<f32> = [0.0f32; 32].to_vec()
+    let out: Vec<f32> = [-1.0f32; 33].to_vec()
+    let short: Vec<f32> = [0.0f32; 31].to_vec()
+    let empty: Vec<f32> = Vec.new()
+    let map: Vec<u32> = [0u32, 1u32]
+    loop (i: u64 = 0u64) {
+        if i == 32u64 { break }
+        world[i] = i.to_f32() - 8.0f32
+        inv[i] = 21.0f32 - i.to_f32()
+        continue(i + 1u64)
+    }
+    assert zero_alloc_skin_contig(world.view_of(), inv.view_of(), 0u32, mut out.slice_mut(0u64, 33u64)) == 0u32
+    assert zero_alloc_skin_contig(world.view_of(), inv.view_of(), 0xffff_ffffu32, mut out.slice_mut(0u64, 33u64)) == 0u32
+    assert zero_alloc_skin_contig(short.view_of(), inv.view_of(), 2u32, mut out.slice_mut(0u64, 33u64)) == 0u32
+    assert zero_alloc_skin_contig(world.view_of(), short.view_of(), 2u32, mut out.slice_mut(0u64, 33u64)) == 0u32
+    assert zero_alloc_skin_contig(world.view_of(), inv.view_of(), 2u32, mut out.slice_mut(0u64, 31u64)) == 0u32
+    assert out[0u64] == -1.0f32
+    assert zero_alloc_skin_contig(world.view_of(), inv.view_of(), 2u32, mut out.slice_mut(0u64, 33u64)) == 2u32
+    assert out[32u64] == -1.0f32
+    let mapped: Vec<f32> = [0.0f32; 32].to_vec()
+    assert zero_alloc_skin(world.view_of(), inv.view_of(), 2u32, map.view_of(), 2u32, empty.view_of(), mut mapped.slice_mut(0u64, 32u64)) == 2u32
+    loop (base: u64 = 0u64) {
+        if base == 32u64 { break }
+        let expected: [f32; 16] = scalar_mat4_mul(world.view_of(), base, inv.view_of(), base)
+        loop (k: u64 = 0u64) {
+            if k == 16u64 { break }
+            assert out[base + k] == expected[k]
+            assert mapped[base + k] == expected[k]
+            continue(k + 1u64)
+        }
+        continue(base + 16u64)
+    }
+    // The last map index still matters after an identity prefix.
+    map[1u64] = 0u32
+    assert zero_alloc_skin(world.view_of(), inv.view_of(), 2u32, map.view_of(), 2u32, empty.view_of(), mut mapped.slice_mut(0u64, 32u64)) == 2u32
+    assert mapped[16u64] == out[0u64]
+    map[1u64] = 2u32
+    assert zero_alloc_skin(world.view_of(), inv.view_of(), 2u32, map.view_of(), 2u32, empty.view_of(), mut mapped.slice_mut(0u64, 32u64)) == 0u32
 }
 
 test "prop_skin_simd_matches_scalar_reference" {
