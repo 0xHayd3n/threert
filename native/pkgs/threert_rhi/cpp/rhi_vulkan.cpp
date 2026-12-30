@@ -451,7 +451,7 @@ uint64_t tr_rhi_create_vulkan(uint32_t width, uint32_t height, uint32_t enable_v
 
     VkApplicationInfo app_info = {};
     app_info.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app_info.pApplicationName   = "Plasma Engine / threert";
+    app_info.pApplicationName   = "three.rt (3RT)";
     app_info.applicationVersion = VK_MAKE_API_VERSION(0, 1, 0, 0);
     app_info.pEngineName        = "threert_rhi";
     app_info.engineVersion      = VK_MAKE_API_VERSION(0, 6, 0, 0);

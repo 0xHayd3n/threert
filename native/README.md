@@ -1,6 +1,6 @@
-# Plasma Engine — Native Blood & DX12 / Vulkan 1.3 RHI Workspace
+# three.rt (`3RT`) — Native Blood & DX12 / Vulkan 1.3 RHI Workspace
 
-Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` and Linux Vulkan 1.3) forming the desktop runtime of **Plasma Engine** (the unified web + native architecture paired with the `three-rattle` web/WASM package). Workspace packages retain the `threert_*` prefix for stable Blood module and C-ABI linkage.
+Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` and Linux Vulkan 1.3) forming the desktop runtime of **`three.rt` (`3RT`)** (paired with the `three-rattle` web/WASM package). Workspace packages use the `threert_*` prefix for clean Blood module and C-ABI linkage.
 
 > **100% Game-Agnostic:** Every package under `native/pkgs/` is strictly reusable engine infrastructure with zero game-specific logic, assets, or hardcoded local paths.
 
@@ -10,7 +10,7 @@ Pure-Blood + C++20/HLSL native 3D engine workspace (`x86_64-pc-windows-msvc` and
 
 | Package | Responsibility |
 | --- | --- |
-| `threert_rhi` | Primary native **Plasma RHI** over NVIDIA NVRHI (**18 C++20 modules, 6 core headers, 49 dual-compiled HLSL SM 6.6 DXIL + Vulkan 1.3 SPIR-V shaders**): DirectX 12 Agility SDK + DXR 1.1 & Vulkan 1.3; bindless descriptor heaps (16,384 meshes/textures); **65,536-instance** GPU-driven MDI pipeline with GPU TRS pose interpolation (`interp_instances.hlsl`), GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX & 512 GPU-emitted bolt point lights; **zero-hitch DX12 core** (64 MiB `ID3D12Heap` Placed Texture Heap Pool, `<= 1.0 ms/frame` Deferred Release Graveyard, `~7 ns` `rdtsc` hitch-bucket profiler, dirty-span ring SSBO updater, parallel PSO compilation); Visibility Buffer (V-Buffer), 16K Virtual Shadow Maps (VSM), Clustered Forward+ (4,096 lights + projected decals), 2-cascade Brixel GI, ReSTIR DI/GI, GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, VRS; **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, NVIDIA Reflex, OptiScaler/MFG-Unlocker interop, HUD-less color + isolated UI overlay split via `ui_composite.hlsl`); **GPU Compute BC7 Mode 5/6 auto-transcoder** (`bc7_encode.hlsl`, 4× VRAM reduction + async DirectStorage GDeflate cache readback); **GPU Compute 2-bone skeletal IK** (2,048 chains with crater-map lookup) & **`< 2 ms` GPU SDF + Surface Nets** organic mesh generator with 4-bone capsule skin baking (`sdf_surfacenets.hlsl`); **2-level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`) + **`< 0.1 ms` 32,768-instance GPU Compute Flora** (`flora_scatter.hlsl`); GPU-projected entity HUD SSBO & soft ground AO plates (`entity_overlay.hlsl`); DirectStorage 1.4.0 GPU GDeflate streaming; volumetric clouds & 3D galaxy raymarching |
+| `threert_rhi` | Primary native **3RT RHI** over NVIDIA NVRHI (**18 C++20 modules, 6 core headers, 49 dual-compiled HLSL SM 6.6 DXIL + Vulkan 1.3 SPIR-V shaders**): DirectX 12 Agility SDK + DXR 1.1 & Vulkan 1.3; bindless descriptor heaps (16,384 meshes/textures); **65,536-instance** GPU-driven MDI pipeline with GPU TRS pose interpolation (`interp_instances.hlsl`), GPU-instanced alpha/additive mega-buffers (`alpha_inst.hlsl`), 16,384 GPU VFX & 512 GPU-emitted bolt point lights; **zero-hitch DX12 core** (64 MiB `ID3D12Heap` Placed Texture Heap Pool, `<= 1.0 ms/frame` Deferred Release Graveyard, `~7 ns` `rdtsc` hitch-bucket profiler, dirty-span ring SSBO updater, parallel PSO compilation); Visibility Buffer (V-Buffer), 16K Virtual Shadow Maps (VSM), Clustered Forward+ (4,096 lights + projected decals), 2-cascade Brixel GI, ReSTIR DI/GI, GPU TLAS build/refit & mega-scale distance pruning (`tlas_build.hlsl`), RT reflections/shadows/pathtracing, VRS; **multi-vendor upscaling & native Frame Generation** (DLSS / DLSS-G MFG, FSR 3.1/4 FI, XeSS / XeSS-FG / XeLL, TAAU, NVIDIA Reflex, OptiScaler/MFG-Unlocker interop, HUD-less color + isolated UI overlay split via `ui_composite.hlsl`); **GPU Compute BC7 Mode 5/6 auto-transcoder** (`bc7_encode.hlsl`, `960 MPix/s`, 4× VRAM reduction + async DirectStorage GDeflate cache readback); **GPU Compute 2-bone skeletal IK** (2,048 chains with crater-map lookup) & **sub-millisecond GPU SDF + Surface Nets** organic mesh generator with 4-bone capsule skin baking (`sdf_surfacenets.hlsl`); **2-level GPU Virtual Terrain Clipmap** (`terrain_vt_bake.hlsl`) + **32,768-instance GPU Compute Flora** (`flora_scatter.hlsl`); GPU-projected entity HUD SSBO & soft ground AO plates (`entity_overlay.hlsl`); DirectStorage 1.4.0 GPU GDeflate streaming; volumetric clouds & 3D galaxy raymarching |
 | `threert_wgpu` | Typed Blood bindings over `wgpu-native` (fallback DX12/Vulkan renderer with PBR texture arrays, procedural skyboxes, volumetric VFX, compute bloom, and AgX/ACES tonemapping) |
 | `threert_gpu` | High-level `RhiEngineRenderer` / `EngineRenderer`, procedural geometry generators (`mesh_uv_sphere`, `mesh_wedge_hull`, `mesh_torus_ring`, `mesh_terrain_pad`), and frame benchmarking |
 | `threert_math` | SIMD-friendly `Vec3`, `Quat`, `Mat4`, `Aabb`, `Frustum`, deterministic RNG & transforms |
@@ -46,8 +46,16 @@ Requires Visual Studio 2022 MSVC + CMake + Ninja + Windows 10/11 SDK, Windows LL
 # Build release showcase executable (native\out\threert_app.exe)
 .\build-win.ps1 -Action build
 
-# Run headless DX12 smoke render
+# Run headless DX12 smoke render & pipeline benchmarks
 .\build-win.ps1 -Action smoke
+.\out\threert_app.exe --rhi-probe
+.\out\threert_app.exe --bench-phase2   # Also --bench-phase3, --bench-phase4, --bench-phase5, --bench-phase6
+
+# Build & run the standalone C++20 DX12/Vulkan RHI benchmark & showcase runner
+..\benchmarks\native\build-bench.ps1
+Push-Location .\out
+.\threert_rhi_bench.exe --bench-json ..\..\benchmarks\native-rhi-results.json
+Pop-Location
 ```
 
 ### Linux (`Vulkan 1.3`)

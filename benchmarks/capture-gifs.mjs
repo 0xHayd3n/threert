@@ -53,7 +53,7 @@ const NAV_CROWD_HTML = `<!doctype html>
 <div class="wrap">
   <div class="pane">
     <canvas id="navC" width="399" height="400"></canvas>
-    <div class="hdr"><span class="title">three-rattle/grid-nav</span><span class="badge" id="navMs">Blood WASM · 10.1× vs JS</span></div>
+    <div class="hdr"><span class="title">three-rattle/grid-nav</span><span class="badge" id="navMs">Blood WASM · 10.4× vs JS</span></div>
     <div class="legend">
       <span><i class="sw" style="background:#38f5d7"></i>Lazy Theta* (any-angle)</span>
       <span><i class="sw" style="background:#ff9b4a"></i>JPS (8-dir)</span>

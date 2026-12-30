@@ -1,4 +1,4 @@
-// Plasma Engine / threert_rhi — Astrophysical 3D Volumetric Galaxy & Deep-3D Starfield (SM 6.6)
+// three.rt (3RT) / threert_rhi — Astrophysical 3D Volumetric Galaxy & Deep-3D Starfield (SM 6.6)
 // Dual-compiled via DXC (-WX -O3) to DXIL (D3D12) and Vulkan 1.3 SPIR-V.
 //
 // Four GPU entry points:

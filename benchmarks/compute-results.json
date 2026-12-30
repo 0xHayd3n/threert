@@ -13,25 +13,25 @@
       "kb": 282.1,
       "imports": 0,
       "exports": 82,
-      "coldInitMs": 0.2
+      "coldInitMs": 0.18
     },
     "rattleWasm": {
       "kb": 561.2,
       "imports": 0,
       "exports": 208,
-      "coldInitMs": 0.52
+      "coldInitMs": 0.63
     },
     "rustWasm": {
       "kb": 8,
       "imports": 0,
       "exports": 10,
-      "coldInitMs": 0.22
+      "coldInitMs": 0.24
     },
     "asWasm": {
       "kb": 3.8,
       "imports": 0,
       "exports": 10,
-      "coldInitMs": 0.22
+      "coldInitMs": 0.28
     }
   },
   "workloads": [
@@ -42,14 +42,14 @@
       "ops": 4000000,
       "parity": "EXACT (3445/10000 visible)",
       "timings": {
-        "bloodWasm": 5.833,
-        "bloodAosWasm": 7.059,
-        "rustWasm": 4.908,
-        "rattleWasm": 8.291,
-        "assemblyScript": 7.719,
-        "pureJs": 25.228,
-        "threeJs": 53.375,
-        "rustNative": 16.289
+        "bloodWasm": 6.253,
+        "bloodAosWasm": 7.27,
+        "rustWasm": 5.269,
+        "rattleWasm": 8.977,
+        "assemblyScript": 8.782,
+        "pureJs": 28.46,
+        "threeJs": 55.269,
+        "rustNative": 16.752
       }
     },
     {
@@ -59,13 +59,13 @@
       "ops": 819200,
       "parity": "< 1e-4 float parity",
       "timings": {
-        "bloodWasm": 7.374,
-        "rustWasm": 3.031,
-        "rattleWasm": 10.926,
-        "assemblyScript": 3.838,
-        "pureJs": 21.829,
-        "threeJs": 15.482,
-        "rustNative": 2.449
+        "bloodWasm": 7.571,
+        "rustWasm": 3.042,
+        "rattleWasm": 11.275,
+        "assemblyScript": 3.817,
+        "pureJs": 22.712,
+        "threeJs": 15.147,
+        "rustNative": 2.374
       }
     },
     {
@@ -75,13 +75,13 @@
       "ops": 256000,
       "parity": "< 1e-4 float parity",
       "timings": {
-        "bloodWasm": 2.669,
-        "rustWasm": 0.834,
-        "rattleWasm": 31.825,
-        "assemblyScript": 1.16,
-        "pureJs": 5.395,
-        "threeJs": 6.447,
-        "rustNative": 0.629
+        "bloodWasm": 2.775,
+        "rustWasm": 0.889,
+        "rattleWasm": 32.861,
+        "assemblyScript": 1.238,
+        "pureJs": 5.597,
+        "threeJs": 6.567,
+        "rustNative": 0.676
       }
     },
     {
@@ -91,13 +91,13 @@
       "ops": 5242880,
       "parity": "100% bit-exact RGBA8",
       "timings": {
-        "bloodWasm": 11.456,
-        "rustWasm": 13.403,
-        "rattleWasm": 18.431,
-        "assemblyScript": 12.354,
-        "pureJs": 26.025,
+        "bloodWasm": 11.749,
+        "rustWasm": 13.853,
+        "rattleWasm": 19.182,
+        "assemblyScript": 12.776,
+        "pureJs": 27.112,
         "threeJs": null,
-        "rustNative": 12.104
+        "rustNative": 12.414
       }
     },
     {
@@ -107,13 +107,13 @@
       "ops": 20971520,
       "parity": "100% bit-exact uint16",
       "timings": {
-        "bloodWasm": 54.562,
-        "rustWasm": 31.546,
+        "bloodWasm": 56.552,
+        "rustWasm": 32.788,
         "rattleWasm": null,
-        "assemblyScript": 24.207,
-        "pureJs": 77.113,
-        "threeJs": 67.644,
-        "rustNative": 7.742
+        "assemblyScript": 25.011,
+        "pureJs": 78.295,
+        "threeJs": 99.803,
+        "rustNative": 9.859
       }
     },
     {
@@ -123,14 +123,14 @@
       "ops": 2000000,
       "parity": "100% exact stable permutation",
       "timings": {
-        "bloodWasm": 15.77,
-        "rustWasm": 13.894,
+        "bloodWasm": 16.681,
+        "rustWasm": 14.696,
         "rattleWasm": null,
-        "assemblyScript": 15.564,
-        "pureJs": 30.226,
-        "jsBuiltinSort": 330.47,
+        "assemblyScript": 16.868,
+        "pureJs": 33.542,
+        "jsBuiltinSort": 341.052,
         "threeJs": null,
-        "rustNative": 14.402
+        "rustNative": 14.267
       }
     },
     {
@@ -140,13 +140,13 @@
       "ops": 10000000,
       "parity": "EXACT alive compaction + float32 parity",
       "timings": {
-        "bloodWasm": 13.123,
-        "rustWasm": 11.467,
+        "bloodWasm": 13.138,
+        "rustWasm": 11.531,
         "rattleWasm": null,
-        "assemblyScript": 9.644,
-        "pureJs": 45.845,
+        "assemblyScript": 10.234,
+        "pureJs": 45.915,
         "threeJs": null,
-        "rustNative": 58.435
+        "rustNative": 51.256
       }
     },
     {
@@ -156,8 +156,8 @@
       "ops": 80,
       "parity": "EXACT endpoints (4 waypoints)",
       "timings": {
-        "bloodWasm": 24.48,
-        "pureJs": 247.769
+        "bloodWasm": 24.606,
+        "pureJs": 256.984
       }
     },
     {
@@ -167,8 +167,8 @@
       "ops": 1310720,
       "parity": "max diff 0.0e+0",
       "timings": {
-        "bloodWasm": 31.011,
-        "pureJs": 50.567
+        "bloodWasm": 31.576,
+        "pureJs": 50.924
       }
     },
     {
@@ -178,8 +178,8 @@
       "ops": 6400,
       "parity": "Deterministic Blood ↔ JS parity",
       "timings": {
-        "bloodWasm": 4.549,
-        "pureJs": 10.341
+        "bloodWasm": 4.63,
+        "pureJs": 10.56
       }
     }
   ]

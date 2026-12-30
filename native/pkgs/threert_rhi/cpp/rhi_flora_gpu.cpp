@@ -158,7 +158,7 @@ bool init_gpu_flora_system(RhiContext &ctx) {
         nvrhi::BufferDesc cbd;
         cbd.byteSize = sizeof(GpuFloraCBCpu);
         cbd.isConstantBuffer = true;
-        cbd.maxVersions = 16u;
+        cbd.enableAutomaticStateTracking(nvrhi::ResourceStates::ConstantBuffer);
         cbd.debugName = "Phase23_GpuFloraCB";
         fl->flora_cb = ctx.device->createBuffer(cbd);
 

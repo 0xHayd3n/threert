@@ -1,7 +1,7 @@
 {
   "name": "three-rattle",
   "version": "1.0.0",
-  "description": "Plasma Engine (three-rattle) — Multi-backend 3D engine: Three.js-style WebGPU/WebGL2 web runtime, Blood & Rattle WASM SIMD128 compute, and native DX12/Vulkan 1.3 RHI",
+  "description": "three.rt (3RT / three-rattle) — Multi-backend 3D engine: Three.js-style WebGPU/WebGL2 web runtime, Blood & Rattle WASM SIMD128 compute, and native DX12/Vulkan 1.3 RHI",
   "engines": { "node": ">=22" },
   "license": "MIT",
   "author": "0xHayd3n",
@@ -71,8 +71,8 @@
     "typecheck": "tsc -p types/tsconfig.json --noEmit"
   },
   "keywords": [
-    "plasma", "plasma-engine", "three", "three.js", "three-rattle", "threert", "rattle", "blood", "webgpu", "webgl2", "dx12", "vulkan", "webassembly", "wasm", "simd128",
+    "three.rt", "3rt", "three", "three.js", "three-rattle", "threert", "rattle", "blood", "webgpu", "webgl2", "dx12", "vulkan", "webassembly", "wasm", "simd128",
     "typescript", "3d", "renderer", "pbr", "gltf", "glb", "hdr", "animation", "webxr", "web-audio", "jolt", "steam-audio",
-    "atmosphere", "clouds", "terrain", "shaders", "wgsl", "glsl", "hlsl", "pathfinding", "jps", "orca", "crowd", "bpack"
+    "atmosphere", "clouds", "terrain", "shaders", "wgsl", "glsl", "hlsl", "pathfinding", "jps", "orca", "hrvo", "qtpfs", "lacam", "crowd", "bpack", "bc7", "sdf"
   ]
 }
