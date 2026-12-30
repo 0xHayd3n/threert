@@ -50,6 +50,7 @@ priv struct AccSpan {
     stride: u64
     count: u64
     comp_type: u64
+    stream: u64 = 0u64 // 0: BIN, otherwise one-based decoded view in parse_glb's cache
 }
 
 priv fn read_accessor_span(root: std.json.Value, acc_idx: u64, default_elem_bytes: u64) -> AccSpan {
@@ -86,6 +87,7 @@ priv fn read_accessor_span(root: std.json.Value, acc_idx: u64, default_elem_byte
         .Some(v) => match v.as_u64() { .Some(u) => if u > 0u64 { u } else { default_elem_bytes }, .None => default_elem_bytes }
         .None => default_elem_bytes
     }
+    if acc_off > std.u64.MAX - bv_off { return empty }
     AccSpan { valid: true, offset: bv_off + acc_off, stride, count, comp_type }
 }
 
@@ -119,6 +121,78 @@ priv fn glb_document(data: [u8]) -> Option<GlbDocument> {
     .Some(GlbDocument { root, bin_off, bin_len })
 }
 
+priv struct GlbDecodedView {
+    index: u64
+    data: Vec<u8>
+}
+
+priv fn glb_uint(obj: std.json.Value, key: str, missing: u64) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_u64() { .Some(u) => u, .None => std.u64.MAX }
+        .None => missing
+    }
+}
+
+priv fn glb_string(obj: std.json.Value, key: str, missing: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }
+        .None => missing
+    }
+}
+
+// Decode only referenced views. The parent view may point at a virtual fallback
+// buffer: its byteOffset is not an offset into either BIN or the decoded stream.
+priv fn glb_mesh_span(root: std.json.Value, bin: [u8], idx: u64, elem: u64, mut cache: Vec<GlbDecodedView>) -> Option<AccSpan> {
+    let span = read_accessor_span(root, idx, elem)
+    if !span.valid { return .Some(span) }
+    let .Some(accs) = root.get_view("accessors") else { return .None }
+    let .Some(acc) = accs.at_view(idx) else { return .None }
+    let id = glb_uint(acc, "bufferView", std.u64.MAX)
+    let .Some(views) = root.get_view("bufferViews") else { return .None }
+    let .Some(bv) = views.at_view(id) else { return .None }
+    let .Some(exts) = bv.get_view("extensions") else { return .Some(span) }
+    let .Some(ext) = exts.get_view("EXT_meshopt_compression") else { return .Some(span) }
+    let off = glb_uint(ext, "byteOffset", 0u64)
+    let size = glb_uint(ext, "byteLength", 0u64)
+    let count = glb_uint(ext, "count", 0u64)
+    let stride = glb_uint(ext, "byteStride", 0u64)
+    if glb_uint(ext, "buffer", std.u64.MAX) != 0u64 || off > bin.len() || size == 0u64 || size > bin.len() - off { return .None }
+    if stride == 0u64 || count == 0u64 || count > MESHOPT_MAX_DECODED_BYTES / stride { return .None }
+    if glb_uint(bv, "byteLength", count * stride) != count * stride || glb_uint(bv, "byteStride", stride) != stride { return .None }
+    let mode: MeshoptMode = match glb_string(ext, "mode", "") {
+        "ATTRIBUTES" => .Attributes, "TRIANGLES" => .Triangles, "INDICES" => .Indices, _ => return .None,
+    }
+    let filter: MeshoptFilter = match glb_string(ext, "filter", "NONE") {
+        "NONE" => .None, "OCTAHEDRAL" => .Octahedral, "QUATERNION" => .Quaternion, "EXPONENTIAL" => .Exponential,
+        _ => return .None,
+    }
+    if elem == 2u64 {
+        if mode == .Attributes || !((stride == 2u64 && span.comp_type == 5123u64) || (stride == 4u64 && span.comp_type == 5125u64)) { return .None }
+    } else if mode != .Attributes { return .None }
+    span.offset = glb_uint(acc, "byteOffset", 0u64)
+    span.stride = stride
+    if span.offset >= count * stride || span.count > count { return .None }
+    for i in 0..cache.len() {
+        if cache[i].index == id { span.stream = i + 1u64; return .Some(span) }
+    }
+    let data = try { meshopt_decode_buffer_view(mode, filter, count, stride, bin[off..off + size])? } catch { _ => return .None }
+    cache.push(GlbDecodedView { index: id, data: move data })
+    span.stream = cache.len()
+    .Some(span)
+}
+
+priv fn glb_fits(s: AccSpan, n: u64, width: u64, bytes: u64) -> bool {
+    if !s.valid || n == 0u64 || n > s.count || s.stride < width || s.offset > bytes || width > bytes - s.offset { return false }
+    n - 1u64 <= (bytes - s.offset - width) / s.stride
+}
+
+// OCTAHEDRAL streams decode to signed normalized bytes or shorts, not floats.
+priv fn glb_normal_component(src: [u8], offset: u64, width: u64) -> f32 {
+    if width == 1u64 { return std.f32.max(-1.0f32, src[offset].to_i8().to_f32() / 127.0f32) }
+    if width == 2u64 { return std.f32.max(-1.0f32, read_i16_le(src, offset).to_f32() / 32767.0f32) }
+    read_f32_le(src, offset)
+}
+
 /// Parses a binary glTF 2.0 (`.GLB`) file and extracts its first triangle mesh into `GlbMesh`.
 @overflow(wrap)
 pub fn parse_glb(data: [u8]) -> Option<GlbMesh> {
@@ -142,72 +216,53 @@ pub fn parse_glb(data: [u8]) -> Option<GlbMesh> {
         .Some(v) => match v.as_u64() { .Some(u) => u, .None => return .None }
         .None => return .None
     }
-    let pos_sp = read_accessor_span(root, pos_idx, 12u64)
-    if !pos_sp.valid || pos_sp.count == 0u64 || pos_sp.comp_type != 5126u64 { return .None }
-    if pos_sp.offset + pos_sp.count * pos_sp.stride > bin_len { return .None }
-
-    let nrm_sp = match attrs.get_view("NORMAL") {
-        .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 12u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
-        .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
-    }
-    let uv_sp = match attrs.get_view("TEXCOORD_0") {
-        .Some(v) => match v.as_u64() { .Some(u) => read_accessor_span(root, u, 8u64), .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 } }
-        .None => AccSpan { valid: false, offset: 0u64, stride: 0u64, count: 0u64, comp_type: 0u64 }
-    }
-
     let bin = data[bin_off..bin_off + bin_len]
+    let cache = Vec.new<GlbDecodedView>()
+    let .Some(pos_sp) = glb_mesh_span(root, bin, pos_idx, 12u64, mut cache) else { return .None }
+    let .Some(nrm_sp) = glb_mesh_span(root, bin, glb_uint(attrs, "NORMAL", std.u64.MAX), 12u64, mut cache) else { return .None }
+    let .Some(uv_sp) = glb_mesh_span(root, bin, glb_uint(attrs, "TEXCOORD_0", std.u64.MAX), 8u64, mut cache) else { return .None }
+    let .Some(isp) = glb_mesh_span(root, bin, glb_uint(prim, "indices", std.u64.MAX), 2u64, mut cache) else { return .None }
+    let pos_src = if pos_sp.stream == 0u64 { bin } else { cache[pos_sp.stream - 1u64].data.view_of() }
+    let nrm_src = if nrm_sp.stream == 0u64 { bin } else { cache[nrm_sp.stream - 1u64].data.view_of() }
+    let uv_src = if uv_sp.stream == 0u64 { bin } else { cache[uv_sp.stream - 1u64].data.view_of() }
+    if pos_sp.comp_type != 5126u64 || !glb_fits(pos_sp, pos_sp.count, 12u64, pos_src.len()) { return .None }
     let verts = Vec.with_capacity<threert_wgpu.VertexGpu>(pos_sp.count)
-    let has_nrm = nrm_sp.valid && nrm_sp.comp_type == 5126u64 && nrm_sp.count >= pos_sp.count && nrm_sp.offset + pos_sp.count * nrm_sp.stride <= bin_len
-    let has_uv = uv_sp.valid && uv_sp.comp_type == 5126u64 && uv_sp.count >= pos_sp.count && uv_sp.offset + pos_sp.count * uv_sp.stride <= bin_len
+    let nw = if nrm_sp.stream > 0u64 && nrm_sp.comp_type == 5120u64 { 1u64 } else if nrm_sp.stream > 0u64 && nrm_sp.comp_type == 5122u64 { 2u64 } else { 4u64 }
+    let has_nrm = (nw != 4u64 || nrm_sp.comp_type == 5126u64) && glb_fits(nrm_sp, pos_sp.count, nw * 3u64, nrm_src.len())
+    let has_uv = uv_sp.comp_type == 5126u64 && glb_fits(uv_sp, pos_sp.count, 8u64, uv_src.len())
+    if (nrm_sp.stream > 0u64 && !has_nrm) || (uv_sp.stream > 0u64 && !has_uv) { return .None }
 
     let vi: u64 = 0u64
     while vi < pos_sp.count {
         let po = pos_sp.offset + vi * pos_sp.stride
-        let px = read_f32_le(bin, po)
-        let py = read_f32_le(bin, po + 4u64)
-        let pz = read_f32_le(bin, po + 8u64)
-        let nx = if has_nrm { read_f32_le(bin, nrm_sp.offset + vi * nrm_sp.stride) } else { 0.0f32 }
-        let ny = if has_nrm { read_f32_le(bin, nrm_sp.offset + vi * nrm_sp.stride + 4u64) } else { 1.0f32 }
-        let nz = if has_nrm { read_f32_le(bin, nrm_sp.offset + vi * nrm_sp.stride + 8u64) } else { 0.0f32 }
-        let u = if has_uv { read_f32_le(bin, uv_sp.offset + vi * uv_sp.stride) } else { 0.0f32 }
-        let v = if has_uv { read_f32_le(bin, uv_sp.offset + vi * uv_sp.stride + 4u64) } else { 0.0f32 }
+        let px = read_f32_le(pos_src, po)
+        let py = read_f32_le(pos_src, po + 4u64)
+        let pz = read_f32_le(pos_src, po + 8u64)
+        let no = nrm_sp.offset + vi * nrm_sp.stride
+        let nx = if has_nrm { glb_normal_component(nrm_src, no, nw) } else { 0.0f32 }
+        let ny = if has_nrm { glb_normal_component(nrm_src, no + nw, nw) } else { 1.0f32 }
+        let nz = if has_nrm { glb_normal_component(nrm_src, no + nw * 2u64, nw) } else { 0.0f32 }
+        let u = if has_uv { read_f32_le(uv_src, uv_sp.offset + vi * uv_sp.stride) } else { 0.0f32 }
+        let v = if has_uv { read_f32_le(uv_src, uv_sp.offset + vi * uv_sp.stride + 4u64) } else { 0.0f32 }
         verts.push(threert_wgpu.VertexGpu { pos: [px, py, pz], normal: [nx, ny, nz], uv: [u, v] })
         vi = vi + 1u64
     }
 
     let indices = Vec.new<u32>()
-    match prim.get_view("indices") {
-        .Some(iv) => match iv.as_u64() {
-            .Some(i_idx) => {
-                let isp = read_accessor_span(root, i_idx, 2u64)
-                if isp.valid && isp.count > 0u64 {
-                    if isp.comp_type == 5123u64 && isp.offset + isp.count * 2u64 <= bin_len {
-                        let k: u64 = 0u64
-                        while k < isp.count {
-                            indices.push(read_u16_le(bin, isp.offset + k * 2u64).to_u32())
-                            k = k + 1u64
-                        }
-                    } else if isp.comp_type == 5125u64 && isp.offset + isp.count * 4u64 <= bin_len {
-                        let k: u64 = 0u64
-                        while k < isp.count {
-                            indices.push(read_u32_le(bin, isp.offset + k * 4u64))
-                            k = k + 1u64
-                        }
-                    } else if isp.comp_type == 5121u64 && isp.offset + isp.count <= bin_len {
-                        let k: u64 = 0u64
-                        while k < isp.count {
-                            indices.push(bin[isp.offset + k].to_u32())
-                            k = k + 1u64
-                        }
-                    }
-                }
+    if prim.get_view("indices") is .Some(_) {
+        let src = if isp.stream == 0u64 { bin } else { cache[isp.stream - 1u64].data.view_of() }
+        let width = match isp.comp_type { 5121u64 => 1u64, 5123u64 => 2u64, 5125u64 => 4u64, _ => return .None }
+        if !isp.valid || isp.offset > src.len() || isp.count > (src.len() - isp.offset) / width { return .None }
+        for k in 0..isp.count {
+            let o = isp.offset + k * width
+            let index = match width {
+                1u64 => src[o].to_u32(), 2u64 => read_u16_le(src, o).to_u32(), _ => read_u32_le(src, o),
             }
-            .None => {}
+            if isp.stream > 0u64 && index.to_u64() >= pos_sp.count { return .None }
+            indices.push(index)
         }
-        .None => {
-            let k: u64 = 0u64
-            while k < pos_sp.count { indices.push(k.to_u32()); k = k + 1u64 }
-        }
+    } else {
+        for k in 0..pos_sp.count { indices.push(k.to_u32()) }
     }
 
     if indices.len() < 3u64 { return .None }

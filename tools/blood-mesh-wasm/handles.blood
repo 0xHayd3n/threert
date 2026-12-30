@@ -1,0 +1,40 @@
+namespace threert_mesh_wasm
+
+// Each box type has its own runtime identity. A stale handle or a handle from
+// another family cannot read, mutate or dispose of this result.
+priv struct EncodedBytes { data: Vec<u8> }
+
+@inline
+priv fn status(ok: bool) -> u32 { if ok { 1u32 } else { 0u32 } }
+
+priv fn store_bytes(move data: Vec<u8>) -> u64 {
+    let result = EncodedBytes { data: move data }
+    std.hot.box_new(move result)
+}
+
+@export("bytes_len")
+pub fn bytes_len(handle: u64) -> u32 {
+    std.hot.try_with_box<EncodedBytes, u32>(handle) { b => b.data.len().to_u32() } ?? 0u32
+}
+
+@export("bytes_read")
+pub fn bytes_read(handle: u64, mut out: [u8]) -> u32 {
+    // Passing a caller's mutable slice through a box callback isn't permitted
+    // in Blood 0.0.22. Take/put transfers the owner without cloning its storage.
+    let .Some(b) = std.hot.try_box_take<EncodedBytes>(handle) else { return 0u32 }
+    let result = copy_bytes(b.data, mut out)
+    let _ = std.hot.try_box_put<EncodedBytes>(handle, move b)
+    result
+}
+
+@export("bytes_destroy")
+pub fn bytes_destroy(handle: u64) -> u32 { status(std.hot.try_box_drop<EncodedBytes>(handle)) }
+
+@export("mesh_result_destroy")
+pub fn mesh_result_destroy(handle: u64) -> u32 { status(std.hot.try_box_drop<Mesh3D>(handle)) }
+
+@export("mesh_lod_chain_destroy")
+pub fn mesh_lod_chain_destroy(handle: u64) -> u32 { status(std.hot.try_box_drop<LodGroup3D>(handle)) }
+
+@export("ktx2_destroy")
+pub fn ktx2_destroy(handle: u64) -> u32 { status(std.hot.try_box_drop<Ktx2Texture>(handle)) }

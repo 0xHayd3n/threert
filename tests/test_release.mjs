@@ -12,7 +12,7 @@ const manifest = JSON.parse(await readFile(new URL('package.json', root), 'utf8'
 const declarations = await readFile(new URL('types/index.d.ts', root), 'utf8');
 const modules = {
   tsl: ['NodeMaterial', 84], splats: ['SplatSorter', 3], meshlet: ['MeshletBuilder', 3],
-  nav: ['NavMesh', 3], animgraph: ['AnimStateMachine', 9], vfx: ['VfxGraph', 9], softbody: ['XpbdSolver', 2],
+  nav: ['NavMesh', 3], animgraph: ['AnimStateMachine', 13], vfx: ['VfxGraph', 9], softbody: ['XpbdSolver', 2],
 };
 
 test('seven modular entry points expose the original implementations', async () => {
@@ -47,7 +47,7 @@ function declaredValues(source) {
 
 test('every JS entry declares exactly its runtime values', async () => {
   const entries = Object.entries(manifest.exports).filter(([, entry]) => entry.import);
-  assert.equal(entries.length, 45);
+  assert.equal(entries.length, 46);
   for (const [path, entry] of entries) {
     const specifier = manifest.name + path.slice(1);
     assert.match(entry.types, /\.d\.ts$/, specifier);
@@ -58,7 +58,7 @@ test('every JS entry declares exactly its runtime values', async () => {
 
 test('TypeScript value exports match all four ES module entry points in both directions', async () => {
   const expected = declaredValues(declarations);
-  assert.equal(expected.length, 626);
+  assert.equal(expected.length, 630);
   const literals = [...declarations.matchAll(/^export const (\w+): ('[^']*'|-?\d+);$/gm)];
   assert.equal(literals.length, 218);
   for (const [, name, literal] of literals) {

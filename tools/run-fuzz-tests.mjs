@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
  * Repeatable `blood test --seeds 0:64 -k property:` shrinking property-fuzz runner
- * across all three Blood roots in three.rt:
+ * across all four Blood roots in three.rt:
  *   - tools/blood-wasm-poc
  *   - tools/blood-physics-wasm
+ *   - tools/blood-mesh-wasm
  *   - native
  *
  * Flags:
  *   --seeds START:COUNT   Seed sweep (default: 0:64)
  *   --wasm-only           Run only tools/blood-wasm-poc
  *   --physics-only        Run only tools/blood-physics-wasm
+ *   --mesh-only           Run only tools/blood-mesh-wasm
  *   --native-only         Run only native workspace
  *   --guard               Also run `blood test --guard` (pure + physics suites)
  *   --asan                Also run `blood test --asan` (auto-adds LLVM Windows ASan DLL dir)
@@ -26,6 +28,7 @@ const argv = process.argv.slice(2);
 let seeds = '0:64';
 let wasmOnly = false;
 let physicsOnly = false;
+let meshOnly = false;
 let nativeOnly = false;
 let runGuard = false;
 let runAsan = false;
@@ -35,6 +38,7 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === '--wasm-only') wasmOnly = true;
   else if (a === '--physics-only') physicsOnly = true;
+  else if (a === '--mesh-only') meshOnly = true;
   else if (a === '--native-only') nativeOnly = true;
   else if (a === '--guard') runGuard = true;
   else if (a === '--asan') runAsan = true;
@@ -43,7 +47,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a.startsWith('--seeds=')) seeds = a.slice('--seeds='.length);
 }
 
-const filterSelected = wasmOnly || physicsOnly || nativeOnly;
+const filterSelected = wasmOnly || physicsOnly || meshOnly || nativeOnly;
 
 function findBloodBinary() {
   if (process.env.BLOOD_BIN && existsSync(process.env.BLOOD_BIN)) {
@@ -160,6 +164,9 @@ if (!filterSelected || wasmOnly) {
 }
 if (!filterSelected || physicsOnly) {
   suites.push({ name: 'physics-wasm32', cwd: join(ROOT, 'tools', 'blood-physics-wasm'), native: false });
+}
+if (!filterSelected || meshOnly) {
+  suites.push({ name: 'mesh-wasm32', cwd: join(ROOT, 'tools', 'blood-mesh-wasm'), native: false });
 }
 if (!filterSelected || nativeOnly) {
   suites.push({ name: 'native', cwd: join(ROOT, 'native'), native: true });

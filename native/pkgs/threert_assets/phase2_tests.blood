@@ -1,0 +1,210 @@
+namespace threert_assets
+
+priv fn meshopt_test_glb(attributes: [u8], normals: [u8], indices: [u8], mode: str, buffer: u64) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    for byte in attributes { bin.push(byte) }
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+    let no = bin.len()
+    for byte in normals { bin.push(byte) }
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+    let io = bin.len()
+    for byte in indices { bin.push(byte) }
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+    let json = std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"EXT_meshopt_compression\"],")
+    json.push_str("\"buffers\":[{\"byteLength\":${bin.len()}},{\"byteLength\":78}],\"bufferViews\":[")
+    json.push_str("{\"buffer\":1,\"byteStride\":20,\"byteLength\":60,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":${buffer},\"byteLength\":${attributes.len()},\"byteStride\":20,\"count\":3,\"mode\":\"ATTRIBUTES\"}}},")
+    json.push_str("{\"buffer\":1,\"byteOffset\":60,\"byteLength\":12,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${no},\"byteLength\":${normals.len()},\"byteStride\":4,\"count\":3,\"mode\":\"ATTRIBUTES\",\"filter\":\"OCTAHEDRAL\"}}},")
+    json.push_str("{\"buffer\":1,\"byteOffset\":72,\"byteLength\":6,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${io},\"byteLength\":${indices.len()},\"byteStride\":2,\"count\":3,\"mode\":\"${mode}\",\"filter\":\"NONE\"}}}],")
+    json.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"type\":\"VEC2\",\"count\":3},")
+    json.push_str("{\"bufferView\":1,\"componentType\":5120,\"normalized\":true,\"type\":\"VEC3\",\"count\":3},{\"bufferView\":2,\"componentType\":5123,\"type\":\"SCALAR\",\"count\":3}],")
+    json.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"NORMAL\":2},\"indices\":3}]}],\"materials\":[{}]}")
+    while json.len() % 4u64 != 0u64 { json.push(32u8) }
+    let out = Vec.new<u8>()
+    write_u32_le(mut out, 0x46546C67); write_u32_le(mut out, 2); write_u32_le(mut out, (28u64 + json.len() + bin.len()).to_u32())
+    write_u32_le(mut out, json.len().to_u32()); write_u32_le(mut out, 0x4E4F534A)
+    for byte in json { out.push(byte) }
+    write_u32_le(mut out, bin.len().to_u32()); write_u32_le(mut out, 0x004E4942)
+    for byte in bin { out.push(byte) }
+    out
+}
+
+test "GLB reads compressed interleaved attributes, oct normals and both meshopt index modes" {
+    let raw = Vec.new<u8>()
+    for k in 0u64..3u64 {
+        let x = if k == 1u64 { 1.0f32 } else { 0.0f32 }
+        let y = if k == 2u64 { 1.0f32 } else { 0.0f32 }
+        write_f32_le(mut raw, x); write_f32_le(mut raw, y); write_f32_le(mut raw, 0.0f32)
+        write_f32_le(mut raw, x); write_f32_le(mut raw, y)
+    }
+    let a = meshopt_encode_vertex_buffer(3, 20, raw)?
+    let n = meshopt_encode_vertex_buffer(3, 4, [0u8,0u8,63u8,0u8, 0u8,0u8,63u8,0u8, 0u8,0u8,63u8,0u8])?
+    let tri = meshopt_encode_index_buffer([0u32, 1u32, 2u32])?
+    let seq = meshopt_encode_index_sequence_checked([0u32, 1u32, 2u32])?
+    for mode in ["TRIANGLES", "INDICES"] {
+        let stream = if mode == "TRIANGLES" { tri.view_of() } else { seq.view_of() }
+        let glb = meshopt_test_glb(a, n, stream, mode, 0)
+        let .Some(parsed) = parse_glb(glb) else { assert false; return }
+        assert parsed.mesh.vertices.len() == 3u64 && parsed.mesh.indices.len() == 3u64
+        assert parsed.mesh.vertices[1].pos[0] == 1.0f32 && parsed.mesh.vertices[2].uv[1] == 1.0f32
+        assert parsed.mesh.vertices[0].normal[2] == 1.0f32 && parsed.mesh.indices[2] == 2u32
+    }
+    let broken = meshopt_test_glb(a, n, tri, "TRIANGLES", 1)
+    assert parse_glb(broken) is .None && parse_glb_materials(broken) is .Some(_)
+    assert parse_glb(meshopt_test_glb(a, n, tri, "LINES", 0)) is .None
+    assert parse_glb(meshopt_test_glb(a.view_of()[0..8], n, tri, "TRIANGLES", 0)) is .None
+}
+
+test "meshopt v1 constant vertex lanes and v0 triangle and sequence fixtures" {
+    let v1 = [0u8; 26]; v1[0] = 0xa1u8; v1[1] = 0xaau8
+    v1[21] = 10u8; v1[22] = 20u8; v1[23] = 30u8; v1[24] = 40u8
+    let v = meshopt_decode_vertex_buffer(5, 4, v1)?
+    for i in 0u64..5u64 { assert v[i * 4u64] == 10u8 && v[i * 4u64 + 3u64] == 40u8 }
+    let triangle = [0u8; 18]; triangle[0] = 0xe0u8; triangle[1] = 0xf0u8
+    let t = meshopt_decode_index_buffer(3, 4, triangle)?
+    assert read_u32_le(t, 0) == 0u32 && read_u32_le(t, 4) == 1u32 && read_u32_le(t, 8) == 2u32
+    let s = meshopt_decode_index_sequence(3, 2, [0xd0u8,0u8,4u8,4u8,0u8,0u8,0u8,0u8])?
+    assert read_u16_le(s, 2) == 1u16 && read_u16_le(s, 4) == 2u16
+    let rejected = try { let _ = meshopt_encode_index_sequence_checked([0x40000000u32])?; false } catch { _ => true }
+    assert rejected
+    let bad = try { let _ = meshopt_decode_buffer_view(.Indices, .Exponential, 1, 4, v1)?; false } catch { _ => true }
+    assert bad
+}
+
+test "quadric minimizer intersects orthogonal planes and ignores degenerate triangles" {
+    let qx = Quadric4.from_plane(1.0, 0.0, 0.0, -1.0)
+    let qy = Quadric4.from_plane(0.0, 1.0, 0.0, -2.0)
+    let qz = Quadric4.from_plane(0.0, 0.0, 1.0, -3.0)
+    let q = qx.add(qy).add(qz).scale(2.0)
+    let z = threert_math.Vec3.zero()
+    let (p, cost) = q.optimal_pos(z, threert_math.Vec3.one())
+    assert cost < 1e-10 && p.distance(threert_math.Vec3.new(1.0f32, 2.0f32, 3.0f32)) < 1e-5f32
+    let qs = [Quadric4.zero(); 3]
+    let points = [z, threert_math.Vec3.new(1.0f32,0.0f32,0.0f32), threert_math.Vec3.new(0.0f32,1.0f32,0.0f32)]
+    assert lod_accumulate_quadrics(points, [0u32,1u32,2u32, 1u32,1u32,2u32, 1u32,2u32,9u32], mut qs) == 1u64
+    assert qs[0].eval(z) == 0.0 && qs[2].eval(threert_math.Vec3.one()) == 0.5
+}
+
+// Four distinct UV corners and a hard normal per face, eight geometric positions.
+priv fn seam_cube() -> threert_gpu.MeshData {
+    let mesh = threert_gpu.MeshData { vertices: [], indices: [] }
+    for axis in 0u64..3u64 {
+        for sign in [-1.0f32, 1.0f32] {
+            let normal = [0.0f32; 3]; normal[axis] = sign
+            let base = mesh.vertices.len().to_u32()
+            for k in 0u64..4u64 {
+                let u = if k == 1u64 || k == 2u64 { 1.0f32 } else { 0.0f32 }
+                let v = if k >= 2u64 { 1.0f32 } else { 0.0f32 }
+                let pos = normal
+                pos[(axis+1u64)%3u64] = sign * (2.0f32 * u - 1.0f32)
+                pos[(axis+2u64)%3u64] = 2.0f32 * v - 1.0f32
+                mesh.vertices.push(threert_wgpu.VertexGpu { pos, normal, uv: [u, v] })
+            }
+            for j in [0u32,1u32,2u32,0u32,2u32,3u32] { mesh.indices.push(base + j) }
+        }
+    }
+    mesh
+}
+
+test "QEM welds UV seams without rounding a zero-error cube and reduces a UV sphere" {
+    let cube = seam_cube()
+    let preserved = simplify_mesh_3d(cube, 4, 0.0f32)
+    assert preserved.indices.len() == 36u64 && preserved.vertices.len() == 24u64
+    for vertex in preserved.vertices {
+        let n = vertex.normal
+        assert n[0].abs() + n[1].abs() + n[2].abs() == 1.0f32
+    }
+    let collapsed = simplify_mesh_3d(cube, 6, -1.0f32)
+    assert collapsed.indices.len() >= 12u64 && collapsed.indices.len() < 36u64
+    for i in collapsed.indices { assert i.to_u64() < collapsed.vertices.len() }
+    let sphere = threert_gpu.mesh_uv_sphere(8, 5, 1.0f32)
+    let reduced = simplify_mesh_3d(sphere, 24, -1.0f32)
+    assert reduced.indices.len() > 0u64 && reduced.indices.len() <= 72u64
+    for i in reduced.indices { assert i.to_u64() < reduced.vertices.len() }
+    for v in reduced.vertices {
+        let n = v.normal
+        assert (n[0]*n[0] + n[1]*n[1] + n[2]*n[2] - 1.0f32).abs() < 0.001f32
+        assert v.uv[0] >= 0.0f32 && v.uv[0] <= 1.0f32 && v.uv[1] >= 0.0f32 && v.uv[1] <= 1.0f32
+    }
+}
+
+test "LOD chain sorts deduplicated ratios and applies hysteresis in both directions" {
+    let cube = seam_cube()
+    let g = generate_lod_chain(cube, [0.5f32, -0.2f32, 0.75f32, 0.5f32, 1.0f32], -1.0f32)
+    assert g.level_count() == 3u64 && g.levels[1].min_screen_fraction > g.levels[2].min_screen_fraction
+    let z = threert_math.Vec3.zero(); let dir = threert_math.Vec3.new(0.0f32, 0.0f32, g.radius)
+    let near = dir.scale(1.0f32 / 0.31f32); let far = dir.scale(1.0f32 / 0.29f32)
+    assert g.select_lod(near, z, 90.0f32, 99) == 0u64 && g.select_lod(far, z, 90.0f32, 99) == 1u64
+    assert g.select_lod(near, z, 90.0f32, 1) == 1u64 && g.select_lod(far, z, 90.0f32, 0) == 0u64
+    assert g.select_lod(dir.scale(50.0f32), z, 90.0f32, 0) == 2u64
+    assert g.select_lod(dir, z, 90.0f32, 2) == 0u64
+}
+
+priv fn invalid_ktx(bytes: [u8]) -> bool {
+    try { let _ = parse_ktx2_bytes(bytes)?; false } catch { _ => true }
+}
+
+test "KTX2 NONE and ZSTD preserve mip chains, sRGB metadata, orientation and flip exactly twice" {
+    let base = Ktx2MipLevel { width: 2, height: 2, data: [1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8] }
+    let mip = Ktx2MipLevel { width: 1, height: 1, data: [255u8,0u8,1u8,2u8] }
+    let k = Ktx2Texture { width: 2, height: 2, format: .Rgba8Srgb, levels: [base, mip], orientation_y_up: true }
+    for use_zstd in [false, true] {
+        let bytes = k.to_ktx2_bytes(use_zstd)?
+        assert read_u32_le(bytes, 44) == (if use_zstd { 2u32 } else { 0u32 })
+        let parsed = parse_ktx2_bytes(bytes)?
+        assert parsed.format.is_srgb() && parsed.format.vk_format() == 43u32 && parsed.levels.len() == 2u64
+        assert parsed.orientation_y_up && parsed.levels[1].data[0] == 255u8
+        assert parsed.flip_y() && !parsed.orientation_y_up && parsed.levels[0].data[0] == 9u8
+        assert parsed.flip_y() && parsed.orientation_y_up
+        let image = parsed.decode_rgba()?
+        assert image.width == 2u32 && image.height == 2u32
+        for i in 0u64..16u64 { assert image.pixels[i] == k.levels[0].data[i] }
+        assert invalid_ktx(bytes.view_of()[0..bytes.len()-1u64])
+    }
+    let rd = encode_ktx2_with_orientation(2, 2, k.format, k.levels, false)?
+    let parsed = parse_ktx2_bytes(rd)?
+    assert !parsed.orientation_y_up && read_u32_le(rd, 60) > 0u32
+    for field in [16u64, 20u64, 36u64, 40u64, 44u64, 48u64, 52u64, 56u64, 60u64, 64u64, 72u64, 80u64, 88u64, 96u64] {
+        let old = read_u32_le(rd, field)
+        put_u32_le(mut rd.view_of_mut(), field, 0xffffffffu32)
+        assert invalid_ktx(rd)
+        put_u32_le(mut rd.view_of_mut(), field, old)
+    }
+    let first = read_u32_le(rd, 80)
+    let second = read_u32_le(rd, 104)
+    put_u32_le(mut rd.view_of_mut(), 104, first)
+    assert invalid_ktx(rd) // aliased mip payloads
+    put_u32_le(mut rd.view_of_mut(), 104, second)
+    let kv = read_u32_le(rd, 56).to_u64()
+    rd[kv+20u64] = 120u8
+    assert invalid_ktx(rd)
+}
+
+test "BC3 visible row flip and BC7 mode 6 decode; unsupported block flips leave all mips intact" {
+    let block = [255u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,248u8,224u8,7u8,0u8,85u8,170u8,255u8]
+    let mip = Ktx2MipLevel { width: 3, height: 2, data: [] }
+    for byte in block { mip.data.push(byte) }
+    let k = Ktx2Texture { width: 3, height: 2, format: .Bc3Srgb, levels: [mip] }
+    let red = k.decode_rgba()?
+    assert red.pixels.len() == 24u64 && red.pixels[0] == 255u8 && red.pixels[1] == 0u8 && red.pixels[3] == 255u8
+    assert k.flip_y() && k.orientation_y_up
+    let green = k.decode_rgba()?
+    assert green.pixels[0] == 0u8 && green.pixels[1] == 255u8 && k.levels[0].data[14] == 170u8
+    assert k.flip_y() && k.levels[0].data[12] == 0u8
+    // Mode 6, identical max endpoints + both pbits set; all indices yield opaque white.
+    let white = [255u8; 16]; white[0] = 0xc0u8
+    let px = decode_bc7_to_rgba(3, 3, white)?
+    assert px.len() == 36u64
+    for c in px { assert c == 255u8 }
+    let transparent = decode_bc7_to_rgba(4, 4, [0u8; 16])?
+    for c in transparent { assert c == 0u8 }
+    for fmt in [Ktx2Format.Bc7Unorm, Ktx2Format.Astc4x4Srgb] {
+        k.format = fmt
+        assert !k.flip_y() && !k.orientation_y_up && k.levels[0].data[12] == 0u8
+    }
+    let blocks = Vec.filled<u8>(48, 42u8); blocks[0] = 9u8
+    let partial = Ktx2Texture { width: 4, height: 12, format: .Bc3Unorm, levels: [
+        Ktx2MipLevel { width: 4, height: 12, data: blocks },
+        Ktx2MipLevel { width: 2, height: 6, data: Vec.filled<u8>(32, 0u8) },
+    ] }
+    assert !partial.flip_y() && !partial.orientation_y_up && partial.levels[0].data[0] == 9u8
+}

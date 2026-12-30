@@ -2817,15 +2817,67 @@ export class AnimStateMachine<Params extends object = Record<string, number | bo
   setTrigger(key: string): this; addTransition(from: string, to: string, options?: StateTransition<Params>): this;
   weight(name: string): number; update(dt: number): this;
 }
+export interface FabrikIKResult { iterations: number; residual: number; reached: boolean }
+export interface AimIKOptions { forward?: Vector3; up?: Vector3; maxAngle?: number }
+export interface SkeletonPoseArrays {
+  translations: Float32Array | ArrayLike<number>;
+  rotations: Float32Array | ArrayLike<number>;
+  scales: Float32Array | ArrayLike<number>;
+}
+export interface SkeletonPoseBlendOptions {
+  boneWeights?: Float32Array | ArrayLike<number> | null;
+  weight?: number;
+  boneCount?: number | null;
+  out?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array } | null;
+}
+export interface SkeletonPoseBlendResult {
+  translations: Float32Array;
+  rotations: Float32Array;
+  scales: Float32Array;
+  boneCount: number;
+}
+export type MorphTargetBlendInput =
+  | { posDeltas?: Float32Array | ArrayLike<number>; positions?: Float32Array | ArrayLike<number>; normalDeltas?: Float32Array | ArrayLike<number> | null; normals?: Float32Array | ArrayLike<number> | null; targetCount?: number }
+  | readonly { posDeltas?: Float32Array | ArrayLike<number>; positions?: Float32Array | ArrayLike<number>; normalDeltas?: Float32Array | ArrayLike<number> | null; normals?: Float32Array | ArrayLike<number> | null }[];
+export interface MorphTargetBlendOptions {
+  baseNormals?: Float32Array | ArrayLike<number> | null;
+  outPositions?: Float32Array | null;
+  outNormals?: Float32Array | null;
+}
+export interface MorphTargetBlendResult {
+  positions: Float32Array;
+  normals: Float32Array | null;
+  vertexCount: number;
+}
+export interface SkinMeshCofactorOptions {
+  vertexCount?: number | null;
+  boneCount?: number | null;
+  outPositions?: Float32Array | null;
+  outNormals?: Float32Array | null;
+}
+export interface SkinMeshCofactorResult {
+  positions: Float32Array;
+  normals: Float32Array;
+  vertexCount: number;
+}
 export class TwoBoneIK {
   constructor(root: Object3D, mid: Object3D, end: Object3D); joints: [Object3D, Object3D, Object3D]; hingeAngle?: number;
-  solve(target: Vector3, pole?: Vector3): { root: Vector3; mid: Vector3; end: Vector3; hingeAngle: number };
+  solve(target: Vector3, pole?: Vector3): { root: Vector3; mid: Vector3; end: Vector3; bendNormal: Vector3; reached: boolean; hingeAngle: number };
 }
 export class FabrikIK {
-  constructor(joints: readonly Object3D[], options?: { iterations?: number; tolerance?: number });
-  joints: readonly Object3D[]; iterations: number; tolerance: number;
-  solve(target: Vector3, iterations?: number, tolerance?: number): boolean;
+  constructor(joints: readonly Object3D[], options?: { iterations?: number; tolerance?: number; pole?: Vector3 | null });
+  joints: readonly Object3D[]; iterations: number; tolerance: number; pole: Vector3 | null; lastResult: FabrikIKResult;
+  solve(target: Vector3, iterations?: number, tolerance?: number, pole?: Vector3 | null): boolean;
 }
+export class AimIK {
+  constructor(node: Object3D, options?: AimIKOptions);
+  node: Object3D; forward: Vector3; up: Vector3; maxAngle: number;
+  static solveDirection(origin: Vector3 | ArrayLike<number>, currentForward: Vector3 | ArrayLike<number>, target: Vector3 | ArrayLike<number>, upHint?: Vector3 | ArrayLike<number>, maxAngle?: number): Quaternion;
+  solve(target: Vector3 | ArrayLike<number>, maxAngle?: number, up?: Vector3 | ArrayLike<number>): Quaternion;
+}
+export function blendSkeletonPoses(a: SkeletonPoseArrays, b: SkeletonPoseArrays, options?: SkeletonPoseBlendOptions): SkeletonPoseBlendResult;
+export function blendMorphTargets(basePositions: Float32Array | ArrayLike<number>, targets: MorphTargetBlendInput, weights: Float32Array | ArrayLike<number>, options?: MorphTargetBlendOptions): MorphTargetBlendResult;
+export function skinMeshCofactor(basePositions: Float32Array | ArrayLike<number>, baseNormals: Float32Array | ArrayLike<number>, joints: Uint16Array | ArrayLike<number>, weights: Float32Array | ArrayLike<number>, skinMatrices: Float32Array | ArrayLike<number>, options?: SkinMeshCofactorOptions): SkinMeshCofactorResult;
 
 // CPU and WebGPU particles (three-rattle/vfx).
 type ParticleRange = number | readonly [number, number];
@@ -3317,6 +3369,12 @@ export interface BloodEngineExports extends WasmMemoryExports {
   blood_softbody_step_xpbd(posPtr: number, posLen: number, prevPtr: number, prevLen: number, velPtr: number, velLen: number, invPtr: number, invLen: number, vertCount: number, edgeIdsPtr: number, edgeIdsLen: number, edgeRestPtr: number, edgeRestLen: number, edgeLamPtr: number, edgeLamLen: number, edgeTornPtr: number, edgeTornLen: number, edgeCount: number, tetIdsPtr: number, tetIdsLen: number, tetEdgesPtr: number, tetEdgesLen: number, tetRestPtr: number, tetRestLen: number, tetLamPtr: number, tetLamLen: number, tetTornPtr: number, tetTornLen: number, tetCount: number, sphPtr: number, sphLen: number, sphCount: number, paramsPtr: number, paramsLen: number): number;
   blood_nav_find_nearest(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, px: number, py: number, pz: number, outPtPtr: number, outPtLen: number): number;
   blood_nav_step_crowd(vertsPtr: number, vertsLen: number, pvPtr: number, pvLen: number, pnPtr: number, pnLen: number, polyCount: number, agentsPtr: number, agentsLen: number, agentCount: number, dt: number): number;
+  blood_solve_two_bone_ik_3d(rx: number, ry: number, rz: number, lenUpper: number, lenLower: number, tx: number, ty: number, tz: number, px: number, py: number, pz: number, outPtr: number, outLen: number): number;
+  blood_solve_fabrik_3d(jointsPtr: number, jointsLen: number, lengthsPtr: number, lengthsLen: number, jointCount: number, tx: number, ty: number, tz: number, px: number, py: number, pz: number, tolerance: number, maxIters: number, outStatsPtr: number, outStatsLen: number): number;
+  blood_solve_aim_ik_3d(ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, tx: number, ty: number, tz: number, ux: number, uy: number, uz: number, maxAngleRad: number, outQuatPtr: number, outQuatLen: number): number;
+  blood_blend_skeleton_poses(aTPtr: number, aTLen: number, aRPtr: number, aRLen: number, aSPtr: number, aSLen: number, bTPtr: number, bTLen: number, bRPtr: number, bRLen: number, bSPtr: number, bSLen: number, boneWeightsPtr: number, boneWeightsLen: number, boneCount: number, globalWeight: number, outTPtr: number, outTLen: number, outRPtr: number, outRLen: number, outSPtr: number, outSLen: number): number;
+  blood_blend_morph_targets(basePosPtr: number, basePosLen: number, baseNrmPtr: number, baseNrmLen: number, posDeltasPtr: number, posDeltasLen: number, nrmDeltasPtr: number, nrmDeltasLen: number, vertCount: number, targetCount: number, weightsPtr: number, weightsLen: number, outPosPtr: number, outPosLen: number, outNrmPtr: number, outNrmLen: number): number;
+  blood_skin_mesh_cofactor(basePosPtr: number, basePosLen: number, baseNrmPtr: number, baseNrmLen: number, jointsPtr: number, jointsLen: number, weightsPtr: number, weightsLen: number, skinMatsPtr: number, skinMatsLen: number, vertCount: number, boneCount: number, outPosPtr: number, outPosLen: number, outNrmPtr: number, outNrmLen: number): number;
 }
 type BloodSource = RequestInfo | URL | WebAssembly.Module | BloodEngineExports | WebAssembly.Exports;
 export interface EngineOptions {

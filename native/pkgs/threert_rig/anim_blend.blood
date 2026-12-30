@@ -1,0 +1,233 @@
+// Adapted from github.com/jonathanperis/fletch@v0.1.0-beta.18 (MIT).
+// Copyright (c) 2026 Jonathan Peris. See repository NOTICE.
+namespace threert_rig
+
+priv fn finite_or(v: threert_math.Vec3, fallback: threert_math.Vec3) -> threert_math.Vec3 {
+    if rig_finite3(v) { v } else { fallback }
+}
+
+priv fn unit_or(v: threert_math.Vec3, fallback: threert_math.Vec3) -> threert_math.Vec3 {
+    if !rig_finite3(v) { return fallback }
+    if (v.len_sq() - 1.0f32).abs() <= 1e-7f32 { return v }
+    // Scale before normalizing so even very large finite axes can be normalized.
+    let m = std.f32.max(v.x.abs(), std.f32.max(v.y.abs(), v.z.abs()))
+    if m <= 1e-12f32 { return fallback }
+    v.scale(1.0f32 / m).normalize()
+}
+
+priv fn pose_quat(q: threert_math.Quat) -> threert_math.Quat {
+    let d = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if !std.f32.is_finite(d) || d <= 1e-12f32 { return threert_math.Quat.identity() }
+    // Do not perturb an already unit endpoint by renormalizing it.
+    if (d - 1.0f32).abs() <= 1e-6f32 { q } else { q.normalize() }
+}
+
+priv fn mask_weight(w: f32) -> f32 {
+    if std.f32.is_finite(w) { std.f32.clamp(w, 0.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+priv fn pose_lerp(a: threert_math.Vec3, b: threert_math.Vec3, w: f32, fallback: threert_math.Vec3) -> threert_math.Vec3 {
+    let left = finite_or(a, fallback)
+    let right = finite_or(b, fallback)
+    if w <= 0.0f32 { return left }
+    if w >= 1.0f32 { return right }
+    finite_or(left.scale(1.0f32 - w).add(right.scale(w)), left)
+}
+
+/// Blend the common TRS prefix. Missing mask entries mean full influence.
+@budget(max_heap_allocs: 0)
+pub fn blend_skeleton_poses_into(
+    a_t: [threert_math.Vec3], a_r: [threert_math.Quat], a_s: [threert_math.Vec3],
+    b_t: [threert_math.Vec3], b_r: [threert_math.Quat], b_s: [threert_math.Vec3],
+    bone_weights: [f32], global_weight: f32,
+    mut out_t: [threert_math.Vec3], mut out_r: [threert_math.Quat], mut out_s: [threert_math.Vec3],
+) -> u64 {
+    let na = std.num.min(a_t.len(), std.num.min(a_r.len(), a_s.len()))
+    let nb = std.num.min(b_t.len(), std.num.min(b_r.len(), b_s.len()))
+    let no = std.num.min(out_t.len(), std.num.min(out_r.len(), out_s.len()))
+    let n = std.num.min(na, std.num.min(nb, no))
+    let gw = mask_weight(global_weight)
+    for i in 0..n {
+        let w = if i < bone_weights.len() { gw * mask_weight(bone_weights[i]) } else { gw }
+        let qa = pose_quat(a_r[i])
+        let qb = pose_quat(b_r[i])
+        out_t[i] = pose_lerp(a_t[i], b_t[i], w, threert_math.Vec3.zero())
+        out_s[i] = pose_lerp(a_s[i], b_s[i], w, threert_math.Vec3.one())
+        // Quat.slerp handles shortest-arc sign selection; preserve endpoint signs.
+        out_r[i] = if w <= 0.0f32 { qa } else if w >= 1.0f32 { qb } else { qa.slerp(qb, w).normalize() }
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Pose.blend_masked_into(a: Pose, b: Pose, bone_weights: [f32], global_weight: f32, mut out: Pose) -> u64 {
+    blend_skeleton_poses_into(a.pos, a.rot, a.scale, b.pos, b.rot, b.scale, bone_weights, global_weight,
+                              mut out.pos, mut out.rot, mut out.scale)
+}
+
+pub struct MorphTarget {
+    pub pos_deltas: Vec<threert_math.Vec3>
+    pub normal_deltas: Vec<threert_math.Vec3>
+}
+
+priv fn add_morph(v: threert_math.Vec3, delta: threert_math.Vec3, w: f32) -> threert_math.Vec3 {
+    finite_or(v.add(delta.scale(w)), v)
+}
+
+/// Missing target deltas contribute zero. Negative and extrapolated weights are valid.
+@budget(max_heap_allocs: 0)
+pub fn blend_morph_targets_into(
+    base_pos: [threert_math.Vec3], base_nrm: [threert_math.Vec3], targets: [MorphTarget], weights: [f32],
+    mut out_pos: [threert_math.Vec3], mut out_nrm: [threert_math.Vec3],
+) -> u64 {
+    let n = std.num.min(std.num.min(base_pos.len(), base_nrm.len()), std.num.min(out_pos.len(), out_nrm.len()))
+    let count = std.num.min(targets.len(), weights.len())
+    for i in 0..n {
+        let p = finite_or(base_pos[i], threert_math.Vec3.zero())
+        let normal = finite_or(base_nrm[i], threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let v = normal
+        for t in 0..count {
+            let w = weights[t]
+            if !std.f32.is_finite(w) || w == 0.0f32 { continue }
+            let pd = targets[t].pos_deltas.view_of()
+            let nd = targets[t].normal_deltas.view_of()
+            if i < pd.len() { p = add_morph(p, pd[i], w) }
+            if i < nd.len() { v = add_morph(v, nd[i], w) }
+        }
+        out_pos[i] = p
+        out_nrm[i] = unit_or(v, normal)
+    }
+    n
+}
+
+@inline
+priv fn flat3(src: [f32], off: u64) -> threert_math.Vec3 {
+    assert off <= src.len() && off + 3u64 <= src.len()
+    threert_math.Vec3.new(src[off], src[off + 1u64], src[off + 2u64])
+}
+
+@inline
+priv fn put_flat3(mut dst: [f32], off: u64, v: threert_math.Vec3) {
+    assert off <= dst.len() && off + 3u64 <= dst.len()
+    dst[off] = v.x; dst[off + 1u64] = v.y; dst[off + 2u64] = v.z
+}
+
+/// Packed XYZ arrays; delta offset = (target * vert_count + vertex) * 3.
+/// Normals are optional. Validate the complete target-major span before writing.
+@budget(max_heap_allocs: 0)
+pub fn blend_morph_targets_flat_into(
+    base_pos: [f32], base_nrm: [f32], pos_deltas: [f32], nrm_deltas: [f32],
+    vert_count: u64, target_count: u64, weights: [f32], mut out_pos: [f32], mut out_nrm: [f32],
+) -> u64 {
+    // WASM uses 32-bit stream strides and target counts. Their product fits u64.
+    if vert_count == 0u64 || vert_count > 0xffffffffu64 / 3u64 || target_count > 0xffffffffu64 { return 0u64 }
+    let stride = vert_count * 3u64
+    let span = target_count * stride
+    let normals = base_nrm.len() > 0u64 || out_nrm.len() > 0u64
+    if base_pos.len() < stride || out_pos.len() < stride || weights.len() < target_count || pos_deltas.len() < span ||
+       (normals && (base_nrm.len() < stride || out_nrm.len() < stride)) ||
+       (nrm_deltas.len() > 0u64 && nrm_deltas.len() < span) { return 0u64 }
+    for i in 0..vert_count {
+        let o = i * 3u64
+        let p = finite_or(flat3(base_pos, o), threert_math.Vec3.zero())
+        let normal = if normals { finite_or(flat3(base_nrm, o), threert_math.Vec3.zero()) } else { threert_math.Vec3.zero() }
+        let v = normal
+        for t in 0..target_count {
+            let w = weights[t]
+            if !std.f32.is_finite(w) || w == 0.0f32 { continue }
+            let d = t * stride + o
+            p = add_morph(p, flat3(pos_deltas, d), w)
+            if normals && nrm_deltas.len() > 0u64 { v = add_morph(v, flat3(nrm_deltas, d), w) }
+        }
+        put_flat3(mut out_pos, o, p)
+        if normals { put_flat3(mut out_nrm, o, unit_or(v, normal)) }
+    }
+    vert_count
+}
+
+@derive(Copy)
+priv struct SkinAffine {
+    x: threert_math.Vec3
+    y: threert_math.Vec3
+    z: threert_math.Vec3
+    t: threert_math.Vec3
+}
+
+// Palette is a flat array of column-major 4x4 matrices. Drop invalid influences
+// before normalizing, and leave a vertex in bind space if no influence survives.
+@budget(max_heap_allocs: 0)
+priv fn skin_affine(joints: [u16], weights: [f32], mats: [f32], bones: u64, off: u64) -> SkinAffine {
+    assert off <= joints.len() && off + 4u64 <= joints.len() && off + 4u64 <= weights.len()
+    let x = threert_math.Vec3.zero(); let y = x; let z = x; let t = x
+    let sum = 0.0f32
+    for k in 0..4u64 {
+        let j = joints[off + k].to_u64()
+        let w = weights[off + k]
+        if j >= bones || !std.f32.is_finite(w) || w <= 0.0f32 { continue }
+        let b = j * 16u64
+        let cx = flat3(mats, b); let cy = flat3(mats, b + 4u64)
+        let cz = flat3(mats, b + 8u64); let ct = flat3(mats, b + 12u64)
+        if !rig_finite3(cx) || !rig_finite3(cy) || !rig_finite3(cz) || !rig_finite3(ct) { continue }
+        x = x.add(cx.scale(w)); y = y.add(cy.scale(w))
+        z = z.add(cz.scale(w)); t = t.add(ct.scale(w))
+        sum = sum + w
+    }
+    if sum <= 1e-8f32 || !std.f32.is_finite(sum) || !rig_finite3(x) || !rig_finite3(y) || !rig_finite3(z) || !rig_finite3(t) {
+        return SkinAffine {
+            x: threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32), y: threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            z: threert_math.Vec3.new(0.0f32, 0.0f32, 1.0f32), t: threert_math.Vec3.zero(),
+        }
+    }
+    let s = 1.0f32 / sum
+    SkinAffine { x: x.scale(s), y: y.scale(s), z: z.scale(s), t: t.scale(s) }
+}
+
+priv fn skin_direction(m: SkinAffine, v: threert_math.Vec3) -> threert_math.Vec3 {
+    m.x.scale(v.x).add(m.y.scale(v.y)).add(m.z.scale(v.z))
+}
+
+/// Four influences per vertex. Compute inverse-transpose directions using the
+/// cofactor of the blended basis, not a blend of per-bone normal matrices.
+@budget(max_heap_allocs: 0)
+pub fn skin_mesh_cofactor_into(
+    base_pos: [f32], base_nrm: [f32], joints: [u16], weights: [f32], skin_mats: [f32],
+    vert_count: u64, bone_count: u64, mut out_pos: [f32], mut out_nrm: [f32],
+) -> u64 {
+    if vert_count > base_pos.len() / 3u64 || vert_count > base_nrm.len() / 3u64 || vert_count > out_pos.len() / 3u64 ||
+       vert_count > out_nrm.len() / 3u64 || vert_count > joints.len() / 4u64 || vert_count > weights.len() / 4u64 ||
+       bone_count > skin_mats.len() / 16u64 { return 0u64 }
+    for i in 0..vert_count {
+        let m = skin_affine(joints, weights, skin_mats, bone_count, i * 4u64)
+        let o = i * 3u64
+        let p = finite_or(flat3(base_pos, o), threert_math.Vec3.zero())
+        let n = finite_or(flat3(base_nrm, o), threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let cof = m.y.cross(m.z)
+        let normal = cof.scale(n.x).add(m.z.cross(m.x).scale(n.y)).add(m.x.cross(m.y).scale(n.z))
+        if m.x.dot(cof) < 0.0f32 { normal = normal.neg() }
+        put_flat3(mut out_pos, o, finite_or(skin_direction(m, p).add(m.t), p))
+        put_flat3(mut out_nrm, o, unit_or(normal, n))
+    }
+    vert_count
+}
+
+/// Tangent XYZ transforms as a direction, W records the basis handedness.
+@budget(max_heap_allocs: 0)
+pub fn skin_tangents_cofactor_into(
+    base_tangents: [f32], joints: [u16], weights: [f32], skin_mats: [f32],
+    vert_count: u64, bone_count: u64, mut out_tangents: [f32],
+) -> u64 {
+    if vert_count > base_tangents.len() / 4u64 || vert_count > out_tangents.len() / 4u64 ||
+       vert_count > joints.len() / 4u64 || vert_count > weights.len() / 4u64 || bone_count > skin_mats.len() / 16u64 { return 0u64 }
+    for i in 0..vert_count {
+        let o = i * 4u64
+        let m = skin_affine(joints, weights, skin_mats, bone_count, o)
+        let tangent = unit_or(flat3(base_tangents, o), threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+        let w = base_tangents[o + 3u64]
+        let sign = if std.f32.is_finite(w) && w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        put_flat3(mut out_tangents, o, unit_or(skin_direction(m, tangent), tangent))
+        let handedness = if m.x.dot(m.y.cross(m.z)) < 0.0f32 { -sign } else { sign }
+        assert o + 4u64 <= out_tangents.len()
+        out_tangents[o + 3u64] = handedness
+    }
+    vert_count
+}

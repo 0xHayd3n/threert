@@ -129,3 +129,147 @@ test "property: MEG and BPK1 round-trip arbitrary payloads and reject damaged di
     assert bpack_validate(pack.view_of()) is .None
     assert bpack_lookup(pack.view_of(), paths[0]) is .None
 }
+
+// Tape.bytes(n) chooses a length up to n. Use explicit draws when a complete
+// fixed-size input is required before generating a truncated variant.
+priv fn fixed_random_bytes(mut random: std.Tape, n: u64) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0..n { data.push(random.draw<u8>()) }
+    data
+}
+
+@tag("property")
+test "property: KTX2 truncation, mutated headers, ZSTD mips and BC3/BC7 blocks are bounded" (seed: u64, mut random: std.Tape) {
+    let junk = random.bytes(256)
+    let _ = invalid_ktx(junk)
+    assert invalid_ktx(junk.view_of()[0..0])
+    let w = random.uint_span(1, 4).to_u32(); let h = random.uint_span(1, 4).to_u32()
+    let pixels = w.to_u64() * h.to_u64() * 4u64
+    let block = fixed_random_bytes(mut random, 16)
+    // Force each BC7 mode as well as exercising arbitrary bit patterns.
+    let mode = random.pick(8).to_u8()
+    block[0] = (block[0] & (0xffu8 << mode)) | (1u8 << mode)
+    let bc7 = decode_bc7_to_rgba(w, h, block)?
+    let bc3 = decode_bc3_to_rgba(w, h, block)?
+    assert bc3.len() == pixels && bc7.len() == pixels
+    let short = block.view_of()[0..random.pick(16)]
+    let bad3 = try { let _ = decode_bc3_to_rgba(w, h, short)?; false } catch { _ => true }
+    let bad7 = try { let _ = decode_bc7_to_rgba(w, h, short)?; false } catch { _ => true }
+    assert bad3 && bad7
+    let fmt = if random.bool() { Ktx2Format.Bc3Unorm } else { Ktx2Format.Bc7Srgb }
+    let tex = Ktx2Texture { width: w, height: h, format: fmt, orientation_y_up: random.bool(), levels: [
+        Ktx2MipLevel { width: w, height: h, data: block },
+    ] }
+    let bytes = tex.to_ktx2_bytes(random.bool())?
+    let parsed = parse_ktx2_bytes(bytes)?
+    assert parsed.format == fmt && parsed.orientation_y_up == tex.orientation_y_up
+    let ok = parsed.flip_y()
+    assert ok == (fmt == .Bc3Unorm)
+    if ok {
+        let flipped = parsed.decode_rgba()?
+        let row = w.to_u64() * 4u64
+        for i in 0..pixels { assert flipped.pixels[i] == bc3[(h.to_u64() - 1u64 - i / row) * row + i % row] }
+        assert parsed.flip_y()
+    }
+    assert parsed.orientation_y_up == tex.orientation_y_up
+    for i in 0u64..16u64 { assert parsed.levels[0].data[i] == tex.levels[0].data[i] }
+    assert invalid_ktx(bytes.view_of()[0..random.pick(bytes.len())])
+    let pos = random.pick(bytes.len())
+    bytes[pos] = bytes[pos] ^ random.draw<u8>()
+    let _ = invalid_ktx(bytes)
+}
+
+priv fn probe_meshopt(bytes: [u8], n: u64) needs { std.test.Asserts } {
+    try {
+        let v = meshopt_decode_vertex_buffer(n, 4, bytes)?
+        assert v.len() == n * 4u64
+    } catch { _ => {} }
+    try {
+        let t = meshopt_decode_index_buffer(n, 2, bytes)?
+        assert t.len() == n * 2u64
+    } catch { _ => {} }
+    try {
+        let s = meshopt_decode_index_sequence(n, 4, bytes)?
+        assert s.len() == n * 4u64
+    } catch { _ => {} }
+}
+
+@tag("property")
+test "property: meshopt vertex, triangle and sequence codecs round-trip and reject truncation" (seed: u64, mut random: std.Tape) {
+    let bytes = fixed_random_bytes(mut random, 96)
+    let n = 3u64 * random.uint_span(1, 6)
+    probe_meshopt(bytes, n); probe_meshopt(bytes.view_of()[0..0], n)
+    for tag in [0xa0u8, 0xa1u8, 0xe0u8, 0xe1u8, 0xd0u8, 0xd1u8] {
+        bytes[0] = tag
+        probe_meshopt(bytes.view_of()[0..random.pick(bytes.len())], n)
+    }
+    let raw = fixed_random_bytes(mut random, n * 4u64)
+    let enc = meshopt_encode_vertex_buffer(n, 4, raw)?
+    let dec = meshopt_decode_vertex_buffer(n, 4, enc)?
+    for i in 0..raw.len() { assert raw[i] == dec[i] }
+    let idx = Vec.new<u32>()
+    for i in 0..n { idx.push(random.pick(128).to_u32()) }
+    let tri = meshopt_encode_index_buffer(idx)?
+    let seq = meshopt_encode_index_sequence_checked(idx)?
+    let dt = meshopt_decode_index_buffer(n, 4, tri)?
+    let ds = meshopt_decode_index_sequence(n, 4, seq)?
+    for i in 0..n { assert read_u32_le(ds, i*4u64) == idx[i] }
+    // A triangle encoder may cyclically rotate a face to reuse a directed edge.
+    for t in 0..(n / 3u64) {
+        let b = t * 3u64
+        let match_face = false
+        for j in 0u64..3u64 {
+            if read_u32_le(dt, b*4u64) == idx[b+j] && read_u32_le(dt, b*4u64+4u64) == idx[b+(j+1u64)%3u64] &&
+               read_u32_le(dt, b*4u64+8u64) == idx[b+(j+2u64)%3u64] { match_face = true }
+        }
+        assert match_face
+    }
+    let bv = try { let _ = meshopt_decode_vertex_buffer(n, 4, enc.view_of()[0..random.pick(enc.len())])?; false } catch { _ => true }
+    let bt = try { let _ = meshopt_decode_index_buffer(n, 4, tri.view_of()[0..random.pick(tri.len())])?; false } catch { _ => true }
+    let bs = try { let _ = meshopt_decode_index_sequence(n, 4, seq.view_of()[0..random.pick(seq.len())])?; false } catch { _ => true }
+    assert bv && bt && bs
+    probe_meshopt(bytes, std.u64.MAX)
+}
+
+@tag("property")
+test "property: meshopt filters keep lane boundaries, produce finite floats, and reject invalid spans" (seed: u64, mut random: std.Tape) {
+    let data = fixed_random_bytes(mut random, 32)
+    let stride = if random.bool() { 4u64 } else { 8u64 }
+    let last = data[stride-1u64]
+    meshopt_decode_filter_oct(mut data, 1, stride)?
+    assert data[stride-1u64] == last
+    meshopt_decode_filter_quat(mut data, 4, 8)?
+    meshopt_decode_filter_exp(mut data, 2, 16)?
+    for i in 0u64..8u64 { assert std.f32.is_finite(read_f32_le(data, i*4u64)) }
+    let o = try { meshopt_decode_filter_oct(mut data, std.u64.MAX, stride)?; false } catch { _ => true }
+    let short = random.bytes(7)
+    let q = try { meshopt_decode_filter_quat(mut short, 1, 8)?; false } catch { _ => true }
+    let e = try { meshopt_decode_filter_exp(mut data, 1, 0)?; false } catch { _ => true }
+    assert o && q && e
+}
+
+@tag("property")
+test "property: QEM drops invalid faces, keeps finite vertices, and LOD selection stays in range" (seed: u64, mut random: std.Tape) {
+    let m = threert_gpu.mesh_terrain_pad(2, 2.0f32)
+    let bad = std.f32.from_bits(0x7fc00000u32)
+    m.vertices[random.pick(m.vertices.len())].pos[0] = bad
+    m.vertices[random.pick(m.vertices.len())].normal[1] = bad
+    m.vertices[random.pick(m.vertices.len())].uv[0] = bad
+    m.indices[random.pick(m.indices.len())] = random.draw<u32>()
+    let reduced = simplify_mesh_3d(m, random.pick(8).to_u32(), if random.bool() { -1.0f32 } else { bad })
+    assert reduced.indices.len() % 3u64 == 0u64 && reduced.indices.len() <= m.indices.len()
+    for index in reduced.indices { assert index.to_u64() < reduced.vertices.len() }
+    for v in reduced.vertices {
+        for c in 0u64..3u64 { assert std.f32.is_finite(v.pos[c]) && std.f32.is_finite(v.normal[c]) }
+        assert std.f32.is_finite(v.uv[0]) && std.f32.is_finite(v.uv[1])
+    }
+    let g = generate_lod_chain(reduced, [0.5f32, bad, 0.25f32], 0.0f32)
+    let z = threert_math.Vec3.zero()
+    let cam = threert_math.Vec3.new(std.f32.from_bits(random.draw<u32>()), 1.0f32, random.pick(50).to_f32())
+    let fov = std.f32.from_bits(random.draw<u32>())
+    let f = lod_projected_fraction(cam, z, g.radius, fov)
+    assert std.f32.is_finite(f) && f >= 0.0f32 && f <= 100.0f32
+    assert g.select_lod(cam, z, fov, random.pick(8)) < g.level_count()
+    let empty = LodGroup3D { levels: [], radius: bad, hysteresis: bad }
+    assert empty.select_lod(cam, z, fov, std.u64.MAX) == 0u64
+}

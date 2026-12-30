@@ -99,8 +99,8 @@ test('Photoreal Color Science: AgX WGSL/GLSL + CPU monotonicity & highlight hue 
   // Intense saturated HDR red laser/blast desaturates cleanly toward incandescent core (no clipping hue twist).
   const hotRed = agxEvalCpu(12.0, 0.3, 0.1, 1);
   assert.ok(hotRed[0] > hotRed[1] && hotRed[1] > 0.25, `Expected AgX highlight rolloff on hot red, got ${hotRed}`);
-  // Shim export count invariant remains strictly 626.
-  assert.equal(Object.keys(SHIM).length, 626);
+  // Shim export count invariant remains strictly 630.
+  assert.equal(Object.keys(SHIM).length, 630);
 });
 
 test('Photoreal WebGpuIblSystem: generates BRDF LUT once, caches procedural sky PMREM, and disposes cleanly', () => {

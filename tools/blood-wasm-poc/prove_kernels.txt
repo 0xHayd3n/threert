@@ -107,3 +107,14 @@ threert_blood_poc.nav_project_poly
 threert_blood_poc.nav_find_nearest_impl
 threert_blood_poc.nav_step_crowd_impl
 threert_blood_poc.blood_soa_cull_cached
+
+# ik_anim.blood
+threert_blood_poc.anim_load3
+threert_blood_poc.anim_store3
+threert_blood_poc.anim_load_quat
+threert_blood_poc.solve_two_bone_ik_3d_impl
+threert_blood_poc.solve_fabrik_3d_impl
+threert_blood_poc.solve_aim_ik_3d_impl
+threert_blood_poc.blend_skeleton_poses_impl
+threert_blood_poc.blend_morph_targets_impl
+threert_blood_poc.skin_mesh_cofactor_impl

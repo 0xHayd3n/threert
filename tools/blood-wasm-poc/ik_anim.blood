@@ -1,0 +1,475 @@
+// Adapted from fletch v0.1.0-beta.18 (ik.blood, anim.blood), MIT, Copyright (c) 2026 Jonathan Peris.
+namespace threert_blood_poc;
+
+// Promote before subtracting, multiplying or normalizing: even opposite f32
+// extrema have a finite squared distance in f64. Only the ABI uses f32.
+@derive(Copy)
+priv struct AnimVec { x: f64, y: f64, z: f64 }
+
+@inline(always)
+priv fn av(x: f32, y: f32, z: f32) -> AnimVec {
+    AnimVec { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
+}
+
+@inline(always)
+priv fn av_sub(a: AnimVec, b: AnimVec) -> AnimVec {
+    AnimVec { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+priv fn av_add_scaled(a: AnimVec, b: AnimVec, s: f64) -> AnimVec {
+    AnimVec { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s }
+}
+
+@inline(always)
+priv fn av_scale(a: AnimVec, s: f64) -> AnimVec {
+    AnimVec { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline(always)
+priv fn av_dot(a: AnimVec, b: AnimVec) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+priv fn av_cross(a: AnimVec, b: AnimVec) -> AnimVec {
+    AnimVec { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline(always)
+priv fn av_len(a: AnimVec) -> f64 { std.f64.sqrt(av_dot(a, a)) }
+
+@inline(always)
+priv fn av_unit(a: AnimVec, fallback: AnimVec) -> AnimVec {
+    let len = av_len(a)
+    if len > 0.0 && std.f64.is_finite(len) { av_scale(a, 1.0 / len) } else { fallback }
+}
+
+@inline(always)
+priv fn av_fits(a: AnimVec) -> bool {
+    std.f32.is_finite(a.x.to_f32()) && std.f32.is_finite(a.y.to_f32()) && std.f32.is_finite(a.z.to_f32())
+}
+
+@inline(always)
+priv fn anim_load3(src: [f32], i: u64) -> AnimVec
+    requires src.len >= 3u64 && i <= src.len - 3u64
+{
+    av(src[i], src[i + 1u64], src[i + 2u64])
+}
+
+@inline(always)
+priv fn anim_store3(mut dst: [f32], i: u64, p: AnimVec)
+    requires dst.len >= 3u64 && i <= dst.len - 3u64
+{
+    dst[i] = p.x.to_f32(); dst[i + 1u64] = p.y.to_f32(); dst[i + 2u64] = p.z.to_f32()
+}
+
+// Project a pole (or antiparallel up hint) perpendicular to a unit axis.
+// Test against the hint's magnitude so collinear roundoff cannot select a plane.
+priv fn ik_bend(axis: AnimVec, hint: AnimVec) -> AnimVec {
+    let side = av_cross(axis, hint)
+    let y = av(0.0f32, 1.0f32, 0.0f32)
+    if !(av_dot(side, side) > 1e-24 * av_dot(hint, hint)) {
+        let other = if std.f64.abs(axis.y) < 0.9 { y } else { av(1.0f32, 0.0f32, 0.0f32) }
+        return av_unit(av_cross(axis, other), y)
+    }
+    av_unit(av_cross(side, axis), y)
+}
+
+// Heron's four factors are paired as differences of squares. This avoids
+// subtracting nearly equal squares (and losing the bend for tiny distances).
+priv fn ik_elbow(root: AnimVec, axis: AnimVec, bend: AnimVec, a: f64, b: f64, d: f64) -> AnimVec {
+    if d == 0.0 { return av_add_scaled(root, bend, a) }
+    let sum = a + b
+    let diff = a - b
+    let denom = 2.0 * a * d
+    let cos_a = std.f64.clamp((diff * sum + d * d) / denom, -1.0, 1.0)
+    let area16 = (sum + d) * (sum - d) * (d + diff) * (d - diff)
+    let sin_a = std.f64.min(1.0, std.f64.sqrt(std.f64.max(0.0, area16)) / denom)
+    av_add_scaled(av_add_scaled(root, axis, a * cos_a), bend, a * sin_a)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn solve_two_bone_ik_3d_impl(root: AnimVec, upper: f32, lower: f32, target: AnimVec, pole: AnimVec,
+    mut out: [f32]) -> u32 {
+    let zero = av(0.0f32, 0.0f32, 0.0f32)
+    let y = av(0.0f32, 1.0f32, 0.0f32)
+    let base = if av_fits(root) { root } else { zero }
+    if out.len() < 12u64 { return 0u32 }
+    out[0u64] = base.x.to_f32(); out[1u64] = base.y.to_f32(); out[2u64] = base.z.to_f32()
+    let mid = base; let tip = base; let normal = y
+    let reached = false
+    if av_fits(root) && av_fits(target) && av_fits(pole) && std.f32.is_finite(upper) && std.f32.is_finite(lower)
+        && upper > 1e-6f32 && lower > 1e-6f32 {
+        let a = upper.to_f64(); let b = lower.to_f64()
+        let delta = av_sub(target, root)
+        let dist = av_len(delta)
+        let axis = av_unit(delta, y)
+        let bend = ik_bend(axis, av_sub(pole, root))
+        let d = std.f64.clamp(dist, std.f64.abs(a - b), a + b)
+        let m = ik_elbow(root, axis, bend, a, b, d)
+        let end = if dist == d { target } else { av_add_scaled(root, axis, d) }
+        if av_fits(m) && av_fits(end) {
+            mid = m; tip = end; normal = av_cross(axis, bend)
+            reached = dist == d
+        }
+    }
+    anim_store3(mut out, 3u64, mid)
+    anim_store3(mut out, 6u64, tip)
+    anim_store3(mut out, 9u64, normal)
+    if reached { 1u32 } else { 0u32 }
+}
+
+@export("blood_solve_two_bone_ik_3d")
+pub fn blood_solve_two_bone_ik_3d(
+    rx: f32, ry: f32, rz: f32, len_upper: f32, len_lower: f32,
+    tx: f32, ty: f32, tz: f32, px: f32, py: f32, pz: f32, mut out: [f32],
+) -> u32 {
+    solve_two_bone_ik_3d_impl(av(rx, ry, rz), len_upper, len_lower, av(tx, ty, tz), av(px, py, pz), mut out)
+}
+
+// Keep the warm start in bounded stack storage. Commit only representable
+// solutions, and measure the residual of the actual rounded tip, not scratch.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn solve_fabrik_3d_impl(mut joints: [f32], lengths: [f32], count: u32, target: AnimVec, pole: AnimVec,
+    tolerance: f32, max_iters: u32, mut stats: [f32]) -> u32 {
+    if stats.len() >= 3u64 { stats[0u64] = 0.0f32; stats[1u64] = 0.0f32; stats[2u64] = 0.0f32 }
+    let n = count.to_u64()
+    if n < 2u64 || n > 128u64 || joints.len() < 3u64 * n || !av_fits(target) { return 0u32 }
+    let last = n - 1u64
+    if lengths.len() < last { return 0u32 }
+    let pos = [av(0.0f32, 0.0f32, 0.0f32); 128]
+    for i in 0u64..n {
+        let p = anim_load3(joints, i * 3u64)
+        if !av_fits(p) { return 0u32 }
+        pos[i] = p
+    }
+    let total = 0.0f64; let cubes = 0.0f64; let longest = 0.0f64; let longest_idx = 0u64
+    for i in 0u64..last {
+        let len = lengths[i]
+        if !std.f32.is_finite(len) || len <= 1e-6f32 { return 0u32 }
+        let l = len.to_f64()
+        total = total + l; cubes = cubes + l * l * l
+        if l > longest { longest = l; longest_idx = i }
+    }
+    let tol = if std.f32.is_finite(tolerance) && tolerance >= 0.0f32 { std.f64.max(1e-7, tolerance.to_f64()) } else { 1e-3 }
+    let cap = if max_iters < 64u32 { max_iters } else { 64u32 }
+    let root = pos[0u64]
+    let delta = av_sub(target, root)
+    let dist = av_len(delta)
+    let axis = av_unit(delta, av(0.0f32, 1.0f32, 0.0f32))
+    let bend = ik_bend(axis, av_sub(pole, root))
+    let inner = 2.0 * longest - total
+    let it = 0u32
+    if cap > 0u32 {
+        it = 1u32
+        if last == 2u64 && lengths.len() >= 2u64 {
+            let a = lengths[0u64].to_f64(); let b = lengths[1u64].to_f64()
+            let d = std.f64.clamp(dist, std.f64.abs(a - b), total)
+            pos[1u64] = ik_elbow(root, axis, bend, a, b, d)
+            pos[2u64] = if dist == d { target } else { av_add_scaled(root, axis, d) }
+        } else if last == 1u64 || dist >= total || dist <= inner {
+            // Stretch to the outer limit or fold every link except the longest back.
+            let along = 0.0f64
+            for i in 0u64..last {
+                let sign = if dist >= total || i == longest_idx { 1.0 } else { -1.0 }
+                along = along + sign * lengths[i].to_f64()
+                pos[i + 1u64] = av_add_scaled(root, axis, along)
+            }
+        } else {
+            // Break the collinear saddle without perturbing an already bent chain.
+            let offset = 0.0f64
+            for i in 1u64..last {
+                offset = std.f64.max(offset, av_len(av_cross(axis, av_sub(pos[i], root))))
+            }
+            if offset < total * 1e-3 {
+                // Near full extension a fixed nudge takes many sweeps to undo.
+                // Match slack to the small-slope excess length of the discrete
+                // parabola: sum(dy^2 / (2*l)) = 8*h^2/(3*total) * shape.
+                let slack = total - dist
+                let shape = std.f64.max(1e-12, 1.0 - cubes / (total * total * total))
+                let shallow = std.f64.sqrt(0.375 * total * slack / shape)
+                let height = std.f64.min(shallow, std.f64.max(0.15 * total, 0.5 * slack))
+                let along = 0.0f64
+                for i in 1u64..last {
+                    along = along + lengths[i - 1u64].to_f64()
+                    let u = along / total
+                    pos[i] = av_add_scaled(pos[i], bend, 4.0 * height * u * (1.0 - u))
+                }
+            }
+            it = 0u32
+            while it < cap {
+                it = it + 1u32
+                pos[last] = target
+                // Backward sweep skips the root: it is pinned for the forward sweep.
+                let j = last
+                while j > 1u64 {
+                    j = j - 1u64
+                    let next = pos[j + 1u64]
+                    let dir = av_unit(av_sub(pos[j], next), av_scale(axis, -1.0))
+                    pos[j] = av_add_scaled(next, dir, lengths[j].to_f64())
+                }
+                for i in 0u64..last {
+                    let prev = pos[i]
+                    let dir = av_unit(av_sub(pos[i + 1u64], prev), axis)
+                    pos[i + 1u64] = av_add_scaled(prev, dir, lengths[i].to_f64())
+                }
+                let end = pos[last]
+                let rounded = av(end.x.to_f32(), end.y.to_f32(), end.z.to_f32())
+                if av_len(av_sub(rounded, target)) <= tol { break }
+            }
+        }
+        for i in 1u64..n { if !av_fits(pos[i]) { return 0u32 } }
+        for i in 1u64..n { anim_store3(mut joints, i * 3u64, pos[i]) }
+    }
+    let residual = av_len(av_sub(anim_load3(joints, last * 3u64), target))
+    if stats.len() >= 3u64 {
+        stats[0u64] = it.to_f32()
+        stats[1u64] = std.f64.min(residual, std.f32.MAX.to_f64()).to_f32()
+        stats[2u64] = if residual <= tol { 1.0f32 } else { 0.0f32 }
+    }
+    if residual <= tol { 1u32 } else { 0u32 }
+}
+
+@export("blood_solve_fabrik_3d")
+pub fn blood_solve_fabrik_3d(
+    mut joints_xyz: [f32], lengths: [f32], joint_count: u32,
+    tx: f32, ty: f32, tz: f32, px: f32, py: f32, pz: f32,
+    tolerance: f32, max_iters: u32, mut out_stats: [f32],
+) -> u32 {
+    solve_fabrik_3d_impl(mut joints_xyz, lengths, joint_count, av(tx, ty, tz), av(px, py, pz),
+        tolerance, max_iters, mut out_stats)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn solve_aim_ik_3d_impl(origin: AnimVec, forward: AnimVec, target: AnimVec, up: AnimVec,
+    limit: f32, mut out: [f32]) -> u32 {
+    let zero = av(0.0f32, 0.0f32, 0.0f32)
+    let f = av_unit(forward, zero)
+    let t = av_unit(av_sub(target, origin), zero)
+    let xyz = zero; let w = 1.0f64
+    if limit > 0.0f32 && av_dot(f, f) > 0.0 && av_dot(t, t) > 0.0 {
+        let cross = av_cross(f, t)
+        let sin_angle = av_len(cross)
+        let dot = av_dot(f, t)
+        if sin_angle > 1e-12 || dot < 0.0 {
+            let axis = if sin_angle > 1e-12 { av_scale(cross, 1.0 / sin_angle) } else { ik_bend(f, up) }
+            let half = 0.5 * std.f64.min(sp_atan2(sin_angle, dot), limit.to_f64())
+            xyz = av_scale(axis, if half < 1e-4 { half } else { sp_sin(half) }); w = sp_cos(half)
+        }
+    }
+    if out.len() < 4u64 { return 0u32 }
+    out[3u64] = w.to_f32(); anim_store3(mut out, 0u64, xyz)
+    1u32
+}
+
+@export("blood_solve_aim_ik_3d")
+pub fn blood_solve_aim_ik_3d(
+    ox: f32, oy: f32, oz: f32, fx: f32, fy: f32, fz: f32,
+    tx: f32, ty: f32, tz: f32, ux: f32, uy: f32, uz: f32,
+    max_angle_rad: f32, mut out_quat: [f32],
+) -> u32 {
+    solve_aim_ik_3d_impl(av(ox, oy, oz), av(fx, fy, fz), av(tx, ty, tz), av(ux, uy, uz), max_angle_rad, mut out_quat)
+}
+
+@derive(Copy)
+priv struct AnimQuat { xyz: AnimVec, w: f64 }
+
+priv fn anim_unit_quat(q: AnimQuat) -> AnimQuat {
+    let len2 = av_dot(q.xyz, q.xyz) + q.w * q.w
+    if !std.f64.is_finite(len2) || len2 <= 0.0 {
+        return AnimQuat { xyz: av(0.0f32, 0.0f32, 0.0f32), w: 1.0 }
+    }
+    // Preserve exact f32 unit quaternions, including their sign, at endpoints.
+    if std.f64.abs(len2 - 1.0) <= 1e-7 { return q }
+    let scale = 1.0 / std.f64.sqrt(len2)
+    AnimQuat { xyz: av_scale(q.xyz, scale), w: q.w * scale }
+}
+
+@inline(always)
+priv fn anim_load_quat(src: [f32], i: u64) -> AnimQuat
+    requires src.len >= 4u64 && i <= src.len - 4u64
+{
+    anim_unit_quat(AnimQuat { xyz: anim_load3(src, i), w: src[i + 3u64].to_f64() })
+}
+
+priv fn anim_slerp(a: AnimQuat, b: AnimQuat, t: f64) -> AnimQuat {
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    let dot = av_dot(a.xyz, b.xyz) + a.w * b.w
+    let cos_theta = std.f64.abs(dot)
+    let u = 1.0 - t; let v = t
+    if cos_theta < 0.9995 {
+        let sin_theta = std.f64.sqrt(1.0 - cos_theta * cos_theta)
+        let theta = sp_atan2(sin_theta, cos_theta)
+        u = sp_sin(u * theta) / sin_theta
+        v = sp_sin(v * theta) / sin_theta
+    }
+    if dot < 0.0 { v = -v }
+    anim_unit_quat(AnimQuat { xyz: av_add_scaled(av_scale(a.xyz, u), b.xyz, v), w: a.w * u + b.w * v })
+}
+
+@inline(always)
+priv fn anim_weight(w: f32) -> f64 {
+    if std.f32.is_finite(w) { std.f64.clamp(w.to_f64(), 0.0, 1.0) } else { 0.0 }
+}
+
+@inline(always)
+priv fn anim_lerp(a: AnimVec, b: AnimVec, t: f64, fallback: AnimVec) -> AnimVec {
+    let left = if av_fits(a) { a } else { fallback }
+    let right = if av_fits(b) { b } else { fallback }
+    if t == 0.0 { return left }
+    if t == 1.0 { return right }
+    av_add_scaled(av_scale(left, 1.0 - t), right, t)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn blend_skeleton_poses_impl(
+    a_t: [f32], a_r: [f32], a_s: [f32], b_t: [f32], b_r: [f32], b_s: [f32],
+    bone_weights: [f32], bone_count: u32, global_weight: f32,
+    mut out_t: [f32], mut out_r: [f32], mut out_s: [f32],
+) -> u32 {
+    let n = bone_count.to_u64()
+    let triples = 3u64 * n; let quats = 4u64 * n
+    if a_t.len() < triples || a_r.len() < quats || a_s.len() < triples || b_t.len() < triples
+        || b_r.len() < quats || b_s.len() < triples || out_t.len() < triples || out_r.len() < quats
+        || out_s.len() < triples { return 0u32 }
+    let zero = av(0.0f32, 0.0f32, 0.0f32)
+    let one = av(1.0f32, 1.0f32, 1.0f32)
+    let global = anim_weight(global_weight)
+    for i in 0u64..n {
+        let mask = if i < bone_weights.len() { anim_weight(bone_weights[i]) } else { 1.0 }
+        let w = mask * global
+        let p = 3u64 * i; let q = 4u64 * i
+        let t = anim_lerp(anim_load3(a_t, p), anim_load3(b_t, p), w, zero)
+        let s = anim_lerp(anim_load3(a_s, p), anim_load3(b_s, p), w, one)
+        let r = anim_slerp(anim_load_quat(a_r, q), anim_load_quat(b_r, q), w)
+        out_r[q] = r.xyz.x.to_f32(); out_r[q + 1u64] = r.xyz.y.to_f32()
+        out_r[q + 2u64] = r.xyz.z.to_f32(); out_r[q + 3u64] = r.w.to_f32()
+        anim_store3(mut out_t, p, t)
+        anim_store3(mut out_s, p, s)
+    }
+    bone_count
+}
+
+@export("blood_blend_skeleton_poses")
+pub fn blood_blend_skeleton_poses(
+    a_t: [f32], a_r: [f32], a_s: [f32], b_t: [f32], b_r: [f32], b_s: [f32],
+    bone_weights: [f32], bone_count: u32, global_weight: f32,
+    mut out_t: [f32], mut out_r: [f32], mut out_s: [f32],
+) -> u32 {
+    blend_skeleton_poses_impl(a_t, a_r, a_s, b_t, b_r, b_s, bone_weights, bone_count, global_weight,
+        mut out_t, mut out_r, mut out_s)
+}
+
+@inline(always)
+priv fn anim_finite_or_zero(v: AnimVec) -> AnimVec {
+    if av_fits(v) { v } else { av(0.0f32, 0.0f32, 0.0f32) }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn blend_morph_targets_impl(
+    base_pos: [f32], base_nrm: [f32], pos_deltas: [f32], nrm_deltas: [f32],
+    vert_count: u32, target_count: u32, weights: [f32], mut out_pos: [f32], mut out_nrm: [f32],
+) -> u32 {
+    let n = vert_count.to_u64(); let targets = target_count.to_u64()
+    let stride = 3u64 * n
+    // The wasm32 ABI cannot address a larger stride. This also bounds T*stride in u64.
+    if stride > 0xFFFF_FFFFu64 || base_pos.len() < stride || out_pos.len() < stride || weights.len() < targets {
+        return 0u32
+    }
+    let span = targets * stride
+    let normals = base_nrm.len() != 0u64 || out_nrm.len() != 0u64
+    let blend_nrm = nrm_deltas.len() != 0u64
+    if pos_deltas.len() < span || (blend_nrm && nrm_deltas.len() < span)
+        || (normals && (base_nrm.len() < stride || out_nrm.len() < stride)) { return 0u32 }
+    for i in 0u64..n {
+        let p = 3u64 * i
+        let base = anim_finite_or_zero(anim_load3(base_pos, p))
+        let normal = if normals { anim_finite_or_zero(anim_load3(base_nrm, p)) } else { av(0.0f32, 0.0f32, 0.0f32) }
+        let pos = base; let dir = normal
+        for j in 0u64..targets {
+            let w = weights[j]
+            if !std.f32.is_finite(w) || w == 0.0f32 { continue }
+            let d = j * stride + p
+            let dp = anim_load3(pos_deltas, d)
+            if av_fits(dp) { pos = av_add_scaled(pos, dp, w.to_f64()) }
+            if normals && blend_nrm {
+                let dn = anim_load3(nrm_deltas, d)
+                if av_fits(dn) { dir = av_add_scaled(dir, dn, w.to_f64()) }
+            }
+        }
+        anim_store3(mut out_pos, p, if av_fits(pos) { pos } else { base })
+        if normals {
+            let unit = av_unit(if av_dot(dir, dir) == 0.0 { normal } else { dir }, av(0.0f32, 0.0f32, 0.0f32))
+            anim_store3(mut out_nrm, p, unit)
+        }
+    }
+    vert_count
+}
+
+@export("blood_blend_morph_targets")
+pub fn blood_blend_morph_targets(
+    base_pos: [f32], base_nrm: [f32], pos_deltas: [f32], nrm_deltas: [f32],
+    vert_count: u32, target_count: u32, weights: [f32], mut out_pos: [f32], mut out_nrm: [f32],
+) -> u32 {
+    blend_morph_targets_impl(base_pos, base_nrm, pos_deltas, nrm_deltas, vert_count, target_count,
+        weights, mut out_pos, mut out_nrm)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn skin_mesh_cofactor_impl(
+    base_pos: [f32], base_nrm: [f32], joints: [u16], weights: [f32], skin_mats: [f32],
+    vert_count: u32, bone_count: u32, mut out_pos: [f32], mut out_nrm: [f32],
+) -> u32 {
+    let n = vert_count.to_u64(); let bones = bone_count.to_u64()
+    let triples = 3u64 * n; let influences = 4u64 * n
+    if base_pos.len() < triples || base_nrm.len() < triples || joints.len() < influences || weights.len() < influences
+        || skin_mats.len() < 16u64 * bones || out_pos.len() < triples || out_nrm.len() < triples { return 0u32 }
+    let zero = av(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u64..n {
+        let p = 3u64 * i
+        let base = anim_finite_or_zero(anim_load3(base_pos, p))
+        let normal = anim_finite_or_zero(anim_load3(base_nrm, p))
+        let a = zero; let b = zero; let c = zero; let t = zero; let sum = 0.0f64
+        for k in 0u64..4u64 {
+            let slot = 4u64 * i + k
+            let j = joints[slot].to_u64(); let w = weights[slot].to_f64()
+            if j >= bones || !std.f64.is_finite(w) || w <= 0.0 { continue }
+            let m = j * 16u64
+            a = av_add_scaled(a, anim_load3(skin_mats, m), w)
+            b = av_add_scaled(b, anim_load3(skin_mats, m + 4u64), w)
+            c = av_add_scaled(c, anim_load3(skin_mats, m + 8u64), w)
+            t = av_add_scaled(t, anim_load3(skin_mats, m + 12u64), w)
+            sum = sum + w
+        }
+        let pos = base; let dir = normal
+        if sum > 0.0 {
+            let inv = 1.0 / sum
+            a = av_scale(a, inv); b = av_scale(b, inv); c = av_scale(c, inv); t = av_scale(t, inv)
+            let point = av_add_scaled(av_add_scaled(av_add_scaled(t, a, base.x), b, base.y), c, base.z)
+            if av_fits(point) { pos = point }
+            // Cofactor of the blend (not a blend of cofactors). Normalization
+            // removes |det|, but mirrored transforms still need its sign.
+            let ca = av_cross(b, c); let cb = av_cross(c, a); let cc = av_cross(a, b)
+            let raw = av_add_scaled(av_add_scaled(av_scale(ca, normal.x), cb, normal.y), cc, normal.z)
+            let signed = if av_dot(a, ca) < 0.0 { av_sub(zero, raw) } else { raw }
+            dir = if std.f64.abs(av_dot(signed, signed) - 1.0) <= 1e-7 { signed } else { av_unit(signed, normal) }
+        }
+        anim_store3(mut out_pos, p, pos)
+        anim_store3(mut out_nrm, p, dir)
+    }
+    vert_count
+}
+
+@export("blood_skin_mesh_cofactor")
+pub fn blood_skin_mesh_cofactor(
+    base_pos: [f32], base_nrm: [f32], joints: [u16], weights: [f32], skin_mats: [f32],
+    vert_count: u32, bone_count: u32, mut out_pos: [f32], mut out_nrm: [f32],
+) -> u32 {
+    skin_mesh_cofactor_impl(base_pos, base_nrm, joints, weights, skin_mats, vert_count, bone_count, mut out_pos, mut out_nrm)
+}

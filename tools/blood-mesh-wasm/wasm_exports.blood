@@ -1,0 +1,317 @@
+namespace threert_mesh_wasm
+
+// The wire format is planar. Only persistent results and QEM's topology need
+// owned storage; both meshopt and the block decoders write directly to Wasm.
+@budget(max_heap_allocs: 0)
+priv fn copy_bytes(src: [u8], mut out: [u8]) -> u32 {
+    if out.len() < src.len() { return 0u32 }
+    for i in 0..src.len() { out[i] = src[i] }
+    1u32
+}
+
+priv fn unpack_mesh(positions: [f32], normals: [f32], uvs: [f32], indices: [u32]) -> Option<Mesh3D> {
+    let count = positions.len() / 3u64
+    if count == 0u64 || positions.len() % 3u64 != 0u64 || indices.len() == 0u64 || indices.len() % 3u64 != 0u64 { return .None }
+    if normals.len() != 0u64 && normals.len() != positions.len() { return .None }
+    if uvs.len() != 0u64 && uvs.len() != count * 2u64 { return .None }
+    for i in 0..indices.len() { if indices[i].to_u64() >= count { return .None } }
+    let vertices: Vec<Vertex> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = i * 3u64
+        let u = i * 2u64
+        if p + 2u64 >= positions.len() { return .None }
+        let pos = Vec3.new(positions[p], positions[p + 1u64], positions[p + 2u64])
+        let normal = if p + 2u64 < normals.len() {
+            Vec3.new(normals[p], normals[p + 1u64], normals[p + 2u64])
+        } else { Vec3.new(0.0, 1.0, 0.0) }
+        let uv = if u + 1u64 < uvs.len() { Vec2.new(uvs[u], uvs[u + 1u64]) } else { Vec2.new(0.0, 0.0) }
+        vertices.push(Vertex.new(pos, normal, uv))
+    }
+    .Some(Mesh3D { vertices, indices: indices.to_vec() })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_mesh(vertices: [Vertex], indices: [u32], mut out_pos: [f32], mut out_nrm: [f32], mut out_uv: [f32], mut out_idx: [u32]) -> u32 {
+    let n = vertices.len()
+    if out_pos.len() / 3u64 < n || out_idx.len() < indices.len() { return 0u32 }
+    if out_nrm.len() != 0u64 && out_nrm.len() / 3u64 < n { return 0u32 }
+    if out_uv.len() != 0u64 && out_uv.len() / 2u64 < n { return 0u32 }
+    for i in 0..n {
+        let v = vertices[i]
+        let p = i * 3u64
+        let u = i * 2u64
+        if p + 2u64 >= out_pos.len() { return 0u32 }
+        out_pos[p] = v.pos.x
+        out_pos[p + 1u64] = v.pos.y
+        out_pos[p + 2u64] = v.pos.z
+        if p + 2u64 < out_nrm.len() {
+            out_nrm[p] = v.normal.x
+            out_nrm[p + 1u64] = v.normal.y
+            out_nrm[p + 2u64] = v.normal.z
+        }
+        if u + 1u64 < out_uv.len() {
+            out_uv[u] = v.uv.x
+            out_uv[u + 1u64] = v.uv.y
+        }
+    }
+    for i in 0..indices.len() { out_idx[i] = indices[i] }
+    1u32
+}
+
+@export("mesh_simplify_begin")
+pub fn mesh_simplify_begin(positions: [f32], normals: [f32], uvs: [f32], indices: [u32], target_tris: u32, max_error: f32) -> u64 {
+    let .Some(mesh) = unpack_mesh(positions, normals, uvs, indices) else { return 0u64 }
+    let result = simplify_mesh_3d(mesh, target_tris, max_error)
+    std.hot.box_new(move result)
+}
+
+@export("mesh_result_vertex_count")
+pub fn mesh_result_vertex_count(handle: u64) -> u32 {
+    std.hot.try_with_box<Mesh3D, u32>(handle) { m => m.vertices.len().to_u32() } ?? 0u32
+}
+
+@export("mesh_result_index_count")
+pub fn mesh_result_index_count(handle: u64) -> u32 {
+    std.hot.try_with_box<Mesh3D, u32>(handle) { m => m.indices.len().to_u32() } ?? 0u32
+}
+
+@export("mesh_result_read")
+pub fn mesh_result_read(handle: u64, mut out_pos: [f32], mut out_nrm: [f32], mut out_uv: [f32], mut out_idx: [u32]) -> u32 {
+    let .Some(m) = std.hot.try_box_take<Mesh3D>(handle) else { return 0u32 }
+    let result = pack_mesh(m.vertices, m.indices, mut out_pos, mut out_nrm, mut out_uv, mut out_idx)
+    let _ = std.hot.try_box_put<Mesh3D>(handle, move m)
+    result
+}
+
+@budget(max_heap_allocs: 0)
+@export("mesh_lod_projected_fraction")
+pub fn mesh_lod_projected_fraction(cx: f32, cy: f32, cz: f32, ox: f32, oy: f32, oz: f32, radius: f32, fovy_deg: f32) -> f32 {
+    lod_projected_fraction(Vec3.new(cx, cy, cz), Vec3.new(ox, oy, oz), radius, fovy_deg)
+}
+
+@budget(max_heap_allocs: 0)
+@export("mesh_lod_select")
+pub fn mesh_lod_select(thresholds: [f32], radius: f32, hysteresis: f32, cx: f32, cy: f32, cz: f32, ox: f32, oy: f32, oz: f32, fovy_deg: f32, prev_lod: u32) -> u32 {
+    select_lod(thresholds, radius, hysteresis, Vec3.new(cx, cy, cz), Vec3.new(ox, oy, oz), fovy_deg, prev_lod.to_u64()).to_u32()
+}
+
+@export("mesh_lod_chain_begin")
+pub fn mesh_lod_chain_begin(positions: [f32], normals: [f32], uvs: [f32], indices: [u32], ratios: [f32], max_error: f32) -> u64 {
+    let .Some(mesh) = unpack_mesh(positions, normals, uvs, indices) else { return 0u64 }
+    let chain = generate_lod_chain(mesh, ratios, max_error)
+    std.hot.box_new(move chain)
+}
+
+@export("mesh_lod_chain_count")
+pub fn mesh_lod_chain_count(handle: u64) -> u32 {
+    std.hot.try_with_box<LodGroup3D, u32>(handle) { g => g.level_count().to_u32() } ?? 0u32
+}
+
+@export("mesh_lod_chain_radius")
+pub fn mesh_lod_chain_radius(handle: u64) -> f32 {
+    std.hot.try_with_box<LodGroup3D, f32>(handle) { g => g.radius } ?? 0.0f32
+}
+
+@export("mesh_lod_chain_threshold")
+pub fn mesh_lod_chain_threshold(handle: u64, level: u32) -> f32 {
+    std.hot.try_with_box<LodGroup3D, f32>(handle) { g =>
+        let i = level.to_u64()
+        if i < g.thresholds.len() { g.thresholds[i] } else { 0.0f32 }
+    } ?? 0.0f32
+}
+
+@export("mesh_lod_chain_level_counts")
+pub fn mesh_lod_chain_level_counts(handle: u64, level: u32, mut out_counts: [u32]) -> u32 {
+    std.hot.try_with_box<LodGroup3D, u32>(handle) { g =>
+        let i = level.to_u64()
+        if i >= g.levels.len() || out_counts.len() < 2u64 { 0u32 } else {
+            out_counts[0] = g.levels[i].vertices.len().to_u32()
+            out_counts[1] = g.levels[i].indices.len().to_u32()
+            1u32
+        }
+    } ?? 0u32
+}
+
+@export("mesh_lod_chain_read_level")
+pub fn mesh_lod_chain_read_level(handle: u64, level: u32, mut out_pos: [f32], mut out_nrm: [f32], mut out_uv: [f32], mut out_idx: [u32]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<LodGroup3D>(handle) else { return 0u32 }
+    let i = level.to_u64()
+    let result = if i >= g.levels.len() { 0u32 } else {
+        pack_mesh(g.levels[i].vertices, g.levels[i].indices, mut out_pos, mut out_nrm, mut out_uv, mut out_idx)
+    }
+    let _ = std.hot.try_box_put<LodGroup3D>(handle, move g)
+    result
+}
+
+priv fn meshopt_error(e: MeshoptError) -> i32 {
+    match e {
+        .InvalidHeader => -1, .UnsupportedVersion => -2, .InvalidParams => -3,
+        .Truncated => -4, .TrailingData => -5, .OutputLimitExceeded => -6,
+    }
+}
+
+@export("meshopt_decode_vertex")
+pub fn meshopt_decode_vertex(vertex_count: u32, vertex_size: u32, encoded: [u8], mut out: [u8]) -> i32 {
+    try { meshopt_decode_vertex_buffer(vertex_count.to_u64(), vertex_size.to_u64(), encoded, mut out)?; 1i32 } catch { e => meshopt_error(e) }
+}
+
+@export("meshopt_decode_index")
+pub fn meshopt_decode_index(index_count: u32, index_size: u32, encoded: [u8], mut out: [u8]) -> i32 {
+    try { meshopt_decode_index_buffer(index_count.to_u64(), index_size.to_u64(), encoded, mut out)?; 1i32 } catch { e => meshopt_error(e) }
+}
+
+@export("meshopt_decode_sequence")
+pub fn meshopt_decode_sequence(index_count: u32, index_size: u32, encoded: [u8], mut out: [u8]) -> i32 {
+    try { meshopt_decode_index_sequence(index_count.to_u64(), index_size.to_u64(), encoded, mut out)?; 1i32 } catch { e => meshopt_error(e) }
+}
+
+priv fn apply_filter(id: u32, count: u64, stride: u64, mut data: [u8]) fails { MeshoptError } {
+    match id {
+        0u32 => {
+            if stride == 0u64 { fail MeshoptError.InvalidParams }
+            if count > data.len() / stride { fail MeshoptError.Truncated }
+        }
+        1u32 => meshopt_decode_filter_oct(mut data, count, stride)?,
+        2u32 => meshopt_decode_filter_quat(mut data, count, stride)?,
+        3u32 => meshopt_decode_filter_exp(mut data, count, stride)?,
+        _ => fail MeshoptError.InvalidParams,
+    }
+}
+
+@export("meshopt_decode_filter")
+pub fn meshopt_decode_filter(filter_id: u32, count: u32, stride: u32, mut data: [u8]) -> i32 {
+    try { apply_filter(filter_id, count.to_u64(), stride.to_u64(), mut data)?; 1i32 } catch { e => meshopt_error(e) }
+}
+
+@export("meshopt_decode_buffer_view")
+pub fn meshopt_decode_buffer_view(mode_id: u32, filter_id: u32, count: u32, stride: u32, encoded: [u8], mut out: [u8]) -> i32 {
+    if filter_id > 3u32 || (mode_id != 0u32 && filter_id != 0u32) { return -3 }
+    let n = count.to_u64()
+    let s = stride.to_u64()
+    try {
+        match mode_id {
+            0u32 => meshopt_decode_vertex_buffer(n, s, encoded, mut out)?,
+            1u32 => meshopt_decode_index_buffer(n, s, encoded, mut out)?,
+            2u32 => meshopt_decode_index_sequence(n, s, encoded, mut out)?,
+            _ => return -3,
+        }
+        apply_filter(filter_id, n, s, mut out)?
+        1i32
+    } catch { e => meshopt_error(e) }
+}
+
+@export("meshopt_encode_vertex_begin")
+pub fn meshopt_encode_vertex_begin(vertex_count: u32, vertex_size: u32, vertices: [u8]) -> u64 {
+    let encoded = try { meshopt_encode_vertex_buffer(vertex_count.to_u64(), vertex_size.to_u64(), vertices, 0u8)? } catch { _ => return 0u64 }
+    store_bytes(move encoded)
+}
+
+@export("meshopt_encode_index_begin")
+pub fn meshopt_encode_index_begin(indices: [u32]) -> u64 {
+    let encoded = try { meshopt_encode_index_buffer(indices, 1u8)? } catch { _ => return 0u64 }
+    store_bytes(move encoded)
+}
+
+priv fn ktx_error(e: Ktx2Error) -> i32 {
+    match e {
+        .InvalidMagic => -1, .UnsupportedFormat => -2, .UnsupportedSupercompression => -3,
+        .InvalidDimensions => -4, .Truncated => -5, .OutOfBounds => -6,
+        .DecompressFailed => -7, .OutputLimitExceeded => -8,
+    }
+}
+
+@export("ktx2_validate")
+pub fn ktx2_validate(bytes: [u8]) -> i32 {
+    try { let _ = parse_ktx2_bytes(bytes)?; 0i32 } catch { e => ktx_error(e) }
+}
+
+@export("ktx2_parse_begin")
+pub fn ktx2_parse_begin(bytes: [u8]) -> u64 {
+    let texture = try { parse_ktx2_bytes(bytes)? } catch { _ => return 0u64 }
+    std.hot.box_new(move texture)
+}
+
+@export("ktx2_info")
+pub fn ktx2_info(handle: u64, mut out_info: [u32]) -> u32 {
+    if out_info.len() < 7u64 { return 0u32 }
+    std.hot.try_with_box<Ktx2Texture, u32>(handle) { t =>
+        out_info[0] = t.width
+        out_info[1] = t.height
+        out_info[2] = t.format.to_u32()
+        out_info[3] = ktx2_format_to_vk(t.format)
+        out_info[4] = t.format.to_u32() & 1u32
+        out_info[5] = status(t.orientation_y_up)
+        out_info[6] = t.levels.len().to_u32()
+        1u32
+    } ?? 0u32
+}
+
+@export("ktx2_level_info")
+pub fn ktx2_level_info(handle: u64, level: u32, mut out_info: [u32]) -> u32 {
+    std.hot.try_with_box<Ktx2Texture, u32>(handle) { t =>
+        let i = level.to_u64()
+        if i >= t.levels.len() || out_info.len() < 3u64 { 0u32 } else {
+            out_info[0] = t.levels[i].width
+            out_info[1] = t.levels[i].height
+            out_info[2] = t.levels[i].data.len().to_u32()
+            1u32
+        }
+    } ?? 0u32
+}
+
+@export("ktx2_level_read")
+pub fn ktx2_level_read(handle: u64, level: u32, mut out: [u8]) -> u32 {
+    let .Some(t) = std.hot.try_box_take<Ktx2Texture>(handle) else { return 0u32 }
+    let i = level.to_u64()
+    let result = if i >= t.levels.len() { 0u32 } else { copy_bytes(t.levels[i].data, mut out) }
+    let _ = std.hot.try_box_put<Ktx2Texture>(handle, move t)
+    result
+}
+
+@export("ktx2_flip_y")
+pub fn ktx2_flip_y(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<Ktx2Texture, u32>(handle) { mut t => status(t.flip_y()) } ?? 0u32
+}
+
+priv fn decode_mip(t: view Ktx2Texture, mut out: [u8]) -> i32 {
+    if t.levels.len() == 0u64 { return -5 }
+    let raw: [u8] = t.levels[0].data
+    try {
+        match t.format {
+            .Rgba8Unorm | .Rgba8Srgb => { if copy_bytes(raw, mut out) == 0u32 { return -5 } }
+            .Bc3Unorm | .Bc3Srgb => decode_bc3_to_rgba(t.width, t.height, raw, mut out)?,
+            .Bc7Unorm | .Bc7Srgb => decode_bc7_to_rgba(t.width, t.height, raw, mut out)?,
+            .Astc4x4Unorm | .Astc4x4Srgb => return -2,
+        }
+        1i32
+    } catch { e => ktx_error(e) }
+}
+
+@export("ktx2_decode_rgba")
+pub fn ktx2_decode_rgba(handle: u64, mut out_rgba: [u8]) -> i32 {
+    let .Some(t) = std.hot.try_box_take<Ktx2Texture>(handle) else { return -9 }
+    let result = decode_mip(t, mut out_rgba)
+    let _ = std.hot.try_box_put<Ktx2Texture>(handle, move t)
+    result
+}
+
+@export("ktx2_decode_bc3_rgba")
+pub fn ktx2_decode_bc3_rgba(width: u32, height: u32, blocks: [u8], mut out_rgba: [u8]) -> i32 {
+    try { decode_bc3_to_rgba(width, height, blocks, mut out_rgba)?; 1i32 } catch { e => ktx_error(e) }
+}
+
+@export("ktx2_decode_bc7_rgba")
+pub fn ktx2_decode_bc7_rgba(width: u32, height: u32, blocks: [u8], mut out_rgba: [u8]) -> i32 {
+    try { decode_bc7_to_rgba(width, height, blocks, mut out_rgba)?; 1i32 } catch { e => ktx_error(e) }
+}
+
+@export("ktx2_encode_begin")
+pub fn ktx2_encode_begin(width: u32, height: u32, format_id: u32, mip0: [u8], use_zstd: u32, y_up: u32) -> u64 {
+    let .Some(format) = CompressedTextureFormat.from_u32(format_id) else { return 0u64 }
+    let .Some(expected) = format.mip_byte_size(width, height) else { return 0u64 }
+    if width > KTX2_MAX_DIMENSION || height > KTX2_MAX_DIMENSION || expected > KTX2_MAX_TOTAL_BYTES || mip0.len() != expected { return 0u64 }
+    let levels: Vec<Ktx2MipLevel> = Vec.with_capacity(1u64)
+    levels.push(Ktx2MipLevel { width, height, data: mip0.to_vec() })
+    let encoded = try { encode_ktx2_impl(width, height, format, levels, use_zstd != 0u32, true, y_up != 0u32)? } catch { _ => return 0u64 }
+    store_bytes(move encoded)
+}

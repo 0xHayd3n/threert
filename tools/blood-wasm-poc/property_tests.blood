@@ -812,3 +812,199 @@ test "property: space path reaches translated clear goals and rejects short buff
         }
     }
 }
+
+@tag("tape")
+test "property: animation two bone preserves segment lengths and radial reach" (seed: u64, mut random: std.Tape) {
+    let a = random.uint_span(1u64, 32u64).to_f32() * 0.25f32
+    let b = random.uint_span(1u64, 32u64).to_f32() * 0.25f32
+    let x = draw_small_f32(mut random); let y = draw_small_f32(mut random); let z = draw_small_f32(mut random)
+    let d = std.f32.sqrt(x * x + y * y + z * z)
+    let out = [77.0f32; 13].to_vec()
+    let hit = blood_solve_two_bone_ik_3d(0.0f32, 0.0f32, 0.0f32, a, b, x, y, z,
+        draw_small_f32(mut random), 1.0f32, 0.0f32, mut out.view_of_mut())
+    assert (hit == 1u32) == (d >= std.f32.abs(a - b) && d <= a + b)
+    assert std.f32.abs(anim_test_dist(out.view_of(), 0u64, 3u64) - a) < 1e-5f32
+    assert std.f32.abs(anim_test_dist(out.view_of(), 3u64, 6u64) - b) < 1e-5f32
+    assert std.f32.abs(anim_test_dist(out.view_of(), 0u64, 6u64) - std.f32.clamp(d, std.f32.abs(a - b), a + b)) < 1e-5f32
+    assert std.f32.abs(anim_test_dist(out.view_of(), 0u64, 9u64) - 1.0f32) < 1e-5f32
+    assert std.f32.abs(out[9u64] * x + out[10u64] * y + out[11u64] * z) < 1e-5f32 && out[12u64] == 77.0f32
+}
+
+@tag("tape")
+test "property: animation FABRIK pinned root, lengths, diagnostics and cap" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(4u64, 12u64)
+    let lengths = [1.0f32; 11].to_vec(); let chain = [0.0f32; 37].to_vec()
+    let stats = [std.f32.NAN; 3].to_vec()
+    for i in 1u64..n {
+        lengths[i - 1u64] = random.uint_span(1u64, 12u64).to_f32() * 0.25f32
+        chain[3u64 * i] = chain[3u64 * i - 3u64] + lengths[i - 1u64]
+    }
+    chain[3u64 * n] = 123.0f32
+    let x = draw_small_f32(mut random); let y = draw_small_f32(mut random); let z = draw_small_f32(mut random)
+    let cap = random.uint_span(1u64, 96u64).to_u32()
+    assert blood_solve_fabrik_3d(mut chain.slice_mut(0u64, 3u64 * n - 1u64), lengths.view_of(), n.to_u32(),
+        x, y, z, 0.0f32, 1.0f32, 0.0f32, 1e-4f32, cap, mut stats.view_of_mut()) == 0u32
+    let hit = blood_solve_fabrik_3d(mut chain.view_of_mut(), lengths.view_of(), n.to_u32(),
+        x, y, z, 0.0f32, 1.0f32, 0.0f32, 1e-4f32, cap, mut stats.view_of_mut())
+    assert chain[0u64] == 0.0f32 && chain[1u64] == 0.0f32 && chain[2u64] == 0.0f32 && chain[3u64 * n] == 123.0f32
+    for i in 1u64..n {
+        let d = anim_test_dist(chain.view_of(), 3u64 * i - 3u64, 3u64 * i)
+        assert std.f32.abs(d - lengths[i - 1u64]) < 1e-5f32
+    }
+    let dx = chain[3u64 * n - 3u64] - x; let dy = chain[3u64 * n - 2u64] - y; let dz = chain[3u64 * n - 1u64] - z
+    assert std.f32.abs(stats[1u64] - std.f32.sqrt(dx * dx + dy * dy + dz * dz)) < 1e-5f32
+    assert stats[0u64] > 0.0f32 && stats[0u64] <= cap.to_f32() && stats[0u64] <= 64.0f32
+    assert hit.to_f32() == stats[2u64] && (hit == 1u32) == (stats[1u64] <= 1e-4f32)
+}
+
+@tag("tape")
+test "property: animation aim quaternion rotates X onto the target" (seed: u64, mut random: std.Tape) {
+    let x = draw_small_f32(mut random); let y = draw_small_f32(mut random); let z = draw_small_f32(mut random)
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    let q = [std.f32.NAN; 4].to_vec()
+    assert blood_solve_aim_ik_3d(0.0f32, 0.0f32, 0.0f32, 3.0f32, 0.0f32, 0.0f32,
+        x, y, z, 0.0f32, 1.0f32, 0.0f32, std.f32.PI, mut q.view_of_mut()) == 1u32
+    let a = q[0u64]; let b = q[1u64]; let c = q[2u64]; let d = q[3u64]
+    assert std.f32.abs(a*a + b*b + c*c + d*d - 1.0f32) < 1e-5f32
+    if len > 0.0f32 {
+        assert std.f32.abs(1.0f32 - 2.0f32 * (b*b + c*c) - x / len) < 1e-5f32
+        assert std.f32.abs(2.0f32 * (a*b + d*c) - y / len) < 1e-5f32
+        assert std.f32.abs(2.0f32 * (a*c - d*b) - z / len) < 1e-5f32
+    }
+}
+
+@tag("tape")
+test "property: animation mask times global weight, short masks and unit rotations" (seed: u64, mut random: std.Tape) {
+    let a = [0.0f32; 12].to_vec(); let b = [0.0f32; 12].to_vec()
+    let qa = [0.0f32; 16].to_vec(); let qb = [0.0f32; 16].to_vec()
+    let mask = [0.0f32; 4].to_vec(); let m = random.uint_span(0u64, 4u64)
+    let gw = random.uint_span(0u64, 8u64).to_f32() * 0.125f32
+    for i in 0u64..4u64 {
+        mask[i] = random.int_span(-2i64, 10i64).to_f32() * 0.125f32
+        a[3u64 * i] = draw_small_f32(mut random); b[3u64 * i] = draw_small_f32(mut random)
+        qa[4u64 * i + 3u64] = 1.0f32; qb[4u64 * i + 1u64] = 1.0f32
+    }
+    let t = [99.0f32; 12].to_vec(); let r = [99.0f32; 16].to_vec(); let s = [99.0f32; 12].to_vec()
+    assert blood_blend_skeleton_poses(a.view_of(), qa.view_of(), b.view_of(), b.view_of(), qb.view_of(), a.view_of(),
+        mask[0u64..m], 4u32, gw, mut t.view_of_mut(), mut r.view_of_mut(), mut s.view_of_mut()) == 4u32
+    for i in 0u64..4u64 {
+        let w = if i < m { gw * std.f32.clamp(mask[i], 0.0f32, 1.0f32) } else { gw }
+        let p = 3u64 * i; let q = 4u64 * i
+        assert t[p] == a[p] + (b[p] - a[p]) * w && s[p] == b[p] + (a[p] - b[p]) * w
+        assert std.f32.abs(r[q + 1u64] - std.f32.sin(w * std.f32.PI * 0.5f32)) < 1e-5f32
+        assert std.f32.abs(r[q + 3u64] - std.f32.cos(w * std.f32.PI * 0.5f32)) < 1e-5f32
+    }
+}
+
+@tag("tape")
+test "property: animation morph matches a target-major reference and normalizes" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(1u64, 6u64); let count = random.uint_span(0u64, 4u64)
+    let weights = [0.0f32; 4].to_vec(); let delta = [0.0f32; 72].to_vec()
+    let base = [1.0f32; 18].to_vec(); let expected = base.clone()
+    let p = [99.0f32; 19].to_vec(); let normal = [99.0f32; 19].to_vec()
+    for j in 0u64..count {
+        weights[j] = draw_small_f32(mut random)
+        for k in 0u64..3u64 * n {
+            let d = draw_small_f32(mut random)
+            delta[j * 3u64 * n + k] = d
+            expected[k] = expected[k] + d * weights[j]
+        }
+    }
+    assert blood_blend_morph_targets(base.view_of(), base.view_of(), delta.view_of(), delta.view_of(), n.to_u32(),
+        count.to_u32(), weights.view_of(), mut p.view_of_mut(), mut normal.view_of_mut()) == n.to_u32()
+    for i in 0u64..n {
+        let len2 = 0.0f32
+        for k in 0u64..3u64 {
+            let idx = i * 3u64 + k
+            assert p[idx] == expected[idx]
+            len2 = len2 + normal[idx] * normal[idx]
+        }
+        assert std.f32.abs(len2 - 1.0f32) < 1e-5f32
+    }
+    assert p[3u64 * n] == 99.0f32 && normal[3u64 * n] == 99.0f32
+}
+
+@tag("tape")
+test "property: animation cofactor agrees with signed inverse transpose" (seed: u64, mut random: std.Tape) {
+    let joints: Vec<u16> = [0u16, 1u16, 2u16, 3u16]
+    let weights = [0.0f32; 4].to_vec(); let mats = [0.0f32; 64].to_vec()
+    let scale = [0.0f32; 3].to_vec(); let sum = 0.0f32
+    let sign = if random.uint_span(0u64, 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+    for j in 0u64..4u64 {
+        let w = random.uint_span(1u64, 8u64).to_f32(); sum = sum + w; weights[j] = w
+        for k in 0u64..3u64 {
+            let value = random.uint_span(1u64, 16u64).to_f32() * (if k == 0u64 { sign } else { 1.0f32 })
+            mats[16u64 * j + 5u64 * k] = value
+            scale[k] = scale[k] + value * w
+        }
+        mats[16u64 * j + 15u64] = 1.0f32
+    }
+    let base = [1.0f32; 3].to_vec(); let p = [99.0f32; 3].to_vec(); let n = [99.0f32; 3].to_vec()
+    assert blood_skin_mesh_cofactor(base.view_of(), base.view_of(), joints.view_of(), weights.view_of(), mats.view_of(),
+        1u32, 4u32, mut p.view_of_mut(), mut n.view_of_mut()) == 1u32
+    let len2 = 0.0f32
+    for k in 0u64..3u64 {
+        assert std.f32.abs(p[k] - scale[k] / sum) < 1e-5f32
+        scale[k] = sum / scale[k]; len2 = len2 + scale[k] * scale[k]
+    }
+    for k in 0u64..3u64 { assert std.f32.abs(n[k] - scale[k] / std.f32.sqrt(len2)) < 1e-5f32 }
+}
+
+// Separate native roots exercise the budgets even when --guard skips Tape tests.
+@budget(max_heap_allocs: 0)
+priv fn budget_two_bone(d: f32, mut out: [f32]) -> u32 {
+    solve_two_bone_ik_3d_impl(av(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32, av(d, 0.0f32, 0.0f32),
+        av(0.0f32, 1.0f32, 0.0f32), mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_fabrik(mut chain: [f32], lengths: [f32], mut stats: [f32]) -> u32 {
+    solve_fabrik_3d_impl(mut chain, lengths, 4u32, av(1.5f32, 0.0f32, 0.0f32),
+        av(0.0f32, 1.0f32, 0.0f32), 0.001f32, 64u32, mut stats)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_aim(d: f32, mut out: [f32]) -> u32 {
+    solve_aim_ik_3d_impl(av(0.0f32, 0.0f32, 0.0f32), av(1.0f32, 0.0f32, 0.0f32), av(d, 1.0f32, 0.0f32),
+        av(0.0f32, 1.0f32, 0.0f32), std.f32.PI, mut out)
+}
+
+test "native budgets: animation two bone, FABRIK and aim" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let d = random.uint_span(1u64, 7u64).to_f32() * 0.25f32
+    let chain = [0.0f32; 12].to_vec(); let lens = [1.0f32; 3].to_vec(); let out = [0.0f32; 12].to_vec()
+    for i in 0u64..4u64 { chain[3u64 * i] = i.to_f32() }
+    assert budget_two_bone(d, mut out.view_of_mut()) == 1u32 && out[6u64] == d
+    assert budget_fabrik(mut chain.view_of_mut(), lens.view_of(), mut out.view_of_mut()) == 1u32 && out[2u64] == 1.0f32
+    assert budget_aim(d, mut out.view_of_mut()) == 1u32 && out[2u64] > 0.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_pose_blend(a: [f32], b: [f32], weights: [f32], mut t: [f32], mut r: [f32], mut s: [f32]) -> u32 {
+    blend_skeleton_poses_impl(a, a, a, b, b, b, weights, 1u32, 1.0f32, mut t, mut r, mut s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_morph(base: [f32], delta: [f32], weights: [f32], mut p: [f32], mut n: [f32]) -> u32 {
+    blend_morph_targets_impl(base, base, delta, delta, 1u32, 1u32, weights, mut p, mut n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cofactor(base: [f32], joints: [u16], weights: [f32], mats: [f32], mut p: [f32], mut n: [f32]) -> u32 {
+    skin_mesh_cofactor_impl(base, base, joints, weights, mats, 1u32, 1u32, mut p, mut n)
+}
+
+test "native budgets: animation pose, morph and cofactor skin" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let a: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32]; let b: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let weights = [0.0f32; 4].to_vec(); weights[0u64] = random.uint_span(1u64, 7u64).to_f32() * 0.125f32
+    let joints = [0u16; 4].to_vec(); let mats = [0.0f32; 16].to_vec()
+    for k in 0u64..4u64 { mats[5u64 * k] = 1.0f32 }
+    let p = [0.0f32; 3].to_vec(); let n = [0.0f32; 3].to_vec(); let q = [0.0f32; 4].to_vec()
+    assert budget_pose_blend(a.view_of(), b.view_of(), weights.view_of(), mut p.view_of_mut(), mut q.view_of_mut(),
+        mut n.view_of_mut()) == 1u32 && p[0u64] == weights[0u64]
+    assert budget_morph(a.view_of(), b.view_of(), weights.view_of(), mut p.view_of_mut(), mut n.view_of_mut()) == 1u32
+    assert n[0u64] == 1.0f32
+    assert budget_cofactor(b.view_of(), joints.view_of(), weights.view_of(), mats.view_of(), mut p.view_of_mut(),
+        mut n.view_of_mut()) == 1u32 && p[0u64] == 1.0f32
+}

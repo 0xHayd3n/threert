@@ -32,7 +32,10 @@ import { Fn, If, TSL, ShaderNode, MeshPhysicalNodeMaterial, compileNodeMaterial,
 import { GaussianSplatCloud, SplatSorter, parseSplatPLY } from 'three-rattle/splats';
 import { MeshletBuilder, MeshletMesh } from 'three-rattle/meshlet';
 import { NavMeshBuilder, NavCrowd } from 'three-rattle/nav';
-import { AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK } from 'three-rattle/animgraph';
+import {
+  AimIK, AnimStateMachine, Spring, Timeline, Tween, BlendSpace2D, CameraRig, TwoBoneIK, FabrikIK,
+  blendMorphTargets, blendSkeletonPoses, skinMeshCofactor,
+} from 'three-rattle/animgraph';
 import { ParticleSystem, VfxGraph, SphereEmitter, GravityModule, DragModule, ColorOverLifeModule } from 'three-rattle/vfx';
 import { SoftBodyLattice, XpbdSolver } from 'three-rattle/softbody';
 import {
@@ -41,6 +44,16 @@ import {
   getCompiledPhysicsModule, initPhysicsEngine, isPhysicsReady,
   type CharacterState2D, type CharacterState3D, type Cloth3D, type Ragdoll3D,
 } from 'three-rattle/physics';
+import {
+  Ktx2Format, Ktx2FormatName, MeshoptFilter, MeshoptMode, createMeshoptDecoder,
+  decodeBc3Rgba, decodeBc7Rgba, decodeMeshoptBufferView, decodeMeshoptFilter,
+  decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer,
+  encodeKtx2, encodeMeshoptIndexBuffer, encodeMeshoptVertexBuffer,
+  ensureCompiledMeshToolsModule, generateLodChain, getCompiledMeshToolsModule,
+  initMeshTools, isMeshToolsReady, lodProjectedFraction, parseKtx2, selectLodLevel,
+  simplifyGeometry, simplifyMesh, validateKtx2,
+  type BloodMeshoptDecoder, type LodChainResult, type ParsedKtx2, type SimplifiedMesh,
+} from 'three-rattle/mesh-tools';
 import { ensureCompiledBloodModule, float32ToFloat16Fast, isBloodReady, mulMat4Batch, packTrsMatrices, radixSortU32, stepParticlesSoA } from 'three-rattle/blood';
 import { GridNavMap, computeDistanceField2D, findPathJPS, findPathLazyTheta } from 'three-rattle/grid-nav';
 import { Crowd2D, stepFusedCrowdBatch, stepOrcaBatch, stepPibtBatch, stepSocialForceBatch } from 'three-rattle/crowd2d';
@@ -760,6 +773,46 @@ export async function physicsSubpathExample(mesh: Mesh) {
   return { ready, mod, floor, hitKind, sum3, restored3, b2 };
 }
 
+export async function phase2AnimAndMeshToolsExample() {
+  const turret = new Bone();
+  const aim = new AimIK(turret, { maxAngle: Math.PI / 2 });
+  const deltaQ: Quaternion = aim.solve(new Vector3(0, 0, -5));
+  const poseBlend = blendSkeletonPoses(
+    { translations: new Float32Array(3), rotations: new Float32Array([0, 0, 0, 1]), scales: new Float32Array([1, 1, 1]) },
+    { translations: new Float32Array([1, 0, 0]), rotations: new Float32Array([0, 0, 0, 1]), scales: new Float32Array([1, 1, 1]) },
+    { boneWeights: [0.5], weight: 1 },
+  );
+  const morphed = blendMorphTargets(new Float32Array(3), [{ posDeltas: [0, 1, 0] }], [0.5]);
+  const skinned = skinMeshCofactor(new Float32Array(3), new Float32Array([0, 1, 0]), new Uint16Array(4), new Float32Array([1, 0, 0, 0]), new Float32Array(16));
+
+  await initMeshTools(undefined, { required: true });
+  const ready: boolean = isMeshToolsReady();
+  const mod: WebAssembly.Module | null = getCompiledMeshToolsModule() ?? await ensureCompiledMeshToolsModule();
+  const sphere = new SphereGeometry(1, 12, 8);
+  const lodGeo: SphereGeometry = simplifyGeometry(sphere, { ratio: 0.5 });
+  const simple: SimplifiedMesh = simplifyMesh(sphere.attributes.position.array, sphere.index!.array, { targetTriangles: 24 });
+  const chain: LodChainResult = generateLodChain(sphere.attributes.position.array, sphere.index!.array, { ratios: [0.5, 0.25] });
+  const lodIdx: number = chain.selectLod([0, 0, 5], [0, 0, 0], 45, 0);
+  const frac: number = lodProjectedFraction([0, 0, 5], [0, 0, 0], 1, 45);
+  const sel: number = selectLodLevel([0.3, 0.1, 0], 1, 0.08, [0, 0, 5], [0, 0, 0], 45, 0);
+  const encV: Uint8Array = encodeMeshoptVertexBuffer(4, 12, new Uint8Array(48));
+  const decV: Uint8Array = decodeMeshoptVertexBuffer(4, 12, encV);
+  const encI: Uint8Array = encodeMeshoptIndexBuffer(new Uint32Array([0, 1, 2]));
+  const decI: Uint8Array = decodeMeshoptIndexBuffer(3, 2, encI);
+  const decBv: Uint8Array = decodeMeshoptBufferView(MeshoptMode.ATTRIBUTES, MeshoptFilter.NONE, 4, 12, encV);
+  decodeMeshoptFilter(new Uint8Array(8), 2, 4, MeshoptFilter.OCTAHEDRAL);
+  const decoder: BloodMeshoptDecoder = createMeshoptDecoder();
+  new GLTFLoader().setMeshoptDecoder(decoder);
+  const ktxBytes: Uint8Array = encodeKtx2(4, 4, Ktx2Format.RGBA8_SRGB, new Uint8Array(64), { zstd: true, orientationYUp: true });
+  const valid = validateKtx2(ktxBytes);
+  const parsed: ParsedKtx2 = parseKtx2(ktxBytes, { flipY: true, decodeRgba: true });
+  const bc3: Uint8Array = decodeBc3Rgba(4, 4, new Uint8Array(16));
+  const bc7: Uint8Array = decodeBc7Rgba(4, 4, new Uint8Array(16));
+  const seqFn = decodeMeshoptIndexSequence;
+  const fmtNames = Ktx2FormatName;
+  return { deltaQ, poseBlend, morphed, skinned, ready, mod, lodGeo, simple, chain, lodIdx, frac, sel, decV, decI, decBv, valid, parsed, bc3, bc7, seqFn, fmtNames };
+}
+
 // Negative checks prevent accidentally widening the public contracts to untyped objects.
 function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   // @ts-expect-error Blood does not expose the Rattle allocator.
@@ -796,6 +849,8 @@ function rejectInvalidInputs(gl: WebGL2Renderer, blood: BloodEngineExports) {
   type SoftBodyScene = typeof import('three-rattle/softbody').Scene;
   // @ts-expect-error Physics does not export Scene.
   type PhysicsScene = typeof import('three-rattle/physics').Scene;
+  // @ts-expect-error Mesh tools do not export Scene.
+  type MeshToolsScene = typeof import('three-rattle/mesh-tools').Scene;
   // @ts-expect-error Unsupported rotation order.
   new T.Euler(0, 0, 0, 'XXZ');
   // @ts-expect-error A typed uniform retains the value kind.

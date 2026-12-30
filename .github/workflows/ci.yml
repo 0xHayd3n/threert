@@ -61,13 +61,13 @@ jobs:
           const manifest = new URL(import.meta.resolve('three-rattle/package.json'));
           const pkg = JSON.parse(await readFile(manifest, 'utf8'));
           assert.equal(pkg.sideEffects, false);
-          assert.equal(Object.keys(THREE).length, 626);
+          assert.equal(Object.keys(THREE).length, 630);
           assert.ok(existsSync(new URL('examples/standalone/standalone_demo.mjs', manifest)));
           for (const file of ['types/typecheck_consumer.ts', 'types/tsconfig.json', 'crates', 'tools', 'verify-antt']) {
             assert.ok(!existsSync(new URL(file, manifest)), `Unexpected packed file: ${file}`);
           }
           const entries = Object.entries(pkg.exports).filter(([, entry]) => entry.import);
-          assert.equal(entries.length, 45);
+          assert.equal(entries.length, 46);
           for (const [sub, entry] of entries) {
             const api = await import(pkg.name + sub.slice(1));
             assert.ok(Object.keys(api).length, sub);

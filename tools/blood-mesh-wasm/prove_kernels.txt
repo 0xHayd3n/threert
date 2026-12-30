@@ -1,0 +1,47 @@
+# Every target must have a nonempty wasm32 proof with zero residual checks.
+# Geometry and screen selection
+threert_mesh_wasm.lod_accumulate_quadrics
+threert_mesh_wasm.select_lod
+
+# Meshopt byte groups, reconstruction, streams and in-place filters
+threert_mesh_wasm.decode_bytes_group_bits
+threert_mesh_wasm.decode_bytes_with_table
+threert_mesh_wasm.meshopt_reconstruct_vertex_plane
+threert_mesh_wasm.meshopt_decode_vertex_buffer
+threert_mesh_wasm.decode_vbyte
+threert_mesh_wasm.write_index_le
+threert_mesh_wasm.meshopt_decode_index_buffer
+threert_mesh_wasm.meshopt_decode_index_sequence
+threert_mesh_wasm.meshopt_encode_index_buffer
+threert_mesh_wasm.meshopt_encode_index_sequence
+threert_mesh_wasm.read_u16_le_m
+threert_mesh_wasm.write_u16_le_m
+threert_mesh_wasm.read_u32_le_m
+threert_mesh_wasm.write_u32_le_m
+threert_mesh_wasm.meshopt_decode_filter_oct
+threert_mesh_wasm.meshopt_decode_filter_quat
+threert_mesh_wasm.meshopt_decode_filter_exp
+
+# KTX2 directory, metadata, pixel and block kernels
+threert_mesh_wasm.read_ktx_u32
+threert_mesh_wasm.read_ktx_u64
+threert_mesh_wasm.ktx2_match_orient_key
+threert_mesh_wasm.parse_ktx2_kvd_orientation
+threert_mesh_wasm.parse_ktx2_bytes
+threert_mesh_wasm.bc3_flip_block_rows
+threert_mesh_wasm.bc3_palette
+threert_mesh_wasm.decode_bc3_to_rgba
+threert_mesh_wasm.bc7_read_bits
+threert_mesh_wasm.bc7_unquant
+threert_mesh_wasm.bc7_weight
+threert_mesh_wasm.bc7_interp
+threert_mesh_wasm.bc7_decode_block
+threert_mesh_wasm.decode_bc7_to_rgba
+
+# Wrapper packing, selection and level access
+threert_mesh_wasm.copy_bytes
+threert_mesh_wasm.pack_mesh
+threert_mesh_wasm.apply_filter
+threert_mesh_wasm.mesh_lod_chain_read_level
+threert_mesh_wasm.mesh_lod_chain_threshold
+threert_mesh_wasm.ktx2_level_read

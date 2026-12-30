@@ -36,3 +36,57 @@ test "property: two-bone IK stays finite and preserves lengths at reachable, cla
         if hip.distance(target) <= 2.0f32 { assert a.distance(target) < 0.001f32 }
     }
 }
+
+@tag("property")
+test "property: analytic IK, aim and FABRIK stay finite and bounded even for invalid queries" (seed: u64, mut random: std.Tape) {
+    let root = joint_offset(mut random); let goal = joint_offset(mut random); let pole = joint_offset(mut random)
+    let bad = threert_math.Vec3.new(std.f32.from_bits(0x7fc00000u32), std.f32.from_bits(0x7f800000u32), goal.z)
+    let origin = threert_math.Vec3.zero()
+    for target in [goal, bad, root] {
+        let s = solve_two_bone_ik_3d(root, 1.5f32, 1.0f32, target, pole)
+        assert rig_finite3(s.root) && rig_finite3(s.mid) && rig_finite3(s.tip) && rig_finite3(s.bend_normal)
+        let s2 = solve_two_bone_ik_2d(threert_math.Vec2 { x: root.x, y: root.y }, 1.0f32, 1.0f32,
+            threert_math.Vec2 { x: target.x, y: target.y }, pole.x)
+        assert std.f32.is_finite(s2.mid.x) && std.f32.is_finite(s2.mid.y) && std.f32.is_finite(s2.tip.x) && std.f32.is_finite(s2.tip.y)
+        let q = solve_aim_ik_3d(root, pole, target, origin, random.draw<u32>().to_f32())
+        assert (q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1.0f32).abs() < 1e-4f32
+        let chain = [root, pole, goal, origin]
+        let f = solve_fabrik_3d(mut chain, [1.0f32; 3], target, pole, 1e-4f32, 80u32)
+        assert f.iterations <= MAX_IK_ITERS && std.f32.is_finite(f.residual) && chain[0].distance(root) == 0.0f32
+        if rig_finite3(target) {
+            assert (s.mid.distance(root) - 1.5f32).abs() < 1e-4f32 && (s.tip.distance(s.mid) - 1.0f32).abs() < 1e-4f32
+            for i in 0u64..3u64 { assert (chain[i].distance(chain[i+1]) - 1.0f32).abs() < 1e-4f32 }
+            assert (chain[3].distance(target) - f.residual).abs() < 1e-4f32
+        } else { assert !f.reached && !s.reached && !s2.reached && f.iterations == 0u32 }
+        assert !solve_fabrik_3d(mut chain[0..0], [], target, pole, 0.0f32, 1u32).reached
+    }
+}
+
+@tag("property")
+test "property: masked TRS, morph and cofactor streams sanitize nonfinite values and reject short outputs" (seed: u64, mut random: std.Tape) {
+    let v = joint_offset(mut random); let q = threert_math.Quat.identity()
+    let poison = if random.bool() { std.f32.from_bits(0x7fc00000u32) } else { std.f32.from_bits(0xff800000u32) }
+    let bad = threert_math.Vec3.new(v.x, poison, v.z)
+    let rot = threert_math.Quat { x: v.x, y: v.y, z: poison, w: v.z }
+    let p = [bad]; let r = [rot]; let n = [bad]
+    let weight = std.f32.from_bits(random.draw<u32>())
+    assert blend_skeleton_poses_into([bad], [rot], [bad], [v], [q], [v], [weight], v.z, mut p, mut r, mut n) == 1u64
+    assert rig_finite3(p[0]) && rig_finite3(n[0]) && std.f32.is_finite(r[0].w)
+    assert blend_skeleton_poses_into([], [rot], [bad], [v], [q], [v], [], weight, mut p, mut r, mut n) == 0u64
+    let targets = [MorphTarget { pos_deltas: [bad], normal_deltas: [bad] }]
+    assert blend_morph_targets_into([v], [v], targets, [weight], mut p, mut n) == 1u64
+    assert p[0].distance(v) == 0.0f32 && rig_finite3(n[0])
+    let a = [v.x, v.y, v.z]; let b = [v.x, poison, v.z]
+    let op = [poison; 3]; let on = [poison; 3]; let ot = [poison; 4]
+    assert blend_morph_targets_flat_into(a, b, b, b, 1, 1, [weight], mut op, mut on) == 1u64
+    for i in 0u64..3u64 { assert std.f32.is_finite(op[i]) && std.f32.is_finite(on[i]) }
+    assert blend_morph_targets_flat_into(a, b, [], [], std.u64.MAX, 0, [], mut op, mut on) == 0u64
+    let palette = threert_math.Mat4.identity(); palette.m[0] = weight
+    let joints = [0u16, random.draw<u16>(), 0u16, 0u16]; let weights = [v.x, poison, weight, 1.0f32]
+    assert skin_mesh_cofactor_into(a, b, joints, weights, palette.m, 1, 1, mut op, mut on) == 1u64
+    assert skin_tangents_cofactor_into([v.x, v.y, v.z, poison], joints, weights, palette.m, 1, 1, mut ot) == 1u64
+    for i in 0u64..3u64 { assert std.f32.is_finite(op[i]) && std.f32.is_finite(on[i]) && std.f32.is_finite(ot[i]) }
+    assert ot[3].abs() == 1.0f32
+    assert skin_mesh_cofactor_into(a, b, joints, weights, palette.m, 1, 1, mut op[0..0], mut on) == 0u64
+    assert skin_tangents_cofactor_into([], [], [], [], 0, 0, mut ot) == 0u64
+}

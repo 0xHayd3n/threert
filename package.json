@@ -28,6 +28,7 @@
     "./vfx": { "types": "./types/vfx.d.ts", "import": "./src/addon_vfx.mjs" },
     "./softbody": { "types": "./types/softbody.d.ts", "import": "./src/addon_softbody.mjs" },
     "./physics": { "types": "./types/physics.d.ts", "import": "./src/addon_physics.mjs" },
+    "./mesh-tools": { "types": "./types/mesh_tools.d.ts", "import": "./src/addon_mesh_tools.mjs" },
     "./blood": { "types": "./types/blood.d.ts", "import": "./src/blood_runtime.mjs" },
     "./grid-nav": { "types": "./types/grid_nav.d.ts", "import": "./src/addon_grid_nav.mjs" },
     "./crowd2d": { "types": "./types/crowd2d.d.ts", "import": "./src/addon_crowd2d.mjs" },
@@ -62,6 +63,7 @@
     "./wasm": "./wasm/threert_engine.wasm",
     "./blood-wasm": "./wasm/threert_blood.wasm",
     "./physics-wasm": "./wasm/threert_physics.wasm",
+    "./mesh-wasm": "./wasm/threert_mesh.wasm",
     "./package.json": "./package.json"
   },
   "files": [
@@ -75,6 +77,8 @@
     "test:blood": "node tools/blood-wasm-poc/run-blood.mjs test",
     "build:physics": "node tools/blood-physics-wasm/run-physics-blood.mjs build",
     "test:physics": "node tools/blood-physics-wasm/run-physics-blood.mjs test",
+    "build:mesh": "node tools/blood-mesh-wasm/run-mesh-blood.mjs build",
+    "test:mesh": "node tools/blood-mesh-wasm/run-mesh-blood.mjs test",
     "test:prove": "node tools/verify-prove-kernels.mjs",
     "test:fuzz": "node tools/run-fuzz-tests.mjs",
     "test": "node --test tests/*.mjs",

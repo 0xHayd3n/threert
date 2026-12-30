@@ -1,0 +1,329 @@
+namespace threert_mesh_wasm
+
+// QEM and codec regression cases adapted from github.com/jonathanperis/fletch@v0.1.0-beta.18
+// Copyright (c) 2026 Jonathan Peris. MIT; see LICENSE-FLETCH.
+
+priv fn test_grid(side: u32) -> Mesh3D {
+    let vertices: Vec<Vertex> = []
+    let indices: Vec<u32> = []
+    let row = side + 1u32
+    for z in 0..row {
+        for x in 0..row {
+            let uv = Vec2.new(x.to_f32() / side.to_f32(), z.to_f32() / side.to_f32())
+            vertices.push(Vertex.new(Vec3.new(x.to_f32(), 0.0, z.to_f32()), Vec3.new(0.0, 1.0, 0.0), uv))
+            if x < side && z < side {
+                let i = z * row + x
+                indices.push(i); indices.push(i + row); indices.push(i + 1u32)
+                indices.push(i + 1u32); indices.push(i + row); indices.push(i + row + 1u32)
+            }
+        }
+    }
+    Mesh3D { vertices, indices }
+}
+
+priv fn equal_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+test "QEM: plane energy, minimizer and area weighting" {
+    let q = Quadric4.from_plane(0.0, 1.0, 0.0, -2.0)
+    let a = Vec3.new(5.0, 2.0, -3.0)
+    let b = Vec3.new(0.0, 5.0, 0.0)
+    assert q.eval(a) == 0.0 && q.eval(b) == 9.0
+    let (best, energy) = q.optimal_pos(a, b)
+    assert best.y == 2.0f32 && energy == 0.0
+    let p = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 2.0)]
+    let qs = [Quadric4.zero(), Quadric4.zero(), Quadric4.zero()]
+    assert lod_accumulate_quadrics(p, [0u32, 1, 2, 0, 0, 2, 0, 1, 3], mut qs) == 1u64
+    for i in 0..3u64 { assert qs[i].eval(Vec3.new(0.0, 1.0, 0.0)) == 2.0 }
+    // A zero error budget permits no displacement of this triangle's boundaries.
+    let xyz = [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,0.0,2.0]
+    let h = mesh_simplify_begin(xyz, [], [], [0u32,1,2], 0, 0.0)
+    assert mesh_result_index_count(h) == 3u32 && mesh_result_destroy(h) == 1u32
+}
+
+test "QEM: open grid reduces, preserves corners, normals and UV domains" {
+    let grid = test_grid(8)
+    let result = simplify_mesh_3d(grid, 32, 1e-6)
+    assert result.indices.len() > 0u64 && result.indices.len() <= 96u64
+    let corners = 0u32
+    for i in 0..result.vertices.len() {
+        let v = result.vertices[i]
+        assert std.f32.is_finite(v.pos.x) && std.f32.is_finite(v.pos.z) && v.pos.y == 0.0f32 && v.normal.y > 0.999f32
+        assert v.uv.x >= 0.0f32 && v.uv.x <= 1.0f32 && v.uv.y >= 0.0f32 && v.uv.y <= 1.0f32
+        if (v.pos.x == 0.0f32 || v.pos.x == 8.0f32) && (v.pos.z == 0.0f32 || v.pos.z == 8.0f32) { corners += 1u32 }
+    }
+    assert corners >= 4u32
+    for i in 0..result.indices.len() { assert result.indices[i].to_u64() < result.vertices.len() }
+    // Repeat via the planar ABI to check the positions used by the boundary quadrics.
+    let xyz = [0.0f32; 243]; let normals = [0.0f32; 243]; let uv = [0.0f32; 162]; let idx = [0u32; 384]
+    assert pack_mesh(grid.vertices, grid.indices, mut xyz, mut normals, mut uv, mut idx) == 1u32
+    let h = mesh_simplify_begin(xyz, normals, uv, idx, 32, 1e-6)
+    assert mesh_result_index_count(h).to_u64() == result.indices.len()
+    assert mesh_result_read(h, mut xyz, mut normals, mut uv, mut idx) == 1u32
+    for i in 0..result.indices.len() { assert idx[i] == result.indices[i] }
+    assert mesh_result_destroy(h) == 1u32
+}
+
+test "QEM: welded tetrahedron with UV seam rejects duplicate-face collapse" {
+    let pos: [f32; 15] = [0.0f32,0.0,0.0, 1.0,0.0,0.0, 0.5,0.0,1.0, 0.5,1.0,0.5, 0.0,0.0,0.0]
+    let uv: [f32; 10] = [0.0f32,0.0, 1.0,0.0, 0.5,1.0, 0.5,0.5, 1.0,1.0]
+    let idx = [0u32,2,1, 4,1,3, 1,2,3, 2,0,3]
+    let h = mesh_simplify_begin(pos, [], uv, idx, 0, -1.0)
+    assert h != 0u64 && mesh_result_index_count(h) == 12u32 && mesh_result_vertex_count(h) == 5u32
+    let p = [5.0f32; 15]; let n = [0.0f32; 15]; let u = [0.0f32; 10]; let ind = [0u32; 12]
+    assert mesh_result_read(h, mut p, mut n, mut u, mut ind[0..11]) == 0u32 && p[0] == 5.0f32
+    assert mesh_result_read(h, mut p, mut n, mut u, mut ind) == 1u32
+    assert u[0] != u[ind[3].to_u64() * 2u64]
+    assert mesh_result_destroy(h) == 1u32 && mesh_result_destroy(h) == 0u32
+}
+
+test "QEM: reject malformed planes and remove degenerate triangles" {
+    let pos = [0.0f32,0.0,0.0, 1.0,0.0,0.0, 0.0,1.0,0.0]
+    assert mesh_simplify_begin(pos, [], [], [0u32,1,3], 1, -1.0) == 0u64
+    assert mesh_simplify_begin(pos, pos, [0.0f32], [0u32,1,2], 1, -1.0) == 0u64
+    assert mesh_simplify_begin(pos, [0.0f32], [], [0u32,1,2], 1, -1.0) == 0u64
+    assert mesh_simplify_begin(pos, [], [], [0u32], 1, -1.0) == 0u64
+    let h = mesh_simplify_begin(pos, [], [], [0u32,0,1, 0,1,2], 0, 0.0f32 / 0.0f32)
+    assert mesh_result_index_count(h) == 3u32 && mesh_result_destroy(h) == 1u32
+}
+
+test "LOD: ratios normalized, radius centered, hysteresis both directions" {
+    let mesh = test_grid(8)
+    let group = generate_lod_chain(mesh, [0.25f32, 0.5, -1.0, 0.5, 1.2, 0.0f32 / 0.0f32], -1.0)
+    assert group.level_count() == 3u64 && group.thresholds[2] == 0.0f32
+    assert group.levels[0].indices.len() == 384u64 && group.levels[1].indices.len() <= 192u64 && group.levels[2].indices.len() <= 96u64
+    assert std.f32.abs(group.radius - std.f32.sqrt(32.0f32)) < 1e-5f32
+    let center = Vec3.new(0.0, 0.0, 0.0)
+    let near = Vec3.new(0.0, 0.0, group.radius / 0.31f32)
+    let far = Vec3.new(0.0, 0.0, group.radius / 0.285f32)
+    assert group.select_lod(near, center, 90.0, 2) == 1u64 && group.select_lod(near, center, 90.0, 99) == 0u64
+    assert group.select_lod(far, center, 90.0, 0) == 0u64 && group.select_lod(far, center, 90.0, 99) == 1u64
+    assert mesh_lod_projected_fraction(0.0,0.0,0.0, 0.0,0.0,0.0, 1.0,45.0) == 100.0f32
+    assert mesh_lod_projected_fraction(0.0,0.0,0.0, 0.0,0.0,0.0, -1.0,45.0) == 0.0f32
+    let pos = [100.0f32,0.0,0.0, 108.0,0.0,0.0, 100.0,0.0,8.0]
+    let h = mesh_lod_chain_begin(pos, [], [], [0u32,1,2], [0.25f32,0.5,0.25], -1.0)
+    assert mesh_lod_chain_radius(h) == group.radius
+    for i in 0..3u32 { assert mesh_lod_chain_threshold(h, i) == group.thresholds[i.to_u64()] }
+    assert mesh_lod_chain_destroy(h) == 1u32
+}
+
+test "meshopt: both wire versions, multiple vertex blocks, 16/32-bit indices and sequences" {
+    let raw = [0u8; 1080]
+    for i in 0..raw.len() { raw[i] = (i * 251u64).to_u8() }
+    let output = [0u8; 1080]
+    let idx = [0u32,1,2, 2,1,3, 2,3,4, 4,3,5]
+    let h = meshopt_encode_index_begin(idx)
+    let payload = Vec.filled(bytes_len(h).to_u64(), 0u8)
+    assert bytes_read(h, mut payload) == 1u32 && bytes_destroy(h) == 1u32
+    for version in 0..2u8 {
+        let v = meshopt_encode_vertex_buffer(270, 4, raw, version)?
+        assert v[0] == 0xA0u8 + version && meshopt_decode_vertex(270, 4, v, mut output) == 1
+        assert equal_bytes(raw, output)
+        let triangles = meshopt_encode_index_buffer(idx, version)?
+        if version == 1u8 { assert equal_bytes(payload, triangles) }
+        assert triangles[0] == 0xE0u8 + version && meshopt_decode_index(12, 2, triangles, mut output) == 1
+        for i in 0..idx.len() { assert read_u16_le_m(output, i * 2u64).to_u32() == idx[i] }
+        let seq = meshopt_encode_index_sequence(idx, version)?
+        assert seq[0] == 0xD0u8 + version && meshopt_decode_sequence(12, 4, seq, mut output) == 1
+        for i in 0..idx.len() { assert read_u32_le_m(output, i * 4u64) == idx[i] }
+    }
+}
+
+test "meshopt: v1 16-bit deltas, rotated XOR and one-bit groups" {
+    // Literal first lane, remaining three planes zero, followed by 24-byte tail.
+    let v = [0u8; 28]
+    v[0] = 0xA1u8; v[1] = 0xABu8; v[2] = 0u8; v[3] = 2u8
+    v[23] = 255u8; v[27] = 1u8
+    let out = [0u8; 8]
+    assert meshopt_decode_vertex(2, 4, v, mut out) == 1 && read_u32_le_m(out, 4) == 256u32
+    v[23] = 0u8; v[27] = 0x12u8
+    assert meshopt_decode_vertex(2, 4, v, mut out) == 1 && read_u32_le_m(out, 4) == 1u32
+    v[27] = 3u8
+    assert meshopt_decode_vertex(2, 4, v, mut out) == -1
+    let grouped = [0u8; 30]
+    grouped[0] = 0xA1u8; grouped[1] = 0xA8u8; grouped[2] = 1u8; grouped[3] = 2u8; grouped[5] = 6u8
+    assert meshopt_decode_vertex(2, 4, grouped, mut out) == 1 && read_u32_le_m(out, 4) == 3u32
+    // Repackage the v1 data as v0 without changing the vertex bytes.
+    let h = meshopt_encode_vertex_begin(2, 4, out)
+    let v0 = Vec.filled(bytes_len(h).to_u64(), 0u8)
+    assert bytes_read(h, mut v0) == 1u32 && bytes_destroy(h) == 1u32
+    let decoded = [0u8; 8]
+    assert meshopt_decode_vertex(2, 4, v0, mut decoded) == 1 && equal_bytes(out, decoded)
+}
+
+test "meshopt: negative statuses and short outputs" {
+    let dst = [0u8; 8]
+    assert meshopt_decode_vertex(2, 4, [0u8], mut dst) == -1
+    assert meshopt_decode_vertex(2, 4, [0xA2u8], mut dst) == -2
+    assert meshopt_decode_index(2, 4, [], mut dst) == -3
+    assert meshopt_decode_sequence(1, 4, [], mut dst) == -4
+    assert meshopt_decode_sequence(1, 4, [0xD0u8,0,0,0,0,0,0], mut dst) == -5
+    assert meshopt_decode_vertex(4194305, 4, [], mut dst) == -6
+    assert meshopt_decode_buffer_view(2, 1, 2, 4, [], mut dst) == -3
+    assert meshopt_decode_filter(4, 1, 8, mut dst) == -3
+    assert meshopt_decode_filter(1, 3, 4, mut dst) == -4
+    assert meshopt_encode_vertex_begin(3, 4, dst) == 0u64 && meshopt_encode_index_begin([0u32, 1]) == 0u64
+}
+
+test "meshopt: signed octahedral, quaternion rotation and exponential mantissa" {
+    let oct = [129u8,0,127,88]
+    assert meshopt_decode_filter(1, 1, 4, mut oct) == 1 && oct[0] == 129u8 && oct[3] == 88u8
+    let oct16 = [0u8,0,0,0,127,0,11,44]
+    assert meshopt_decode_filter(1, 1, 8, mut oct16) == 1 && read_u16_le_m(oct16, 4) == 32767u16 && oct16[7] == 44u8
+    let quat = [0u8,0,0,0,0,0,2,0]
+    assert meshopt_decode_filter(2, 1, 8, mut quat) == 1 && read_u16_le_m(quat, 4) == 32767u16
+    let exp = [253u8,255,255,255]
+    let h = meshopt_encode_vertex_begin(1, 4, exp)
+    let stream = Vec.filled(bytes_len(h).to_u64(), 0u8)
+    assert bytes_read(h, mut stream) == 1u32 && bytes_destroy(h) == 1u32
+    assert meshopt_decode_filter(3, 1, 4, mut exp) == 1 && std.f32.from_bits(read_u32_le_m(exp, 0)) == -1.5f32
+    let filtered = [0u8; 4]
+    assert meshopt_decode_buffer_view(0, 3, 1, 4, stream, mut filtered) == 1 && equal_bytes(exp, filtered)
+}
+
+test "KTX2: two mip levels, explicit orientation, Zstd and raw payloads" {
+    let levels: Vec<Ktx2MipLevel> = []
+    levels.push(Ktx2MipLevel { width: 2, height: 2, data: [255u8,0,0,255, 0,255,0,255, 0,0,255,255, 0,0,0,0] })
+    levels.push(Ktx2MipLevel { width: 1, height: 1, data: [1u8,2,3,4] })
+    for scheme in 0..2u32 {
+        let encoded = encode_ktx2_impl(2, 2, .Rgba8Srgb, levels, scheme == 1u32, true, true)?
+        assert read_ktx_u32(encoded, 44) == scheme * 2u32 && ktx2_validate(encoded) == 0
+        let t = ktx2_parse_begin(encoded)
+        let info = [0u32; 7]; let out = [0u8; 16]
+        assert ktx2_info(t, mut info) == 1u32 && info[2] == 1u32 && info[3] == 43u32 && info[4] == 1u32 && info[5] == 1u32 && info[6] == 2u32
+        assert ktx2_level_info(t, 1, mut info) == 1u32 && info[0] == 1u32 && info[2] == 4u32
+        assert ktx2_level_read(t, 1, mut out) == 1u32 && out[0] == 1u8 && out[3] == 4u8
+        assert ktx2_flip_y(t) == 1u32 && ktx2_info(t, mut info) == 1u32 && info[5] == 0u32
+        assert ktx2_decode_rgba(t, mut out) == 1 && out[2] == 255u8
+        assert ktx2_flip_y(t) == 1u32 && ktx2_decode_rgba(t, mut out) == 1 && equal_bytes(out, levels[0].data)
+        assert ktx2_destroy(t) == 1u32 && ktx2_decode_rgba(t, mut out) == -9
+    }
+}
+
+test "KTX2: malformed header, offsets, orientation, compressed payload and byte limit" {
+    let levels: Vec<Ktx2MipLevel> = [Ktx2MipLevel { width: 1, height: 1, data: [9u8,8,7,6] }]
+    let bytes = encode_ktx2_impl(1, 1, .Rgba8Unorm, levels, true, true, false)?
+    assert ktx2_validate(bytes[0..79]) == -5
+    bytes[0] = 0u8; assert ktx2_validate(bytes) == -1; bytes[0] = 0xABu8
+    bytes[12] = 0u8; assert ktx2_validate(bytes) == -2; bytes[12] = 37u8
+    bytes[44] = 1u8; assert ktx2_validate(bytes) == -3; bytes[44] = 2u8
+    bytes[20] = 0u8; assert ktx2_validate(bytes) == -4; bytes[20] = 1u8
+    bytes[87] = 255u8; assert ktx2_validate(bytes) == -6; bytes[87] = 0u8
+    let kvd = read_ktx_u32(bytes, 56).to_u64()
+    bytes[kvd + 20u64] = 0u8; assert ktx2_validate(bytes) == -4; bytes[kvd + 20u64] = 100u8
+    let payload = read_ktx_u64(bytes, 80)
+    bytes[payload] = 0u8; assert ktx2_validate(bytes) == -7
+    write_u32_le_m(mut bytes, 20, 16384); write_u32_le_m(mut bytes, 24, 16384)
+    assert ktx2_validate(bytes) == -8 && ktx2_parse_begin(bytes) == 0u64
+}
+
+test "BC3: visible row flip, both alpha endpoint orders and partial blocks" {
+    let block = [255u8,0,0,0,0,0,0,0, 0,248,31,0, 0,85,170,255]
+    let rgba = [0u8; 64]
+    assert ktx2_decode_bc3_rgba(4, 4, block, mut rgba) == 1
+    assert rgba[0] == 255u8 && rgba[2] == 0u8 && rgba[3] == 255u8 && rgba[18] == 255u8
+    bc3_flip_block_rows(mut block, 0, 2)
+    assert block[12] == 85u8 && block[13] == 0u8 && block[14] == 170u8
+    block[0] = 0u8; block[1] = 20u8; block[2] = 62u8
+    assert ktx2_decode_bc3_rgba(3, 2, block, mut rgba) == 1 && rgba[3] == 0u8 && rgba[7] == 255u8
+    assert ktx2_decode_bc3_rgba(5, 4, block, mut rgba) == -5
+    let mip: Vec<Ktx2MipLevel> = [Ktx2MipLevel { width: 3, height: 2, data: block[0..16].to_vec() }]
+    let file = encode_ktx2_with_orientation(3, 2, .Bc3Srgb, mip, true)?
+    let h = ktx2_parse_begin(file)
+    assert ktx2_flip_y(h) == 1u32 && ktx2_decode_rgba(h, mut rgba) == 1
+    assert rgba[15] == 0u8 && rgba[19] == 255u8 && ktx2_destroy(h) == 1u32
+}
+
+test "BC7: reserved zero mode and all eight modes decode clipped blocks" {
+    let data = [0u8; 16]; let out = [31u8; 64]
+    assert ktx2_decode_bc7_rgba(4, 4, data, mut out) == 1
+    for i in 0..64u64 { assert out[i] == 0u8 }
+    for mode in 0..8u8 {
+        data[0] = 1u8 << mode
+        out[24] = 99u8
+        assert ktx2_decode_bc7_rgba(3, 2, data, mut out) == 1
+        assert out[0] == 0u8 && out[24] == 99u8
+        if mode < 4u8 { assert out[3] == 255u8 } else { assert out[3] == 0u8 }
+    }
+    let white = [255u8; 16]; white[0] = 192u8
+    assert ktx2_decode_bc7_rgba(4, 4, white, mut out) == 1
+    for i in 0..64u64 { assert out[i] == 255u8 }
+    let h = ktx2_encode_begin(4, 4, 4, white, 1, 0)
+    let bytes = Vec.filled(bytes_len(h).to_u64(), 0u8)
+    assert bytes_read(h, mut bytes) == 1u32 && bytes_destroy(h) == 1u32
+    let t = ktx2_parse_begin(bytes)
+    let rgba = [0u8; 64]
+    assert ktx2_decode_rgba(t, mut rgba) == 1 && equal_bytes(rgba, out) && ktx2_destroy(t) == 1u32
+}
+
+test "KTX2: unsupported flips are atomic across every mip" {
+    for fmt in 2..8u32 {
+        let .Some(format) = CompressedTextureFormat.from_u32(fmt) else { assert false; return }
+        let levels: Vec<Ktx2MipLevel> = []
+        let first = [0u8; 48]
+        for i in 0..first.len() { first[i] = i.to_u8() }
+        levels.push(Ktx2MipLevel { width: 4, height: 12, data: first[0..48].to_vec() })
+        levels.push(Ktx2MipLevel { width: 2, height: 6, data: Vec.filled(32u64, 9u8) })
+        let encoded = encode_ktx2_with_orientation(4, 12, format, levels, true)?
+        let t = parse_ktx2_bytes(encoded)?
+        assert !t.flip_y() && t.orientation_y_up && equal_bytes(t.levels[0].data, first) && equal_bytes(t.levels[1].data, levels[1].data)
+        let h = ktx2_parse_begin(encoded)
+        let out = [0u8; 48]
+        assert ktx2_flip_y(h) == 0u32 && ktx2_level_read(h, 0, mut out) == 1u32 && equal_bytes(first, out)
+        if fmt >= 6u32 { assert ktx2_decode_rgba(h, mut out) == -2 }
+        assert ktx2_destroy(h) == 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn no_alloc(run: () -> bool) -> bool { run() }
+
+// Expand the loop into the test root for native export calls (Blood 0.0.22).
+@inline
+priv fn steady(run: () -> bool) needs { std.test.Asserts } {
+    for _i in 0..8u64 { assert no_alloc() { run() } }
+}
+
+test "zero alloc: QEM accumulation, projection and LOD hysteresis" {
+    let pos = [Vec3.new(0.0,0.0,0.0), Vec3.new(1.0,0.0,0.0), Vec3.new(0.0,1.0,0.0)]
+    let q = [Quadric4.zero(), Quadric4.zero(), Quadric4.zero()]
+    let ids = [0u32,1,2]; let thresholds = [0.3f32,0.1,0.0]
+    let xyz = [0.0f32,0.0,0.0, 1.0,0.0,0.0, 0.0,1.0,0.0]
+    let h = mesh_lod_chain_begin(xyz, [], [], ids, [0.5f32], -1.0)
+    let counts = [0u32; 2]
+    steady() { mesh_lod_chain_level_counts(h, 0, mut counts) == 1u32 && counts[1] == 3u32 }
+    assert mesh_lod_chain_destroy(h) == 1u32
+    steady() { lod_accumulate_quadrics(pos, ids, mut q) == 1u64 }
+    steady() { mesh_lod_projected_fraction(0.0,0.0,5.0, 0.0,0.0,0.0, 1.0,90.0) > 0.19f32 }
+    steady() { mesh_lod_select(thresholds, 1.0,0.08, 0.0,0.0,5.0, 0.0,0.0,0.0, 90.0,0) == 1u32 }
+}
+
+test "zero alloc: meshopt plane and all filters" {
+    let deltas = [2u8,1,4,0]; let out = [0u8; 16]
+    let oct = [0u8,0,127,127]; let quat = [0u8,0,0,0,0,0,3,0]; let exp = [0u8; 4]
+    let h = meshopt_encode_vertex_begin(1, 4, oct)
+    let bytes = Vec.filled(bytes_len(h).to_u64(), 0u8)
+    steady() { bytes_read(h, mut bytes) == 1u32 && meshopt_decode_buffer_view(0, 1, 1, 4, bytes, mut out) == 1 && out[2] == 127u8 }
+    assert bytes_destroy(h) == 1u32
+    steady() { meshopt_reconstruct_vertex_plane(deltas, 4, 4, 1, 10, mut out) == 12u8 && out[13] == 12u8 }
+    steady() { meshopt_decode_filter(1, 1, 4, mut oct) == 1 && oct[2] == 127u8 }
+    steady() { meshopt_decode_filter(2, 1, 8, mut quat) == 1 && quat[7] == 127u8 }
+    steady() { meshopt_decode_filter(3, 1, 4, mut exp) == 1 && exp[0] == 0u8 }
+}
+
+test "zero alloc: BC3 flip and BC7 block reconstruction" {
+    let data = [0u8; 16]; data[12] = 77u8
+    let out = [0u8; 64]
+    let mip: Vec<Ktx2MipLevel> = [Ktx2MipLevel { width: 4, height: 4, data: data[0..16].to_vec() }]
+    let file = encode_ktx2_with_orientation(4, 4, .Bc3Unorm, mip, false)?
+    let h = ktx2_parse_begin(file)
+    steady() { ktx2_flip_y(h) == 1u32 && ktx2_decode_rgba(h, mut out) == 1 }
+    assert ktx2_destroy(h) == 1u32
+    for _i in 0..8u64 {
+        assert no_alloc() { bc3_flip_block_rows(mut data, 0, 4); bc3_flip_block_rows(mut data, 0, 4); data[12] == 77u8 }
+        assert no_alloc() { bc7_decode_block(1u64, 0u64, mut out); out[3] == 255u8 }
+    }
+}

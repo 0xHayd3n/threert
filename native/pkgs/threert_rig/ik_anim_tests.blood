@@ -1,0 +1,110 @@
+namespace threert_rig
+
+test "analytic IK preserves both links, pole side and segment transforms" {
+    let origin = threert_math.Vec3.zero()
+    let x = threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let y = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let s = solve_two_bone_ik_3d(origin, 1.0f32, 1.0f32, x, y)
+    assert s.reached && s.mid.y > 0.86f32 && s.bend_normal.z > 0.99f32
+    assert s.tip.distance(x) < 1e-5f32 && (s.mid.len() - 1.0f32).abs() < 1e-5f32
+    let (upper, lower) = solve_two_bone_rotations(y, y, s)
+    assert upper.rotate_vec3(y).distance(s.mid) < 1e-5f32
+    assert lower.rotate_vec3(y).distance(x.sub(s.mid)) < 1e-5f32
+    let m = ik_segment_transform(s.mid, s.tip, y, 0.2f32)
+    assert m.transform_point(y.scale(-0.5f32)).distance(s.mid) < 1e-5f32
+    assert m.transform_point(y.scale(0.5f32)).distance(s.tip) < 1e-5f32
+    let fold = solve_two_bone_ik_3d(origin, 3.0f32, 3.0f32, origin, x)
+    assert fold.reached && fold.tip.len() == 0.0f32 && fold.mid.x == 3.0f32
+    let far = solve_two_bone_ik_3d(origin, 2.0f32, 1.0f32, x.scale(10.0f32), x)
+    assert !far.reached && far.mid.x == 2.0f32 && far.tip.x == 3.0f32
+    let a = threert_math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    let b = threert_math.Vec2 { x: 1.0f32, y: 0.0f32 }
+    let l = solve_two_bone_ik_2d(a, 1.0f32, 1.0f32, b, -1.0f32)
+    let r = solve_two_bone_ik_2d(a, 1.0f32, 1.0f32, b, 1.0f32)
+    assert l.reached && r.reached && l.mid.y == -r.mid.y && r.mid.y > 0.86f32
+}
+
+test "FABRIK analytic fast paths, no-op cap, collinear saddle, warm start and inner dead zone" {
+    let z = threert_math.Vec3.zero()
+    let x = threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let y = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let chain = [z, x, x.scale(2.0f32), x.scale(3.0f32)]
+    let lens = [1.0f32; 3]
+    let still = solve_fabrik_3d(mut chain, lens, x, y, 1e-4f32, 0u32)
+    assert still.iterations == 0u32 && still.residual == 2.0f32 && chain[3].x == 3.0f32
+    let hit = solve_fabrik_3d(mut chain, lens, x.scale(1.5f32), y, 1e-4f32, 128u32)
+    assert hit.reached && hit.iterations <= MAX_IK_ITERS && chain[1].y > 0.0f32
+    for i in 0u64..3u64 { assert (chain[i].distance(chain[i+1]) - 1.0f32).abs() < 1e-5f32 }
+    let warm = solve_fabrik_3d(mut chain, lens, x.scale(1.5f32), y, 1e-4f32, 1u32)
+    assert warm.reached && warm.iterations == 1u32
+    let fold = solve_fabrik_3d(mut chain, [1.0f32, 5.0f32, 1.0f32], x, y, 1e-4f32, 8u32)
+    assert !fold.reached && fold.residual == 2.0f32 && chain[1].x == -1.0f32 && chain[2].x == 4.0f32
+    let one = solve_fabrik_3d(mut chain[0..2], [1.0f32], y, x, 1e-4f32, 4u32)
+    assert one.reached && chain[1].y == 1.0f32
+    let two = solve_fabrik_3d(mut chain[0..3], [1.0f32, 1.0f32], x, y, 1e-4f32, 4u32)
+    assert two.reached && two.iterations == 1u32 && chain[1].y > 0.8f32
+}
+
+test "aim IK clamps antiparallel rotation and handles zero direction" {
+    let z = threert_math.Vec3.zero()
+    let x = threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let y = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let half = solve_aim_ik_3d(z, x, x.neg(), y, std.f32.PI * 0.5f32)
+    assert half.rotate_vec3(x).z < -0.999f32
+    let full = solve_aim_ik_3d(z, x, x.neg(), x, std.f32.PI)
+    assert full.rotate_vec3(x).distance(x.neg()) < 1e-5f32
+    assert solve_aim_ik_3d(z, x, z, y, 1.0f32).w == 1.0f32
+    let near = threert_math.Vec3.new(-1.0f32, 0.001f32, 0.0f32)
+    assert solve_aim_ik_3d(z, x, near, y, std.f32.PI).rotate_vec3(x).distance(near.normalize()) < 1e-5f32
+}
+
+test "masked TRS uses shortest arc, exact signed endpoints and default full mask" {
+    let z = threert_math.Vec3.zero(); let one = threert_math.Vec3.one()
+    let q = threert_math.Quat.identity()
+    let neg = threert_math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: -1.0f32 }
+    let a = Pose { pos: [z, z, z], rot: [q, q, q], scale: [one, one, one] }
+    let b = Pose { pos: [one, one, one], rot: [neg, neg, neg], scale: [z, z, z] }
+    let out = Pose { pos: [z, z, z], rot: [q, q, q], scale: [z, z, z] }
+    assert Pose.blend_masked_into(a, b, [0.0f32, 0.5f32], 1.0f32, mut out) == 3u64
+    assert out.pos[0].x == 0.0f32 && out.pos[1].y == 0.5f32 && out.pos[2].z == 1.0f32
+    assert out.rot[0].w == 1.0f32 && out.rot[1].w == 1.0f32 && out.rot[2].w == -1.0f32
+    assert out.scale[0].x == 1.0f32 && out.scale[1].x == 0.5f32 && out.scale[2].x == 0.0f32
+}
+
+test "target-major morph XYZ matches sparse vector deltas including negative weights" {
+    let z = threert_math.Vec3.zero(); let x = threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let y = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let targets = [MorphTarget { pos_deltas: [x, y], normal_deltas: [x] }, MorphTarget { pos_deltas: [y, x], normal_deltas: [] }]
+    let w = [0.5f32, -2.0f32]
+    let p = [z, z]; let n = [z, z]
+    assert blend_morph_targets_into([z, z], [y, y], targets, w, mut p, mut n) == 2u64
+    assert p[0].x == 0.5f32 && p[0].y == -2.0f32 && p[1].x == -2.0f32 && p[1].y == 0.5f32
+    let fp = [0.0f32; 6]; let fnrm = [0.0f32; 6]
+    let dp = [1.0f32,0.0f32,0.0f32, 0.0f32,1.0f32,0.0f32, 0.0f32,1.0f32,0.0f32, 1.0f32,0.0f32,0.0f32]
+    let dn = [0.0f32; 12]; dn[0] = 1.0f32
+    assert blend_morph_targets_flat_into([0.0f32; 6], [0.0f32,1.0f32,0.0f32,0.0f32,1.0f32,0.0f32], dp, dn, 2, 2, w, mut fp, mut fnrm) == 2u64
+    assert fp[0] == p[0].x && fp[4] == p[1].y && fnrm[0] == n[0].x && fnrm[4] == n[1].y
+    assert (n[0].len() - 1.0f32).abs() < 1e-6f32
+    assert blend_morph_targets_flat_into([0.0f32; 6], [], dp, [], 2, 2, w, mut fp, mut fnrm[0..0]) == 2u64
+    assert fp[0] == p[0].x && fp[4] == p[1].y
+    assert blend_morph_targets_flat_into([0.0f32; 6], [], dp[0..11], [], 2, 2, w, mut fp, mut fnrm[0..0]) == 0u64
+}
+
+test "cofactor of blended bones handles nonuniform scale, reflection and tangent handedness" {
+    let mats = [0.0f32; 64]
+    for j in 0u64..4u64 {
+        let b = j * 16u64
+        mats[b] = -1.0f32 - j.to_f32() * 2.0f32
+        mats[b+5] = 2.0f32; mats[b+10] = 1.0f32; mats[b+12] = j.to_f32(); mats[b+15] = 1.0f32
+    }
+    let joints = [0u16, 1u16, 2u16, 3u16]; let weights = [0.25f32; 4]
+    let p = [0.0f32; 3]; let n = [0.0f32; 3]; let t = [0.0f32; 4]
+    assert skin_mesh_cofactor_into([1.0f32; 3], [1.0f32, 1.0f32, 0.0f32], joints, weights, mats, 1, 4, mut p, mut n) == 1u64
+    assert p[0] == -2.5f32 && p[1] == 2.0f32 && p[2] == 1.0f32
+    assert (n[0] + 0.4472136f32).abs() < 1e-5f32 && (n[1] - 0.8944272f32).abs() < 1e-5f32
+    assert skin_tangents_cofactor_into([1.0f32, -1.0f32, 0.0f32, 1.0f32], joints, weights, mats, 1, 4, mut t) == 1u64
+    assert t[3] == -1.0f32 && (n[0] * t[0] + n[1] * t[1]).abs() < 1e-5f32
+    let rigid = threert_math.Mat4.compose_trs(threert_math.Vec3.one(), threert_math.Quat.from_euler_yxz(0.0f32, 0.0f32, std.f32.PI * 0.5f32), threert_math.Vec3.one())
+    assert skin_mesh_cofactor_into([1.0f32,0.0f32,0.0f32], [1.0f32,0.0f32,0.0f32], joints, weights, rigid.m, 1, 1, mut p, mut n) == 1u64
+    assert (p[1] - 2.0f32).abs() < 1e-5f32 && (n[1] - 1.0f32).abs() < 1e-5f32
+}

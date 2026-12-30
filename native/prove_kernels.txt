@@ -1,5 +1,5 @@
 # Canonical proved native x64 Blood compute kernels (verified via `npm run test:prove`)
-# Every entry must report >= 1 proved site, 0 checked sites, and 0 unsafe tokens.
+# Every entry must report >= 1 proved site, 0 checked sites, and use only safe Blood.
 
 # pkgs/threert_cull/cull.blood
 threert_cull.validate_planes
@@ -122,3 +122,46 @@ threert_nav.space_path_search_impl
 # pkgs/threert_nav/whca_coop.blood
 threert_nav.whca_heur
 threert_nav.whca_plan_windowed_path
+
+# pkgs/threert_rig/ik.blood
+threert_rig.solve_fabrik_3d
+
+# pkgs/threert_rig/anim_blend.blood
+threert_rig.blend_skeleton_poses_into
+threert_rig.blend_morph_targets_into
+threert_rig.blend_morph_targets_flat_into
+threert_rig.flat3
+threert_rig.put_flat3
+threert_rig.skin_affine
+threert_rig.skin_mesh_cofactor_into
+threert_rig.skin_tangents_cofactor_into
+
+# pkgs/threert_assets/meshopt.blood
+threert_assets.meshopt_reconstruct_vertex_plane
+threert_assets.read_u16_le_m
+threert_assets.write_u16_le_m
+threert_assets.write_u32_le_m
+threert_assets.meshopt_decode_filter_oct
+threert_assets.meshopt_decode_filter_quat
+threert_assets.meshopt_decode_filter_exp
+
+# pkgs/threert_assets/lod.blood
+threert_assets.lod_accumulate_quadrics
+threert_assets.LodGroup3D.select_lod
+
+# pkgs/threert_assets/ktx2.blood
+threert_assets.Ktx2Format.mip_byte_size
+threert_assets.read_ktx_u32
+threert_assets.read_ktx_u64
+threert_assets.expand_565_rgb
+threert_assets.bc3_palette
+threert_assets.decode_bc3_to_rgba
+threert_assets.decode_bc7_to_rgba
+threert_assets.ktx_flip_rows
+threert_assets.Ktx2Texture.flip_y
+threert_assets.bc3_flip_block_rows
+threert_assets.bc7_read_bits
+threert_assets.bc7_unquant
+threert_assets.bc7_weight
+threert_assets.bc7_interp
+threert_assets.bc7_decode_block

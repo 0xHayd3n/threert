@@ -18,3 +18,44 @@ test "budget: changing skin poses reuse world and palette buffers" {
         assert std.f32.abs(skin[16] - std.f32.cos(angle)) < 0.0001f32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ik_tick(mut chain: [threert_math.Vec3]) -> bool {
+    let z = threert_math.Vec3.zero(); let x = threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let y = threert_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let s = solve_two_bone_ik_3d(z, 1.0f32, 1.0f32, x, y)
+    let q = solve_aim_ik_3d(z, x, y, y, std.f32.PI)
+    let f = solve_fabrik_3d(mut chain, [1.0f32; 3], x.scale(1.5f32), y, 1e-4f32, 64u32)
+    s.reached && q.rotate_vec3(x).y > 0.99f32 && f.reached
+}
+
+test "budget: analytic IK, iterative FABRIK and aim share caller storage" {
+    let x = threert_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let chain = [threert_math.Vec3.zero(), x, x.scale(2.0f32), x.scale(3.0f32)]
+    assert ik_tick(mut chain)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blend_tick(a: Pose, b: Pose, mut out: Pose, targets: [MorphTarget]) -> bool {
+    let mask = [0.5f32]
+    let count = Pose.blend_masked_into(a, b, mask, 1.0f32, mut out)
+    let zero = threert_math.Vec3.zero()
+    let p = [zero]; let n = [zero]
+    let m = blend_morph_targets_into(a.pos, a.scale, targets, mask, mut p, mut n)
+    let fp = [0.0f32; 3]; let fnrm = [0.0f32; 3]; let ft = [0.0f32; 4]
+    let base = [1.0f32, 0.0f32, 0.0f32]
+    let mf = blend_morph_targets_flat_into(base, base, base, base, 1, 1, mask, mut fp, mut fnrm)
+    let id = threert_math.Mat4.identity(); let j = [0u16; 4]; let w = [0.25f32; 4]
+    let sk = skin_mesh_cofactor_into(base, base, j, w, id.m, 1, 1, mut fp, mut fnrm)
+    let st = skin_tangents_cofactor_into([1.0f32; 4], j, w, id.m, 1, 1, mut ft)
+    count == 1u64 && m == count && mf == count && sk == count && st == count && p[0].x == 0.5f32 && fp[0] == 1.0f32 && ft[3] == 1.0f32
+}
+
+test "budget: masked pose, morph deltas and cofactor passes reuse preallocated outputs" {
+    let z = threert_math.Vec3.zero(); let v = threert_math.Vec3.one(); let q = threert_math.Quat.identity()
+    let a = Pose { pos: [z], rot: [q], scale: [v] }
+    let b = Pose { pos: [v], rot: [q], scale: [v] }
+    let out = Pose { pos: [z], rot: [q], scale: [z] }
+    let targets = [MorphTarget { pos_deltas: [v], normal_deltas: [] }]
+    assert blend_tick(a, b, mut out, targets) && out.pos[0].x == 0.5f32
+}
