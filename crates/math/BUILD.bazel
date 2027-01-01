@@ -5,6 +5,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "threers_math",
-    deps = [],
+    deps = [
+        "@rattle//library/alloc",
+    ],
     visibility = ["//visibility:public"],
 )

@@ -115,21 +115,25 @@ impl BufferGeometry {
         } else if bytes_eq_str(nb, "color") {
             self.color = Some(attr);
         } else {
-            let mut found = false;
+            let mut found_idx: Option<usize> = None;
             let mut i: usize = 0;
             while i < self.extra_attributes.len() {
                 if bytes_eq_str(&self.extra_attributes[i].name, name) {
-                    self.extra_attributes[i].attribute = attr;
-                    found = true;
+                    found_idx = Some(i);
                     break;
                 }
                 i += 1;
             }
-            if !found {
-                self.extra_attributes.push(NamedAttribute {
-                    name: str_to_bytes(name),
-                    attribute: attr,
-                });
+            match found_idx {
+                Some(idx) => {
+                    self.extra_attributes[idx].attribute = attr;
+                }
+                None => {
+                    self.extra_attributes.push(NamedAttribute {
+                        name: str_to_bytes(name),
+                        attribute: attr,
+                    });
+                }
             }
         }
         self.bump_version();
